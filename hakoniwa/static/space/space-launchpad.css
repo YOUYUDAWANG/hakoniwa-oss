@@ -1,0 +1,55 @@
+/* 启动台（launchpad.js，2026-11-22）。样板是 user-taste 的「箱庭新空间」：壁纸还在，压一层虚化的暗纱；
+   不套卡片、不画边线；图标白色线条，垫 10% 白的圆（音栖播放页按钮那一套）；当前这一页的图标是琥珀。数值是 agent 定的。 */
+.sp-launchpad {
+  position: fixed; inset: 0; z-index: 96; display: flex; justify-content: center; overflow-y: auto; overscroll-behavior: contain;
+  padding: max(72px, env(safe-area-inset-top)) 24px max(48px, env(safe-area-inset-bottom));
+  background: rgba(14, 13, 12, 0.5);
+  -webkit-backdrop-filter: blur(30px) saturate(1.15); backdrop-filter: blur(30px) saturate(1.15);
+  color: #fffdf8; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
+  opacity: 0; transition: opacity var(--dur-2, 220ms) var(--ease-out);
+}
+.sp-launchpad[hidden] { display: none; }
+.sp-launchpad.is-open { opacity: 1; }
+.sp-launch-inner {
+  width: min(100%, 46rem); margin: auto 0; display: flex; flex-direction: column; gap: 34px;
+  transform: scale(1.03); transition: transform var(--dur-2, 220ms) var(--ease-out);
+}
+.sp-launchpad.is-open .sp-launch-inner { transform: none; }
+.sp-launch-search {
+  align-self: center; width: min(100%, 15rem); height: 34px; padding: 0 14px; border: 0; border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1); color: inherit; font: inherit; font-size: 14px; text-align: center; outline: none;
+}
+.sp-launch-search::placeholder { color: rgba(255, 248, 235, 0.5); }
+.sp-launchpad .sp-launch-search:focus-visible { background: rgba(255, 255, 255, 0.16); outline: none; }
+.sp-launch-body { display: flex; flex-direction: column; gap: 30px; }
+.sp-launch-group[hidden] { display: none; }
+.sp-launch-head { margin: 0 0 14px; font-size: 12px; font-weight: 600; letter-spacing: 0.1em; color: rgba(255, 248, 235, 0.56); text-align: center; }
+.sp-launch-grid { display: flex; flex-wrap: wrap; justify-content: center; gap: 22px 18px; }
+.sp-launch-tile {
+  display: flex; flex-direction: column; align-items: center; gap: 9px; width: 92px; padding: 6px 0; border: 0; border-radius: 16px;
+  background: none; color: inherit; font: inherit; text-shadow: inherit; cursor: pointer;
+}
+.sp-launch-tile[hidden] { display: none; }
+.sp-launch-ico {
+  display: grid; place-items: center; width: 62px; height: 62px; border-radius: 50%; background: rgba(255, 255, 255, 0.1);
+  transition: background-color var(--dur-1, 160ms), transform var(--dur-1, 160ms) var(--ease-out);
+}
+.sp-launch-ico .sp-ico { width: 26px; height: 26px; }
+.sp-launch-name { font-size: 13px; line-height: 1.3; color: rgba(255, 253, 248, 0.9); }
+.sp-launch-tile:hover .sp-launch-ico, .sp-launch-tile:focus-visible .sp-launch-ico { background: rgba(255, 255, 255, 0.2); }
+.sp-launch-tile:active .sp-launch-ico { transform: scale(0.94); }
+.sp-launch-tile:focus-visible { outline: none; }
+.sp-launch-tile:focus-visible .sp-launch-ico { box-shadow: 0 0 0 2px #ffe8a3; }
+.sp-launch-tile.is-current .sp-launch-ico { color: var(--sp-accent, oklch(0.77 0.135 70)); }
+.sp-launch-tile.is-current .sp-launch-name { color: #fffdf8; font-weight: 600; }
+.sp-launch-empty { margin: 0; text-align: center; color: rgba(255, 248, 235, 0.56); }
+.sp-launch-empty[hidden] { display: none; }
+@media (max-width: 520px) {
+  .sp-launch-tile { width: 76px; }
+  .sp-launch-ico { width: 54px; height: 54px; }
+  .sp-launch-grid { gap: 18px 8px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sp-launchpad, .sp-launch-inner, .sp-launch-ico { transition: none; }
+  .sp-launch-inner { transform: none; }
+}

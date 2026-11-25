@@ -1,0 +1,92 @@
+/* 新空间 · 助手的屏幕（screen-view.js）。画面是主角：不套卡片、没有标题栏；底下只浮一颗胶囊。
+   2026-11-15 agy carbon 验收第一轮后改：没画面时壁纸只压一层薄纱；按钮挪到提示文字正下方；接手时的琥珀边改柔和；手机上留白收窄。 */
+.hk-space-root[data-posture=screen] .sp-stage-main { overflow: hidden; padding-top: 72px; padding-bottom: 0; }
+.hk-space-root[data-posture=screen]:not(.is-chat-summoned) .sp-omni-dock { display: none !important; }   /* 叫出来时照常出现（docs/ux-ledger.md U48） */
+.hk-space-root .sp-stage-main > .sp-screen { flex: 1 1 0; align-self: stretch; width: 100%; min-width: 0; min-height: 0; }
+
+.sp-screen {
+  --scr-ink: #fffdf8;
+  --scr-ink-2: rgba(255, 250, 240, .82);
+  --scr-amber: var(--sp-accent, oklch(.77 .135 70));
+  --scr-amber-ink: var(--sp-accent-ink, #2a1c0c);
+  --scr-shadow: 0 0 1px rgba(0, 0, 0, .9), 0 1px 3px rgba(0, 0, 0, .72), 0 0 14px rgba(0, 0, 0, .45);
+  position: relative;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  place-items: center;
+  padding: 0 clamp(12px, 3vw, 40px) calc(76px + env(safe-area-inset-bottom, 0px));
+  color: var(--scr-ink);
+  color-scheme: dark;
+}
+.sp-screen *, .sp-screen *::before, .sp-screen *::after { box-sizing: border-box; }
+/* 没画面时：一句话和它的按钮放在一起，居中。不然话在正中、按钮在最底下，眼睛和手隔着半个屏幕 */
+.sp-screen:not([data-state="watching"]) {
+  grid-template-rows: auto auto; align-content: center; gap: 16px;
+  padding-bottom: calc(40px + env(safe-area-inset-bottom, 0px));
+}
+.sp-screen:not([data-state="watching"]) .scr-bar { position: static; translate: none; }
+
+/* 画面：noVNC 把 canvas 放在这里，按容器等比缩放。圆角和投影让它像一块浮着的屏，不加边框。 */
+.scr-canvas {
+  width: 100%; height: 100%; min-height: 0;
+  padding: 10px;   /* 给接手时那圈光留出位置：画面贴着容器边的话，光会被切掉 */
+  filter: drop-shadow(0 12px 20px rgba(0, 0, 0, .23));
+}
+.scr-canvas[hidden] { display: none; }
+.scr-canvas > div { background: transparent !important; }
+.scr-canvas > div { overflow: visible !important; }
+.scr-canvas canvas { border-radius: 12px; transition: box-shadow var(--dur-2) var(--ease-out); }
+/* 我在操作时：画面外沿一圈柔和的琥珀光（不是实线亮框），一眼知道键盘鼠标现在归我 */
+.sp-screen[data-mine="1"] .scr-canvas canvas {
+  box-shadow: 0 0 0 1px color-mix(in oklch, var(--scr-amber) 50%, transparent),
+              0 0 26px color-mix(in oklch, var(--scr-amber) 32%, transparent);
+}
+
+.scr-note { margin: 0; font-size: 16px; font-weight: 560; line-height: 1.7; color: var(--scr-ink); text-shadow: var(--scr-shadow); }
+.scr-note[hidden] { display: none; }
+
+.scr-bar {
+  position: absolute; left: 50%; bottom: calc(20px + env(safe-area-inset-bottom, 0px)); translate: -50% 0;
+  display: inline-flex; align-items: center; gap: 14px;
+  /* 用 left:50% 居中的绝对定位元素，默认最宽只能到父容器的一半：手机上长一点的说法（另一个窗口在操作）会被挤成两行 */
+  width: max-content; max-width: calc(100% - 24px); white-space: nowrap;
+  height: 44px; padding: 0 6px 0 18px; border-radius: 999px;
+  background: #1612108f; -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+}
+.scr-bar[hidden] { display: none; }
+.scr-who { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 14px; font-weight: 560; letter-spacing: -.01em; color: var(--scr-ink-2); }
+.scr-who:empty { display: none; }
+/* 只有一个按钮（屏幕关着、连不上）：不要外面那层底，按钮自己就是那颗胶囊。以前是胶囊里套胶囊，外面多一圈深色的环。 */
+.scr-bar:has(.scr-who:empty) { height: auto; padding: 0; background: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
+.scr-bar:has(.scr-who:empty) .scr-act {
+  height: 40px; padding: 0 22px;
+  background: rgba(22, 18, 16, .62); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+}
+.scr-bar:has(.scr-who:empty) .scr-act:hover:not(:disabled) { background: rgba(38, 32, 27, .72); }
+.scr-act {
+  flex-shrink: 0; white-space: nowrap;
+  height: 32px; padding: 0 16px; border: 0; border-radius: 999px; cursor: pointer;
+  background: #ffffff1f; color: var(--scr-ink); font: inherit; font-size: 14px; font-weight: 600;
+  transition: background-color var(--dur-1), scale var(--dur-1);
+}
+.scr-act:hover:not(:disabled) { background: #ffffff33; }
+.scr-act:active:not(:disabled) { scale: .96; }
+.scr-act:disabled { opacity: .5; cursor: default; }
+.scr-act.is-primary { background: var(--scr-amber); color: var(--scr-amber-ink); }
+.scr-act.is-primary:hover:not(:disabled) { background: var(--scr-amber); filter: brightness(1.06); }
+.scr-act.is-subtle { background: #ffffff14; color: var(--scr-ink-2); font-weight: 540; }
+.scr-act.is-subtle:hover:not(:disabled) { background: #ffffff26; color: var(--scr-ink); }
+.scr-act[hidden] { display: none; }
+.scr-act:focus-visible { outline: 2px solid #ffe8a3; outline-offset: 2px; }
+
+@media (max-width: 760px) {
+  .hk-space-root[data-posture=screen] .sp-stage-main { padding-left: 0; padding-right: 0; }
+  .sp-screen { padding-left: 0; padding-right: 0; }
+  .scr-canvas { padding: 6px; }
+  .scr-canvas canvas { border-radius: 8px; }
+  /* 手指按得准：胶囊和按钮都高一点 */
+  .scr-bar { height: 48px; padding: 0 6px 0 18px; }
+  .scr-act { height: 36px; padding: 0 18px; }
+  .scr-bar:has(.scr-who:empty) .scr-act { height: 44px; padding: 0 24px; }
+}
+@media (prefers-reduced-motion: reduce) { .sp-screen * { transition: none !important; } }

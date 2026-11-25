@@ -1,0 +1,113 @@
+// 统一 1.75px 笔画的精致矢量图标库（严守 design-system.md 与 craft-floor：绝不用 Emoji 充当 UI 图标）
+import { el } from '../lib.js';
+
+export const SPACE_ICON_PATHS = {
+  // 启动台：九个圆点里取四格（2026-11-22）
+  grid: '<rect x="4" y="4" width="6.5" height="6.5" rx="1.8"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.8"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.8"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.8"/>',
+  desk: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9.5h18M9 9.5V20"/>',
+  observatory: '<path d="M3 17l5-5 4 3.5L19 7"/><circle cx="19" cy="7" r="2"/><path d="M3 20h18"/>',
+  music: '<path d="M9 18V6l11-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/>',
+  sanctuary: '<path d="M12 3l2.2 5.6L20 10.8l-5.8 2.2L12 18.8l-2.2-5.8L4 10.8l5.8-2.2L12 3z"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/>',
+  rain: '<path d="M16.5 15a4 4 0 0 0 .5-7.96A5.5 5.5 0 0 0 6.2 8.5 3.5 3.5 0 0 0 6.5 15.5h10z"/><path d="M8.5 18l-1 2.5M12.5 18l-1 2.5M16.5 18l-1 2.5"/>',
+  zine: '<path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v17H6.5A2.5 2.5 0 0 0 4 22V5.5z"/><path d="M8 7.5h8M8 11.5h5"/>',
+  pin: '<path d="M15 4.5l4.5 4.5-2.2 2.2-1.2-.3-3.4 3.4.5 2.7-1.7 1.7-3.7-3.7L4.2 18.6l-.8-.8 3.6-3.6-3.7-3.7L5 8.8l2.7.5 3.4-3.4-.3-1.2L13 2.5z"/>',
+  undo: '<path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',
+  settings: '<path d="M9.7 3.5h4.6l.6 2.2 1.5.9 2.2-.6 2.3 4-1.6 1.6v1.8l1.6 1.6-2.3 4-2.2-.6-1.5.9-.6 2.2H9.7l-.6-2.2-1.5-.9-2.2.6-2.3-4 1.6-1.6v-1.8L3.1 10l2.3-4 2.2.6 1.5-.9.6-2.2z"/><circle cx="12" cy="12" r="3"/>',
+  search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L20 20"/>',
+  sparkles: '<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/>',
+  code: '<path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 5l-3 14"/>',
+  eye: '<path d="M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/>',
+  check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  pencil: '<path d="M4 20l1-4L16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1z"/><path d="M14.5 6.5l3 3"/>',
+  arrowUpRight: '<path d="M7 17L17 7M9 7h8v8"/>',
+  chevronRight: '<path d="m9 6 6 6-6 6"/>',
+  chevronDown: '<path d="m6 9 6 6 6-6"/>',
+  chat: '<path d="M12 4c4.97 0 9 3.25 9 7.25s-4.03 7.25-9 7.25c-1.38 0-2.68-.25-3.84-.7L3.5 19.5l1.2-3.45C3.62 14.77 3 13.09 3 11.25 3 7.25 7.03 4 12 4z"/>',
+  send: '<path d="M12 19V5M6 11l6-6 6 6"/>',
+  // 回形针：发图片或文件（和整页对话输入框里那颗是同一个）
+  clip: '<path d="M20 11.5l-8.2 8.2a5 5 0 0 1-7.1-7.1l8.6-8.6a3.4 3.4 0 0 1 4.8 4.8l-8.5 8.5a1.8 1.8 0 0 1-2.5-2.5l7.6-7.6"/>',
+  // 对话「停下这一轮」：实心方块（和整页对话 owui stopSquare 同一意思，线条统一 1.75）
+  stop: '<rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none"/>',
+  heart: '<path d="M19 14c1.5-1.5 3-3.2 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.8 0-3 .5-4.5 2-1.5-1.5-2.7-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4 3 5.5l7 7Z"/>',
+  heartFill: '<path d="M19 14c1.5-1.5 3-3.2 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.8 0-3 .5-4.5 2-1.5-1.5-2.7-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4 3 5.5l7 7Z" fill="currentColor"/>',
+  shield: '<path d="M12 3l7 3v5.5c0 4.6-3 8.4-7 9.5-4-1.1-7-4.9-7-9.5V6l7-3z"/><path d="m9 12 2 2 4-4"/>',
+  fileText: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/>',
+  play: '<path d="m8 5 11 7-11 7z" fill="currentColor" stroke="none"/>',
+  download: '<path d="M12 4v10.5M8 10.5l4 4 4-4M5 19h14"/>',
+  pause: '<path d="M8.5 5v14M15.5 5v14" stroke-width="3.2"/>',
+  prev: '<path d="m18 5-10 7 10 7z" fill="currentColor" stroke="none"/><path d="M5 5v14"/>',
+  next: '<path d="m6 5 10 7-10 7z" fill="currentColor" stroke="none"/><path d="M19 5v14"/>',
+  repeat: '<path d="m17 3 4 4-4 4"/><path d="M3 11V9a2 2 0 0 1 2-2h16"/><path d="m7 21-4-4 4-4"/><path d="M21 13v2a2 2 0 0 1-2 2H3"/>',
+  repeatOne: '<path d="m17 3 4 4-4 4"/><path d="M3 11V9a2 2 0 0 1 2-2h16"/><path d="m7 21-4-4 4-4"/><path d="M21 13v2a2 2 0 0 1-2 2H3"/><path d="M12 10v4" stroke-width="2.1"/>',
+  close: '<path d="M6 6l12 12M18 6 6 18"/>',
+  layers: '<path d="m12 3 9 4.5-9 4.5-9-4.5L12 3z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/>',
+  wallet: '<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M3 9.5h18M16 14h2"/>',
+  store: '<path d="M3 9l1.8-5h14.4L21 9"/><path d="M3 9a3 3 0 0 0 6 0 3 3 0 0 0 6 0 3 3 0 0 0 6 0"/><path d="M5 12v8h14v-8"/>',
+  activity: '<path d="M3 12h3.5l2.5-6 4 12 2.5-6H21"/>',
+  // 顶部入口：自留地是一株小苗（原来的四角星现在大家都当成「AI」）；
+  // 整页对话是两个叠着的方气泡（原来像一张批注纸；右上角叫出对话栏的是一个圆气泡，一个和两个分得开）
+  sprout: '<path d="M12 20.5V11"/><path d="M12 13.5C11 10.2 8.4 8.5 4.5 8.5c0 3.6 2.8 5.8 7.5 5"/><path d="M12 11c.4-3.6 3-6 7.5-6 0 4-2.9 6.4-7.5 6"/><path d="M7 20.5h10"/>',
+  chats: '<path d="M5.5 3.5h8a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H9l-3.5 3v-3a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2z"/><path d="M15.5 8.5h3a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2v3l-3.5-3H12a2 2 0 0 1-2-2v-1"/>',
+  // 右上角「说话」：一个开口说话的侧脸。和这个应用自己的说法一致（按钮叫「说话」，那一栏的发送叫「开口」）
+  speak: '<path d="M3.5 21v-3.3C2 16.3 1.2 14.4 1.2 12.3c0-3.8 3-6.8 6.8-6.8 3.5 0 6.3 2.6 6.6 6.1l1.3 2.4c.2.4 0 .8-.4.9l-.9.3v1.9a1.9 1.9 0 0 1-1.9 1.9H10.8V21"/><path d="M18 9.2a4.5 4.5 0 0 1 .3 4.6"/><path d="M20.6 7a8 8 0 0 1 .5 9"/>',
+  // 顶部入口用的两个：「项目」不能再用 layers（右上角「待验收」就是它），「机器」用 cpu 缩小后像设置齿轮
+  flag: '<path d="M5 21V4"/><path d="M5 4.5h12.5l-2.6 4 2.6 4H5"/>',
+  server: '<rect x="3.5" y="4" width="17" height="7" rx="2"/><rect x="3.5" y="13" width="17" height="7" rx="2"/><path d="M7.5 7.5h.01M7.5 16.5h.01M11.5 7.5h5.5M11.5 16.5h5.5"/>',
+  cpu: '<rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/>',
+  ticket: '<path d="M3 8a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-2a2 2 0 0 0 0-4V8z"/><path d="M9 6v12" stroke-dasharray="2.5 2.5"/>',
+  mail: '<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="m3.5 6.5 8.5 6 8.5-6"/>',
+  windowClassic: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 8.5h18M7 6.3h.01M10 6.3h.01"/>',
+  video: '<rect x="3" y="6" width="13" height="12" rx="2.2"/><path d="m16 10 5-3v10l-5-3z"/>',
+  smartphone: '<rect x="6.5" y="2.5" width="11" height="19" rx="2.5"/><path d="M11 18.5h2"/>',
+  monitor: '<rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="M8 20h8M12 17v3"/>',
+  // 音乐（2026-11-12 听歌页做成完整的音乐软件）
+  shuffle: '<path d="M3 7h3.5c3 0 4.5 10 8 10H20M3 17h3.5c1.2 0 2.1-1.5 3-3.4M12.6 9.6C13.3 8.2 14.2 7 15.5 7H20M17.5 4.5 20 7l-2.5 2.5M17.5 14.5 20 17l-2.5 2.5"/>',
+  volume: '<path d="M4 10v4h3l4 3.5v-11L7 10zM15 9.5a3.5 3.5 0 0 1 0 5M17.5 7a7 7 0 0 1 0 10"/>',
+  volumeOff: '<path d="M4 10v4h3l4 3.5v-11L7 10zM15.5 9.5l5 5M20.5 9.5l-5 5"/>',
+  lyrics: '<path d="M5 6h14M5 10.5h9M5 15h14M5 19.5h7"/>',
+  queue: '<path d="M4 6h11M4 11h11M4 16h7M17 12.5v6l4-3z"/>',
+  playNext: '<path d="M4 7h10M4 12h10M4 17h6M16 9v9l5-4.5z"/>',
+  more: '<circle cx="6" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="18" cy="12" r="1"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  disc: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.2"/>',
+  artist: '<circle cx="12" cy="8.5" r="3.5"/><path d="M5 20c.8-3.6 3.5-5.5 7-5.5s6.2 1.9 7 5.5"/>',
+  list: '<path d="M8 7h12M8 12h12M8 17h12M4 7h.01M4 12h.01M4 17h.01"/>',
+  clock: '<circle cx="12" cy="12" r="8"/><path d="M12 7.5V12l3 2"/>',
+  back: '<path d="M15 5l-7 7 7 7"/>',
+  ban: '<circle cx="12" cy="12" r="8"/><path d="M6.5 6.5l11 11"/>',
+  expand: '<path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7"/>',
+  // 退出全屏：四角向内（相对 expand）
+  compress: '<path d="M14 10h6V4M10 14H4v6M20 4l-7 7M4 20l7-7"/>',
+  home: '<path d="M4 11 12 4.5 20 11v8.5h-5.5v-5h-5v5H4z"/>',
+  moon: '<path d="M19.5 14.2A8 8 0 0 1 9.8 4.5a8 8 0 1 0 9.7 9.7z"/>',
+  image: '<rect x="3" y="4.5" width="18" height="15" rx="2.5"/><circle cx="8.5" cy="10" r="1.6"/><path d="m4 17 5-4.5 3.5 3 3-2.5L20 16.5"/>',
+  calendar: '<rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M8 3v3.5M16 3v3.5M3.5 9.5h17"/><circle cx="8.5" cy="14" r="1" fill="currentColor" stroke="none"/><circle cx="12" cy="14" r="1" fill="currentColor" stroke="none"/><circle cx="15.5" cy="14" r="1" fill="currentColor" stroke="none"/>',
+  refresh: '<path d="M20 11a8 8 0 0 0-14.5-4.6L4 8M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.5 4.6L20 16M20 20v-4h-4"/>',
+  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+  trash: '<path d="M4 7h16M9.5 7V4.5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1V7M6.5 7l.8 12a2 2 0 0 0 2 1.8h5.4a2 2 0 0 0 2-1.8l.8-12"/>',
+  edit: '<path d="M15.5 4.5a2.12 2.12 0 0 1 3 3L8 18l-4 1 1-4Z"/>',
+  chevronLeft: '<path d="m15 18-6-6 6-6"/>',
+  review: '<path d="M3.5 12a8.5 8.5 0 1 0 2.3-5.8L3.5 8.5"/><path d="M3.5 4v4.5H8"/><path d="M12 7.8V12l2.8 1.8"/>',
+  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 10.5a6.5 6.5 0 0 0 13 0M12 17v3.5M9 20.5h6"/>',
+  // 放映厅（2026-11-16）
+  film: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7.5 4v16M16.5 4v16M3 9h4.5M3 15h4.5M16.5 9H21M16.5 15H21"/>',
+  captions: '<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10.5 10.3a2.1 2.1 0 1 0 0 3.4M17 10.3a2.1 2.1 0 1 0 0 3.4"/>',
+  pip: '<rect x="3" y="5" width="18" height="14" rx="2.5"/><rect x="12" y="11" width="6.5" height="5.5" rx="1.2"/>',
+  rewind: '<path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3L4.5 9"/><path d="M4.5 4.5V9H9"/>',
+  forward: '<path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3L19.5 9"/><path d="M19.5 4.5V9H15"/>',
+  shrink: '<path d="M4 10h6V4M20 14h-6v6M10 10 3 3M14 14l7 7"/>',
+  cloud: '<path d="M17.5 18a4 4 0 0 0 .4-7.98A5.5 5.5 0 0 0 7.2 8.2 3.8 3.8 0 0 0 6.5 18z"/>',
+  globe: '<circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a13.5 13.5 0 0 0 0 18M12 3a13.5 13.5 0 0 1 0 18"/>',
+  radio: '<circle cx="12" cy="12" r="2"/><path d="M16.2 7.8a6 6 0 0 1 0 8.4M7.8 16.2a6 6 0 0 1 0-8.4M19.1 4.9a10 10 0 0 1 0 14.2M4.9 19.1a10 10 0 0 1 0-14.2"/>',
+  link: '<path d="M10 13a5 5 0 0 0 7.1.1l2-2a5 5 0 0 0-7.1-7.1l-1.2 1.2"/><path d="M14 11a5 5 0 0 0-7.1-.1l-2 2a5 5 0 0 0 7.1 7.1l1.1-1.1"/>',
+  sliders: '<path d="M4 7h16M4 17h16M9 4v6M15 14v6"/>',
+  lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+  eyeOff: '<path d="M3 3l18 18"/><path d="M10.6 10.6a2 2 0 0 0 2.8 2.8"/><path d="M9.9 5.2A9.8 9.8 0 0 1 12 5c6 0 9.5 7 9.5 7a17 17 0 0 1-3.2 4.3"/><path d="M6.2 6.2A17 17 0 0 0 2.5 12s3.5 7 9.5 7a9.7 9.7 0 0 0 4-.9"/>',
+};
+
+export function spIcon(name, cls = 'sp-ico') {
+  const span = el('span', { class: cls, 'aria-hidden': 'true' });
+  span.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">${SPACE_ICON_PATHS[name] || SPACE_ICON_PATHS.sparkles}</svg>`;
+  return span;
+}

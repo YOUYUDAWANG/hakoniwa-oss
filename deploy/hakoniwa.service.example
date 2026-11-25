@@ -1,0 +1,15 @@
+[Unit]
+Description=Hakoniwa Personal Intelligence Server
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/hakoniwa
+EnvironmentFile=/opt/hakoniwa/.env
+ExecStart=/opt/hakoniwa/.venv/bin/hakoniwa-server
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,2014 @@
+/* 看图整页（#/space/gallery）：照 PinPix——图铺满、浮胶囊分类；点开真全屏鉴赏（2026-11-16 ）。 */
+
+.hk-space-root[data-posture="gallery"] .sp-bg-vignette {
+  opacity: 0.28;
+}
+
+.hk-space-root[data-posture="gallery"] .sp-stage-main {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+/* 平时不露说话栏（图铺满）；按顶栏「说话」或快捷键叫出来时照常出现。原来一律藏掉，按了「说话」什么都看不到（docs/ux-ledger.md U48） */
+.hk-space-root[data-posture="gallery"]:not(.is-chat-summoned) .sp-omni-dock {
+  display: none !important;
+}
+
+/* 鉴赏全屏时顶栏让路 */
+.hk-space-root.is-gal-viewing .sp-topbar {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.sp-gal-posture {
+  --gal-gutter: 4px;
+  --gal-tile-r: 12px;
+  --gal-chrome-r: 20px;
+  --gal-chrome-bg: rgb(30 29 27 / 0.72);
+  --gal-top: calc(64px + env(safe-area-inset-top, 0px));
+  position: absolute;
+  inset: 0;
+  display: block;
+  margin: 0;
+  color: #f3f0ea;
+  /* 照 PinPix 深色：暖黑底铺满整屏，壁纸不从缝里透出来 */
+  background: #111110;
+}
+
+/* 顶栏图标浮在图上：上沿一层很淡的暗，免得亮图上看不清 */
+.sp-gal-posture::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 3;
+  height: calc(var(--gal-top) + 48px);
+  background: linear-gradient(rgb(17 17 16 / 0.62), rgb(17 17 16 / 0));
+  pointer-events: none;
+}
+
+.sp-gal-chrome {
+  position: absolute;
+  z-index: 4;
+  top: var(--gal-top);
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 24px);
+  transition: top var(--dur-2) var(--ease-out);
+}
+
+/* 分类胶囊（PinPix：半透明暖底、圆角 20） */
+.sp-gal-capsule {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  padding: 4px;
+  border-radius: var(--gal-chrome-r);
+  background: var(--gal-chrome-bg);
+  backdrop-filter: blur(20px) saturate(140%);
+  -webkit-backdrop-filter: blur(20px) saturate(140%);
+}
+
+/* 右边的圆钮：搜索、设置（PinPix 的齿轮是一颗单独的圆） */
+.sp-gal-round {
+  flex: 0 0 auto;
+  width: 42px;
+  height: 42px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 999px;
+  background: var(--gal-chrome-bg);
+  backdrop-filter: blur(20px) saturate(140%);
+  -webkit-backdrop-filter: blur(20px) saturate(140%);
+  color: rgb(243 240 234 / 0.82);
+  cursor: pointer;
+}
+
+.sp-gal-round svg {
+  width: 19px;
+  height: 19px;
+}
+
+.sp-gal-round:hover,
+.sp-gal-round.is-active {
+  color: #f3f0ea;
+  background: rgb(60 58 54 / 0.8);
+}
+
+.sp-gal-round[hidden] {
+  display: none;
+}
+
+/* 往下滚：箱庭顶栏收上去，分类胶囊贴到最上；往上滚就回来 */
+.hk-space-root[data-posture="gallery"] .sp-topbar {
+  transition: transform var(--dur-2) var(--ease-out), opacity var(--dur-2) var(--ease-out);
+}
+
+.hk-space-root.is-gal-scrolled .sp-topbar {
+  transform: translateY(-120%);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.hk-space-root.is-gal-scrolled .sp-gal-chrome {
+  top: calc(10px + env(safe-area-inset-top, 0px));
+}
+
+.sp-gal-posture .sp-wall-cats {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 2px;
+  overflow-x: auto;
+  max-width: min(760px, calc(100vw - 32px));
+  padding: 0;
+  margin: 0;
+  scrollbar-width: none;
+  background: transparent;
+  padding-right: 24px;
+}
+
+.sp-gal-posture .sp-wall-cats::-webkit-scrollbar { display: none; }
+
+.sp-gal-posture .sp-chip-btn {
+  flex: 0 0 auto;
+  border: 0;
+  border-radius: 16px;
+  background: transparent;
+  color: rgb(243 240 234 / 0.72);
+  box-shadow: none;
+}
+
+.sp-gal-posture .sp-wall-cats .sp-chip-btn.is-active {
+  background: rgb(243 240 234 / 0.16);
+  color: #f3f0ea;
+  font-weight: 600;
+}
+
+/* 整屏就是一个滚动面：第一行图落在分类胶囊下面，往上滚时从顶栏和胶囊底下穿过去 */
+.sp-gal-posture .sp-wall-wrap {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: calc(var(--gal-top) + 52px) var(--gal-gutter) 72px;
+  scrollbar-width: none;
+}
+
+.sp-gal-posture .sp-wall-wrap::-webkit-scrollbar { display: none; }
+
+.sp-gal-posture .sp-wall-grid {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--gal-gutter);
+  max-height: none;
+  overflow: visible;
+  padding: 0;
+  margin: 0;
+  columns: auto;
+}
+
+.sp-gal-posture .sp-wall-col {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--gal-gutter);
+}
+
+.sp-gal-posture .sp-wall-card {
+  position: relative;
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--gal-tile-r);
+  overflow: hidden;
+  background: rgb(243 240 234 / 0.06);
+  cursor: default; /* 看图软件用普通箭头，不要浏览器廉价放大镜（2026-11-16 用户） */
+}
+
+.sp-gal-posture .sp-wall-card img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  opacity: 0;
+  -webkit-user-drag: none;
+  object-fit: cover;
+  object-position: center 38%;
+  aspect-ratio: auto;
+  border-radius: 0;
+  box-shadow: none;
+  transition: opacity var(--dur-2) var(--ease-out);
+}
+
+.sp-gal-posture .sp-wall-card img.is-loaded {
+  opacity: 1;
+}
+
+/* Colab 那一类的视频：格子里露第一帧，裁切和图一样；不接鼠标，点的是整个格子 */
+.sp-gal-posture .sp-wall-card video.sp-wall-video {
+  width: 100%;
+  height: 100%;
+  display: block;
+  opacity: 0;
+  object-fit: cover;
+  pointer-events: none;
+  background: transparent;
+  transition: opacity var(--dur-2) var(--ease-out);
+}
+
+.sp-gal-posture .sp-wall-card video.sp-wall-video.is-loaded {
+  opacity: 1;
+}
+
+/* 动图在格子里画在 canvas 上，盖在封面图上，裁切和封面一样 */
+.sp-gal-posture .sp-wall-card canvas.gx-ugo {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+  object-position: center 38%;
+  pointer-events: none;
+}
+
+/* 按下去微微一缩（PinPix 的按压反馈），不是网页那种悬停变暗 */
+.sp-gal-posture .sp-wall-card {
+  transition: transform var(--dur-1) var(--ease-out);
+}
+
+.sp-gal-posture .sp-wall-card:active {
+  transform: scale(0.97);
+}
+
+.sp-gal-posture .sp-wall-card:focus-visible {
+  outline: 2px solid #f3f0ea;
+  outline-offset: 2px;
+}
+
+.sp-gal-posture .sp-wall-card.is-active {
+  box-shadow: inset 0 0 0 2px rgb(255 255 255 / 0.85);
+}
+
+.sp-gal-posture .sp-wall-card.is-active img {
+  box-shadow: none;
+}
+
+.sp-gal-posture .sp-wall-card.is-active span::before {
+  content: none;
+}
+
+.sp-wall-badge {
+  position: absolute;
+  left: 8px;
+  top: 8px;
+  z-index: 1;
+  padding: 2px 8px;
+  border-radius: 8px;
+  background: rgb(28 27 25 / 0.55);
+  color: #fff;
+  font: 600 11px/1.3 system-ui, sans-serif;
+  letter-spacing: -0.02em;
+  pointer-events: none;
+}
+
+.sp-wall-empty {
+  margin: 12px 8px 0;
+  color: rgb(243 240 234 / 0.62);
+  font-size: 13px;
+}
+
+.sp-gal-posture .sp-wall-foot {
+  position: absolute;
+  left: 50%;
+  bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  z-index: 4;
+  transform: translateX(-50%);
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: var(--gal-chrome-bg);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  color: rgb(243 240 234 / 0.72);
+  font: 500 12px/1.3 system-ui, sans-serif;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-2) var(--ease-out);
+}
+
+/* 不显示「已载入多少张」这种网页状态；只在接着载入时露一下 */
+.sp-gal-posture .sp-wall-foot.is-busy {
+  opacity: 1;
+}
+
+/* —— 来源切换（我的图 / pixiv / 拼趣）和搜索 —— */
+.sp-gal-posture .sp-wall-cats .sp-gal-src {
+  font-weight: 600;
+}
+
+.sp-gal-sep {
+  flex: 0 0 auto;
+  width: 1px;
+  margin: 6px 4px;
+  background: rgb(243 240 234 / 0.18);
+}
+
+.sp-gal-search {
+  flex: 1 1 auto;
+  width: min(420px, 62vw);
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 16px;
+  background: rgb(243 240 234 / 0.08);
+  color: #f3f0ea;
+  font: 500 13px/1.2 system-ui, sans-serif;
+  outline: none;
+  transition: width var(--dur-2) var(--ease-out);
+}
+
+.sp-gal-search::placeholder {
+  color: rgb(243 240 234 / 0.5);
+}
+
+.sp-gal-search:focus {
+  background: rgb(243 240 234 / 0.16);
+}
+
+/* 多图作品角标在右上（PinPix 的 1/4），收藏过的右下一颗玫红点（玫红只给收藏） */
+.sp-wall-badge.is-pages {
+  top: auto;
+  bottom: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sp-wall-badge.is-pages svg {
+  width: 12px;
+  height: 12px;
+}
+
+/* AI 标识：右上深色小块（PinPix） */
+.sp-wall-badge.is-ai {
+  left: auto;
+  right: 8px;
+  color: #facc15;
+  font-weight: 700;
+}
+
+.sp-gal-posture .sp-wall-card.is-faved::after {
+  content: "";
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #e11d48;
+  box-shadow: 0 0 0 2px rgb(17 17 16 / 0.5);
+}
+
+.sp-gal-fav-btn {
+  appearance: none;
+  border: 0;
+  flex: 0 0 auto;
+  padding: 10px 16px;
+  border-radius: 999px;
+  background: #e11d48;
+  color: #fff;
+  font: 600 13px/1 system-ui, sans-serif;
+  letter-spacing: -0.02em;
+  cursor: pointer;
+}
+
+.sp-gal-fav-btn.is-on,
+.sp-gal-fav-btn:disabled {
+  background: rgb(225 29 72 / 0.2);
+  color: #fda4af;
+  cursor: default;
+}
+
+.sp-gal-fav-btn[hidden],
+.sp-gal-link-btn[hidden],
+.sp-gal-del-btn[hidden] {
+  display: none;
+}
+
+.sp-gal-link-btn {
+  flex: 0 0 auto;
+  padding: 9px 12px;
+  border-radius: 999px;
+  background: rgb(243 240 234 / 0.1);
+  color: rgb(243 240 234 / 0.82);
+  font: 500 13px/1 system-ui, sans-serif;
+  text-decoration: none;
+}
+
+.sp-gal-link-btn:hover {
+  background: rgb(243 240 234 / 0.18);
+  color: #f3f0ea;
+}
+
+/* —— 看图设置（照 PinPix 的设置页，分组、开关） —— */
+.sp-gal-sheet {
+  position: absolute;
+  z-index: 6;
+  top: calc(var(--gal-top) + 54px);
+  right: max(16px, calc(50% - 460px));
+  width: min(360px, calc(100% - 32px));
+  max-height: calc(100% - var(--gal-top) - 80px);
+  overflow-y: auto;
+  padding: 8px 16px 16px;
+  border-radius: var(--gal-chrome-r);
+  background: rgb(30 29 27 / 0.92);
+  backdrop-filter: blur(24px) saturate(140%);
+  -webkit-backdrop-filter: blur(24px) saturate(140%);
+  box-shadow: 0 18px 50px -20px rgb(0 0 0 / 0.7);
+  color: #f3f0ea;
+  scrollbar-width: none;
+}
+
+.sp-gal-sheet[hidden] {
+  display: none;
+}
+
+.sp-gal-sheet h3 {
+  margin: 14px 0 6px;
+  color: rgb(243 240 234 / 0.5);
+  font: 600 12px/1.3 system-ui, sans-serif;
+  letter-spacing: 0.02em;
+}
+
+.sp-gal-sheet-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 6px 0;
+  font: 500 14px/1.3 system-ui, sans-serif;
+}
+
+.sp-gal-sheet-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.sp-gal-sheet .sp-chip-btn {
+  border: 0;
+  border-radius: 14px;
+  background: rgb(243 240 234 / 0.08);
+  color: rgb(243 240 234 / 0.82);
+}
+
+.sp-gal-sheet .sp-chip-btn.is-active {
+  background: #f3f0ea;
+  color: #1c1b19;
+  font-weight: 600;
+}
+
+.sp-gal-sheet-note {
+  margin: 4px 0;
+  color: rgb(243 240 234 / 0.62);
+  font: 400 13px/1.45 system-ui, sans-serif;
+}
+
+.sp-gal-switch {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 0;
+  border: 0;
+  background: transparent;
+  color: #f3f0ea;
+  font: 500 14px/1.3 system-ui, sans-serif;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sp-gal-switch-label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sp-gal-switch-label small {
+  color: rgb(243 240 234 / 0.5);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.sp-gal-switch-knob {
+  position: relative;
+  flex: 0 0 auto;
+  width: 38px;
+  height: 22px;
+  border-radius: 999px;
+  background: rgb(243 240 234 / 0.18);
+  transition: background var(--dur-2) var(--ease-out);
+}
+
+.sp-gal-switch-knob::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #f3f0ea;
+  transition: transform var(--dur-2) var(--ease-out);
+}
+
+.sp-gal-switch.is-on .sp-gal-switch-knob {
+  background: #f3f0ea;
+}
+
+.sp-gal-switch.is-on .sp-gal-switch-knob::after {
+  background: #1c1b19;
+  transform: translateX(16px);
+}
+
+/* 大图里不动鼠标一会儿：按钮、说明条、页码都淡出，光标藏起来，只剩图 */
+.sp-gal-viewer > :is(.sp-gal-viewer-close, .sp-gal-nav, .sp-gal-viewer-bar, .sp-gal-viewer-count) {
+  transition: opacity var(--dur-3) var(--ease-out);
+}
+
+.sp-gal-viewer.is-idle > :is(.sp-gal-viewer-close, .sp-gal-nav, .sp-gal-viewer-bar, .sp-gal-viewer-count) {
+  opacity: 0;
+}
+
+.sp-gal-viewer.is-idle {
+  cursor: none;
+}
+
+.sp-gal-viewer.is-idle .sp-gal-viewer-img {
+  cursor: none;
+}
+
+/* 动图标识：左上 */
+.sp-wall-badge.is-anim {
+  font-weight: 600;
+}
+
+/* 搜索筛选面板：挂在分类胶囊正下方 */
+.sp-gal-filter {
+  left: 50%;
+  right: auto;
+  transform: translateX(-50%);
+  width: min(560px, calc(100% - 32px));
+}
+
+.sp-gal-filter .sp-gal-sheet-row {
+  flex-direction: row;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.sp-gal-filter .sp-gal-sheet-row > span {
+  flex: 0 0 64px;
+  color: rgb(243 240 234 / 0.6);
+  font-size: 13px;
+}
+
+.sp-gal-muted {
+  font-size: 12px;
+}
+
+/* 长按或右键的快捷菜单（照 PinPix 的长按收藏/下载） */
+.sp-gal-menu {
+  position: fixed;
+  z-index: 95;
+  min-width: 200px;
+  max-width: 280px;
+  padding: 6px;
+  border-radius: 14px;
+  background: rgb(30 29 27 / 0.94);
+  backdrop-filter: blur(24px) saturate(140%);
+  -webkit-backdrop-filter: blur(24px) saturate(140%);
+  box-shadow: 0 18px 44px -16px rgb(0 0 0 / 0.75);
+}
+
+.sp-gal-menu[hidden] {
+  display: none;
+}
+
+.sp-gal-menu button {
+  appearance: none;
+  display: block;
+  width: 100%;
+  padding: 9px 12px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: #f3f0ea;
+  font: 500 14px/1.3 system-ui, sans-serif;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.sp-gal-menu button:hover,
+.sp-gal-menu button:focus-visible {
+  background: rgb(243 240 234 / 0.1);
+  outline: none;
+}
+
+.sp-gal-menu button.is-fav {
+  color: #fb7185;
+  font-weight: 600;
+}
+
+.sp-gal-menu hr {
+  margin: 4px 8px;
+  border: 0;
+  border-top: 1px solid rgb(243 240 234 / 0.12);
+}
+
+/* —— 点开：真全屏 —— */
+.sp-gal-viewer {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  /* 往下拖时背景跟着变淡（--gal-dim 由手势设） */
+  background: rgb(17 17 16 / var(--gal-dim, 1));
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  border-radius: 0;
+  overflow: hidden;
+}
+
+.sp-gal-viewer[hidden] {
+  display: none !important;
+}
+
+.sp-gal-viewer-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  margin: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) 0 env(safe-area-inset-left, 0px);
+}
+
+/* 手势只动这一层 */
+.sp-gal-viewer-frame {
+  position: absolute;
+  inset: 0;
+  will-change: transform;
+}
+
+/* 视频和图占同一个位置：完整放下、居中，播放条用浏览器自己的 */
+.sp-gal-viewer-video {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  background: transparent;
+  outline: none;
+  cursor: default;
+}
+
+.sp-gal-viewer-video[hidden],
+.sp-gal-viewer-img[hidden] {
+  display: none;
+}
+
+/* 整张图完整放下（不裁），居中；grid 里 max-height: 100% 算不出来，图会比屏幕高、上下被裁掉 */
+.sp-gal-viewer-img {
+  -webkit-user-drag: none;
+  transform-origin: center center;
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.sp-gal-viewer-bar {
+  position: absolute;
+  left: 50%;
+  bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: min(560px, calc(100% - 28px));
+  padding: 10px 12px 10px 16px;
+  border-radius: var(--gal-chrome-r);
+  background: var(--gal-chrome-bg);
+  backdrop-filter: blur(20px) saturate(140%);
+  -webkit-backdrop-filter: blur(20px) saturate(140%);
+}
+
+.sp-gal-viewer-cap {
+  margin: 0;
+  min-width: 0;
+  flex: 1;
+  color: rgb(243 240 234 / 0.78);
+  font: 500 13px/1.4 system-ui, sans-serif;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sp-gal-use-btn {
+  appearance: none;
+  border: 0;
+  flex: 0 0 auto;
+  padding: 10px 16px;
+  border-radius: 999px;
+  background: #1c1b19;
+  color: #f6f4f0;
+  font: 600 13px/1 system-ui, sans-serif;
+  letter-spacing: -0.02em;
+  cursor: pointer;
+}
+
+.sp-gal-use-btn[hidden] {
+  display: none;
+}
+
+/* 删除是次要动作：不着色的浅胶囊，在主按钮左边（PinPix：彩色只给收藏） */
+.sp-gal-del-btn {
+  appearance: none;
+  border: 0;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 12px;
+  border-radius: 999px;
+  background: rgb(243 240 234 / 0.1);
+  color: rgb(243 240 234 / 0.82);
+  font: 500 13px/1 system-ui, sans-serif;
+  letter-spacing: -0.02em;
+  cursor: pointer;
+}
+
+.sp-gal-del-btn svg {
+  width: 15px;
+  height: 15px;
+}
+
+.sp-gal-del-btn:hover {
+  background: rgb(243 240 234 / 0.18);
+  color: #f3f0ea;
+}
+
+.sp-gal-del-btn.is-restore {
+  background: #f3f0ea;
+  color: #1c1b19;
+  font-weight: 600;
+}
+
+.sp-gal-del-btn.is-restore svg {
+  display: none;
+}
+
+.sp-gal-del-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.sp-gal-use-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.sp-gal-viewer-close {
+  position: absolute;
+  top: calc(12px + env(safe-area-inset-top, 0px));
+  right: calc(12px + env(safe-area-inset-right, 0px));
+  z-index: 2;
+  width: 40px;
+  height: 40px;
+  border: 0;
+  border-radius: 999px;
+  background: rgb(28 27 25 / 0.55);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.sp-gal-viewer-close svg {
+  width: 18px;
+  height: 18px;
+}
+
+.sp-gal-nav {
+  position: absolute;
+  top: 50%;
+  z-index: 2;
+  transform: translateY(-50%);
+  width: 48px;
+  height: 72px;
+  border: 0;
+  border-radius: 14px;
+  background: rgb(28 27 25 / 0.45);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: rgb(255 255 255 / 0.9);
+  font: 400 28px/1 system-ui, sans-serif;
+  cursor: pointer;
+}
+
+.sp-gal-nav.is-prev { left: max(8px, env(safe-area-inset-left, 0px)); }
+.sp-gal-nav.is-next { right: max(8px, env(safe-area-inset-right, 0px)); }
+
+.sp-gal-nav:hover,
+.sp-gal-viewer-close:hover {
+  background: rgb(28 27 25 / 0.72);
+}
+
+/* 点图：按钮和说明条都收起，只剩图 */
+.sp-gal-viewer > :is(.sp-gal-viewer-close, .sp-gal-nav, .sp-gal-viewer-bar) {
+  transition: opacity var(--dur-2) var(--ease-out);
+}
+
+.sp-gal-viewer.is-bare > :is(.sp-gal-viewer-close, .sp-gal-nav, .sp-gal-viewer-bar) {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.sp-gal-viewer-img {
+  cursor: default; /* 点一下放大；光标仍用箭头，不用 zoom-in 放大镜 */
+}
+
+.sp-gal-viewer.is-zoomed .sp-gal-viewer-img {
+  cursor: grab;
+}
+
+.sp-gal-viewer.is-zoomed .sp-gal-viewer-bar,
+.sp-gal-viewer.is-zoomed .sp-gal-nav {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* 多图作品的页码：左上角深色小胶囊（PinPix 的 2/9） */
+.sp-gal-viewer-count {
+  position: absolute;
+  top: calc(16px + env(safe-area-inset-top, 0px));
+  left: calc(16px + env(safe-area-inset-left, 0px));
+  z-index: 2;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgb(28 27 25 / 0.55);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: #fff;
+  font: 600 12px/1.3 system-ui, sans-serif;
+  pointer-events: none;
+}
+
+.sp-gal-viewer-count[hidden] {
+  display: none;
+}
+
+/* 打开：图从格子里放大到全屏；关上：缩回原来那一格 */
+::view-transition-group(gal-hero) {
+  animation-duration: var(--dur-3);
+  animation-timing-function: var(--ease-out);
+}
+
+::view-transition-old(gal-hero),
+::view-transition-new(gal-hero) {
+  height: 100%;
+  object-fit: cover;
+}
+
+@media (max-width: 720px) {
+  .sp-gal-posture {
+    --gal-top: calc(60px + env(safe-area-inset-top, 0px));
+  }
+  .sp-gal-viewer-bar .sp-gal-viewer-cap { font-size: 12px; }
+  .sp-gal-nav { display: none; }
+}
+
+/* ============================================================
+   看图交互重做（2026-11-16，用户点选「macOS 照片 + Eagle」，年轮 ）
+   工具条照 macOS 26 照片：没有底板，每组一块玻璃浮在图上；搜索照 Spotlight；网格选框照 Eagle / 照片。
+   ============================================================ */
+
+.sp-gal-posture {
+  --gx-glass: rgb(30 29 27 / 0.4);
+  --gx-glass-strong: rgb(30 29 27 / 0.74);
+  --gx-edge: inset 0 1px 0 rgb(255 255 255 / 0.2), inset 0 -1px 0 rgb(0 0 0 / 0.16), inset 0 0 0 0.5px rgb(255 255 255 / 0.12);
+  --gx-lift: 0 10px 30px -14px rgb(0 0 0 / 0.55);
+  --gx-ink: #f3f0ea;
+  --gx-ink-2: rgb(243 240 234 / 0.72);
+  --gx-ink-3: rgb(243 240 234 / 0.48);
+}
+
+.gx-glyph {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+}
+
+.gx-glyph svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+/* 玻璃：半透明暖黑 + 背后的图被糊开、提亮饱和，上沿一道细高光、下沿一道细暗边（Liquid Glass 的做法） */
+.gx-glass {
+  background: var(--gx-glass);
+  backdrop-filter: blur(16px) saturate(190%) brightness(1.06);
+  -webkit-backdrop-filter: blur(16px) saturate(190%) brightness(1.06);
+  box-shadow: var(--gx-edge), var(--gx-lift);
+  border-radius: 999px;
+}
+
+.sp-gal-chrome {
+  gap: 10px;
+}
+
+.gx-group {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding: 3px;
+}
+
+.gx-cats {
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.gx-seg {
+  display: flex;
+  gap: 2px;
+}
+
+.sp-gal-posture .gx-group .sp-chip-btn {
+  height: 32px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--gx-ink-2);
+  font: 500 13.5px/1 system-ui, sans-serif;
+  letter-spacing: -0.01em;
+  box-shadow: none;
+}
+
+.sp-gal-posture .gx-group .sp-chip-btn:hover {
+  color: var(--gx-ink);
+}
+
+/* 选中的那一格：更亮的一小块玻璃（同 macOS 分段控件） */
+.sp-gal-posture .gx-group .sp-chip-btn.is-active {
+  background: rgb(255 255 255 / 0.16);
+  color: var(--gx-ink);
+  font-weight: 600;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.18);
+}
+
+.sp-gal-posture .gx-cats .sp-wall-cats {
+  max-width: min(640px, calc(100vw - 420px));
+  padding-right: 0;
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+
+/* 搜索胶囊：图标 + 「搜索」+ 快捷键 /，不是一颗光秃秃的放大镜 */
+.gx-search {
+  appearance: none;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 8px 0 12px;
+  border: 0;
+  color: var(--gx-ink-2);
+  font: 500 13.5px/1 system-ui, sans-serif;
+  cursor: pointer;
+}
+
+.gx-search .gx-glyph {
+  width: 17px;
+  height: 17px;
+}
+
+.gx-search kbd {
+  display: inline-grid;
+  place-items: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 6px;
+  background: rgb(255 255 255 / 0.1);
+  box-shadow: inset 0 0 0 0.5px rgb(255 255 255 / 0.18);
+  color: var(--gx-ink-3);
+  font: 600 11px/1 ui-monospace, "SF Mono", monospace;
+}
+
+.gx-search:hover {
+  color: var(--gx-ink);
+}
+
+.gx-search[hidden] {
+  display: none;
+}
+
+.gx-round {
+  appearance: none;
+  flex: 0 0 auto;
+  width: 38px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  color: var(--gx-ink-2);
+  cursor: pointer;
+}
+
+.gx-round:hover,
+.gx-round.is-active {
+  color: var(--gx-ink);
+  background: rgb(60 58 54 / 0.62);
+}
+
+@media (max-width: 860px) {
+  .gx-search-label,
+  .gx-search kbd {
+    display: none;
+  }
+  .gx-search {
+    width: 38px;
+    padding: 0;
+    justify-content: center;
+  }
+}
+
+/* 网格选框（Eagle / 照片）：一圈暖白描边，离图 2px */
+.sp-gal-posture .sp-wall-card.is-sel {
+  outline: 2.5px solid rgb(243 240 234 / 0.95);
+  outline-offset: 2px;
+}
+
+/* —— 看大图：顶上一条玻璃工具条 —— */
+.sp-gal-viewer-bar.gx-vtop {
+  top: calc(14px + env(safe-area-inset-top, 0px));
+  bottom: auto;
+  left: calc(16px + env(safe-area-inset-left, 0px));
+  right: calc(16px + env(safe-area-inset-right, 0px));
+  width: auto;
+  transform: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0;
+  border-radius: 0;
+  background: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  z-index: 3;
+}
+
+.gx-back {
+  appearance: none;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 38px;
+  padding: 0 14px 0 9px;
+  border: 0;
+  color: var(--gx-ink);
+  font: 500 13.5px/1 system-ui, sans-serif;
+  cursor: pointer;
+}
+
+.gx-back .gx-glyph {
+  width: 19px;
+  height: 19px;
+}
+
+.gx-vtitle {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  justify-content: center;
+}
+
+.gx-vtitle .sp-gal-viewer-cap {
+  max-width: 44vw;
+  color: rgb(243 240 234 / 0.86);
+  font: 500 13px/1.3 system-ui, sans-serif;
+  text-shadow: 0 1px 6px rgb(0 0 0 / 0.55);
+}
+
+.gx-vactions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+}
+
+.gx-icon {
+  appearance: none;
+  display: inline-grid;
+  grid-auto-flow: column;
+  place-items: center;
+  gap: 6px;
+  min-width: 34px;
+  height: 34px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--gx-ink);
+  font: 500 13px/1 system-ui, sans-serif;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.gx-icon .gx-glyph {
+  width: 19px;
+  height: 19px;
+}
+
+.gx-icon:hover,
+.gx-icon.is-on {
+  background: rgb(255 255 255 / 0.14);
+}
+
+.gx-icon[hidden] {
+  display: none;
+}
+
+.gx-icon:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* 收藏：心形，收过是实心玫红（玫红只给收藏） */
+.gx-fav.is-on {
+  background: transparent;
+  color: #fb7185;
+}
+
+.gx-fav.is-busy {
+  opacity: 0.6;
+}
+
+.gx-del-label:empty {
+  display: none;
+}
+
+/* 用作背景、画桌这两个是文字动作，放在同一组玻璃里 */
+.gx-vactions .sp-gal-use-btn,
+.gx-vactions .sp-gal-link-btn {
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--gx-ink);
+  font: 600 13px/1 system-ui, sans-serif;
+  box-shadow: none;
+}
+
+.gx-vactions .sp-gal-use-btn:hover:not(:disabled),
+.gx-vactions .sp-gal-link-btn:hover {
+  background: rgb(255 255 255 / 0.14);
+}
+
+.gx-vactions .sp-gal-use-btn[hidden],
+.gx-vactions .sp-gal-link-btn[hidden] {
+  display: none;
+}
+
+/* 左右翻页：两侧的玻璃圆钮 */
+.sp-gal-viewer .sp-gal-nav {
+  width: 44px;
+  height: 44px;
+  border-radius: 999px;
+  background: var(--gx-glass);
+  backdrop-filter: blur(16px) saturate(190%);
+  -webkit-backdrop-filter: blur(16px) saturate(190%);
+  box-shadow: var(--gx-edge);
+  font-size: 24px;
+}
+
+/* 页码挪到底部正中 */
+.sp-gal-viewer .sp-gal-viewer-count {
+  top: auto;
+  left: 50%;
+  bottom: calc(22px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+}
+
+/* 信息面板（ⓘ / ⌘I）：右边一块浮着的玻璃 */
+.gx-info {
+  position: absolute;
+  z-index: 3;
+  top: calc(66px + env(safe-area-inset-top, 0px));
+  right: calc(16px + env(safe-area-inset-right, 0px));
+  width: min(300px, calc(100% - 32px));
+  max-height: calc(100% - 96px);
+  overflow-y: auto;
+  padding: 18px;
+  border-radius: 22px;
+  background: var(--gx-glass-strong);
+  backdrop-filter: blur(28px) saturate(180%);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  box-shadow: var(--gx-edge), 0 20px 50px -20px rgb(0 0 0 / 0.7);
+  color: var(--gx-ink);
+  scrollbar-width: none;
+}
+
+.gx-info[hidden] {
+  display: none;
+}
+
+.gx-info h3 {
+  margin: 0 0 4px;
+  font: 650 17px/1.35 system-ui, sans-serif;
+  letter-spacing: -0.02em;
+}
+
+.gx-info-author {
+  margin: 0 0 14px;
+  color: var(--gx-ink-2);
+  font: 500 13px/1.3 system-ui, sans-serif;
+}
+
+.gx-info-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 0;
+  border-top: 0.5px solid rgb(255 255 255 / 0.1);
+  font: 400 13px/1.3 system-ui, sans-serif;
+}
+
+.gx-info-row span {
+  color: var(--gx-ink-3);
+}
+
+.gx-info-row b {
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.gx-info-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.gx-tag {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px 5px 7px;
+  border: 0;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.1);
+  color: var(--gx-ink);
+  font: 500 12px/1.2 system-ui, sans-serif;
+  cursor: pointer;
+}
+
+.gx-tag .gx-glyph {
+  width: 13px;
+  height: 13px;
+  opacity: 0.6;
+}
+
+.gx-tag:hover {
+  background: rgb(255 255 255 / 0.18);
+}
+
+.sp-gal-viewer.is-idle > .gx-info {
+  opacity: 1;
+}
+
+/* —— Spotlight 式搜索 —— */
+.gx-spot {
+  position: fixed;
+  inset: 0;
+  z-index: 96;
+  background: rgb(10 10 9 / 0.3);
+}
+
+.gx-spot[hidden] {
+  display: none;
+}
+
+.gx-spot-panel {
+  position: absolute;
+  top: 15vh;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(640px, calc(100vw - 32px));
+  padding: 6px;
+  border-radius: 24px;
+  background: var(--gx-glass-strong);
+  backdrop-filter: blur(30px) saturate(190%);
+  -webkit-backdrop-filter: blur(30px) saturate(190%);
+  box-shadow: var(--gx-edge), 0 30px 80px -24px rgb(0 0 0 / 0.75);
+  color: var(--gx-ink);
+  transition: opacity var(--dur-2) var(--ease-out), transform var(--dur-2) var(--ease-out);
+}
+
+@starting-style {
+  .gx-spot:not([hidden]) .gx-spot-panel {
+    opacity: 0;
+    transform: translateX(-50%) scale(0.97);
+  }
+}
+
+.gx-spot-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 56px;
+  padding: 0 12px 0 16px;
+}
+
+.gx-spot-row > .gx-glyph {
+  width: 22px;
+  height: 22px;
+  color: var(--gx-ink-2);
+}
+
+.gx-spot-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--gx-ink);
+  font: 450 22px/1.2 system-ui, sans-serif;
+  letter-spacing: -0.01em;
+  caret-color: var(--gx-ink);
+}
+
+.gx-spot-input::placeholder {
+  color: var(--gx-ink-3);
+}
+
+.gx-spot-scope {
+  flex: 0 0 auto;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.1);
+  color: var(--gx-ink-2);
+  font: 600 11.5px/1 system-ui, sans-serif;
+}
+
+.gx-spot-list {
+  max-height: 46vh;
+  overflow-y: auto;
+  padding: 2px 4px 6px;
+  border-top: 0.5px solid rgb(255 255 255 / 0.1);
+  scrollbar-width: none;
+}
+
+.gx-spot-list:empty {
+  display: none;
+}
+
+.gx-spot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px 4px;
+  color: var(--gx-ink-3);
+  font: 600 11.5px/1 system-ui, sans-serif;
+  letter-spacing: 0.02em;
+}
+
+.gx-spot-clear {
+  appearance: none;
+  border: 0;
+  background: none;
+  color: var(--gx-ink-3);
+  font: inherit;
+  cursor: pointer;
+}
+
+.gx-spot-clear:hover {
+  color: var(--gx-ink);
+}
+
+.gx-spot-item {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 40px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--gx-ink);
+  font: 500 14.5px/1 system-ui, sans-serif;
+  text-align: left;
+  cursor: pointer;
+}
+
+.gx-spot-item .gx-glyph {
+  width: 16px;
+  height: 16px;
+  color: var(--gx-ink-3);
+}
+
+.gx-spot-item span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gx-spot-item small {
+  margin-left: auto;
+  color: var(--gx-ink-3);
+  font-size: 13px;
+}
+
+.gx-spot-item.is-sel {
+  background: rgb(255 255 255 / 0.13);
+}
+
+.gx-spot-empty {
+  margin: 0;
+  padding: 14px 16px 12px;
+  color: var(--gx-ink-3);
+  font: 400 13px/1.4 system-ui, sans-serif;
+}
+
+.gx-spot-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 12px 8px;
+  border-top: 0.5px solid rgb(255 255 255 / 0.1);
+}
+
+.gx-spot-filters[hidden] {
+  display: none;
+}
+
+.gx-token {
+  appearance: none;
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.07);
+  color: var(--gx-ink-2);
+  font: 500 12px/1 system-ui, sans-serif;
+  cursor: pointer;
+}
+
+.gx-token:hover {
+  color: var(--gx-ink);
+}
+
+.gx-token.is-set {
+  background: rgb(255 255 255 / 0.18);
+  color: var(--gx-ink);
+}
+
+/* 来源那组不许被挤小（之前 min-width:0 让它被分类那组盖住）；分类那组自己横向滚 */
+.sp-gal-chrome > .gx-group:first-child {
+  flex: 0 0 auto;
+}
+
+.sp-gal-chrome > .gx-cats {
+  flex: 0 1 auto;
+  overflow: hidden;
+}
+
+.sp-gal-posture .gx-cats .sp-wall-cats {
+  max-width: none;
+  min-width: 0;
+}
+
+/* 工具条：绝对定位 + left:50% 时可用宽度只剩一半，分类那组被挤得只能横向滚；改成左右各留 12px、内容居中 */
+.sp-gal-posture .sp-gal-chrome {
+  left: 12px;
+  right: 12px;
+  transform: none;
+  justify-content: center;
+  max-width: none;
+}
+
+/* Spotlight 的输入框不要全站输入框那圈聚焦框 */
+.gx-spot .gx-spot-input,
+.gx-spot .gx-spot-input:focus,
+.gx-spot .gx-spot-input:focus-visible {
+  border: 0;
+  outline: none;
+  box-shadow: none;
+  background: transparent;
+  padding: 0;
+}
+
+/* ============ 2026-11-16 续：光标、双击收藏、相似作品、子分类 ============ */
+
+/* 需求说明：「鼠标移到上面还是有放大镜」——看图软件里是普通箭头，不是网页的放大镜 / 小手 */
+.sp-gal-posture .sp-wall-card,
+.sp-gal-viewer-img,
+.sp-gal-posture .sp-gal-viewer-img {
+  cursor: default;
+}
+
+.sp-gal-viewer.is-zoomed .sp-gal-viewer-img {
+  cursor: grab;
+}
+
+/* 双击收藏：图上冒一颗玫红的心 */
+.gx-burst {
+  position: fixed;
+  z-index: 97;
+  width: 96px;
+  height: 96px;
+  margin: -48px 0 0 -48px;
+  color: #fb7185;
+  pointer-events: none;
+  filter: drop-shadow(0 6px 18px rgb(0 0 0 / 0.45));
+  animation: gx-burst var(--dur-4) var(--ease-out) forwards;
+}
+
+.gx-burst .gx-glyph {
+  width: 100%;
+  height: 100%;
+}
+
+@keyframes gx-burst {
+  0% { opacity: 0; transform: scale(0.4); }
+  25% { opacity: 1; transform: scale(1.12); }
+  45% { transform: scale(0.96); }
+  70% { opacity: 1; transform: scale(1); }
+  100% { opacity: 0; transform: scale(1.04) translateY(-14px); }
+}
+
+/* 相似作品：底部升起一排 */
+.gx-related {
+  position: absolute;
+  z-index: 3;
+  left: calc(16px + env(safe-area-inset-left, 0px));
+  right: calc(16px + env(safe-area-inset-right, 0px));
+  bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  padding: 10px 12px 12px;
+  border-radius: 22px;
+  background: var(--gx-glass-strong);
+  transition: opacity var(--dur-2) var(--ease-out), transform var(--dur-2) var(--ease-out);
+}
+
+@starting-style {
+  .gx-related:not([hidden]) {
+    opacity: 0;
+    transform: translateY(24px);
+  }
+}
+
+.gx-related[hidden] {
+  display: none;
+}
+
+.gx-related-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 4px 8px;
+  color: var(--gx-ink-2);
+  font: 600 12.5px/1 system-ui, sans-serif;
+}
+
+.gx-related-all {
+  appearance: none;
+  border: 0;
+  background: none;
+  color: var(--gx-ink-2);
+  font: 500 12.5px/1 system-ui, sans-serif;
+  cursor: pointer;
+}
+
+.gx-related-all:hover {
+  color: var(--gx-ink);
+}
+
+.gx-related-row {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.gx-related-row::-webkit-scrollbar {
+  display: none;
+}
+
+.gx-related-tile {
+  appearance: none;
+  flex: 0 0 auto;
+  height: 150px;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  overflow: hidden;
+  background: rgb(255 255 255 / 0.06);
+  cursor: default;
+}
+
+.gx-related-tile img {
+  height: 100%;
+  width: auto;
+  display: block;
+  opacity: 0;
+  transition: opacity var(--dur-2) var(--ease-out);
+}
+
+.gx-related-tile img.is-loaded {
+  opacity: 1;
+}
+
+.gx-related-tile:active {
+  transform: scale(0.97);
+}
+
+.gx-related-empty {
+  margin: 0;
+  padding: 18px 6px;
+  color: var(--gx-ink-3);
+  font: 400 13px/1.4 system-ui, sans-serif;
+}
+
+.sp-gal-viewer.is-idle > .gx-related {
+  opacity: 1;
+}
+
+/* 排行 / R18 的子分类：工具条下面再一条小玻璃 */
+.gx-subrow {
+  position: absolute;
+  z-index: 4;
+  top: calc(var(--gal-top) + 50px);
+  left: 12px;
+  right: 12px;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  transition: top var(--dur-2) var(--ease-out);
+}
+
+.gx-subrow > .gx-sub {
+  pointer-events: auto;
+}
+
+.gx-sub[hidden] {
+  display: none;
+}
+
+.sp-gal-posture .gx-sub .sp-chip-btn {
+  height: 28px;
+  padding: 0 11px;
+  font-size: 13px;
+}
+
+.hk-space-root.is-gal-scrolled .gx-subrow {
+  top: calc(56px + env(safe-area-inset-top, 0px));
+}
+
+.sp-gal-posture.has-sub .sp-wall-wrap {
+  padding-top: calc(var(--gal-top) + 96px);
+}
+
+/* ============ 多图作品阅读器（照 JHenTai，2026-11-16） ============ */
+.sp-gal-viewer.is-reading .sp-gal-viewer-stage,
+.sp-gal-viewer.is-reading .sp-gal-nav {
+  display: none;
+}
+
+.gx-reader {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  --rgap: 6px;
+  --rwidth: 100%;
+}
+
+.gx-reader[hidden] {
+  display: none;
+}
+
+.gx-reader-track {
+  position: absolute;
+  inset: 0;
+  scrollbar-width: thin;
+  scrollbar-color: rgb(243 240 234 / 0.25) transparent;
+}
+
+.gx-rpage {
+  display: block;
+  -webkit-user-drag: none;
+  user-select: none;
+}
+
+.gx-rpage[hidden] {
+  display: none;
+}
+
+/* 上下连续（JHenTai top2bottomList） */
+.gx-reader[data-mode="scroll"] .gx-reader-track {
+  overflow-x: hidden;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--rgap);
+  padding: calc(64px + env(safe-area-inset-top, 0px)) 0 140px;
+}
+
+.gx-reader[data-mode="scroll"][data-fit="width"] .gx-rpage {
+  width: var(--rwidth);
+  height: auto;
+}
+
+.gx-reader[data-mode="scroll"][data-fit="height"] .gx-rpage {
+  height: 100vh;
+  height: 100dvh;
+  width: auto;
+  max-width: var(--rwidth);
+  object-fit: contain;
+}
+
+/* 左右连续（JHenTai 在电脑上的默认 left2rightList） */
+.gx-reader[data-mode="hlist"] .gx-reader-track {
+  overflow-x: auto;
+  overflow-y: hidden;
+  display: flex;
+  align-items: center;
+  gap: var(--rgap);
+  padding: 0 40px;
+}
+
+.gx-reader[data-mode="hlist"] .gx-rpage {
+  height: calc(100% - 150px);
+  width: auto;
+  flex: 0 0 auto;
+}
+
+/* 单页 / 双页（右→左时左右对调） */
+.gx-reader:is([data-mode="ltr"], [data-mode="rtl"], [data-mode="double"], [data-mode="double_rtl"]) .gx-reader-track {
+  overflow: hidden;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: var(--rgap);
+  padding: calc(60px + env(safe-area-inset-top, 0px)) 16px 120px;
+}
+
+.gx-reader[data-mode="double_rtl"] .gx-reader-track {
+  flex-direction: row-reverse;
+}
+
+.gx-reader:is([data-mode="ltr"], [data-mode="rtl"]) .gx-rpage {
+  max-width: var(--rwidth);
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+
+.gx-reader:is([data-mode="double"], [data-mode="double_rtl"]) .gx-rpage {
+  max-width: calc(var(--rwidth) / 2 - var(--rgap));
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+
+/* 底部：跳页滑杆 + 缩略图条（JHenTai 的 showScrollBar / showThumbnails） */
+.gx-reader-bar {
+  position: absolute;
+  z-index: 2;
+  left: 50%;
+  bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  width: min(860px, calc(100% - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 20px;
+  background: var(--gx-glass-strong);
+  transition: opacity var(--dur-3) var(--ease-out);
+}
+
+.gx-reader-bar[hidden] {
+  display: none;
+}
+
+.gx-reader-slider {
+  width: 100%;
+  margin: 0;
+  accent-color: #f3f0ea;
+  cursor: pointer;
+}
+
+.gx-reader-thumbs {
+  display: flex;
+  gap: 5px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.gx-reader-thumbs::-webkit-scrollbar {
+  display: none;
+}
+
+.gx-rthumb {
+  appearance: none;
+  flex: 0 0 auto;
+  height: 56px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  overflow: hidden;
+  background: rgb(255 255 255 / 0.06);
+  opacity: 0.5;
+  cursor: default;
+  transition: opacity var(--dur-2) var(--ease-out);
+}
+
+.gx-rthumb img {
+  height: 100%;
+  width: auto;
+  display: block;
+}
+
+.gx-rthumb:hover {
+  opacity: 0.85;
+}
+
+.gx-rthumb.is-cur {
+  opacity: 1;
+  outline: 2px solid #f3f0ea;
+  outline-offset: -2px;
+}
+
+/* 页码挪到顶上正中（底下是缩略图条） */
+.sp-gal-viewer.is-reading .sp-gal-viewer-count {
+  top: calc(66px + env(safe-area-inset-top, 0px));
+  bottom: auto;
+}
+
+/* 阅读设置（就地调） */
+.gx-rset {
+  position: absolute;
+  z-index: 4;
+  top: calc(66px + env(safe-area-inset-top, 0px));
+  right: calc(16px + env(safe-area-inset-right, 0px));
+  width: min(380px, calc(100% - 32px));
+  max-height: calc(100% - 96px);
+  overflow-y: auto;
+  padding: 6px 16px 14px;
+  border-radius: 22px;
+  background: var(--gx-glass-strong);
+  color: var(--gx-ink);
+  scrollbar-width: none;
+}
+
+.gx-rset[hidden] {
+  display: none;
+}
+
+.gx-rset h3 {
+  margin: 12px 0 6px;
+  color: var(--gx-ink-3);
+  font: 600 12px/1.3 system-ui, sans-serif;
+}
+
+.gx-rset .sp-chip-btn {
+  border: 0;
+  border-radius: 14px;
+  background: rgb(255 255 255 / 0.08);
+  color: var(--gx-ink-2);
+}
+
+.gx-rset .sp-chip-btn.is-active {
+  background: #f3f0ea;
+  color: #1c1b19;
+  font-weight: 600;
+}
+
+/* 不动鼠标：缩略图条也淡出，只剩图 */
+.sp-gal-viewer.is-idle .gx-reader-bar,
+.sp-gal-viewer.is-bare .gx-reader-bar {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* 网格底下的「快到底了」标记，给观察器用 */
+.sp-wall-more {
+  height: 1px;
+  pointer-events: none;
+}
+
+/* 窄屏（≤720px）看图顶栏两行排布：第一行左来源、右搜索/显示选项；第二行分类胶囊独占整行自由横滑 */
+@media (max-width: 720px) {
+  .sp-gal-posture::before {
+    height: calc(var(--gal-top) + 96px);
+  }
+  .sp-gal-posture .sp-gal-chrome {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 8px;
+  }
+  .sp-gal-chrome > .gx-group:first-child {
+    order: 1;
+    margin-right: auto;
+    max-width: calc(100% - 92px);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .sp-gal-chrome > .gx-group:first-child::-webkit-scrollbar {
+    display: none;
+  }
+  .sp-gal-chrome > .gx-search {
+    order: 2;
+  }
+  .sp-gal-chrome > .gx-round {
+    order: 3;
+  }
+  .sp-gal-chrome > .gx-cats {
+    order: 4;
+    flex: 1 0 100%;
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+  .sp-gal-posture .gx-cats .sp-wall-cats {
+    flex: 1 1 auto;
+    width: 100%;
+  }
+  .sp-gal-posture .sp-wall-wrap {
+    padding-top: calc(var(--gal-top) + 96px);
+  }
+  .sp-gal-posture .gx-subrow {
+    top: calc(var(--gal-top) + 92px);
+  }
+  .sp-gal-posture .gx-subrow > .gx-sub {
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .sp-gal-posture .gx-subrow > .gx-sub::-webkit-scrollbar {
+    display: none;
+  }
+  .hk-space-root.is-gal-scrolled .gx-subrow {
+    top: calc(102px + env(safe-area-inset-top, 0px));
+  }
+  .sp-gal-posture.has-sub .sp-wall-wrap {
+    padding-top: calc(var(--gal-top) + 136px);
+  }
+}
+
+/* 手机宽度看大图（docs/ux-ledger.md U32）：返回 + 一整组按钮排不下一行，「信息」「更多」落在屏幕外点不到。
+   排不下时整组按钮换到第二行、靠右，标题让出位置 */
+@media (max-width: 640px) {
+  .sp-gal-viewer-bar.gx-vtop { flex-wrap: wrap; row-gap: 8px; }
+  .sp-gal-viewer-bar.gx-vtop .gx-vtitle { display: none; }
+  .sp-gal-viewer-bar.gx-vtop .gx-vactions { margin-left: auto; max-width: 100%; flex-wrap: wrap; justify-content: flex-end; }
+}

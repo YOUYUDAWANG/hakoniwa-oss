@@ -1,0 +1,229 @@
+/* 新空间动效补充（2026-11-16）。进出场、选中底、关键帧写在这里；已有 transition 的选择器改原处，不在这里再盖一层。见 docs/plans/motion-20261116.md */
+
+/* ---------- 选中底（顶栏 / 经济分轨 / 复盘下划线 / 日历 / 听歌右栏） ---------- */
+.sp-posture-tabs,
+.sp-econ-tracks,
+.sp-rev-tablist,
+.sp-cal-mode-switch,
+.spm-tabs {
+  position: relative;
+}
+
+.sp-tab-glider,
+.sp-econ-glider,
+.sp-cal-glider,
+.spm-tab-glider {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  pointer-events: none;
+  border-radius: 999px;
+  z-index: 0;
+}
+
+.sp-tab-glider {
+  /* 顶栏无边界：选中是亮一档的 raise，不是实心强调色 */
+  background: var(--spm-raise, rgba(255, 248, 235, 0.14));
+  box-shadow: none;
+}
+
+.sp-econ-glider {
+  background: var(--sp-surface-strong);
+  box-shadow: 0 1px 0 color-mix(in srgb, var(--sp-ink-1) 8%, transparent);
+}
+
+.sp-cal-glider {
+  /* 日历原先选中只加粗；选中底用 raise，静止时略亮一点，换页时能滑 */
+  background: var(--spm-raise, var(--sp-surface-strong));
+}
+
+.spm-tab-glider {
+  background: var(--spm-raise);
+}
+
+.sp-rev-glider {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 2px;
+  transform-origin: 0 0;
+  pointer-events: none;
+  background: var(--sp-accent);
+  border-radius: 1px;
+  z-index: 0;
+}
+
+.sp-posture-tab,
+.sp-more-nav-btn,
+.sp-econ-track,
+.sp-rev-tab,
+.sp-cal-mode-btn,
+.spm-tabs > button {
+  position: relative;
+  z-index: 1;
+}
+
+/* 底由 glider 画：选中项自己不再铺底 */
+.sp-posture-tab.is-active {
+  background: transparent;
+  box-shadow: none;
+}
+
+.hk-space-root .sp-topbar .sp-posture-tab.is-active {
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.sp-econ-track.is-active {
+  background: transparent;
+  box-shadow: none;
+}
+
+.spm-tabs button[aria-selected="true"] {
+  background: transparent;
+}
+
+.sp-rev-tab[aria-selected="true"]::after {
+  content: none;
+}
+
+.sp-tab-glider.is-hidden,
+.sp-econ-glider.is-hidden,
+.sp-rev-glider.is-hidden,
+.sp-cal-glider.is-hidden,
+.spm-tab-glider.is-hidden {
+  opacity: 0;
+}
+
+/* ---------- 按压：按下快缩，松手弹簧收回 ---------- */
+.sp-btn,
+.sp-icon-btn,
+.sp-posture-tab,
+.sp-chip-btn,
+.sp-filter-pill,
+.sp-econ-track,
+.sp-top-pill,
+.sp-mark-btn,
+.sp-play-fab,
+.sp-rev-tab,
+.sp-rev-nav-btn,
+.sp-rev-ghost-btn,
+.sp-rev-today-btn,
+.sp-rev-act-btn,
+.sp-cal-mode-btn,
+.sp-cal-action-btn,
+.spm-tool,
+.spm-linkish,
+.spm-tabs > button {
+  transition:
+    background-color var(--dur-1) var(--ease-out),
+    color var(--dur-1) var(--ease-out),
+    border-color var(--dur-1) var(--ease-out),
+    opacity var(--dur-1) var(--ease-out),
+    scale var(--dur-spring-snappy) var(--spring-snappy);
+}
+
+.sp-btn:active,
+.sp-icon-btn:active,
+.sp-posture-tab:active,
+.sp-chip-btn:active,
+.sp-filter-pill:active,
+.sp-econ-track:active,
+.sp-top-pill:active,
+.sp-mark-btn:active,
+.sp-rev-tab:active,
+.sp-rev-nav-btn:active,
+.sp-rev-ghost-btn:active,
+.sp-rev-today-btn:active,
+.sp-rev-act-btn:active,
+.sp-cal-mode-btn:active,
+.sp-cal-action-btn:active,
+.spm-tool:active,
+.spm-linkish:active,
+.spm-tabs > button:active {
+  scale: 0.96;
+  transition-duration: var(--dur-1);
+  transition-timing-function: var(--ease-out);
+}
+
+.sp-play-fab {
+  transition: scale var(--dur-spring-bouncy) var(--spring-bouncy), background-color var(--dur-1) var(--ease-out), color var(--dur-1) var(--ease-out);
+}
+
+.sp-play-fab:active {
+  scale: 0.92;
+  transition-duration: var(--dur-1);
+  transition-timing-function: var(--ease-out);
+}
+
+/* ---------- 悬停：只在真有悬停的设备上 ---------- */
+@media (hover: hover) {
+  .spm-cover,
+  .sp-wall-card img,
+  .sp-shot-card {
+    transition: translate var(--dur-spring-snappy) var(--spring-snappy), transform var(--dur-spring-snappy) var(--spring-snappy);
+  }
+
+  .spm-card:hover .spm-cover,
+  .sp-wall-card:hover img,
+  .sp-shot-card:hover {
+    translate: 0 -2px;
+  }
+}
+
+/* ---------- <details> 展开收起（全空间一份；不支持的浏览器直接开合） ---------- */
+@supports (interpolate-size: allow-keywords) {
+  .hk-space-root {
+    interpolate-size: allow-keywords;
+  }
+
+  .hk-space-root details::details-content {
+    block-size: 0;
+    overflow-y: clip;
+    transition:
+      block-size var(--dur-2) var(--ease-out),
+      content-visibility var(--dur-2) allow-discrete;
+  }
+
+  .hk-space-root details[open]::details-content {
+    block-size: auto;
+  }
+}
+
+/* 箭头：能用 ::after 的地方统一弹簧转 */
+.hk-space-root .sp-decide-board details > summary::after,
+.hk-space-root details.sp-diff-fold > summary::after,
+.hk-space-root details.sp-rev-noise-fold > summary::after,
+.hk-space-root details.sp-rev-daynotes-fold > summary::after,
+.hk-space-root details.sp-rev-ja-fold > summary::after {
+  transition: transform var(--dur-spring-snappy) var(--spring-snappy);
+}
+
+/* ---------- 歌词舞台：焦点明暗与镜头景深虚化随 50ms 波浪级联同步 ---------- */
+.sp-lyrics-scroller.is-synced .sp-lyric-row {
+  transition:
+    opacity var(--dur-4) var(--ease-out) var(--row-delay, 0ms),
+    filter var(--dur-4) var(--ease-out) var(--row-delay, 0ms);
+}
+
+@media (hover: hover) {
+  .sp-lyrics-scroller.is-synced .sp-lyric-row:not(.is-gap):hover {
+    transition-delay: 0ms;
+    transition-duration: var(--dur-2);
+  }
+}
+
+.sp-lyrics-scroller.is-synced .sp-lyric-row:focus-within,
+.sp-lyrics-scroller.is-synced.is-browsing .sp-lyric-row {
+  transition-delay: 0ms;
+  transition-duration: var(--dur-2);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-lyrics-scroller.is-synced .sp-lyric-row {
+    transition: none;
+  }
+}

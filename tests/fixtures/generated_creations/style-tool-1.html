@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小费分摊计算器</title>
+<style>
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+html, body { margin: 0; width: 100%; min-width: 0; max-width: 100%; background: transparent; color: var(--hk-text, #fff8ee); }
+body { font-family: system-ui, sans-serif; font-size: 15px; line-height: 1.5; }
+main { width: 100%; max-width: 640px; min-width: 0; margin: 0 auto; padding: 24px 18px; }
+h1 { margin: 0 0 24px; font-size: 23px; font-weight: 650; }
+.fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.field { min-width: 0; }
+label { display: block; margin-bottom: 8px; }
+input { display: block; width: 100%; min-width: 0; min-height: 46px; padding: 10px 12px; border: 1px solid var(--hk-line, #746b5c); border-radius: 8px; background: var(--hk-field, #302d27); color: var(--hk-text, #fff8ee); font: inherit; font-variant-numeric: tabular-nums; }
+input:focus-visible { outline: 2px solid var(--hk-accent, #f5cd73); outline-offset: 3px; }
+input[aria-invalid="true"] { border-color: var(--hk-accent, #f5cd73); }
+.result { margin-top: 30px; padding-top: 22px; border-top: 1px solid var(--hk-line, #746b5c); }
+.hk-muted { color: var(--hk-muted, #d8d0c4); }
+output { display: block; margin-top: 4px; color: var(--hk-accent, #f5cd73); font-size: clamp(36px, 9vw, 48px); line-height: 1.3; font-weight: 700; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+dl { margin: 20px 0 0; display: grid; gap: 8px; }
+dl div { display: flex; justify-content: space-between; gap: 16px; }
+dt { color: var(--hk-muted, #d8d0c4); }
+dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; min-width: 0; }
+.error { min-height: 23px; margin: 12px 0 0; color: var(--hk-text, #fff8ee); }
+.note { margin: 16px 0 0; font-size: 13px; }
+@media (max-width: 440px) {
+  .fields { grid-template-columns: 1fr; gap: 14px; }
+  main { padding: 20px 16px; }
+  h1 { margin-bottom: 20px; }
+}
+</style>
+</head>
+<body>
+<main>
+<h1>小费分摊计算器</h1>
+<div class="fields">
+  <div class="field">
+    <label for="amount">账单金额</label>
+    <input id="amount" type="number" min="0" step="0.01" inputmode="decimal" value="100" aria-describedby="error">
+  </div>
+  <div class="field">
+    <label for="people">分摊人数</label>
+    <input id="people" type="number" min="1" step="1" inputmode="numeric" value="4" aria-describedby="error">
+  </div>
+  <div class="field">
+    <label for="tip">小费百分比（%）</label>
+    <input id="tip" type="number" min="0" step="0.1" inputmode="decimal" value="20" aria-describedby="error">
+  </div>
+</div>
+<p id="error" class="error" role="status"></p>
+<section class="result" aria-label="分摊结果" aria-live="polite" aria-atomic="true">
+  <span class="hk-muted" id="result-label">每人应付</span>
+  <output id="per-person" for="amount people tip" aria-labelledby="result-label">30.00</output>
+  <dl>
+    <div><dt>小费金额</dt><dd id="tip-total">20.00</dd></div>
+    <div><dt>含小费总额</dt><dd id="total">120.00</dd></div>
+  </dl>
+</section>
+<p class="hk-muted note">每人应付 = 金额 ×（1 + 小费百分比 ÷ 100）÷ 人数。结果四舍五入至两位小数。</p>
+</main>
+<script>
+(() => {
+  const amount = document.getElementById('amount');
+  const people = document.getElementById('people');
+  const tip = document.getElementById('tip');
+  const error = document.getElementById('error');
+  const perPerson = document.getElementById('per-person');
+  const tipTotal = document.getElementById('tip-total');
+  const total = document.getElementById('total');
+  const fields = [amount, people, tip];
+  const formatter = new Intl.NumberFormat('zh-CN', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2
+  });
+
+  function calculate() {
+    fields.forEach(field => field.removeAttribute('aria-invalid'));
+    let invalid = null;
+    let message = '';
+    const a = amount.valueAsNumber;
+    const p = people.valueAsNumber;
+    const t = tip.valueAsNumber;
+
+    if (amount.value === '' || !Number.isFinite(a) || a < 0) {
+      invalid = amount;
+      message = '请输入不小于 0 的账单金额。';
+    } else if (people.value === '' || !Number.isSafeInteger(p) || p < 1) {
+      invalid = people;
+      message = '分摊人数必须是大于 0 的整数。';
+    } else if (tip.value === '' || !Number.isFinite(t) || t < 0) {
+      invalid = tip;
+      message = '请输入不小于 0 的小费百分比。';
+    }
+
+    const extra = a * (t / 100);
+    const sum = a + extra;
+    const each = sum / p;
+
+    if (!invalid && (!Number.isFinite(sum) || !Number.isFinite(each))) {
+      invalid = amount;
+      message = '数值过大，请减小账单金额或小费百分比。';
+    }
+
+    if (invalid) {
+      invalid.setAttribute('aria-invalid', 'true');
+      error.textContent = message;
+      perPerson.textContent = '—';
+      tipTotal.textContent = '—';
+      total.textContent = '—';
+      return;
+    }
+
+    error.textContent = '';
+    perPerson.textContent = formatter.format(each);
+    tipTotal.textContent = formatter.format(extra);
+    total.textContent = formatter.format(sum);
+  }
+
+  fields.forEach(field => field.addEventListener('input', calculate));
+  calculate();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: hakoniwa
+          POSTGRES_PASSWORD: hakoniwa_ci_password
+          POSTGRES_DB: hakoniwa_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: uv sync --extra dev
+
+      - name: Check JS module syntax
+        run: |
+          for f in $(find hakoniwa/static -name '*.js' ! -path '*/vendor/*' ! -path '*/agent-ui/*'); do
+            node --input-type=module --check < "$f"
+          done
+
+      - name: Run privacy and secret boundary checks
+        run: uv run pytest tests/test_open_source_boundary.py -q
+
+      - name: Run core Python tests
+        env:
+          HAKONIWA_TEST_DATABASE_URL: postgresql://hakoniwa:hakoniwa_ci_password@127.0.0.1:5432/hakoniwa_test
+        run: uv run pytest tests/test_stage0.py tests/test_auth.py tests/test_space_wallpaper.py tests/test_calendar_module.py tests/test_day_page.py -q

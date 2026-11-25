@@ -1,0 +1,27 @@
+# Python & virtual environments
+.venv
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Secrets & local runtime data
+.env
+.env.*
+!.env.example
+.secrets/
+backups/
+logs/
+*.sqlite3
+*.db
+
+# Frontend build deps
+frontend/node_modules/
+
+# Optional local skin unpacked assets & evaluation artifacts
+hakoniwa/static/skins/*/unpacked/
+.local-eval/
+.DS_Store

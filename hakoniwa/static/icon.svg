@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- 暖黑光学基底 -->
+    <linearGradient id="bg" x1="140" y1="60" x2="880" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#221E1B"/>
+      <stop offset="52%" stop-color="#141210"/>
+      <stop offset="100%" stop-color="#0B0A09"/>
+    </linearGradient>
+
+    <!-- 悬日散射出的暖琥珀空气光 -->
+    <radialGradient id="sunHalo" cx="628" cy="368" r="440" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24" stop-opacity="0.30"/>
+      <stop offset="44%" stop-color="#D97706" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#141210" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- 悬日主体：温润饱满琥珀金球 -->
+    <radialGradient id="sunOrb" cx="592" cy="322" r="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF8DF"/>
+      <stop offset="32%" stop-color="#FDE068"/>
+      <stop offset="74%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#BD6009"/>
+    </radialGradient>
+
+    <!-- 主庭石（饱满柔润的日式枯山水鹅卵白石） -->
+    <linearGradient id="mainStone" x1="250" y1="430" x2="640" y2="790" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFDF8"/>
+      <stop offset="45%" stop-color="#ECE4D8"/>
+      <stop offset="100%" stop-color="#B9AC9C"/>
+    </linearGradient>
+
+    <!-- 主庭石受悬日照射的暖金边缘反光 -->
+    <radialGradient id="stoneWarmBounce" cx="595" cy="465" r="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE68A" stop-opacity="0.58"/>
+      <stop offset="55%" stop-color="#F59E0B" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#ECE4D8" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- 前景叠压小庭石（半透明暖熏玻璃踏石，形成遮挡与呼吸感） -->
+    <linearGradient id="frontGlassStone" x1="450" y1="535" x2="800" y2="795" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF8EC" stop-opacity="0.36"/>
+      <stop offset="52%" stop-color="#F7DEC0" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#C99B62" stop-opacity="0.10"/>
+    </linearGradient>
+    <linearGradient id="frontGlassRim" x1="450" y1="535" x2="800" y2="795" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.72"/>
+      <stop offset="45%" stop-color="#FDE6C4" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0.16"/>
+    </linearGradient>
+
+    <!-- 交叠区柔和暖光漫透 -->
+    <linearGradient id="stoneOverlap" x1="460" y1="540" x2="640" y2="760" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFDF7" stop-opacity="0.78"/>
+      <stop offset="60%" stop-color="#FDEBC8" stop-opacity="0.46"/>
+      <stop offset="100%" stop-color="#D6C2A8" stop-opacity="0.26"/>
+    </linearGradient>
+
+    <filter id="glowBlur" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="34"/>
+    </filter>
+    <filter id="drop" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="26" stdDeviation="28" flood-color="#060504" flood-opacity="0.60"/>
+    </filter>
+    <filter id="frontDrop" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="-8" dy="18" stdDeviation="22" flood-color="#070604" flood-opacity="0.50"/>
+    </filter>
+
+    <!-- 饱满圆润有机庭石形状（无尖角、无细碎波折，克制的鹅卵/庭石曲线） -->
+    <path id="mainStonePath" d="M216,668 C216,522 308,434 434,434 C562,434 644,520 644,656 C644,740 584,782 440,782 C292,782 216,746 216,668 Z"/>
+    <path id="frontStonePath" d="M466,706 C466,608 538,544 642,544 C746,544 806,606 806,698 C806,758 754,788 638,788 C520,788 466,762 466,706 Z"/>
+
+    <clipPath id="mainStoneClip">
+      <use href="#mainStonePath"/>
+    </clipPath>
+    <clipPath id="frontStoneClip">
+      <use href="#frontStonePath"/>
+    </clipPath>
+    <linearGradient id="orbRim" x1="510" y1="240" x2="730" y2="490" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFBEB" stop-opacity="0.68"/>
+      <stop offset="48%" stop-color="#FDE68A" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#92400E" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="stoneRim" x1="250" y1="440" x2="610" y2="770" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.65"/>
+      <stop offset="55%" stop-color="#FFF4DF" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#A89885" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="faviconRound">
+      <rect width="1024" height="1024" rx="224"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#faviconRound)">
+
+  <!-- 1. 全幅暖黑底板 + 悬日漫光 -->
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+  <rect width="1024" height="1024" fill="url(#sunHalo)"/>
+
+  <!-- 2. 极轻枯山水同心砂纹（仅 5% 透明度，远看不杂乱，近看有箱庭呼吸感） -->
+  <g fill="none" stroke="#FFF3DF" stroke-opacity="0.055" stroke-width="3">
+    <ellipse cx="512" cy="740" rx="340" ry="125"/>
+    <ellipse cx="512" cy="740" rx="430" ry="165"/>
+  </g>
+
+  <!-- 3. 右上琥珀悬日：背后光晕 + 饱满暖金球体 -->
+  <circle cx="628" cy="368" r="144" fill="#F59E0B" opacity="0.38" filter="url(#glowBlur)"/>
+  <circle cx="628" cy="368" r="138" fill="url(#sunOrb)" filter="url(#drop)"/>
+  <circle cx="628" cy="368" r="136.5" fill="none" stroke="url(#orbRim)" stroke-width="2.5"/>
+
+  <!-- 4. 左下主庭石：温润哑光暖白玉石 + 受光金边反光 -->
+  <use href="#mainStonePath" fill="url(#mainStone)" filter="url(#drop)"/>
+  <use href="#mainStonePath" fill="url(#stoneWarmBounce)"/>
+  <use href="#mainStonePath" fill="none" stroke="url(#stoneRim)" stroke-width="2.5"/>
+
+  <!-- 5. 右下前景叠压：半透明光学玻璃踏石（与主庭石形成优雅遮挡） -->
+  <use href="#frontStonePath" fill="url(#frontGlassStone)" filter="url(#frontDrop)"/>
+  <g clip-path="url(#frontStoneClip)">
+    <g clip-path="url(#mainStoneClip)">
+      <rect x="440" y="520" width="230" height="280" fill="url(#stoneOverlap)"/>
+    </g>
+    <circle cx="618" cy="575" r="110" fill="#FDE68A" opacity="0.22" filter="url(#glowBlur)"/>
+  </g>
+  <use href="#frontStonePath" fill="none" stroke="url(#frontGlassRim)" stroke-width="3"/>
+  </g>
+</svg>

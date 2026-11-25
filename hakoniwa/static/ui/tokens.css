@@ -1,0 +1,250 @@
+/* 箱庭设计变量（2026-11-09 苹果化第 1 批）。规范见 docs/design-system.md。
+   这里只放变量，不写选择器样式。页面和组件只通过这些变量取颜色、字号、间距、圆角、动效；
+   app.css 里的旧变量名（--paper、--ink、--muted…）是指向这里的别名，迁完一页删一页。
+   结构照苹果语义色：背景 / 分组背景 / 主次文字 / 分隔线 / 强调色 / 状态色；暖黑与暖纸基底配琥珀暖光。
+   对比度（浅 / 深，对 --bg）：label 15.8 / 16.2，label-2 5.5 / 7.0，accent 4.6 / 10.2；tests/test_design_budget.py 会验算。 */
+
+:root {
+  color-scheme: light dark;
+
+  /* ---------- 颜色：浅色 ---------- */
+  --bg: #F7F5F2;                       /* 页面画布 */
+  --bg-elevated: #FFFFFF;              /* 卡片、弹出层 */
+  --bg-grouped: #EFECE7;               /* 分组底、输入框底、侧栏 */
+  --label: #1D1B19;                    /* 主文字 */
+  --label-2: #6B625A;                  /* 次要文字：说明、时间、计数 */
+  --label-3: #8A8077;                  /* 只用于占位和禁用，不承载要读的信息（3.9:1） */
+  --separator: rgba(60, 50, 40, 0.14); /* 0.5px 分隔线 */
+  --separator-opaque: #D9D3CB;         /* 需要不透明线时（表格、输入框边） */
+  --accent: #B45309;                   /* 琥珀暖光：链接、主按钮、选中 */
+  --accent-hover: #92400E;
+  --on-accent: #FFFFFF;                /* 主按钮上的字，5.0:1 */
+  --on-tint: #FFFFFF;                  /* 红、绿等彩色实心底上的字和开关圆钮，深浅色都是白 */
+  --accent-soft: rgba(180, 83, 9, 0.10);
+  --on-accent-soft: #92400E;          /* 淡琥珀底上的琥珀字：--accent 在这种底上只有 4.0–4.4:1 */
+  --ribbon: #D94854;                   /* 珊瑚提醒红：未读角标、待处理（只配粗体字） */
+  --success: #1E7B34;
+  --danger: #C4271D;
+  --danger-fill: #C4271D;              /* 红色实心按钮的底，白字 5.8:1 */
+  --warning: #9A5B00;
+  --focus-ring: #D97706;
+
+  /* ---------- 字体 ---------- */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-rounded: ui-rounded, "SF Pro Rounded", -apple-system, "PingFang SC", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
+  --font-hand: "Klee One", "PingFang SC", sans-serif;   /* 手写落款体，不小于 15px */
+
+  /* ---------- 字号：9 档，rem 写，浏览器调大字号时整套放大。默认是桌面档，窄屏见下方媒体查询 ---------- */
+  --text-large-title: 1.625rem;  /* 26 */
+  --text-title1: 1.375rem;       /* 22 */
+  --text-title2: 1.1875rem;      /* 19 */
+  --text-title3: 1.0625rem;      /* 17 */
+  --text-body: 0.9375rem;        /* 15 */
+  --text-subhead: 0.8125rem;     /* 13 */
+  --text-footnote: 0.75rem;      /* 12 */
+  --text-caption: 0.6875rem;     /* 11，最小字号 */
+  --leading-body: 1.6;
+  --leading-tight: 1.3;
+
+  /* ---------- 间距：4 的倍数 ---------- */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-11: 44px;
+  --space-16: 64px;
+  --page-gutter: 32px;
+  --section-gap: 44px;
+
+  /* ---------- 圆角：外圆角 = 内圆角 + 内边距 ---------- */
+  --r-badge: 6px;
+  --r-control: 10px;       /* 输入框、小按钮 */
+  --r-inner: 12px;         /* 卡片或窗口里套的卡片 */
+  --pad-card: 8px;
+  --r-card: 20px;          /* 顶层卡片 */
+  --r-sheet: 28px;         /* 底部弹层顶边 */
+  --r-pill: 999px;         /* 按钮、胶囊 */
+
+  /* ---------- 阴影：卡片不靠阴影分层，最多一层很淡的 ---------- */
+  --shadow-card: 0 1px 2px rgba(40, 30, 20, 0.04);
+  --shadow-float: 0 8px 28px rgba(40, 30, 20, 0.10), 0 1px 3px rgba(40, 30, 20, 0.06);
+
+  /* ---------- 材质：玻璃只给功能层（标签栏、侧栏、工具栏、菜单、弹出层） ---------- */
+  --glass-fill: rgba(255, 255, 255, 0.70);
+  --glass-edge: rgba(0, 0, 0, 0.08);
+  --glass-highlight: rgba(255, 255, 255, 0.75);
+  --glass-blur: blur(26px) saturate(150%);
+
+  /* ---------- 动效 ---------- */
+  --dur-1: 120ms;   /* 按压、悬停 */
+  --dur-2: 220ms;   /* 小面板 */
+  --dur-3: 360ms;   /* 弹层、窗口、换页 */
+  --ease-snappy: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: linear(0, 0.009, 0.035 2.1%, 0.141, 0.281 6.7%, 0.723 12.9%, 0.938 16.7%, 1.017, 1.077, 1.121, 1.149 24.3%, 1.159, 1.163, 1.161, 1.154 29.9%, 1.129 32.8%, 1.051 39.6%, 1.017 43.1%, 0.991, 0.977 51%, 0.974 53.8%, 0.975 57.1%, 0.997 69.8%, 1.003 76.9%, 1);
+  /* 动效（2026-11-16）：新空间的缓动和弹簧。哪种变化用哪条，见 docs/design-system.md「动效」与 docs/plans/motion-20261116.md */
+  --dur-4: 560ms;                                  /* 大幅移动：歌词滚动、封面换图 */
+  --ease-out: var(--ease-snappy);                  /* 进场、悬停：先快后慢 */
+  --ease-in: cubic-bezier(0.4, 0, 0.9, 0.3);       /* 退场：先慢后快 */
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);   /* 屏幕里从一处挪到另一处 */
+  /* 弹簧自带时长，要成对用：transition: scale var(--dur-spring-snappy) var(--spring-snappy) */
+  --spring-smooth: linear(0, 0.004 1.2%, 0.019 2.8%, 0.048 4.5%, 0.084 6.2%, 0.16 9.2%, 0.454 20%, 0.544 23.8%, 0.619 27.3%, 0.683 30.8%, 0.739 34.2%, 0.788 38%, 0.83 41.8%, 0.872 46.5%, 0.905 51.5%, 0.933 57%, 0.954 63%, 0.981 76.8%, 0.996 99.8%, 1);
+  --dur-spring-smooth: 420ms;                      /* 不回弹：页面、弹层、列表 */
+  --spring-snappy: linear(0, 0.007 1.8%, 0.027 3.5%, 0.062 5.5%, 0.107 7.5%, 0.208 11.2%, 0.534 22.2%, 0.632 26%, 0.713 29.5%, 0.778 32.8%, 0.833 36%, 0.882 39.5%, 0.921 43%, 0.957 47.2%, 0.984 51.7%, 1.003 56.8%, 1.015 62.3%, 1.019 76.2%, 1.006 99.8%, 1);
+  --dur-spring-snappy: 380ms;                      /* 回弹 2%：选中底、菜单、松手 */
+  --spring-bouncy: linear(0, 0.007 1.2%, 0.031 2.8%, 0.069 4.2%, 0.129 6%, 0.255 9%, 0.541 15%, 0.665 17.8%, 0.777 20.5%, 0.864 23%, 0.937 25.5%, 0.995 28%, 1.04 30.5%, 1.074 33.2%, 1.101 37.2%, 1.106 41.8%, 1.09 47.2%, 1.021 61.8%, 0.997 70%, 0.989 81.8%, 1);
+  --dur-spring-bouncy: 560ms;                      /* 回弹 11%：只给播放键这类 */
+}
+
+/* 窄屏：iOS 字号档（正文 17）和更紧的页边距 */
+@media (max-width: 743px) {
+  :root {
+    --text-large-title: 2.125rem;  /* 34 */
+    --text-title1: 1.75rem;        /* 28 */
+    --text-title2: 1.375rem;       /* 22 */
+    --text-title3: 1.25rem;        /* 20 */
+    --text-body: 1.0625rem;        /* 17 */
+    --text-subhead: 0.9375rem;     /* 15 */
+    --text-footnote: 0.8125rem;    /* 13 */
+    --text-caption: 0.75rem;       /* 12 */
+    --page-gutter: 16px;
+    --section-gap: 32px;
+  }
+}
+
+/* ---------- 颜色：深色（跟系统，或设置里手动选深色） ---------- */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #121110;
+    --bg-elevated: #1E1C1A;
+    --bg-grouped: #2A2724;
+    --label: #F2EDE7;
+    --label-2: #A69C92;
+    --label-3: #7D746B;
+    --separator: rgba(255, 245, 235, 0.12);
+    --separator-opaque: #3A3632;
+    --accent: #FBBF24;
+    --accent-hover: #FCD34D;
+    --on-accent: #1D1B19;
+    --accent-soft: rgba(251, 191, 36, 0.13);
+    --on-accent-soft: #FBBF24;
+    --ribbon: #FF8A80;
+    --success: #4ADE80;
+    --danger: #FF6961;
+    --danger-fill: #D63B30;
+    --warning: #FBBF24;
+    --focus-ring: #FBBF24;
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.30);
+    --shadow-float: 0 12px 32px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.30);
+    --glass-fill: rgba(30, 28, 26, 0.70);
+    --glass-edge: rgba(255, 255, 255, 0.12);
+    --glass-highlight: rgba(255, 255, 255, 0.14);
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #121110;
+  --bg-elevated: #1E1C1A;
+  --bg-grouped: #2A2724;
+  --label: #F2EDE7;
+  --label-2: #A69C92;
+  --label-3: #7D746B;
+  --separator: rgba(255, 245, 235, 0.12);
+  --separator-opaque: #3A3632;
+  --accent: #FBBF24;
+  --accent-hover: #FCD34D;
+  --on-accent: #1D1B19;
+  --accent-soft: rgba(251, 191, 36, 0.13);
+  --on-accent-soft: #FBBF24;
+  --ribbon: #FF8A80;
+  --success: #4ADE80;
+  --danger: #FF6961;
+  --danger-fill: #D63B30;
+  --warning: #FBBF24;
+  --focus-ring: #FBBF24;
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.30);
+  --shadow-float: 0 12px 32px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.30);
+  --glass-fill: rgba(30, 28, 26, 0.70);
+  --glass-edge: rgba(255, 255, 255, 0.12);
+  --glass-highlight: rgba(255, 255, 255, 0.14);
+}
+
+/* ---------- 桌面形态的窗口跟窗口自己的白天 / 夜间走，不跟系统深浅色 ----------
+   窗口里嵌着经典页面（设置、资源……）和用 --label 系变量的组件；原来系统浅色 + 窗口夜间时，深色字压在深色窗口上
+   （设置页标题对比度 1.03:1，2026-11-09 夜间对比度扫描）。夜间窗口用深色这套，白天窗口用浅色这套；
+   卡片底比窗口（rgb 32,30,28）稍亮一点，才浮得起来。 */
+.nijika-os-root[data-os-theme="night"] .os-window {
+  --bg: #201E1C;
+  --bg-elevated: #2C2A27;
+  --bg-grouped: #36332F;
+  --label: #F2EDE7;
+  --label-2: #B3A99F;
+  --label-3: #8A8077;
+  --separator: rgba(255, 245, 235, 0.12);
+  --separator-opaque: #45403B;
+  --accent: #FBBF24;
+  --accent-hover: #FCD34D;
+  --on-accent: #1D1B19;
+  --accent-soft: rgba(251, 191, 36, 0.13);
+  --on-accent-soft: #FBBF24;
+  --ribbon: #FF8A80;
+  --success: #4ADE80;
+  --danger: #FF8A80;
+  --danger-fill: #D63B30;
+  --warning: #FBBF24;
+  --focus-ring: #FBBF24;
+}
+.nijika-os-root:not([data-os-theme="night"]) .os-window {
+  --bg: #F7F5F2;
+  --bg-elevated: #FFFFFF;
+  --bg-grouped: #EFECE7;
+  --label: #1D1B19;
+  --label-2: #6B625A;
+  --label-3: #8A8077;
+  --separator: rgba(60, 50, 40, 0.14);
+  --separator-opaque: #D9D3CB;
+  --accent: #B45309;
+  --accent-hover: #92400E;
+  --on-accent: #FFFFFF;
+  --accent-soft: rgba(180, 83, 9, 0.10);
+  --on-accent-soft: #92400E;          /* 淡琥珀底上的琥珀字：--accent 在这种底上只有 4.0–4.4:1 */
+  --ribbon: #D94854;
+  --success: #1E7B34;
+  --danger: #C4271D;
+  --danger-fill: #C4271D;
+  --warning: #9A5B00;
+  --focus-ring: #D97706;
+}
+
+/* ---------- 增强对比度：次要文字改主文字色，分隔线加深，玻璃改不透明 ---------- */
+@media (prefers-contrast: more) {
+  :root:not(.a11y-keep) {   /* 和深色块同优先级（0,2,0），放在后面所以生效 */
+    --label-2: var(--label);
+    --separator: var(--separator-opaque);
+    --glass-fill: var(--bg-elevated);
+    --glass-blur: none;
+  }
+}
+
+/* ---------- 减弱透明度：玻璃改不透明 ---------- */
+@media (prefers-reduced-transparency: reduce) {
+  :root:not(.a11y-keep) {
+    --glass-fill: var(--bg-elevated);
+    --glass-blur: none;
+  }
+}
+
+/* ---------- 减弱动态：时长归零，位移动画由各组件自己换成淡入 ---------- */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-1: 0ms;
+    --dur-2: 0ms;
+    --dur-3: 0ms;
+    --dur-4: 0ms;
+    --dur-spring-smooth: 0ms;
+    --dur-spring-snappy: 0ms;
+    --dur-spring-bouncy: 0ms;
+  }
+}

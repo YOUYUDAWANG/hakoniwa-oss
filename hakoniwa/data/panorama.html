@@ -1,0 +1,546 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>箱庭全景图</title>
+<style>
+:root{
+  color-scheme: light dark;
+  --bg: var(--background, light-dark(#ffffff, #141413));
+  --fg: var(--foreground, light-dark(#1c1b19, #ecebe7));
+  --mut: color-mix(in oklab, var(--fg) 62%, transparent);
+  --faint: color-mix(in oklab, var(--fg) 40%, transparent);
+  --line: color-mix(in oklab, var(--fg) 13%, transparent);
+  --block: color-mix(in oklab, var(--fg) 5.5%, transparent);
+  --block2: color-mix(in oklab, var(--fg) 8%, transparent);
+  --amber: #d98e1f;
+  --amber-text: color-mix(in oklab, #d98e1f 72%, var(--fg));
+  --amber-fill: color-mix(in oklab, #d98e1f 20%, transparent);
+  --ok: color-mix(in oklab, #3c9a62 78%, var(--fg));
+  --warn: color-mix(in oklab, #c98a1a 78%, var(--fg));
+  --sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif);
+}
+html.standalone{background:var(--bg)}
+html.standalone body{margin:0;padding:48px 28px 96px;color:var(--fg);font-family:var(--sans)}
+body{font-size:15px;line-height:1.65;-webkit-font-smoothing:antialiased}
+.wrap{max-width:1040px;margin:0 auto}
+h1,h2,h3,p{margin:0}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+button:focus-visible,.node:focus-visible{outline:2px solid var(--amber);outline-offset:2px;border-radius:8px}
+
+.eyebrow{font-size:13px;color:var(--mut);letter-spacing:.02em}
+h1{font-size:34px;line-height:1.2;font-weight:700;letter-spacing:-.6px;margin-top:4px}
+.lede{color:var(--mut);margin-top:10px;max-width:38em}
+.facts{display:flex;flex-wrap:wrap;gap:8px 32px;margin-top:22px}
+.fact b{display:block;font-size:22px;font-weight:700;letter-spacing:-.3px;font-variant-numeric:tabular-nums;line-height:1.25}
+.fact span{font-size:13px;color:var(--mut)}
+
+.tabs{display:flex;gap:26px;margin-top:34px;border-bottom:1px solid var(--line);overflow-x:auto;scrollbar-width:none}
+.tabs button{padding:10px 0 11px;color:var(--mut);font-weight:600;white-space:nowrap;border-bottom:2px solid transparent;margin-bottom:-1px}
+.tabs button[aria-selected="true"]{color:var(--fg);border-bottom-color:var(--fg)}
+.view{display:none;padding-top:26px}
+.view.on{display:block}
+.q{font-size:20px;font-weight:700;letter-spacing:-.3px}
+.qsub{color:var(--mut);font-size:14px;margin-top:4px}
+
+.lenses{display:flex;flex-wrap:wrap;gap:8px;margin:18px 0 16px}
+.lenses button{padding:6px 14px;border-radius:999px;background:var(--block);font-size:14px;font-weight:600;color:var(--mut)}
+.lenses button[aria-pressed="true"]{background:var(--fg);color:var(--bg)}
+
+.mapwrap{overflow-x:auto;scrollbar-width:thin}
+svg.map{display:block;width:100%;min-width:600px;height:auto;font-family:var(--sans);user-select:none;-webkit-user-select:none}
+.node{cursor:pointer;transition:opacity .2s}
+.node .box{fill:var(--block);transition:fill .15s}
+.node.core .box{fill:var(--block)}
+.node .chip{fill:var(--block2)}
+.node.her .box{fill:var(--amber-fill)}
+.node:hover .box{fill:var(--block2)}
+.node.her:hover .box{fill:color-mix(in oklab,#d98e1f 28%,transparent)}
+.node.sel .box{stroke:var(--amber);stroke-width:1.5}
+.node.dim{opacity:.28}
+.node text{fill:var(--fg)}
+.node .t{font-size:13.5px;font-weight:700;letter-spacing:-.2px}
+.node .s{font-size:10.5px;fill:var(--mut)}
+.node .l{font-size:11px;fill:var(--mut)}
+.node .ct{font-size:12.5px;font-weight:650}
+.edge{transition:opacity .2s}
+.edge path{fill:none;stroke:var(--faint);stroke-width:1.2}
+.edge text{font-size:10.5px;fill:var(--mut);stroke:var(--bg);stroke-width:4px;paint-order:stroke;stroke-linejoin:round}
+.edge.on path{stroke:var(--amber);stroke-width:1.6}
+.edge.on text{fill:var(--amber-text);font-weight:600}
+.edge.dim{opacity:.16}
+.ah{fill:var(--faint)} .ahon{fill:var(--amber)}
+.legend{font-size:13px;color:var(--mut);margin-top:10px}
+
+.panel{margin-top:22px;border-top:1px solid var(--line)}
+.panel h3{font-size:17px;font-weight:700;letter-spacing:-.2px;padding:18px 0 6px}
+.rows{display:grid;grid-template-columns:7em 1fr}
+.rows>div{padding:11px 0;border-top:1px solid var(--line)}
+.rows>div:nth-child(-n+2){border-top:0}
+.rows .k{color:var(--mut);font-size:14px}
+.tag{font-size:12.5px;font-weight:600}
+.tag.live{color:var(--ok)} .tag.rec{color:var(--warn)}
+.steps{list-style:none;margin:0;padding:0;counter-reset:s}
+.steps li{counter-increment:s;display:grid;grid-template-columns:34px 1fr;padding:12px 0;border-top:1px solid var(--line);cursor:pointer}
+.steps li:first-child{border-top:0}
+.steps li::before{content:counter(s);width:22px;height:22px;border-radius:50%;background:var(--block2);color:var(--mut);font-size:12.5px;font-weight:700;display:grid;place-items:center;margin-top:2px;font-variant-numeric:tabular-nums}
+.steps li.on::before{background:var(--amber);color:#fff}
+.steps li.off{color:var(--mut)}
+.steps small{display:block;color:var(--mut);font-size:13.5px;margin-top:2px}
+.note{margin-top:14px;padding:14px 16px;border-radius:12px;background:var(--block);font-size:14px}
+.note b{font-weight:650}
+.stepbar{display:flex;align-items:center;gap:8px;padding:14px 0 2px}
+.stepbar button{padding:5px 13px;border-radius:999px;border:1px solid var(--line);font-size:13.5px;font-weight:600}
+.stepbar span{font-size:13px;color:var(--mut);margin-left:4px}
+
+.list{margin-top:18px;border-top:1px solid var(--line)}
+.item{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,4fr);gap:8px 28px;padding:18px 0;border-bottom:1px solid var(--line)}
+.item h3{font-size:16px;font-weight:700;letter-spacing:-.2px}
+.item .sub{font-size:13.5px;color:var(--mut)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.chips span{font-size:13px;padding:3px 10px;border-radius:999px;background:var(--block)}
+.chips span.her{background:var(--amber-fill)}
+.item .side .k{font-size:12.5px;color:var(--mut)}
+.item .side p{font-size:14px}
+.sec{margin-top:38px}
+.sec>h2{font-size:17px;font-weight:700;letter-spacing:-.2px}
+.sec>p{color:var(--mut);font-size:14px;margin-top:3px}
+.kv{margin-top:12px;border-top:1px solid var(--line)}
+.kv>div{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:6px 24px;padding:12px 0;border-bottom:1px solid var(--line)}
+.kv .a{font-weight:600}
+.kv .b{color:var(--mut);font-size:14px}
+.cad{color:var(--faint);font-size:12px;margin-left:4px}
+
+.total{display:flex;align-items:baseline;gap:10px;margin-top:20px}
+.total b{font-size:56px;font-weight:750;letter-spacing:-2px;line-height:1;font-variant-numeric:tabular-nums}
+.total span{color:var(--mut)}
+.bars{margin-top:20px;border-top:1px solid var(--line)}
+.bar{display:grid;grid-template-columns:8.5em 1fr 5em;gap:4px 16px;align-items:center;padding:13px 0;border-bottom:1px solid var(--line)}
+.bar .n{font-weight:650}
+.bar .track{height:8px;border-radius:99px;background:var(--block2);overflow:hidden}
+.bar .fill{height:100%;border-radius:99px;background:color-mix(in oklab,var(--fg) 72%,transparent)}
+.bar.low .fill{background:var(--amber)}
+.bar .v{text-align:right;font-weight:700;font-variant-numeric:tabular-nums}
+.bar .v i{font-style:normal;font-weight:400;color:var(--mut)}
+.bar .why{grid-column:1/-1;color:var(--mut);font-size:14px}
+.live-line{margin-top:16px;font-size:14px}
+.live-line b{color:var(--ok);font-weight:650}
+
+.dec{margin-top:18px;border-top:1px solid var(--line)}
+.dec>div{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,5fr) 6.5em;gap:6px 24px;padding:14px 0;border-bottom:1px solid var(--line)}
+.dec .w{font-weight:650}
+.dec .qt{color:var(--mut)}
+.dec .src{font-size:12.5px;color:var(--faint);text-align:right;font-variant-numeric:tabular-nums}
+.dec .flag{color:var(--warn);font-size:13.5px}
+.foot{margin-top:44px;font-size:13px;color:var(--faint)}
+
+@media (max-width:640px){
+  h1{font-size:28px}
+  .item,.kv>div{grid-template-columns:1fr}
+  .dec>div{grid-template-columns:1fr}.dec .src{text-align:left}
+  .rows{grid-template-columns:5.5em 1fr}
+  .bar{grid-template-columns:7em 1fr 4.5em}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="eyebrow">箱庭 · Hakoniwa</div>
+  <h1>全景图</h1>
+  <p class="lede">箱庭由什么组成，东西怎么流动，现在什么状况。只写现状，不写打算。</p>
+  <div class="facts" id="facts"></div>
+
+  <div class="tabs" role="tablist" id="tabs"></div>
+
+  <section class="view" id="v-map">
+    <h2 class="q">它由哪些部分组成，东西怎么走？</h2>
+    <p class="qsub">九块。点一块看详情；换一条路线，看一件事从头到尾经过哪些块。</p>
+    <div class="lenses" id="lenses"></div>
+    <div class="mapwrap"><svg class="map" id="map" viewBox="0 0 720 500" role="group" aria-label="箱庭组成图"></svg></div>
+    <p class="legend">箭头是东西走的方向，线上的字是走的什么。琥珀色那块是助手。</p>
+    <div class="panel" id="panel" aria-live="polite"></div>
+  </section>
+
+  <section class="view" id="v-machines">
+    <h2 class="q">每一块跑在哪台机器上，停了会怎样？</h2>
+    <p class="qsub">五处自己的设备，加上外面的几项服务。</p>
+    <div class="list" id="machines"></div>
+  </section>
+
+  <section class="view" id="v-data">
+    <h2 class="q">我的东西放在哪，从哪来？</h2>
+    <p class="qsub">每样东西只有一个正本。</p>
+    <div class="kv" id="stores"></div>
+    <div class="sec"><h2>28 种来源</h2><p>括号里是多久来一次。每一种都定了「多久没新数据算旧了」，过线会标出来，不当成零。</p><div class="kv" id="sources"></div></div>
+    <div class="sec"><h2>两条规矩</h2><div class="kv" id="rules"></div></div>
+  </section>
+
+  <section class="view" id="v-state">
+    <h2 class="q">现在做到什么程度？</h2>
+    <p class="qsub" id="score-when"></p>
+    <div class="total"><b id="score-total"></b><span>/ 100</span></div>
+    <div class="bars" id="bars"></div>
+    <p class="live-line" id="live"></p>
+    <div class="sec"><h2>正在观察的</h2><p>改完了，等真实使用攒够数再量。</p><div class="kv" id="watching"></div></div>
+    <div class="sec"><h2>已经收掉或暂停的</h2><div class="kv" id="retired"></div></div>
+  </section>
+
+  <section class="view" id="v-dec">
+    <h2 class="q">哪些是我定的？</h2>
+    <p class="qsub">只列找得到你原话的。其余的做法，包括页面怎么排、各种数值、分几期做、用什么技术，都是 agent 定的，可以改。</p>
+    <div class="dec" id="decisions"></div>
+  </section>
+
+  <p class="foot" id="foot"></p>
+</div>
+
+<script>
+/* ============================================================
+   内容都在这一段。架构变了只改这里：每块带「核对」标记，
+   live = 当天现场核对过，rec = 来自年轮或文档的记录。
+   ============================================================ */
+const DATA = {
+  meta: { checked: '2026-11-22 19:57', version: '50f465d4' },
+  facts: [
+    ['9 块', '组成'], ['13 个', '页面'], ['28 种', '数据来源'], ['20 项', '定时任务，都在跑'], ['58 / 100', '评分表']
+  ],
+  nodes: [
+    { id:'entries', x:10, y:16, w:162, h:134, title:'你和入口', sub:'手边的设备',
+      lines:['网页、Mac 应用','iPhone、手表','提醒：推送、外部代理转告'],
+      what:'你够得着箱庭的几个口子。网页是正本；Mac 应用把网页装进一个原生窗口，补上铺满刘海的全屏、全局快捷键和放映厅播放；iPhone 应用能看要盯的事、跟助手说话、记一笔；手表负责随身录音。别的 agent 也有一个专门的接口可以读写箱庭。',
+      where:'MacBook、iPhone、Apple Watch。',
+      needs:'都连到云服务器上的箱庭本体，内容不存在设备里。',
+      down:'一个口子坏了换另一个照样用。',
+      state:'网页和 Mac 应用是主力。手表有三版表盘，等你戴着试过挑一版。',
+      basis:['rec','客户端说明；年轮 （11-22）'] },
+    { id:'sources', x:10, y:200, w:162, h:144, title:'数据来源', sub:'28 种',
+      lines:['邮箱、日历、聊天','健康、行踪、录音','电脑和手机在用什么','账本、日记、听歌看片','机器、额度、代码'],
+      what:'自动或半自动进来的 28 种数据。每一种都登记了多久来一次、多久没来算旧了、助手用什么办法读到它。',
+      where:'手机、手表和 MacBook 上的采集器把数据推上去；邮箱和日历由云端自己去取。',
+      needs:'各自的设备开着、联着网。',
+      down:'哪一路断了，只是那一种数据变旧，页面会标出来，不会显示成「今天是 0」。',
+      state:'评分表「感知可靠」14.7 / 15。',
+      basis:['live','数据源登记表，今天读的；分数是 11-22 凌晨记的'] },
+    { id:'core', cls:'core', x:236, y:16, w:248, h:328, title:'箱庭本体', sub:'云服务器 · 一直开着',
+      chips:[['13 个页面','台面 听歌 对话 经济 复盘 …'],['你的记录','日记 账本 人 健康 · 加密存放'],['20 项定时任务','收信 同步 巡查 备份'],['权限闸门','哪些事她能直接做，程序说了算']],
+      what:'箱庭的身体，四样东西。页面：台面、听歌、对话、经济、复盘、项目、机器、自留地、日历、邮箱、看图、画桌、放映厅。记录：你的所有明细，敏感的加密存放。定时任务：收信、同步、巡查、备份这些到点自己跑的事。权限闸门：哪些事助手能直接做、哪些要你点头，由程序卡住，不靠她自觉。',
+      where:'云服务器，一直开着。',
+      needs:'它的库和年轮的库放在同一个数据库里。助手不在线时页面照常能看，只是没人回话。',
+      down:'它停了，所有入口都打不开，数据也进不来。',
+      state:'服务在跑，20 项定时任务没有一项掉队，线上和 GitHub 是同一版。',
+      basis:['live','今天现场检查'] },
+    { id:'nijika', cls:'her', x:548, y:16, w:162, h:110, title:'助手', sub:'家里电脑 · 常驻',
+      lines:['唯一的大脑','不在线时，话排队等她'],
+      what:'唯一的大脑。对话、巡查、到点要她做的事，全部交给她这一个，云端没有替身。她有自己的电脑、笔记、技能和自由时间。',
+      where:'家里那台 Windows 主机里的 Linux 环境，常驻。是她从家里主动连到云端领话，云端不用敲家里的门。',
+      needs:'模型网关：没有它她没法想。箱庭本体：她读你的记录、动手做事都经过它。',
+      down:'家里电脑关机或断网时，话排着等她回来，页面写「不在线」。数据照常进来，页面照常能看。',
+      state:'偏慢。近 7 天 140 句，一半在 16 秒内回完，九成在 79 秒内；只查一两步的，一半在 9 秒内。慢主要因为她和模型来回的次数多。她的会话每天加密备份一次。',
+      basis:['rec','速度是 11-22 线上量的；今天没有上她的机器核对'] },
+    { id:'gateway', x:548, y:166, w:162, h:56, title:'模型网关', sub:'workstation_3',
+      what:'你自建的模型转接口。助手和箱庭要用哪家模型都从这里走，换模型不用改箱庭。',
+      where:'workstation_3。',
+      needs:'各家模型的账号和额度。',
+      down:'它停了或额度用完，助手没法思考，对话会失败或换到替补模型。',
+      state:'今天没有单独核对。年轮的探测程序今天看到它的地址在线。',
+      basis:['rec','年轮 （地址 11-22 探测一致）'] },
+    { id:'hands', x:548, y:254, w:162, h:90, title:'执行手', sub:'替她动手',
+      lines:['家里的 T3 · Colab','workstation_3（煤炉）'],
+      what:'替助手动手的。现在收拢成三只：家里常驻的 T3（写代码、复查、查日志、排障），Colab（算力），workstation_3 上煤炉经营专用的那只。',
+      where:'家里电脑、谷歌 Colab、workstation_3。派活由云服务器上的中台转交。',
+      needs:'中台、GitHub、各家编码模型的订阅。',
+      down:'哪只手不可用，她就派不出那类活。聊天不受影响。',
+      state:'累计 89 单：上线 62、作废 24、失败 2。近 7 天上线约六成，目标九成。11-22 刚统一成用家里的 T3，新做法还没攒够真实的单子来验证。',
+      basis:['rec','年轮 、（11-22）'] },
+    { id:'nenrin', x:10, y:404, w:216, h:84, title:'年轮', sub:'云服务器',
+      lines:['所有 agent 共用的记忆'],
+      what:'所有 agent 共用的记忆：事实、决定、待办，每条带日期和来源。箱庭一直听着它的变化；写了「待用户」的待办会推给你，没写的只进收件箱。',
+      where:'云服务器。',
+      needs:'和箱庭共用一个数据库。',
+      down:'agent 开工时拿不到背景。箱庭本体照常能用。',
+      state:'今天这次核对全程在用它，读得到。',
+      basis:['live','今天实际读过'] },
+    { id:'insight', x:252, y:404, w:216, h:84, title:'思考层', sub:'云服务器',
+      lines:['把记录沉淀成长期洞察'],
+      what:'每 30 分钟把你的记录、年轮里关于你的事实同步一份，沉淀成几份长期洞察：人生主线、反复出现的模式、重要的人、说的和做的。助手需要时去查。',
+      where:'云服务器。',
+      needs:'箱庭的记录；模型网关（用来提炼）。',
+      down:'她少一层长期洞察。记录本身不受影响。',
+      state:'今天在跑，同步没掉队。里面的内容最近一次有人细看是 11-10，之后质量没人核对过。',
+      basis:['live','运行状态是今天查的；内容见年轮 （11-10）'] },
+    { id:'backup', x:494, y:404, w:216, h:84, title:'备份', sub:'谷歌网盘 · 全部加密',
+      lines:['每月自动演练一次还原'],
+      what:'四样东西加密后推到谷歌网盘：每夜一份完整的库、每小时一份轻量的库、图片、助手在家里的会话。近 30 天每天留一份，另外每月留一份。每月 3 日自动演练一次还原。',
+      where:'谷歌网盘。云服务器上另留最近 5 份。',
+      needs:'解密钥匙。只有两份：云服务器一份，MacBook 一份。两份都丢，备份和库里的敏感内容都读不回来。',
+      down:'平时不影响使用。出事时最多丢 1 小时的记录。',
+      state:'每夜备份、每小时备份、恢复演练、她的会话备份，四项今天都在期限内跑过。',
+      basis:['live','备份脚本和今天的健康检查'] }
+  ],
+  edges: [
+    { id:'e_in',  d:'M172,72 H236',  both:true, label:'看 · 说 · 记', lx:204, ly:64 },
+    { id:'e_src', d:'M172,272 H236', label:'自动送来', lx:204, ly:264 },
+    { id:'e_ask', d:'M484,50 H548',  label:'交给她', lx:516, ly:42 },
+    { id:'e_ans', d:'M548,92 H484',  label:'回话、做事', lx:516, ly:84 },
+    { id:'e_llm', d:'M629,126 V166', label:'调模型', lx:637, ly:150, anchor:'start' },
+    { id:'e_job', d:'M484,282 H548', label:'派活', lx:516, ly:274 },
+    { id:'e_done',d:'M548,318 H484', label:'交回结果', lx:516, ly:310 },
+    { id:'e_mem', d:'M296,344 V374 H118 V404', both:true, label:'读写共同记忆', lx:207, ly:367 },
+    { id:'e_ins', d:'M360,344 V404', label:'每 30 分钟同步', lx:368, ly:393, anchor:'start' },
+    { id:'e_bak', d:'M424,344 V374 H602 V404', label:'每小时、每夜', lx:513, ly:367 }
+  ],
+  lenses: [
+    { id:'all', name:'组成' },
+    { id:'talk', name:'我说一句话', title:'我说一句话之后',
+      steps:[
+        { n:['entries'], e:['e_in'], t:'你在任何一个入口说一句话。' },
+        { n:['core'], e:['e_ask'], t:'箱庭把这句话加密存下，连同「你正在看哪一页、在听什么」一起放进她的信箱。' },
+        { n:['nijika'], e:['e_ask'], t:'助手在家里一直连着云端，几秒内领走。', s:'她不在线时话排着等她，页面写「不在线」，没有人代答。' },
+        { n:['nijika','gateway','core'], e:['e_llm','e_ans'], t:'她想、查、调工具。每想一步经模型网关调一次模型，每查一次经箱庭读你的记录。', s:'步数越多越慢：一两步约 9 秒，六步以上约 70 秒。' },
+        { n:['core','entries'], e:['e_ans','e_in'], t:'过程边做边传回页面。你看得到她在做什么，可以插话，也可以叫停。' },
+        { n:['core'], e:[], t:'回话存下。她做了的事、想让你定的事，变成能点的卡片。' }
+      ],
+      note:'<b>现在的速度</b>　近 7 天 140 句：一半在 16 秒内回完，九成在 79 秒内。目标是 10 秒和 60 秒。' },
+    { id:'data', name:'数据进来', title:'一条数据怎么进来',
+      steps:[
+        { n:['sources'], e:[], t:'28 种来源各有各的节奏：邮箱每几分钟，电脑使用每小时，身体数据每天，录音是录了才有。' },
+        { n:['sources','core'], e:['e_src'], t:'手机、手表、MacBook 把数据推上来；邮箱和日历由云端自己去取。' },
+        { n:['core'], e:[], t:'进来先统一登记，记下时间。敏感内容加密存放。' },
+        { n:['core'], e:[], t:'每种来源有一条「多久没来算旧了」的线。过线就标成旧了，不当成正常的零。' },
+        { n:['nijika','core'], e:['e_ans'], t:'助手通过工具读这些数据，用在对话和巡查里。' },
+        { n:['core','insight'], e:['e_ins'], t:'每 30 分钟同步一份给思考层。每天过完，这一天定稿成一份「日页」，以后不再重算。' }
+      ] },
+    { id:'ship', name:'派活到上线', title:'一件要改的事怎么变成上线',
+      steps:[
+        { n:['nijika','core'], e:['e_ans'], t:'助手或你决定要改点什么。能直接派的和要你点头的，由权限闸门分开。' },
+        { n:['core','hands'], e:['e_job'], t:'活登记成一张工单，交给家里常驻的 T3 去写。它在一份独立的副本里改，不碰正在跑的版本。' },
+        { n:['hands'], e:[], t:'换一个模型来复查，再跑受这次改动影响的测试。' },
+        { n:['hands','core'], e:['e_done'], t:'通过后排队合并，一次只让一个上线：换到云服务器上，再同步到 GitHub。' },
+        { n:['core'], e:[], t:'上线后盯 20 分钟。出错明显变多就自动撤回，事后告诉你。' },
+        { n:['hands'], e:[], t:'连着两次没进展，先由家里的 T3 自己排障，修不通才来找你。' }
+      ],
+      note:'<b>成绩</b>　累计 89 单：上线 62、作废 24、失败 2。第 6 步是你 11-22 定的方向，上线后还没攒够真实的单子验证。' },
+    { id:'keep', name:'记住与备份', title:'东西怎么留得住',
+      steps:[
+        { n:['core'], e:[], t:'你的记录在云服务器的库里，敏感内容加密。图片单独加密存盘。' },
+        { n:['core','backup'], e:['e_bak'], t:'每小时一份轻量备份，每夜一份完整备份。' },
+        { n:['nijika','core'], e:['e_ans'], t:'助手在家里的会话每天加密备份一次，先送到云服务器。' },
+        { n:['backup'], e:['e_bak'], t:'全部加密后推到谷歌网盘：近 30 天每天一份，另外每月留一份。' },
+        { n:['backup'], e:[], t:'每月 3 日自动演练一次还原，确认备份真的解得开。' },
+        { n:['core','nenrin'], e:['e_mem'], t:'决定和事实另外记在年轮里，带日期和来源，改了也留着旧版。' }
+      ],
+      note:'<b>要留意的一处</b>　解密钥匙只有两份：云服务器一份，MacBook 一份。两份都丢，备份就读不回来了。' }
+  ],
+  machines: [
+    { name:'云服务器', sub:'一直开着', on:['箱庭本体','你的记录库','年轮','思考层','中台（转交派活）','外部代理'],
+      down:'箱庭整个打不开，数据进不来，agent 没有共同记忆。', basis:'live' },
+    { name:'家里的 Windows 主机', sub:'带显卡', on:['助手','T3 执行手','录音转写','检索用的显卡计算'], her:0,
+      down:'助手不在线，话排队等她。写代码的活派不出去，录音转写停下。页面和数据不受影响。', basis:'rec' },
+    { name:'workstation_3', sub:'', on:['模型网关','煤炉经营和它的执行手'],
+      down:'助手调不了模型，对话会失败。煤炉那边的活停下。', basis:'rec' },
+    { name:'MacBook', sub:'你手上这台', on:['网页和 Mac 应用','采集：电脑使用、照片、微信归档','解密钥匙的第二份'],
+      down:'关机时那几样数据变旧，别的不受影响。', basis:'rec' },
+    { name:'iPhone 和 Apple Watch', sub:'', on:['手机应用','随身录音','健康、位置、刷卡、手机使用'],
+      down:'没电或没网时，这几样数据会晚到或缺一段。', basis:'rec' },
+    { name:'外面的服务', sub:'不是自己的机器', on:['谷歌网盘：备份、录音归档','GitHub：代码的正本','Colab：算力','谷歌邮箱和日历'],
+      down:'各管各的：网盘停了备份推不上去，GitHub 停了上不了线。', basis:'rec' }
+  ],
+  stores: [
+    ['明细：日记、账本、人、健康、录音、邮件', '箱庭的库，在云服务器。敏感的加密存放。'],
+    ['事实、决定、待办', '年轮。每条带日期和来源。'],
+    ['长期洞察', '思考层。从上面两处同步过去，不是正本。'],
+    ['助手自己的笔记、技能、会话', '家里电脑。每天备份一次。'],
+    ['代码', 'GitHub。线上跑的和它是同一版。']
+  ],
+  sources: [
+    ['沟通', [['邮箱','每几分钟'],['日历','每十几分钟'],['QQ 群里说的话','有人说就有'],['微信聊天归档','每 6 小时']]],
+    ['身体和行踪', [['身体数据','每天'],['去了哪','手机有网时'],['到访地点','推过来'],['连续足迹','移动时'],['刷卡和交通卡','刷了就有']]],
+    ['设备', [['电脑在用什么','每小时'],['窗口和网页','每小时'],['手机在用什么','一天几次'],['手机状态','变化时']]],
+    ['声音', [['录音','录了才有'],['自动转写','手表录完直传']]],
+    ['你自己写的', [['日记',''],['账本',''],['Obsidian 笔记','改了就有']]],
+    ['消遣', [['听歌','放歌就有'],['看片','看了就有'],['照片','同步']]],
+    ['系统和钱', [['机器状态','每分钟'],['机器和服务清单','定时'],['模型额度','定时'],['订阅扣费','收信时认出'],['GitHub 动静',''],['代码提交','每小时'],['年轮','有人写就有']]]
+  ],
+  rules: [
+    ['封存的不外流', '钱、人、健康、日记是封存的。只在你本人的私聊和本机任务里用，不因为接了新的 agent 就放宽。'],
+    ['没数据要说没数据', '读不到、过期了、采集失败了，都要能认出来，不能显示成正常的零或最新的事实。']
+  ],
+  score: { when:'评分表，2026-11-22 02:50 记。上一次是 48。', total:58, rows:[
+    ['替你推进事情', 3.7, 25, '最弱的一项。目标没有进展记录；她自己找事做的时间还短，对着你想要的不多；派出去的活近 7 天约六成做成。'],
+    ['懂你', 8.6, 15, '她对你的理解，你确认的占 88%。但你亲口说放下的目标，系统里还没改过来。'],
+    ['分寸', 5.3, 15, '等你定的事还是多，年轮里 23 条。她很少为了你这个人先开口。'],
+    ['感知可靠', 14.7, 15, '数据和定时任务基本都在线。'],
+    ['回应与空间', 11.7, 15, '聊天不出错，页面问题基本清了。扣分在慢。'],
+    ['留得住', 8.7, 10, '近 7 天每天都定稿了，恢复演练通过。'],
+    ['底子', 5, 5, '测试全过，线上、本地、GitHub 是同一版。']
+  ], tail:'剩下的分里，约 27 分要靠你自己的行为：目标、日记、来不来聊。' },
+  live: '<b>今天现场核对</b>　服务在跑；20 项定时任务没有一项掉队；线上和 GitHub 是同一版（50f465d4）。',
+  watching: [
+    ['对话速度', '11-22 做了一轮提速。等真实对话攒够 50 句再量。'],
+    ['图片搬出库', '已经搬了，旧的那份先留着。稳定满 7 天后问你要不要清。'],
+    ['派活成功率', '流程改过了。等攒够 10 张真实的单子再量，目标九成。']
+  ],
+  retired: [
+    ['旧大脑', '云端代她回答的那条路。2026-11-15 你定的退役，11-22 清干净。'],
+    ['旧桌面', '老的页面和她电脑上的老桌面。同一天定的，已经删完。'],
+    ['开源包装', '暂停。2026-11-19 你定的：先把自己用的弄好。']
+  ],
+  decisions: [
+    ['只有一个助手', '两个助手就是一个人呀 我一直都是只有一个助手', '年轮 '],
+    ['不做第二个大脑', '我觉得这个东西不能再做出来第二个大脑了 我感觉这个内部到处割裂的已经足够多了', '11-15'],
+    ['她不在线时不代答', '4 去掉 显示不在线', '11-15 · '],
+    ['旧大脑、旧桌面退役', '旧大脑退役吧 所有的都放在agent_host_15里面的那个助手 然后旧桌面也退役', '11-15'],
+    ['对话要重做，为了速度', '我觉得这个会话系统 还有它和其他部分的连接 都是需要重新做一下设计 做一下重构的 不然这个速度就始终上不上来', '11-15 · '],
+    ['对话要能代替 ChatGPT', '我感觉我想要能够直接就代替ChatGPT的Chat模式的那种感觉', '11-15 · '],
+    ['各部分要连起来', '我觉得我们这个系统就是缺乏一些连接 缺乏一些信息的交流互换 就导致它们都是孤立的 就很不好用…', '11-10 · '],
+    ['历史遗留统一成一套', '把这些历史遗留问题都改一改 给它统一一下 统一成一个规范的设计 规范的标准', ''],
+    ['只有「待用户」才推给你', '不推，只进收件箱', '11-10 · '],
+    ['先弄好自己用的', '第六点暂停这个开源包装 先优先把我们这个自用的弄好', '11-19 · '],
+    ['她自己派活、自己上线，继续养', '方案1比较好', '11-22', '三个选项的文字是 agent 拟的，你选了第一个。'],
+    ['执行手统一到家里的 T3', '', '11-22 · ', '年轮记成了你的决定，但没有附原话。']
+  ]
+};
+
+/* ---------------- 渲染 ---------------- */
+const $ = (s, r=document) => r.querySelector(s);
+const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
+if (!getComputedStyle(document.documentElement).getPropertyValue('--background').trim()) document.documentElement.classList.add('standalone');
+
+$('#facts').innerHTML = DATA.facts.map(([b, s]) => `<div class="fact"><b>${b}</b><span>${s}</span></div>`).join('');
+$('#foot').textContent = `核对于 ${DATA.meta.checked}，线上版本 ${DATA.meta.version}。每一块标了是当天现场核对的，还是来自记录。`;
+
+const TABS = [['map','地图'],['machines','机器'],['data','数据'],['state','状况'],['dec','你定过的']];
+const tabsEl = $('#tabs');
+TABS.forEach(([id, name], i) => {
+  const b = el('button', '', name); b.setAttribute('role', 'tab'); b.dataset.id = id;
+  b.onclick = () => showTab(id); tabsEl.append(b);
+});
+function showTab(id) {
+  tabsEl.querySelectorAll('button').forEach(b => b.setAttribute('aria-selected', b.dataset.id === id));
+  document.querySelectorAll('.view').forEach(v => v.classList.toggle('on', v.id === 'v-' + id));
+}
+
+/* 地图 */
+const svg = $('#map');
+const NS = 'http://www.w3.org/2000/svg';
+function drawMap() {
+  let h = `<defs>
+    <marker id="ah" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah" d="M0,0.6 L7.4,4 L0,7.4 Z"/></marker>
+    <marker id="ahon" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ahon" d="M0,0.6 L7.4,4 L0,7.4 Z"/></marker></defs>`;
+  for (const e of DATA.edges) {
+    h += `<g class="edge" data-id="${e.id}"><path d="${e.d}" marker-end="url(#ah)"${e.both ? ' marker-start="url(#ah)"' : ''}/>` +
+         `<text x="${e.lx}" y="${e.ly}" text-anchor="${e.anchor || 'middle'}">${e.label}</text></g>`;
+  }
+  for (const n of DATA.nodes) {
+    h += `<g class="node ${n.cls || ''}" data-id="${n.id}" tabindex="0" role="button" aria-label="${n.title}：${n.sub}">` +
+         `<rect class="box" x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="14"/>` +
+         `<text class="t" x="${n.x + 14}" y="${n.y + 25}">${n.title}</text>` +
+         `<text class="s" x="${n.x + 14}" y="${n.y + 41}">${n.sub}</text>`;
+    (n.lines || []).forEach((l, i) => { h += `<text class="l" x="${n.x + 14}" y="${n.y + 63 + i * 16.5}">${l}</text>`; });
+    (n.chips || []).forEach(([a, b], i) => {
+      const cy = n.y + 56 + i * 66;
+      h += `<rect class="chip" x="${n.x + 12}" y="${cy}" width="${n.w - 24}" height="56" rx="10"/>` +
+           `<text class="ct" x="${n.x + 24}" y="${cy + 23}">${a}</text><text class="s" x="${n.x + 24}" y="${cy + 41}">${b}</text>`;
+    });
+    h += `</g>`;
+  }
+  svg.innerHTML = h;
+  svg.querySelectorAll('.node').forEach(g => {
+    g.addEventListener('click', () => pickNode(g.dataset.id));
+    g.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); pickNode(g.dataset.id); } });
+  });
+}
+let lens = 'all', step = -1, sel = null;
+const lensesEl = $('#lenses');
+DATA.lenses.forEach(l => { const b = el('button', '', l.name); b.dataset.id = l.id; b.onclick = () => setLens(l.id); lensesEl.append(b); });
+
+function paint() {
+  const L = DATA.lenses.find(l => l.id === lens);
+  let ns = null, es = null;
+  if (L.steps) {
+    const use = step >= 0 ? [L.steps[step]] : L.steps;
+    ns = new Set(use.flatMap(s => s.n)); es = new Set(use.flatMap(s => s.e));
+  }
+  svg.querySelectorAll('.node').forEach(g => {
+    g.classList.toggle('dim', !!ns && !ns.has(g.dataset.id));
+    g.classList.toggle('sel', !L.steps && sel === g.dataset.id);
+  });
+  svg.querySelectorAll('.edge').forEach(g => {
+    const on = !!es && es.has(g.dataset.id);
+    g.classList.toggle('on', on); g.classList.toggle('dim', !!es && !on);
+    const p = g.querySelector('path'), m = on ? 'url(#ahon)' : 'url(#ah)';
+    p.setAttribute('marker-end', m); if (p.hasAttribute('marker-start')) p.setAttribute('marker-start', m);
+  });
+  lensesEl.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', b.dataset.id === lens));
+}
+function setLens(id) { lens = id; step = -1; renderPanel(); paint(); }
+function pickNode(id) { if (lens !== 'all') { lens = 'all'; step = -1; } sel = id; renderPanel(); paint(); }
+function setStep(i) { const L = DATA.lenses.find(l => l.id === lens); step = Math.max(-1, Math.min(L.steps.length - 1, i)); renderPanel(); paint(); }
+
+function renderPanel() {
+  const p = $('#panel'); p.innerHTML = '';
+  const L = DATA.lenses.find(l => l.id === lens);
+  if (L.steps) {
+    p.append(el('h3', '', L.title));
+    const ol = el('ol', 'steps');
+    L.steps.forEach((s, i) => {
+      const li = el('li', step === i ? 'on' : (step >= 0 ? 'off' : ''), `<div>${s.t}${s.s ? `<small>${s.s}</small>` : ''}</div>`);
+      li.onclick = () => setStep(step === i ? -1 : i); ol.append(li);
+    });
+    p.append(ol);
+    const bar = el('div', 'stepbar');
+    const prev = el('button', '', '上一步'), next = el('button', '', step < 0 ? '一步步看' : '下一步'), all = el('button', '', '看整条');
+    prev.onclick = () => setStep(step - 1); next.onclick = () => setStep(step + 1); all.onclick = () => setStep(-1);
+    if (step > 0) bar.append(prev);
+    if (step < L.steps.length - 1) bar.append(next);
+    if (step >= 0) bar.append(all);
+    bar.append(el('span', '', step < 0 ? '点任意一步，只看那一步经过哪里。' : `第 ${step + 1} 步，共 ${L.steps.length} 步`));
+    p.append(bar);
+    if (L.note) p.append(el('div', 'note', L.note));
+    return;
+  }
+  const n = DATA.nodes.find(x => x.id === sel);
+  if (!n) { p.append(el('div', 'note', '点图上任意一块，这里显示它是什么、跑在哪、靠谁、停了会怎样、现在的状况。')); return; }
+  p.append(el('h3', '', n.title));
+  const rows = el('div', 'rows');
+  const tag = n.basis[0] === 'live' ? '<span class="tag live">今天现场核对</span>' : '<span class="tag rec">来自记录</span>';
+  [['是什么', n.what], ['跑在哪', n.where], ['靠谁', n.needs], ['停了会怎样', n.down], ['现在的状况', n.state], ['依据', `${tag}　${n.basis[1]}`]]
+    .forEach(([k, v]) => { rows.append(el('div', 'k', k), el('div', '', v)); });
+  p.append(rows);
+}
+
+/* 机器 */
+$('#machines').innerHTML = DATA.machines.map(m =>
+  `<div class="item"><div><h3>${m.name}</h3>${m.sub ? `<div class="sub">${m.sub}</div>` : ''}` +
+  `<div class="chips">${m.on.map((c, i) => `<span${m.her === i ? ' class="her"' : ''}>${c}</span>`).join('')}</div></div>` +
+  `<div class="side"><div class="k">停了会怎样</div><p>${m.down}</p>` +
+  `<div class="tag ${m.basis === 'live' ? 'live' : 'rec'}" style="margin-top:6px">${m.basis === 'live' ? '今天现场核对' : '来自记录'}</div></div></div>`).join('');
+
+/* 数据 */
+const kv = rows => rows.map(([a, b]) => `<div><div class="a">${a}</div><div class="b">${b}</div></div>`).join('');
+$('#stores').innerHTML = kv(DATA.stores);
+$('#sources').innerHTML = DATA.sources.map(([g, items]) =>
+  `<div><div class="a">${g}</div><div class="chips" style="margin-top:0">${items.map(([n, c]) => `<span>${n}${c ? `<i class="cad" style="font-style:normal">${c}</i>` : ''}</span>`).join('')}</div></div>`).join('');
+$('#rules').innerHTML = kv(DATA.rules);
+
+/* 状况 */
+$('#score-when').textContent = DATA.score.when;
+$('#score-total').textContent = DATA.score.total;
+$('#bars').innerHTML = DATA.score.rows.map(([n, v, max, why]) =>
+  `<div class="bar${v / max < 0.4 ? ' low' : ''}"><div class="n">${n}</div><div class="track"><div class="fill" style="width:${(v / max * 100).toFixed(1)}%"></div></div>` +
+  `<div class="v">${v}<i> / ${max}</i></div><div class="why">${why}</div></div>`).join('') +
+  `<div class="bar"><div class="why" style="padding:2px 0">${DATA.score.tail}</div></div>`;
+$('#live').innerHTML = DATA.live;
+$('#watching').innerHTML = kv(DATA.watching);
+$('#retired').innerHTML = kv(DATA.retired);
+
+/* 你定过的 */
+$('#decisions').innerHTML = DATA.decisions.map(([w, q, src, flag]) =>
+  `<div><div class="w">${w}</div><div class="qt">${q ? `「${q}」` : ''}${flag ? `<div class="flag">${flag}</div>` : ''}</div><div class="src">${src}</div></div>`).join('');
+
+drawMap(); showTab(location.hash.slice(1) && TABS.some(t => t[0] === location.hash.slice(1)) ? location.hash.slice(1) : 'map'); renderPanel(); paint();
+</script>
+</body>
+</html>

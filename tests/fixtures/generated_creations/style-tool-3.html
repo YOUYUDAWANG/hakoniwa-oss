@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>短倒计时</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { background: transparent; }
+  body {
+    margin: 0;
+    padding: 20px;
+    color: var(--hk-text);
+    font-family: system-ui, sans-serif;
+    font-size: 15px;
+  }
+  main { width: 100%; min-width: 0; max-width: 480px; margin: 0 auto; }
+  h1 { margin: 0 0 24px; font-size: 22px; }
+  label { display: block; margin-bottom: 8px; }
+  input {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    min-height: 44px;
+    padding: 10px 12px;
+    border: 1px solid var(--hk-line);
+    border-radius: 8px;
+    background: var(--hk-field);
+    color: var(--hk-text);
+    font: inherit;
+    font-variant-numeric: tabular-nums;
+  }
+  .readout { padding: 28px 0 24px; text-align: center; }
+  #time {
+    display: block;
+    overflow-wrap: anywhere;
+    font-size: clamp(44px, 14vw, 72px);
+    font-weight: 600;
+    line-height: 1.2;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.02em;
+  }
+  #status { min-height: 24px; margin: 12px 0 0; }
+  .hk-muted { color: var(--hk-muted); }
+  .hk-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+  button {
+    flex: 1 1 80px;
+    min-height: 44px;
+    padding: 10px 16px;
+    border: 1px solid var(--hk-line);
+    border-radius: 8px;
+    background: var(--hk-surface);
+    color: var(--hk-text);
+    font: inherit;
+    cursor: pointer;
+  }
+  button.hk-primary {
+    border-color: var(--hk-accent);
+    background: var(--hk-accent);
+    color: var(--hk-on-accent);
+    font-weight: 600;
+  }
+  button:disabled { cursor: not-allowed; }
+  button:disabled:not(.hk-primary) { color: var(--hk-muted); }
+  :focus-visible { outline: 3px solid var(--hk-accent); outline-offset: 3px; }
+  #error { margin: 10px 0 0; color: var(--hk-text); line-height: 1.5; }
+  [hidden] { display: none !important; }
+  .complete #time { color: var(--hk-accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>短倒计时</h1>
+  <label for="seconds">倒计时秒数</label>
+  <input id="seconds" type="number" inputmode="numeric" min="0" step="1" value="30" autocomplete="off" aria-describedby="error">
+  <p id="error" role="alert" hidden></p>
+
+  <section class="readout" aria-label="倒计时">
+    <output id="time" role="timer" aria-live="off" aria-label="剩余 30 秒">00:30</output>
+    <p id="status" class="hk-muted" role="status" aria-live="polite">准备就绪</p>
+  </section>
+
+  <div class="hk-actions">
+    <button id="start" class="hk-primary" type="button">开始</button>
+    <button id="pause" type="button" disabled>暂停</button>
+    <button id="reset" type="button">重置</button>
+  </div>
+</main>
+<script>
+(() => {
+  const input = document.getElementById('seconds');
+  const time = document.getElementById('time');
+  const status = document.getElementById('status');
+  const error = document.getElementById('error');
+  const start = document.getElementById('start');
+  const pause = document.getElementById('pause');
+  const reset = document.getElementById('reset');
+  const readout = document.querySelector('.readout');
+
+  let remaining = 30000;
+  let deadline = 0;
+  let interval = null;
+  let state = 'ready';
+
+  function readSeconds() {
+    const value = input.value.trim();
+    const seconds = Number(value);
+    if (value === '' || !Number.isSafeInteger(seconds) || seconds < 0 ||
+        !Number.isSafeInteger(seconds * 1000)) {
+      error.textContent = '请输入有效的非负整数秒数，数值不能过大。';
+      error.hidden = false;
+      input.setAttribute('aria-invalid', 'true');
+      return null;
+    }
+    error.hidden = true;
+    error.textContent = '';
+    input.removeAttribute('aria-invalid');
+    return seconds;
+  }
+
+  function render() {
+    const seconds = Math.max(0, Math.ceil(remaining / 1000));
+    const minutes = Math.floor(seconds / 60);
+    time.textContent = String(minutes).padStart(2, '0') + ':' +
+      String(seconds % 60).padStart(2, '0');
+    time.setAttribute('aria-label', '剩余 ' + seconds + ' 秒');
+    readout.classList.toggle('complete', state === 'done');
+    input.disabled = state === 'running';
+    start.disabled = state === 'running';
+    pause.disabled = state !== 'running';
+    start.textContent = state === 'paused' ? '继续' : state === 'done' ? '重新开始' : '开始';
+  }
+
+  function stopInterval() {
+    clearInterval(interval);
+    interval = null;
+  }
+
+  function finish() {
+    stopInterval();
+    remaining = 0;
+    state = 'done';
+    status.textContent = '完成';
+    render();
+  }
+
+  function tick() {
+    if (state !== 'running') return;
+    remaining = Math.max(0, deadline - performance.now());
+    if (remaining === 0) finish();
+    else render();
+  }
+
+  start.addEventListener('click', () => {
+    if (state === 'running') return;
+    if (state !== 'paused') {
+      const seconds = readSeconds();
+      if (seconds === null) {
+        input.focus();
+        return;
+      }
+      remaining = seconds * 1000;
+    }
+    if (remaining <= 0) {
+      finish();
+      return;
+    }
+    state = 'running';
+    deadline = performance.now() + remaining;
+    status.textContent = '倒计时中';
+    render();
+    stopInterval();
+    interval = setInterval(tick, 100);
+  });
+
+  pause.addEventListener('click', () => {
+    if (state !== 'running') return;
+    remaining = Math.max(0, deadline - performance.now());
+    if (remaining === 0) {
+      finish();
+      return;
+    }
+    stopInterval();
+    state = 'paused';
+    status.textContent = '已暂停';
+    render();
+  });
+
+  function resetFromInput(focusOnError) {
+    stopInterval();
+    state = 'ready';
+    const seconds = readSeconds();
+    if (seconds === null) {
+      remaining = 0;
+      render();
+      time.textContent = '—';
+      time.setAttribute('aria-label', '请输入有效秒数');
+      status.textContent = '等待输入';
+      if (focusOnError) input.focus();
+      return;
+    }
+    remaining = seconds * 1000;
+    status.textContent = '准备就绪';
+    render();
+  }
+
+  reset.addEventListener('click', () => resetFromInput(true));
+  input.addEventListener('input', () => resetFromInput(false));
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) tick();
+  });
+  render();
+})();
+</script>
+</body>
+</html>

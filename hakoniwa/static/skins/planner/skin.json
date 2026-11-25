@@ -1,0 +1,6 @@
+{
+  "id": "planner",
+  "name": "明快日程看板",
+  "defaultParadigm": "stage-planner",
+  "persona": "planner"
+}

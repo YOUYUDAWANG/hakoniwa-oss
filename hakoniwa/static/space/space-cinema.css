@@ -1,0 +1,741 @@
+/* 放映厅（#/space/cinema）。2026-11-16 用户在三个方向里选了 B「影院」（照 Apple TV / Infuse）：
+   背景就是焦点那部片的剧照，左边 Logo、简介、播放键，下面一排排横着滑；点进一部剧，背景是这部剧，剧集带剧照横排。
+   具体数值是 agent 定的：间距、圆角沿用看图页；唯一的彩色是琥珀色播放键和进度。 */
+
+.hk-space-root[data-posture="cinema"] .sp-stage-main {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.hk-space-root[data-posture="cinema"]:not(.is-chat-summoned) .sp-omni-dock { display: none !important; }   /* 叫出来时照常出现（docs/ux-ledger.md U48） */
+
+.sp-cin-posture, .sp-cin-player {
+  --cin-amber: var(--sp-accent, oklch(0.62 0.15 58));
+  --cin-amber-ink: var(--sp-accent-ink, #fff);
+  --cin-ink: #f3f0ea;
+  --cin-ink-2: rgb(243 240 234 / 0.74);
+  --cin-ink-3: rgb(243 240 234 / 0.54);
+  --cin-r: 12px;
+  --cin-x: clamp(28px, 4.4vw, 72px);   /* 左边距：字、排、返回都从这条线开始 */
+}
+
+/* 整页铺满（顶栏透明浮在剧照上，和看图页一样从窗口顶开始排） */
+.sp-cin-posture {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  color: var(--cin-ink);
+  background: #121110;
+}
+
+/* —— 背景：两张剧照交替淡入，压三道暗纱（左、下、顶） —— */
+.sp-cin-stage { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.sp-cin-bgimg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center top;
+  opacity: 0;
+  transition: opacity var(--dur-4) var(--ease-out);
+}
+.sp-cin-bgimg.is-on { opacity: 1; }
+.sp-cin-bgimg.is-poster { filter: blur(48px) saturate(1.1) brightness(0.7); transform: scale(1.2); }
+.sp-cin-veil {
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(90deg, rgb(12 11 10 / 0.86) 0%, rgb(12 11 10 / 0.46) 40%, rgb(12 11 10 / 0) 72%),
+    linear-gradient(0deg, rgb(12 11 10 / 0.95) 0%, rgb(12 11 10 / 0.7) 34%, rgb(12 11 10 / 0) 64%),
+    linear-gradient(180deg, rgb(12 11 10 / 0.55), rgb(12 11 10 / 0) 150px);
+  transition: background var(--dur-3) var(--ease-out);
+}
+/* 首页往下滚进海报墙以后、搜索：墙压在剧照上，暗纱整片加深；首页顶上大剧照那一屏不加深 */
+.sp-cin-posture:is([data-mode="home"][data-deep], [data-mode="search"]) .sp-cin-veil {
+  background: linear-gradient(180deg, rgb(12 11 10 / 0.6), rgb(12 11 10 / 0.86) 260px, rgb(12 11 10 / 0.92));
+}
+.sp-cin-posture:is([data-mode="home"][data-deep], [data-mode="search"]) .sp-cin-bgimg { filter: blur(28px) saturate(1.05); transform: scale(1.08); }
+
+/* —— 滚动的那一层 —— */
+.sp-cin-scroll {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.sp-cin-scroll::-webkit-scrollbar { display: none; }
+.sp-cin-page {
+  min-height: 100%;
+  min-width: 0;          /* 别跟着横排内容把整页撑宽，不然横排自己 scrollWidth≈clientWidth，滚轮横滑失效（） */
+  max-width: 100%;
+  overflow-x: clip;
+  display: flex;
+  flex-direction: column;
+  padding: calc(64px + env(safe-area-inset-top, 0px) + var(--hk-shell-top, 0px) + 36px) 0 40px;
+}
+
+.sp-cin-note { margin: 12px var(--cin-x); color: var(--cin-ink-3); font: 500 13px/1.5 system-ui, sans-serif; }
+.sp-cin-loading { margin-top: 30vh; }
+
+/* 库里没有 → 一键去下（浮在影院背景上，不套卡片） */
+.sp-cin-empty {
+  margin: 48px var(--cin-x) 24px;
+  max-width: min(440px, 92vw);
+}
+.sp-cin-empty-title {
+  margin: 0 0 8px;
+  color: var(--cin-ink);
+  font: 650 22px/1.3 system-ui, sans-serif;
+  letter-spacing: -0.02em;
+  text-shadow: 0 1px 18px rgb(0 0 0 / 0.45);
+}
+.sp-cin-empty-note {
+  margin: 0 0 18px;
+  color: var(--cin-ink-2);
+  font: 500 14px/1.5 system-ui, sans-serif;
+  text-shadow: 0 1px 12px rgb(0 0 0 / 0.4);
+}
+.sp-cin-empty-foot {
+  grid-column: 1 / -1;
+  margin: 8px 0 0;
+}
+.sp-cin-textbtn {
+  appearance: none;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--cin-ink-2);
+  font: 550 13px/1.4 system-ui, sans-serif;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: rgb(243 240 234 / 0.28);
+}
+.sp-cin-textbtn:hover { color: var(--cin-ink); text-decoration-color: rgb(243 240 234 / 0.55); }
+
+.sp-cin-bring {
+  margin: 8px var(--cin-x) 40px;
+  max-width: min(560px, 96vw);
+}
+.sp-cin-srcs { margin-top: 8px; }
+.sp-cin-src {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 0;
+  border-top: 1px solid rgb(243 240 234 / 0.12);
+}
+.sp-cin-src:first-child { border-top: 0; }
+.sp-cin-src-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.sp-cin-src-main b {
+  color: var(--cin-ink);
+  font: 600 15px/1.35 system-ui, sans-serif;
+  letter-spacing: -0.01em;
+}
+.sp-cin-src-main small, .sp-cin-job small {
+  color: var(--cin-ink-3);
+  font: 500 12px/1.35 system-ui, sans-serif;
+}
+.sp-cin-src .sp-cin-ghost { flex-shrink: 0; height: 36px; padding: 0 14px; font-size: 13px; }
+.sp-cin-jobs { margin-top: 28px; }
+.sp-cin-jobs-label {
+  margin: 0 0 8px;
+  color: var(--cin-ink-3);
+  font: 550 12px/1.3 system-ui, sans-serif;
+  letter-spacing: 0.04em;
+  text-transform: none;
+}
+.sp-cin-job {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 0;
+  border-top: 1px solid rgb(243 240 234 / 0.1);
+}
+.sp-cin-job b { color: var(--cin-ink); font: 600 14px/1.3 system-ui, sans-serif; }
+
+/* —— 左边那一块 —— */
+.sp-cin-hero {
+  max-width: min(600px, 46vw);
+  margin: 0 var(--cin-x);
+  display: flex;
+  flex-direction: column;
+  text-shadow: 0 1px 2px rgb(0 0 0 / 0.35), 0 2px 18px rgb(0 0 0 / 0.35);
+  min-height: 300px;   /* 换焦点时左边这块高度不变，下面几排不跳 */
+  justify-content: flex-end;
+  animation: sp-cin-rise var(--dur-3) var(--ease-out) both;
+}
+.sp-cin-hero.is-detail { max-width: min(640px, 52vw); margin-top: 10px; min-height: 0; justify-content: flex-start; }
+@keyframes sp-cin-rise { from { opacity: 0; transform: translateY(6px); } }
+.sp-cin-kicker { margin: 0 0 12px; color: var(--cin-ink-2); font: 600 13px/1.3 system-ui, sans-serif; letter-spacing: 0.05em; }
+.sp-cin-kicker.is-meta { margin: 14px 0 0; font-weight: 500; font-size: 15px; letter-spacing: 0; }
+.sp-cin-logo {
+  display: block;
+  max-width: min(400px, 100%);
+  max-height: 112px;
+  object-fit: contain;
+  object-position: left bottom;
+  filter: drop-shadow(0 4px 18px rgb(0 0 0 / 0.45));
+}
+.sp-cin-hero.is-detail .sp-cin-logo { max-height: 136px; }
+.sp-cin-posture .sp-cin-title { color: var(--cin-ink); opacity: 1; padding: 0; margin: 0; font: 750 clamp(32px, 3.6vw, 50px)/1.08 system-ui, sans-serif; letter-spacing: -0.035em; }
+.sp-cin-orig { margin: 8px 0 0; color: var(--cin-ink-3); font: 500 13px/1.3 system-ui, sans-serif; }
+.sp-cin-sub { margin: 12px 0 0; color: var(--cin-ink-2); font: 500 15px/1.45 system-ui, sans-serif; }
+.sp-cin-ov {
+  margin: 10px 0 0;
+  color: rgb(243 240 234 / 0.8);
+  font: 400 14.5px/1.7 system-ui, sans-serif;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: pre-line;
+}
+.sp-cin-ov.is-long { -webkit-line-clamp: 4; margin-top: 14px; }
+.sp-cin-people { margin: 16px 0 0; color: var(--cin-ink-3); font: 500 12.5px/1.5 system-ui, sans-serif; }
+
+.sp-cin-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 22px; }
+.sp-cin-play, .sp-cin-ghost {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 42px;
+  padding: 0 20px 0 16px;
+  border: 0;
+  border-radius: 999px;
+  font: 650 14px/1 system-ui, sans-serif;
+  letter-spacing: -0.01em;
+  cursor: pointer;
+  text-shadow: none;
+}
+.sp-cin-play { background: var(--cin-amber); color: var(--cin-amber-ink); }
+.sp-cin-play:hover { filter: brightness(1.08); }
+.sp-cin-play .sp-ico, .sp-cin-play .sp-ico svg { width: 18px; height: 18px; }
+.sp-cin-ghost { padding: 0 18px; background: rgb(243 240 234 / 0.16); color: var(--cin-ink); }
+.sp-cin-ghost:hover { background: rgb(243 240 234 / 0.24); }
+.sp-cin-aside { margin-left: 6px; color: var(--cin-ink-3); font: 500 13px/1.3 system-ui, sans-serif; }
+
+/* —— 下面一排排 —— */
+.sp-cin-rows {
+  margin-top: 32px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+}
+.sp-cin-rows.is-detail { margin-top: 40px; }
+.sp-cin-posture .sp-cin-h { margin: 0 var(--cin-x) 12px; padding: 0; color: var(--cin-ink); opacity: 1; font: 650 16px/1.2 system-ui, sans-serif; letter-spacing: -0.01em; }
+
+.sp-cin-cats {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 18px calc(var(--cin-x) - 10px) 10px;
+  flex-wrap: wrap;
+}
+.sp-cin-cat {
+  appearance: none;
+  border: 0;
+  background: none;
+  padding: 6px 10px;
+  border-radius: 10px;
+  color: var(--cin-ink-3);
+  font: 650 16px/1.2 system-ui, sans-serif;
+  letter-spacing: -0.01em;
+  cursor: pointer;
+}
+.sp-cin-cat.is-small { font-size: 14px; font-weight: 600; padding: 6px 9px; }
+.sp-cin-cat:hover { color: var(--cin-ink); }
+.sp-cin-cat.is-active { color: var(--cin-ink); }
+/* 首页海报墙上面那一排：继续观看 + 各个库 | 数量 … 排序、搜索。往下滚时吸在顶栏下面，换库不用滚回去；
+   不垫底板，只在它后面压一层往下渐隐的暗纱，海报滚到它底下就淡掉 */
+.sp-cin-cats.is-wallhead {
+  position: sticky;
+  top: calc(52px + env(safe-area-inset-top, 0px) + var(--hk-shell-top, 0px));
+  z-index: 3;
+  margin-top: 0;
+  margin-bottom: 14px;
+  padding: 6px 0 8px;
+  flex-wrap: nowrap;
+}
+.sp-cin-cats.is-wallhead::before {
+  content: '';
+  position: absolute;
+  inset: -140px calc(-1 * var(--cin-x)) -22px;
+  z-index: -1;
+  pointer-events: none;
+  /* 页签这一条后面是实的，只在它下沿往下 22px 渐隐：滚过去的片名不从字缝里透出来。
+     只在滚进墙里以后才出现：停在顶上时它压在大剧照上会成一条黑带 */
+  background: linear-gradient(180deg, rgb(12 11 10 / 0.99) 0, rgb(12 11 10 / 0.99) calc(100% - 22px), rgb(12 11 10 / 0) 100%);
+  opacity: 0;
+  transition: opacity var(--dur-2) var(--ease-out);
+}
+.sp-cin-posture[data-deep] .sp-cin-cats.is-wallhead::before { opacity: 1; }
+/* 首页顶上：大剧照那一块占住第一屏的大半，下面露出页签和第一排 */
+.sp-cin-posture[data-mode="home"] .sp-cin-hero { min-height: clamp(300px, 44vh, 440px); margin-bottom: 30px; }
+.sp-cin-cats.is-wallhead { text-shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 2px 14px rgb(0 0 0 / 0.4); }
+.sp-cin-cats.is-wallhead .sp-cin-cat { white-space: nowrap; }
+.sp-cin-cats.is-wallhead .sp-cin-count { margin-left: 6px; white-space: nowrap; }
+.sp-cin-cats.is-wallhead .sp-cin-sorts { margin: 0 6px 0 0; flex-shrink: 0; }
+.sp-cin-gap { flex: 1; min-width: 8px; }
+
+.sp-cin-searchbox {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  margin-right: calc(var(--cin-x) - 20px);
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: rgb(243 240 234 / 0.1);
+  color: var(--cin-ink-2);
+}
+.sp-cin-searchbox .sp-ico, .sp-cin-searchbox .sp-ico svg { width: 15px; height: 15px; }
+.sp-cin-search {
+  width: 110px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--cin-ink);
+  font: 500 13px/1 system-ui, sans-serif;
+  transition: width var(--dur-2) var(--ease-out);
+}
+.sp-cin-search:focus { width: 200px; }
+.sp-cin-search::placeholder { color: var(--cin-ink-3); }
+.sp-cin-searchbox:focus-within { box-shadow: 0 0 0 1.5px rgb(243 240 234 / 0.4); }
+
+/* 剧照墙：继续观看、一季的各集。和海报墙一样往下铺，不横着滑 */
+.sp-cin-grid.is-stills {
+  grid-template-columns: repeat(auto-fill, minmax(228px, 1fr));
+  gap: 26px 14px;
+  align-items: start;
+}
+
+/* —— 卡片：图就是卡片，字在图下面 —— */
+.sp-cin-still, .sp-cin-poster, .sp-cin-ep {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.sp-cin-still-art, .sp-cin-poster-art {
+  position: relative;
+  display: block;
+  overflow: hidden;
+  border-radius: var(--cin-r);
+  background: rgb(243 240 234 / 0.06);
+  aspect-ratio: 16 / 9;
+  box-shadow: 0 14px 30px -18px rgb(0 0 0 / 0.8);
+  transition: transform var(--dur-2) var(--ease-out), box-shadow var(--dur-2) var(--ease-out);
+}
+.sp-cin-poster-art { aspect-ratio: 2 / 3; }
+.sp-cin-img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.sp-cin-img.is-empty { display: block; }
+.sp-cin-still:hover .sp-cin-still-art, .sp-cin-poster:hover .sp-cin-poster-art, .sp-cin-ep:hover .sp-cin-still-art,
+.sp-cin-still:focus-visible .sp-cin-still-art, .sp-cin-poster:focus-visible .sp-cin-poster-art, .sp-cin-ep:focus-visible .sp-cin-still-art {
+  transform: translateY(-3px) scale(1.03);
+  box-shadow: 0 0 0 2px rgb(255 255 255 / 0.85), 0 18px 34px -16px rgb(0 0 0 / 0.85);
+}
+.sp-cin-still:focus-visible, .sp-cin-poster:focus-visible, .sp-cin-ep:focus-visible { outline: none; }
+
+.sp-cin-cap { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 0 2px; }
+.sp-cin-cap b {
+  font: 600 13.5px/1.35 system-ui, sans-serif;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sp-cin-ep .sp-cin-cap b { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.sp-cin-cap small { color: var(--cin-ink-3); font: 500 12px/1.35 system-ui, sans-serif; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sp-cin-ep.is-played .sp-cin-cap b { color: var(--cin-ink-2); }
+
+.sp-cin-badge {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 7px;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  background: rgb(28 27 25 / 0.62);
+  color: #fff;
+  font: 650 11.5px/1 system-ui, sans-serif;
+}
+.sp-cin-badge.is-done { padding: 0; width: 22px; }
+.sp-cin-badge .sp-ico, .sp-cin-badge .sp-ico svg { width: 13px; height: 13px; }
+
+.sp-cin-bar {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 9px;
+  height: 3px;
+  border-radius: 3px;
+  background: rgb(255 255 255 / 0.28);
+  overflow: hidden;
+}
+.sp-cin-bar i { display: block; height: 100%; background: var(--cin-amber); border-radius: inherit; }
+
+/* —— 返回、「全部」「搜索」的头 —— */
+.sp-cin-back {
+  appearance: none;
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin: 0 calc(var(--cin-x) - 8px) 18px;
+  padding: 6px 12px 6px 4px;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: var(--cin-ink-2);
+  font: 600 13.5px/1 system-ui, sans-serif;
+  cursor: pointer;
+  text-shadow: 0 1px 8px rgb(0 0 0 / 0.4);
+}
+.sp-cin-back:hover { color: var(--cin-ink); background: rgb(243 240 234 / 0.1); }
+.sp-cin-back .sp-ico, .sp-cin-back .sp-ico svg { width: 16px; height: 16px; }
+
+.sp-cin-libhead { display: flex; flex-direction: column; margin-bottom: 18px; }
+.sp-cin-libhead .sp-cin-searchbox { margin: 12px 0 0 var(--cin-x); align-self: flex-start; }
+.sp-cin-posture .sp-cin-libtitle {
+  color: var(--cin-ink);
+  opacity: 1;
+  padding: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin: 0 var(--cin-x);
+  font: 750 34px/1.1 system-ui, sans-serif;
+  letter-spacing: -0.03em;
+}
+.sp-cin-count { color: var(--cin-ink-3); font: 500 14px/1 system-ui, sans-serif; letter-spacing: 0; }
+.sp-cin-sorts { display: flex; gap: 2px; margin: 10px calc(var(--cin-x) - 9px) 0; }
+
+.sp-cin-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 22px 12px;
+  padding: 0 var(--cin-x);
+}
+.sp-cin-more { height: 1px; }
+/* 搜索时「在找…」「搜不了」「库里没有」也放在海报格子里：占满一整行，不被挤进一张海报那么宽、一行两三个字（docs/ux-ledger.md U35） */
+.sp-cin-grid > .sp-cin-note,
+.sp-cin-grid > .sp-cin-empty { grid-column: 1 / -1; }
+.sp-cin-grid > .sp-cin-note,
+.sp-cin-grid > .sp-cin-empty { margin-left: 0; margin-right: 0; }
+
+@media (max-width: 900px) {
+  .sp-cin-hero, .sp-cin-hero.is-detail { max-width: none; }
+  .sp-cin-grid { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); }
+  .sp-cin-grid.is-stills { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 18px 10px; }
+  /* 窄屏放不下一整排：页签那一排自己能横着划，不换行、不把墙往下挤 */
+  .sp-cin-cats.is-wallhead { overflow-x: auto; scrollbar-width: none; }
+  .sp-cin-cats.is-wallhead .sp-cin-sorts { display: none; }
+  .sp-cin-searchbox { margin-left: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-cin-bgimg, .sp-cin-still-art, .sp-cin-poster-art { transition: none; }
+  .sp-cin-hero { animation: none; }
+}
+
+/* —— 播放器：整屏，控制条浮在画面上，不动就藏 —— */
+html.is-cin-playing .sp-topbar { opacity: 0; pointer-events: none; }
+
+.sp-cin-player {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  background: #000;
+  color: #fff;
+  overflow: hidden;
+  font-family: system-ui, sans-serif;
+}
+.sp-cin-player[hidden] { display: none; }
+.sp-cin-player.is-idle { cursor: none; }
+
+.sp-cin-pbackdrop {
+  position: absolute;
+  inset: -40px;
+  width: calc(100% + 80px);
+  height: calc(100% + 80px);
+  object-fit: cover;
+  filter: blur(40px) saturate(0.85) brightness(0.55);
+  opacity: 0;
+  transition: opacity var(--dur-3) var(--ease-out);
+}
+.sp-cin-player.is-waiting .sp-cin-pbackdrop:not([hidden]),
+.sp-cin-panel:not([hidden]) ~ .sp-cin-pbackdrop { opacity: 1; }
+.sp-cin-player:has(.sp-cin-panel:not([hidden])) .sp-cin-pbackdrop { opacity: 1; }
+
+.sp-cin-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: transparent;
+}
+.sp-cin-video::cue {
+  font: 600 clamp(18px, 2.3vw, 32px)/1.35 system-ui, sans-serif;
+  color: #fff;
+  background: transparent;
+  text-shadow: 0 0 4px rgb(0 0 0 / 0.9), 0 2px 8px rgb(0 0 0 / 0.7);
+}
+
+/* 字幕：控制条出来时整体往上让，不压在进度条上；藏起来时离底边留一点 */
+.sp-cin-video::-webkit-media-text-track-container {
+  transform: translateY(-3vh);
+  transition: transform var(--dur-2) var(--ease-out);
+}
+.sp-cin-player:not(.is-idle) .sp-cin-video::-webkit-media-text-track-container {
+  transform: translateY(-104px);
+}
+
+.sp-cin-ptop, .sp-cin-pbottom {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 2;
+  transition: opacity var(--dur-2) var(--ease-out), transform var(--dur-2) var(--ease-out);
+}
+.sp-cin-ptop {
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: calc(14px + env(safe-area-inset-top, 0px)) 20px 40px;
+  background: linear-gradient(180deg, rgb(0 0 0 / 0.55), transparent);
+}
+.sp-cin-ptitle { margin: 0; font: 600 15px/1.3 system-ui, sans-serif; letter-spacing: -0.01em; text-shadow: 0 1px 6px rgb(0 0 0 / 0.5); }
+.sp-cin-pbottom {
+  bottom: 0;
+  padding: 48px 24px calc(18px + env(safe-area-inset-bottom, 0px));
+  background: linear-gradient(0deg, rgb(0 0 0 / 0.62), transparent);
+}
+.sp-cin-player.is-idle .sp-cin-ptop { opacity: 0; transform: translateY(-6px); pointer-events: none; }
+.sp-cin-player.is-idle .sp-cin-pbottom { opacity: 0; transform: translateY(6px); pointer-events: none; }
+
+.sp-cin-track {
+  position: relative;
+  height: 4px;
+  margin: 0 4px 14px;
+  border-radius: 4px;
+  background: rgb(255 255 255 / 0.2);
+  transition: height var(--dur-1) var(--ease-out);
+}
+.sp-cin-track:hover { height: 6px; }
+.sp-cin-track i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: inherit; pointer-events: none; }
+.sp-cin-track i.is-buffered { background: rgb(255 255 255 / 0.28); }
+.sp-cin-track i.is-played { background: var(--sp-accent, oklch(0.62 0.15 58)); }
+.sp-cin-seek {
+  position: absolute;
+  inset: -8px 0;
+  width: 100%;
+  height: calc(100% + 16px);
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.sp-cin-seek:focus-visible { opacity: 0.001; }
+.sp-cin-track:has(.sp-cin-seek:focus-visible) { outline: 2px solid rgb(255 255 255 / 0.7); outline-offset: 4px; }
+
+.sp-cin-prow { display: flex; align-items: center; gap: 6px; }
+.sp-cin-pspacer { flex: 1; }
+.sp-cin-pbtn {
+  appearance: none;
+  width: 40px;
+  height: 40px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.1);
+  color: #fff;
+  cursor: pointer;
+}
+.sp-cin-pbtn[hidden] { display: none; }
+.sp-cin-pbtn:hover { background: rgb(255 255 255 / 0.2); }
+.sp-cin-pbtn.is-on { background: rgb(255 255 255 / 0.9); color: #111; }
+.sp-cin-pbtn .sp-ico, .sp-cin-pbtn .sp-ico svg { width: 20px; height: 20px; }
+.sp-cin-pplay {
+  appearance: none;
+  width: 48px;
+  height: 48px;
+  margin-right: 4px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 999px;
+  background: var(--sp-accent, oklch(0.62 0.15 58));
+  color: var(--sp-accent-ink, #fff);
+  cursor: pointer;
+}
+.sp-cin-pplay:hover { filter: brightness(1.08); }
+.sp-cin-pplay .sp-ico, .sp-cin-pplay .sp-ico svg { width: 22px; height: 22px; }
+.sp-cin-ptimes { margin-left: 8px; color: rgb(255 255 255 / 0.82); font: 500 13px/1 system-ui, sans-serif; }
+.sp-cin-ptimes span[aria-hidden] { color: rgb(255 255 255 / 0.45); }
+
+.sp-cin-psubs { position: relative; }
+.sp-cin-menu {
+  position: absolute;
+  right: 0;
+  bottom: 50px;
+  min-width: 200px;
+  max-height: 50vh;
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: 16px;
+  background: rgb(30 29 27 / 0.86);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  display: flex;
+  flex-direction: column;
+}
+.sp-cin-menu[hidden] { display: none; }
+.sp-cin-menu button {
+  appearance: none;
+  border: 0;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: none;
+  color: rgb(255 255 255 / 0.82);
+  text-align: left;
+  font: 500 13px/1.3 system-ui, sans-serif;
+  cursor: pointer;
+}
+.sp-cin-menu button:hover { background: rgb(255 255 255 / 0.1); }
+.sp-cin-menu button.is-on { color: #fff; font-weight: 650; }
+/* 卡片上叫出来的小菜单（「⋯」、右键、长按）：挂在 body 上，按点的位置摆 */
+.sp-cin-menu.is-pop { position: fixed; right: auto; bottom: auto; z-index: 80; min-width: 180px; box-shadow: 0 18px 40px -18px rgb(0 0 0 / 0.8); }
+.sp-cin-menu.is-pop button:focus-visible { outline: none; background: rgb(255 255 255 / 0.12); }
+
+/* 继续观看那一排：卡片右上角的「⋯」，停上去或键盘走到才出来；触屏上一直在 */
+.sp-cin-still-wrap { position: relative; min-width: 0; display: flex; flex-direction: column; }
+.sp-cin-more-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgb(20 18 16 / 0.62);
+  color: #fff;
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity var(--dur-2) var(--ease-out);
+}
+.sp-cin-more-btn svg { width: 16px; height: 16px; }
+.sp-cin-still-wrap:hover .sp-cin-more-btn, .sp-cin-still-wrap:focus-within .sp-cin-more-btn { opacity: 1; }
+@media (hover: none) { .sp-cin-more-btn { opacity: 1; } }
+
+.sp-cin-notice {
+  position: absolute;
+  z-index: 3;
+  left: 24px;
+  bottom: 120px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  max-width: min(640px, calc(100% - 48px));
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: rgb(30 29 27 / 0.78);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  font: 500 13.5px/1.4 system-ui, sans-serif;
+}
+.sp-cin-notice[hidden] { display: none; }
+.sp-cin-link {
+  appearance: none;
+  border: 0;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.14);
+  color: #fff;
+  font: 600 12.5px/1 system-ui, sans-serif;
+  cursor: pointer;
+}
+.sp-cin-link:hover { background: rgb(255 255 255 / 0.24); }
+
+.sp-cin-panel {
+  position: absolute;
+  z-index: 3;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: min(520px, calc(100% - 40px));
+  text-align: center;
+}
+.sp-cin-panel[hidden] { display: none; }
+.sp-cin-panel .sp-cin-acts { justify-content: center; }
+.sp-cin-panel-why { margin: 0; font: 650 20px/1.4 system-ui, sans-serif; letter-spacing: -0.02em; }
+.sp-cin-panel-note { margin: 12px 0 0; color: rgb(255 255 255 / 0.6); font-size: 13px; }
+
+/* 缓冲时中间一个安静的转圈 */
+.sp-cin-player.is-waiting::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 36px;
+  height: 36px;
+  margin: -18px 0 0 -18px;
+  border-radius: 50%;
+  border: 2.5px solid rgb(255 255 255 / 0.18);
+  border-top-color: rgb(255 255 255 / 0.85);
+  animation: sp-cin-spin 0.9s linear infinite; /* motion-keep */ /* 等待转圈：匀速一直转，不能用缓动变量 */
+  z-index: 1;
+}
+.sp-cin-player:has(.sp-cin-panel:not([hidden]))::after { display: none; }
+@keyframes sp-cin-spin { to { transform: rotate(360deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-cin-img, .sp-cin-ptop, .sp-cin-pbottom { transition: none; }
+  .sp-cin-player.is-waiting::after { animation: none; }   /* 减弱动态：转圈停下，只留那一圈 */
+}
+
+@media (max-width: 720px) {
+  .sp-cin-page { padding-left: 10px; padding-right: 10px; }
+  .sp-cin-hero { margin-left: var(--cin-x); margin-right: var(--cin-x); }   /* 和下面几排对齐；原来 -10px 让片名、简介贴着屏幕边（docs/ux-ledger.md U25） */
+  .sp-cin-hero-cap { left: 18px; bottom: 36px; }
+  .sp-cin-grid { grid-template-columns: repeat(auto-fill, minmax(108px, 1fr)); }
+  .sp-cin-dbody { padding-left: 18px; padding-right: 18px; }
+  .sp-cin-ep-art { flex-basis: 132px; }
+  .sp-cin-search { width: 80px; }
+  .sp-cin-sorts { display: none; }
+}
+
+/* 往下滚时片名、简介滑到顶栏图标底下会和图标叠在一起（docs/ux-ledger.md U13）：滚的这一层在顶栏那一截淡出去。
+   背景剧照在另一层（.sp-cin-stage），不受影响；没滚的时候这一截本来就是空的 */
+.hk-space-root .sp-cin-scroll {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, transparent 36px, #000 72px);
+  mask-image: linear-gradient(to bottom, transparent 0, transparent 36px, #000 72px);
+}

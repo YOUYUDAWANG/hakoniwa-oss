@@ -1,0 +1,42 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: hakoniwa
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hakoniwa_local_dev}
+      POSTGRES_DB: hakoniwa
+    volumes:
+      - hakoniwa_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hakoniwa -d hakoniwa"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  hakoniwa:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${HAKONIWA_PORT:-8890}:8890"
+    environment:
+      HAKONIWA_DATABASE_URL: postgresql://hakoniwa:${POSTGRES_PASSWORD:-hakoniwa_local_dev}@db:5432/hakoniwa
+      HAKONIWA_SEAL_KEY: ${HAKONIWA_SEAL_KEY:?Set HAKONIWA_SEAL_KEY in .env first}
+      HAKONIWA_HOST: 0.0.0.0
+      HAKONIWA_PORT: 8890
+      HAKONIWA_ALLOWED_HOSTS: ${HAKONIWA_ALLOWED_HOSTS:-127.0.0.1:8890,localhost:8890}
+      HAKONIWA_RP_ID: ${HAKONIWA_RP_ID:-localhost}
+      HAKONIWA_ORIGIN: ${HAKONIWA_ORIGIN:-http://localhost:8890}
+      HAKONIWA_TIMEZONE: ${HAKONIWA_TIMEZONE:-Asia/Tokyo}
+      HAKONIWA_OWNER_NAME: ${HAKONIWA_OWNER_NAME:-}
+      HAKONIWA_ASSISTANT_NAME: ${HAKONIWA_ASSISTANT_NAME:-箱庭助手}
+      HAKONIWA_BACKGROUND_LOOPS: "true"
+    volumes:
+      - hakoniwa_data:/data
+
+volumes:
+  hakoniwa_pgdata:
+  hakoniwa_data:

@@ -1,0 +1,451 @@
+// 音乐人页（2026-11-18）：骨架照音栖的歌手页（大照片渐隐进页面、名字、播放和收藏；下面「歌曲 / 专辑」两栏，歌曲能按常听、热门、最新排），
+// 内容是曲库加网易云、QQ、酷我、YouTube Music 四家去重后的全集（服务端 music_artist 合的，同一首只出一条，曲库有的用曲库那首）。
+// 先画曲库，再补网易云和 QQ 的作品，最后补上酷我和 YT Music 搜出来的：不用干等最慢的那家。
+
+import { el, api, post, toast } from '../lib.js';
+import { spIcon } from './space-icons.js';
+import { musicPlayer, mmss } from '../views/os-music.js';
+import { chip, iconBtn, coverImg, toggleStar, openSongMenu, coverTint, FALLBACK_COVER } from './music-parts.js';
+import { SOURCE_SHORT, openSourceSwitcher, trackMenuExtras, createTtlCache } from './music-online.js';
+
+const artistCache = createTtlCache(90_000, 30);
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('hk-music-star-change', () => { artistCache.invalidate(); });
+}
+const ARTIST_TRACK_BATCH = 120;
+
+const SRC_ORDER = ['local', 'netease', 'qq', 'kuwo', 'youtube'];
+const SRC_NAME = { local: '曲库', netease: '网易云', qq: 'QQ', kuwo: '酷我', youtube: 'YT Music' };
+const LINKABLE = ['netease', 'qq'];
+const SORTS = [['plays', '常听'], ['hot', '热门'], ['new', '最新']];
+const KINDS = [['all', '全部'], ['local', '曲库里的'], ['专辑', '专辑'], ['EP', 'EP'], ['单曲', '单曲']];
+
+const isOnline = (s) => String(s?.id || '').startsWith('online:');
+const shortDate = (d) => (String(d || '').length > 7 ? String(d).slice(0, 7).replace('-', '.') : String(d || ''));
+// 放进队列的是干净的歌：去掉页面自己用的字段，免得队列存一大串
+const plain = (s) => { const { _variants, sources, plays, hot, inLibrary, ...rest } = s; return rest; };
+
+function sortSongs(list, how) {
+  const date = (s) => String(s.releaseDate || '');
+  const out = list.slice();
+  if (how === 'hot') out.sort((a, b) => (a.hot ?? 1e4) - (b.hot ?? 1e4) || (b.plays || 0) - (a.plays || 0) || date(b).localeCompare(date(a)));
+  else if (how === 'new') out.sort((a, b) => date(b).localeCompare(date(a)) || (a.hot ?? 1e4) - (b.hot ?? 1e4));
+  else out.sort((a, b) => (b.plays || 0) - (a.plays || 0) || (a.hot ?? 1e4) - (b.hot ?? 1e4) || date(b).localeCompare(date(a)));
+  return out;
+}
+
+/**
+ * spec：{ library: 曲库歌手编号 } | { online: { provider, id, title } }（从网上点进来） | { name }（点歌手名进来）。
+ * ctx：navigate、backBtn、menuContext、nowId()、refreshBadge。
+ */
+export async function artistPage(spec, ctx) {
+  const { navigate } = ctx;
+  let libId = spec.library || '';
+  let online = spec.online || null;
+  const askedName = spec.name || online?.title || online?.name || '';
+  if (!libId && askedName) {
+    // 曲库里有同一位就按曲库那位开（网上点进来的也是），曲库没有才只看网上的
+    const lkKey = `lookup:${askedName}`;
+    let r = artistCache.get(lkKey);
+    if (r === undefined) {
+      r = await api(`/api/music/artist-lookup?name=${encodeURIComponent(askedName)}`).catch(() => null);
+      if (r) artistCache.set(lkKey, r);
+    }
+    if (r?.library) libId = r.library.id;
+    else if (!online && r?.online) online = { provider: r.online.provider, id: r.online.id, title: r.online.name };
+  }
+  if (!libId && !online) {
+    return [ctx.backBtn(), el('div', { class: 'spm-head' }, el('div', {}, el('h1', {}, askedName || '歌手'), el('p', {}, '曲库和网易云、QQ、酷我、YouTube Music 上都没找到这位歌手。')))];
+  }
+  let lib = null;
+  if (libId) {
+    const libKey = `lib:${libId}`;
+    lib = artistCache.get(libKey);
+    if (lib === undefined) {
+      lib = await api(`/api/music/artist-page/${encodeURIComponent(libId)}`);
+      if (lib) artistCache.set(libKey, lib);
+    }
+  }
+
+  const st = {
+    name: lib?.artist?.name || askedName || '歌手',
+    starred: Boolean(lib?.artist?.starred),
+    songs: lib?.songs || [],
+    albums: lib?.albums || [],
+    stats: lib?.stats || null,
+    bio: lib?.bio || '',
+    photo: lib?.photo || '',
+    links: lib?.links || {},
+    latest: null,
+    phase: 'library',            // library → catalog（网易云、QQ 到了）→ all（四家都到了）；failed：网上这会儿取不到
+    loadingMore: false,
+    tab: 'songs',
+    sort: (lib?.songs || []).some((s) => s.plays) ? 'plays' : 'hot',
+    src: 'all',
+    kind: 'all',
+  };
+
+  // ---------- 头部：照片、名字、播放 ----------
+  const photo = el('div', { class: 'spa-photo', 'aria-hidden': 'true' });
+  const avatar = el('span', { class: 'spa-avatar', hidden: true });
+  const title = el('h1', {}, st.name);
+  const meta = el('p', { class: 'spa-meta' });
+  const heart = libId ? iconBtn('heart', st.starred ? '取消收藏歌手' : '收藏歌手', () => void toggleArtist(), `spa-heart${st.starred ? ' is-on' : ''}`) : null;
+  const more = iconBtn('more', '对应的网上歌手', (e) => openLinks(e.currentTarget));
+  const actions = el('div', { class: 'spm-row' },
+    chip('播放', 'play', () => playList(false), 'spm-chip-primary'),
+    chip('随机', 'shuffle', () => playList(true)),
+    heart, more);
+  const back = ctx.backBtn();
+  const root = el('div', { class: 'spa-page' },
+    el('header', { class: 'spa-hero' }, photo,
+      back ? el('div', { class: 'spa-back' }, back) : null,
+      el('div', { class: 'spa-id' }, avatar, el('div', { class: 'spa-name' }, title, meta, actions))));
+  const tabsEl = el('nav', { class: 'spa-tabs', role: 'tablist', 'aria-label': '歌手页' });
+  const body = el('div', { class: 'spa-body' });
+  root.append(tabsEl, body);
+
+  let photoNow = '';
+  function setPhoto(cover, { blur = false } = {}) {
+    if (!cover || cover === photoNow) return;
+    photoNow = cover;
+    // 模糊底图后续要做 blur(42px)，降为 size=120 体积缩百倍观感一致
+    const img = coverImg({ coverArt: cover }, blur ? 120 : 1200, '', '');
+    img.loading = 'eager';
+    img.addEventListener('error', () => { if (photoNow === cover) { photoNow = ''; photo.replaceChildren(); fallbackPhoto(); } }, { once: true });
+    img.addEventListener('load', () => {
+      if (img.src.endsWith(FALLBACK_COVER)) return;
+      coverTint(img.src).then((c) => { if (c) root.style.setProperty('--spa-tint', c); });
+    }, { once: true });
+    photo.classList.toggle('is-blur', blur);
+    root.classList.toggle('has-photo', !blur);
+    photo.replaceChildren(img);
+  }
+  // 没有歌手照片：拿听得最多那张专辑的封面糊成底，前面放一个圆头像
+  function fallbackPhoto() {
+    const a = st.albums.find((x) => x.inLibrary) || st.albums[0];
+    if (a) setPhoto(a.coverArt || a.imageId, { blur: true });
+    if (libId) {
+      avatar.hidden = false;
+      avatar.replaceChildren(coverImg({ coverArt: `ar-${libId}` }, 300, '', st.name));
+    }
+  }
+  const choosePhoto = () => {
+    if (st.photo) { avatar.hidden = true; setPhoto(st.photo); } else if (st.phase !== 'library' || !libId) fallbackPhoto();
+  };
+
+  function paintMeta() {
+    const s = st.stats || { songs: st.songs.length, inLibrary: st.songs.filter((x) => x.inLibrary).length, plays: 0, albums: st.albums.length };
+    const merged = st.phase === 'catalog' || st.phase === 'all';
+    const bits = [
+      merged ? `四家合起来 ${s.songs} 首` : (libId ? `曲库里 ${s.inLibrary} 首` : `${s.songs} 首`),
+      merged && s.inLibrary ? `曲库里有 ${s.inLibrary} 首` : '',
+      `${s.albums} 张专辑`,
+      s.plays ? `听过 ${s.plays} 次` : '',
+    ].filter(Boolean);
+    const busy = st.phase === 'library' || st.phase === 'catalog'
+      ? el('span', { class: 'spa-busy' }, el('span', { class: 'spm-spin', 'aria-hidden': 'true' }), st.phase === 'library' ? '正在汇总四家的作品' : '还在补酷我和 YT Music')
+      : null;
+    const partial = st.phase === 'all' && st.partial ? el('span', { class: 'spa-busy' }, '有几页被网上限流没取到，过一会儿再打开能补齐') : null;
+    meta.replaceChildren(...[bits.join(' · '), busy, partial].filter(Boolean));
+  }
+
+  // ---------- 两栏 ----------
+  function paintTabs() {
+    const tab = (id, label, n) => el('button', {
+      type: 'button', role: 'tab', class: `spa-tab${st.tab === id ? ' is-on' : ''}`, 'aria-selected': String(st.tab === id),
+      onclick: () => { st.tab = id; paintTabs(); paintBody(); },
+    }, label, n != null ? el('small', { class: 'num' }, String(n)) : null);
+    tabsEl.replaceChildren(...[tab('songs', '歌曲', st.songs.length), tab('albums', '专辑', st.albums.length), st.bio ? tab('about', '简介') : null].filter(Boolean));
+  }
+
+  const counts = () => {
+    const n = { all: st.songs.length };
+    for (const s of st.songs) for (const p of s.sources || [isOnline(s) ? s.provider : 'local']) n[p] = (n[p] || 0) + 1;
+    return n;
+  };
+  const visibleSongs = () => sortSongs(st.src === 'all' ? st.songs : st.songs.filter((s) => (s.sources || []).includes(st.src)), st.sort);
+
+  function seg(items, cur, pick, label) {
+    return el('div', { class: 'spm-src-tabs', role: 'tablist', 'aria-label': label },
+      ...items.map(([id, name, n]) => el('button', {
+        type: 'button', role: 'tab', class: `spm-src-tab${cur === id ? ' is-active' : ''}`, 'aria-selected': String(cur === id),
+        onclick: () => pick(id),
+      }, name, n != null ? el('span', { class: 'num' }, String(n)) : null)));
+  }
+
+  function latestRow() {
+    const a = st.latest;
+    if (!a) return null;
+    return el('button', { type: 'button', class: 'spa-latest', onclick: () => openAlbum(a) },
+      coverImg(a, 120, '', ''),
+      el('span', {}, el('small', {}, ['最新发行', a.releaseDate, a.kind].filter(Boolean).join(' · ')), el('strong', {}, a.name || a.title || '')),
+      spIcon('chevronRight'));
+  }
+
+  function songRow(s, i, list) {
+    const play = () => musicPlayer.play(list.map(plain), i);
+    const heartBtn = iconBtn('heart', s.starred ? '取消喜欢' : '喜欢', async (e) => {
+      e.stopPropagation();
+      heartBtn.classList.toggle('is-on', await toggleStar(s));
+    }, `spm-heart${s.starred ? ' is-on' : ''}`);
+    const others = (s.sources || []).filter((p) => p !== 'local');
+    const vers = s._variants?.length > 1 ? s._variants.length : 0;
+    const sub = [s.album && s.album !== 'Single' ? s.album : '', shortDate(s.releaseDate), s.plays ? `听过 ${s.plays} 次` : ''].filter(Boolean).join(' · ');
+    return el('div', {
+      class: `spm-tr is-stack${s.id === ctx.nowId() ? ' is-now' : ''}`, role: 'button', tabindex: '0', 'data-song-id': s.id, title: '播放',
+      onclick: play,
+      onkeydown: (e) => { if (e.key === 'Enter' && e.target === e.currentTarget) play(); },
+      oncontextmenu: (e) => { e.preventDefault(); openSongMenu({ x: e.clientX, y: e.clientY }, plain(s), ctx.menuContext(trackMenuExtras(s, { navigate, refreshBadge: ctx.refreshBadge }))); },
+    },
+      coverImg(s, 80, 'spm-thumb'),
+      el('span', { class: 'spm-tt' },
+        el('span', { class: 'spm-t' }, el('span', { title: s.title || '' }, s.title || '未知曲目')),
+        el('span', { class: 'spm-sub' },
+          s.inLibrary ? null : el('span', { class: 'spm-src-pill', title: '曲库里还没有' }, others.map((p) => SOURCE_SHORT[p] || p).join(' · ') || '网上'),
+          vers ? el('button', {
+            type: 'button', class: 'spm-src-pill is-btn', title: '各家、各份都在这里，点了换着放',
+            onclick: (e) => {
+              e.stopPropagation();
+              openSourceSwitcher(e.currentTarget, s._variants.map((v) => ({ ...plain(v), provider: isOnline(v) ? v.provider : 'local' })), { navigate, onSubmitted: ctx.refreshBadge });
+            },
+          }, `${vers} 份`) : null,
+          el('span', { class: 'spm-a' }, sub))),
+      heartBtn,
+      el('span', { class: 'spm-d num' }, s.duration ? mmss(s.duration) : ''),
+      iconBtn('playNext', '下一首播放', async (e) => { e.stopPropagation(); await musicPlayer.playNext(plain(s)); toast(`下一首放《${s.title || '这首'}》`); }, 'spm-next-btn'),
+      iconBtn('more', '更多操作', (e) => { e.stopPropagation(); openSongMenu(e.currentTarget, plain(s), ctx.menuContext(trackMenuExtras(s, { navigate, refreshBadge: ctx.refreshBadge }))); }));
+  }
+
+  function renderSongList(list) {
+    const box = el('div', { class: 'spm-tracks' });
+    let rendered = 0;
+    let sentinel = null;
+    let io = null;
+    const appendChunk = () => {
+      if (rendered >= list.length) return;
+      const end = Math.min(list.length, rendered + ARTIST_TRACK_BATCH);
+      const frag = document.createDocumentFragment();
+      for (let i = rendered; i < end; i++) frag.append(songRow(list[i], i, list));
+      rendered = end;
+      if (sentinel) {
+        box.insertBefore(frag, sentinel);
+        if (rendered >= list.length) { io?.disconnect(); sentinel.remove(); sentinel = null; }
+      } else {
+        box.append(frag);
+      }
+    };
+    appendChunk();
+    if (rendered < list.length) {
+      sentinel = el('div', { class: 'spm-row spm-more' },
+        chip(`显示更多（还有 ${list.length - rendered} 首）`, null, () => {
+          appendChunk();
+          if (sentinel) sentinel.firstChild.lastChild.textContent = `显示更多（还有 ${list.length - rendered} 首）`;
+        }));
+      box.append(sentinel);
+      if (typeof IntersectionObserver !== 'undefined') {
+        io = new IntersectionObserver((es) => {
+          if (es.some((x) => x.isIntersecting)) {
+            appendChunk();
+            if (sentinel) sentinel.firstChild.lastChild.textContent = `显示更多（还有 ${list.length - rendered} 首）`;
+          }
+        }, { root: ctx.scrollRoot || null, rootMargin: '400px' });
+        io.observe(sentinel);
+        ctx.trackObserver?.(io);
+      }
+    }
+    return box;
+  }
+
+  const sortsNow = () => SORTS.filter(([id]) => id !== 'hot' || st.songs.some((s) => s.hot != null));
+  function songsTab() {
+    if (!sortsNow().some(([id]) => id === st.sort)) st.sort = 'plays';
+    const n = counts();
+    const list = visibleSongs();
+    const srcs = SRC_ORDER.filter((p) => n[p]).map((p) => [p, SRC_NAME[p], n[p]]);
+    return [
+      st.src === 'all' ? latestRow() : null,
+      el('div', { class: 'spa-bar' },
+        seg(sortsNow(), st.sort, (id) => { st.sort = id; paintBody(); }, '排序'),
+        srcs.length > 1 ? seg([['all', '全部', null], ...srcs], st.src, (id) => { st.src = id; paintBody(); }, '按来源看') : null),
+      list.length ? renderSongList(list)
+        : el('p', { class: 'spm-note' }, st.phase === 'library' ? '正在把四家的作品汇总过来…' : '这里还没有歌。'),
+      st.more?.length && st.phase === 'all' ? el('div', { class: 'spm-row spm-more' },
+        st.loadingMore
+          ? el('span', { class: 'spm-note spm-searching' }, el('span', { class: 'spm-spin', 'aria-hidden': 'true' }), '正在继续加载更早的作品…')
+          : chip(`继续加载更多（${st.more.join('、')}）`, 'refresh', () => void loadMoreOnline())) : null,
+    ];
+  }
+
+  function openAlbum(a) {
+    if (a.inLibrary) navigate('album', a.id, { user: true });
+    else navigate('cloud-album', { id: a.id, provider: a.provider, title: a.title || a.name, subtitle: st.name, imageId: a.imageId }, { user: true });
+  }
+  function albumCard(a) {
+    const nm = a.name || a.title || '未命名专辑';
+    return el('button', { type: 'button', class: 'spm-card', title: nm, onclick: () => openAlbum(a) },
+      el('span', { class: 'spm-cover' }, coverImg(a, 300, '', nm), a.inLibrary ? el('span', { class: 'spa-own' }, '曲库') : null),
+      el('strong', {}, nm),
+      el('small', {}, [shortDate(a.releaseDate), a.kind, a.inLibrary ? (a.songCount ? `${a.songCount} 首` : '') : (a.sources || []).map((p) => SRC_NAME[p] || p).join(' · ')].filter(Boolean).join(' · ')));
+  }
+  function albumsTab() {
+    const list = st.albums.filter((a) => st.kind === 'all' || (st.kind === 'local' ? a.inLibrary : a.kind === st.kind));
+    const has = (k) => st.albums.some((a) => (k === 'local' ? a.inLibrary : a.kind === k));
+    return [
+      el('div', { class: 'spa-bar' }, seg(KINDS.filter(([id]) => id === 'all' || has(id)), st.kind, (id) => { st.kind = id; paintBody(); }, '专辑类型')),
+      list.length ? el('div', { class: 'spm-shelf' }, ...list.map(albumCard)) : el('p', { class: 'spm-note' }, '这一类还没有。'),
+    ];
+  }
+  function aboutTab() {
+    return [el('div', { class: 'spa-bio' }, ...String(st.bio).split(/\n+/).filter(Boolean).map((p) => el('p', {}, p)))];
+  }
+
+  function paintBody() {
+    const y = body.closest('.spm-page')?.scrollTop;
+    body.replaceChildren(...(st.tab === 'albums' ? albumsTab() : st.tab === 'about' ? aboutTab() : songsTab()).filter(Boolean));
+    const pg = body.closest('.spm-page');
+    if (pg && y != null) pg.scrollTop = y;
+  }
+  function paintAll() { title.textContent = st.name; paintMeta(); paintTabs(); paintBody(); }
+
+  // ---------- 动作 ----------
+  function playList(shuffle) {
+    const list = st.tab === 'songs' ? visibleSongs() : sortSongs(st.songs, st.sort);
+    if (!list.length) { toast('还没有能放的歌'); return; }
+    if (shuffle) musicPlayer.shuffle(list.map(plain)); else musicPlayer.play(list.map(plain), 0);
+  }
+  async function toggleArtist() {
+    const on = !st.starred;
+    try {
+      await post(`/api/music/star/${encodeURIComponent(libId)}`, { on, kind: 'artist' });
+      artistCache.invalidate(`lib:${libId}`);
+      st.starred = on;
+      heart.classList.toggle('is-on', on);
+      heart.title = on ? '取消收藏歌手' : '收藏歌手';
+      heart.setAttribute('aria-label', heart.title);
+      toast(on ? `收藏了${st.name}` : `不再收藏${st.name}`);
+    } catch { toast('没改成，稍后再试', 'error'); }
+  }
+
+  // 「⋯」：网易云、QQ 上对应的是哪一位（自动按名字对上的），能换一位、能这一家不关联
+  function openLinks(anchor) {
+    document.querySelector('.spa-links')?.remove();
+    const pop = el('div', { class: 'spm-menu spa-links', role: 'menu', 'aria-label': '对应的网上歌手' });
+    const close = () => { pop.remove(); document.removeEventListener('pointerdown', off, true); document.removeEventListener('keydown', esc, true); };
+    const off = (e) => { if (!pop.contains(e.target) && !anchor.contains(e.target)) close(); };
+    const esc = (e) => { if (e.key === 'Escape') close(); };
+    const rows = () => LINKABLE.map((p) => {
+      const l = st.links?.[p];
+      return el('div', { class: 'spa-link-row' },
+        el('span', {}, el('b', {}, SRC_NAME[p]), el('small', {}, l ? `${l.name || '已对上'}${l.by === 'auto' ? ' · 自动对上的' : ''}` : '没有对上')),
+        libId ? el('button', { type: 'button', class: 'spm-link', onclick: () => void pickFor(p) }, l ? '换一位' : '找一位') : null);
+    });
+    async function pickFor(p) {
+      pop.replaceChildren(el('p', { class: 'spm-note' }, `在${SRC_NAME[p]}上找「${st.name}」…`));
+      // 直接问这一家：网关忙（限流）时会报错，和「真没有同名的」分得开
+      let found = [], failed = false;
+      try {
+        const r = await api(`/api/music/online/browse?kind=artists&provider=${p}&q=${encodeURIComponent(st.name)}`);
+        found = (r?.artists || []).slice(0, 8);
+      } catch { failed = true; }
+      const choose = async (body2, msg) => {
+        close();
+        try { await post('/api/music/artist-link', { library: libId, provider: p, name: st.name, ...body2 }); } catch { toast('没改成，稍后再试', 'error'); return; }
+        artistCache.invalidate(`lib:${libId}`);
+        artistCache.invalidate(`online:${onlineBaseQuery()}`);
+        toast(msg);
+        st.phase = 'library';
+        paintMeta();
+        void loadOnline(true);
+      };
+      pop.replaceChildren(
+        el('h6', {}, `${SRC_NAME[p]}上的「${st.name}」`),
+        ...(found.length ? found.map((a) => el('button', { type: 'button', role: 'menuitem', class: 'spa-pick', onclick: () => void choose({ id: a.id, online_name: a.title || a.name }, `${SRC_NAME[p]}换成了「${a.title || a.name}」`) },
+          coverImg(a, 80, '', ''), el('span', {}, a.title || a.name, a.count ? el('small', {}, `${a.count} 张专辑`) : null)))
+          : [el('p', { class: 'spm-note' }, failed ? '网上这会儿没答上来（可能在限流），过一会儿再点。' : '没搜到同名的。')]),
+        el('hr'),
+        el('button', { type: 'button', role: 'menuitem', onclick: () => void choose({ auto: true }, '按名字重新找') }, spIcon('refresh'), '按名字重新找'),
+        el('button', { type: 'button', role: 'menuitem', onclick: () => void choose({ off: true }, `${SRC_NAME[p]}不再关联`) }, spIcon('ban'), `${SRC_NAME[p]}不关联`));
+    }
+    pop.append(el('h6', {}, '对应的网上歌手'), ...rows(),
+      el('p', { class: 'spm-note' }, '酷我和 YT Music 没有歌手页，按名字搜了再挑出这位唱的。'));
+    document.body.append(pop);
+    const r = anchor.getBoundingClientRect();
+    pop.style.left = `${Math.max(12, Math.min(window.innerWidth - pop.offsetWidth - 12, r.right - pop.offsetWidth))}px`;
+    pop.style.top = `${Math.min(window.innerHeight - pop.offsetHeight - 12, r.bottom + 6)}px`;
+    setTimeout(() => { document.addEventListener('pointerdown', off, true); document.addEventListener('keydown', esc, true); }, 0);
+  }
+
+  // ---------- 网上那一侧：先网易云和 QQ，再全部；支持继续加载更多翻页 ----------
+  let loadSeq = 0;
+  const onlineBaseQuery = () => (libId ? `library=${encodeURIComponent(libId)}`
+    : `provider=${encodeURIComponent(online.provider || 'netease')}&id=${encodeURIComponent(online.id || '')}&name=${encodeURIComponent(askedName)}`);
+
+  function applyOnlinePayload(r, phase) {
+    st.phase = phase;
+    st.partial = Boolean(r.partial);
+    st.more = Object.entries(r.sources || {}).filter(([, v]) => v?.more).map(([p]) => SRC_NAME[p] || p);
+    st.songs = r.songs || st.songs;
+    st.albums = r.albums || st.albums;
+    st.stats = r.stats || st.stats;
+    st.latest = r.latest || st.latest;
+    st.links = { ...(st.links || {}), ...(r.links || {}) };
+    st.bio = st.bio || r.bio || '';
+    if (!libId && r.name) st.name = r.name;
+    if (!st.photo && r.photo) st.photo = r.photo;
+    if (st.sort === 'plays' && !st.songs.some((s) => s.plays)) st.sort = 'hot';
+    choosePhoto();
+    paintAll();
+  }
+
+  async function loadMoreOnline() {
+    if (st.loadingMore) return;
+    const mine = loadSeq;
+    st.loadingMore = true;
+    paintBody();
+    try {
+      const r = await api(`/api/music/artist-online?${onlineBaseQuery()}&sources=netease,qq,kuwo,youtube&more=1`).catch(() => null);
+      if (mine !== loadSeq || !root.isConnected) return;
+      if (r?.available) applyOnlinePayload(r, 'all');
+      else toast('暂时没能加载更多，稍后再试', 'error');
+    } finally {
+      if (mine === loadSeq) {
+        st.loadingMore = false;
+        if (root.isConnected) paintBody();
+      }
+    }
+  }
+
+  async function loadOnline(force = false) {
+    const mine = ++loadSeq;
+    const base = onlineBaseQuery();
+    const fullKey = `online:${base}:all`;
+    if (!force) {
+      const cachedFull = artistCache.get(fullKey);
+      if (cachedFull?.available) {
+        applyOnlinePayload(cachedFull, 'all');
+        return;
+      }
+    }
+    const isSearchOnly = !libId && !online?.id && (online?.provider === 'kuwo' || online?.provider === 'youtube');
+    const steps = isSearchOnly
+      ? [['netease,qq,kuwo,youtube', 'all']]
+      : [['netease,qq&deep=0', 'catalog'], ['netease,qq,kuwo,youtube', 'all']];
+    for (const [sources, phase] of steps) {
+      const r = await api(`/api/music/artist-online?${base}&sources=${sources}`).catch(() => null);
+      if (mine !== loadSeq || !root.isConnected) return;
+      if (!r?.available) {
+        if (phase === 'catalog' || isSearchOnly) { st.phase = 'failed'; paintMeta(); toast('网上这会儿取不到，先看曲库里的', 'error'); choosePhoto(); return; }
+        continue;
+      }
+      if (phase === 'all') artistCache.set(fullKey, r);
+      applyOnlinePayload(r, phase);
+    }
+  }
+
+  choosePhoto();
+  paintAll();
+  // 页面拿到节点以后才放进去：下一轮再取（取回来时页面已经不在了就不画）
+  setTimeout(() => void loadOnline(), 0);
+  return [root];
+}

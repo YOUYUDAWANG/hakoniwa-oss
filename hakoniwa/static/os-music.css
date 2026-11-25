@@ -1,0 +1,576 @@
+/* ==========================================================================
+   音栖 · 顶栏迷你浮层与共享歌词/滑杆样式表
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   1. 歌词视图组件（顶栏迷你浮层共用）
+   -------------------------------------------------------------------------- */
+.om-lyrics-view {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-block-size: 0;
+  min-inline-size: 0;
+}
+
+.om-lyrics-note {
+  flex: none;
+  margin-block-end: var(--space-2);
+  padding: 2px var(--space-2);
+  align-self: flex-start;
+  border-radius: var(--r-badge);
+  background: var(--bg-grouped);
+  color: var(--label-2);
+  font-size: var(--text-caption);
+}
+
+.om-lyrics-scroll {
+  position: relative;
+  flex: 1;
+  min-block-size: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-block: var(--space-2);
+  padding-inline: var(--space-1);
+  scrollbar-width: thin;
+}
+
+.om-lyric-line {
+  display: block;
+  inline-size: 100%;
+  margin: 0;
+  padding: var(--space-2) var(--space-2);
+  border: 0;
+  border-radius: var(--r-control);
+  background: transparent;
+  color: var(--label-2);
+  font: inherit;
+  font-size: var(--text-body);
+  font-weight: 500;
+  line-height: 1.48;
+  text-align: start;
+  text-wrap: pretty;
+  cursor: pointer;
+  transition: color var(--dur-2) var(--ease-snappy), opacity var(--dur-2) var(--ease-snappy), background-color var(--dur-1) var(--ease-snappy);
+}
+
+.om-lyric-line:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--label) 6%, transparent);
+  color: var(--label);
+}
+
+.om-lyric-line.is-past {
+  opacity: 0.72;
+}
+
+.om-lyric-line.is-current {
+  color: var(--label);
+  font-weight: 650;
+  opacity: 1;
+  background: var(--accent-soft);
+}
+
+.om-lyric-line:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.om-lyric-main {
+  display: block;
+}
+
+.om-lyric-sub {
+  display: block;
+  margin-block-start: 2px;
+  font-size: var(--text-footnote);
+  font-weight: 450;
+  line-height: 1.42;
+  opacity: 0.78;
+}
+
+.om-lyrics-plain-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+}
+
+.om-lyric-plain {
+  margin: 0;
+  color: var(--label);
+  font-size: var(--text-subhead);
+  line-height: 1.65;
+  text-wrap: pretty;
+}
+
+.om-lyrics-empty {
+  margin: 0;
+  padding: var(--space-4) var(--space-2);
+  color: var(--label-2);
+  font-size: var(--text-subhead);
+}
+
+.om-lyrics-retry {
+  align-self: flex-start;
+  min-block-size: 30px;
+  padding: 0 var(--space-3);
+  border: 0.5px solid var(--separator-opaque);
+  border-radius: var(--r-pill);
+  background: var(--bg-elevated);
+  color: var(--label);
+  font: inherit;
+  font-size: var(--text-footnote);
+  cursor: pointer;
+}
+
+.om-lyrics-follow {
+  position: absolute;
+  inset-inline-end: var(--space-2);
+  inset-block-end: var(--space-2);
+  min-block-size: 28px;
+  padding: 0 var(--space-3);
+  border: 0.5px solid var(--separator-opaque);
+  border-radius: var(--r-pill);
+  background: var(--bg-elevated);
+  color: var(--label);
+  font: inherit;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  box-shadow: var(--shadow-float);
+  cursor: pointer;
+}
+
+.om-lyrics-follow:focus-visible,
+.om-lyrics-retry:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.om-lyrics-note[hidden],
+.om-lyrics-follow[hidden] {
+  display: none;
+}
+
+.omw-pick {
+  flex: none;
+  inline-size: 6px;
+  block-size: 6px;
+  border-radius: 50%;
+  background: #fbbf24;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.22);
+  align-self: center;
+}
+
+/* --------------------------------------------------------------------------
+   2. 顶栏原地玻璃迷你浮层（.os-music-popover）
+   -------------------------------------------------------------------------- */
+.nijika-os-root[data-os-theme="night"] .os-music-popover {
+  --bg: #201E1C;
+  --bg-elevated: #2C2A27;
+  --bg-grouped: #36332F;
+  --label: #F2EDE7;
+  --label-2: #B3A99F;
+  --label-3: #8A8077;
+  --separator: rgba(255, 245, 235, 0.12);
+  --separator-opaque: #45403B;
+  --accent: #FBBF24;
+  --accent-hover: #FCD34D;
+  --on-accent: #1D1B19;
+  --accent-soft: rgba(251, 191, 36, 0.14);
+  --on-accent-soft: #FBBF24;
+  --focus-ring: #FBBF24;
+  --glass-fill: rgba(30, 28, 26, 0.84);
+  --glass-edge: rgba(255, 255, 255, 0.12);
+}
+
+.nijika-os-root:not([data-os-theme="night"]) .os-music-popover {
+  --bg: #F7F5F2;
+  --bg-elevated: #FFFFFF;
+  --bg-grouped: #EFECE7;
+  --label: #1D1B19;
+  --label-2: #6B625A;
+  --label-3: #8A8077;
+  --separator: rgba(60, 50, 40, 0.14);
+  --separator-opaque: #D9D3CB;
+  --accent: #B45309;
+  --accent-hover: #92400E;
+  --on-accent: #FFFFFF;
+  --accent-soft: rgba(180, 83, 9, 0.10);
+  --on-accent-soft: #92400E;
+  --focus-ring: #D97706;
+  --glass-fill: rgba(252, 250, 247, 0.86);
+  --glass-edge: rgba(0, 0, 0, 0.08);
+}
+
+.os-music-popover {
+  position: fixed;
+  inset-block-start: 40px;
+  inset-inline-start: 76px;
+  z-index: 260;
+  inline-size: min(356px, calc(100% - 24px));
+  max-block-size: min(530px, calc(100dvh - 104px));
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border-radius: var(--r-card);
+  background: var(--glass-fill);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 0.5px solid var(--glass-edge);
+  box-shadow: var(--shadow-float);
+  color: var(--label);
+  font-family: var(--font-sans);
+  animation: om-pop-in var(--dur-2) var(--ease-snappy);
+}
+
+.os-music-popover[hidden] {
+  display: none;
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .os-music-popover {
+    background: var(--bg-elevated);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border-color: var(--separator-opaque);
+  }
+}
+
+@keyframes om-pop-in {
+  from { opacity: 0; transform: translateY(-6px) scale(0.98); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .os-music-popover { animation: none; }
+}
+
+.omp-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-inline-size: 0;
+}
+
+.omp-art {
+  inline-size: 48px;
+  block-size: 48px;
+  flex: none;
+  border-radius: var(--r-inner);
+  object-fit: cover;
+  background: var(--bg-grouped);
+}
+
+.omp-meta {
+  flex: 1;
+  min-inline-size: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.omp-title,
+.omp-artist {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.omp-title {
+  font-size: var(--text-body);
+  font-weight: 600;
+  line-height: var(--leading-tight);
+}
+
+.omp-artist {
+  font-size: var(--text-footnote);
+  color: var(--label-2);
+}
+
+.omp-icon-btn {
+  flex: none;
+  inline-size: 32px;
+  block-size: 32px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--label);
+  cursor: pointer;
+}
+
+.omp-icon-btn svg {
+  inline-size: 17px;
+  block-size: 17px;
+  display: block;
+}
+
+.omp-icon-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--label) 8%, transparent);
+}
+
+.omp-icon-btn:disabled {
+  opacity: 0.36;
+  cursor: default;
+}
+
+.omp-icon-btn.is-play {
+  inline-size: 38px;
+  block-size: 38px;
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.omp-icon-btn.is-play:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.omp-icon-btn[aria-pressed="true"],
+.omp-heart.is-on {
+  color: var(--accent);
+}
+
+.omp-icon-btn:focus-visible,
+.omp-open-lib:focus-visible,
+.omp-pill-btn:focus-visible,
+.omp-unwant:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.omp-unwant,
+.omp-pill-btn {
+  align-self: flex-start;
+  min-block-size: 26px;
+  padding: 0 var(--space-3);
+  border: 0.5px solid var(--separator-opaque);
+  border-radius: var(--r-pill);
+  background: var(--bg-grouped);
+  color: var(--label-2);
+  font: inherit;
+  font-size: var(--text-caption);
+  cursor: pointer;
+}
+
+.omp-unwant:hover,
+.omp-pill-btn:hover {
+  color: var(--label);
+}
+
+.omp-unwant[hidden],
+.omp-heart[hidden] {
+  display: none;
+}
+
+.omp-progress {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.omp-time {
+  display: flex;
+  justify-content: space-between;
+  font-size: var(--text-caption);
+  color: var(--label-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.omp-controls {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.omp-tabs {
+  inline-size: 100%;
+  flex: none;
+}
+
+.omp-body {
+  display: flex;
+  flex-direction: column;
+  min-block-size: 180px;
+  max-block-size: 230px;
+  overflow: hidden;
+}
+
+.omp-body > [hidden] {
+  display: none;
+}
+
+.omp-queue {
+  flex: 1;
+  min-block-size: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.omp-queue-tools {
+  padding-block-end: var(--space-2);
+}
+
+.omp-queue-more {
+  align-self: center;
+  margin-block: var(--space-1);
+}
+
+.omp-queue-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  border-radius: var(--r-control);
+}
+
+.omp-queue-row.is-now {
+  background: var(--accent-soft);
+}
+
+.omp-queue-jump {
+  flex: 1;
+  min-inline-size: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.omp-queue-no {
+  flex: none;
+  inline-size: 22px;
+  font-size: var(--text-caption);
+  color: var(--label-2);
+}
+
+.omp-queue-row.is-now .omp-queue-no {
+  color: var(--on-accent-soft);
+  font-weight: 700;
+}
+
+.omp-queue-main {
+  flex: 1;
+  min-inline-size: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.omp-queue-main strong,
+.omp-queue-main small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.omp-queue-main strong {
+  font-size: var(--text-subhead);
+  font-weight: 500;
+}
+
+.omp-queue-main small {
+  font-size: var(--text-caption);
+  color: var(--label-2);
+}
+
+.omp-queue-rm {
+  inline-size: 26px;
+  block-size: 26px;
+  opacity: 0.6;
+}
+
+.omp-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding-block-start: var(--space-2);
+  border-block-start: 0.5px solid var(--separator);
+}
+
+.omp-vol {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--label-2);
+  flex: 1;
+  max-inline-size: 132px;
+}
+
+.omp-vol svg {
+  inline-size: 15px;
+  block-size: 15px;
+  display: block;
+  flex: none;
+}
+
+.omp-open-lib {
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  border-radius: var(--r-badge);
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.omp-open-lib:hover {
+  color: var(--accent-hover);
+  text-decoration: underline;
+}
+
+/* --------------------------------------------------------------------------
+   3. 通用滑杆（.om-slider：WebKit 与 Firefox 伪元素严格分块）
+   -------------------------------------------------------------------------- */
+.om-slider {
+  appearance: none;
+  inline-size: 100%;
+  block-size: 4px;
+  margin: var(--space-1) 0;
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--label) 16%, transparent);
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.om-slider:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.om-slider:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 4px;
+}
+
+.om-slider::-webkit-slider-thumb {
+  appearance: none;
+  inline-size: 12px;
+  block-size: 12px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+}
+
+.om-slider::-moz-range-thumb {
+  inline-size: 12px;
+  block-size: 12px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+}

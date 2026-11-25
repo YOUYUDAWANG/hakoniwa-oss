@@ -1,0 +1,6 @@
+{
+  "id": "terminal",
+  "name": "精密终端工作台",
+  "defaultParadigm": "tactical-terminal",
+  "persona": "terminal"
+}

@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<script>
+try {
+  const th = localStorage.getItem('hk-theme');
+  if (th === 'light' || th === 'dark') {
+    document.querySelector('meta[name="color-scheme"]').content = th;
+    document.documentElement.dataset.theme = th;
+  }
+  const sk = localStorage.getItem('hk-skin') || 'nijika';
+  document.documentElement.dataset.skin = sk;
+  const fm = localStorage.getItem('hk-form') || 'os';
+  document.documentElement.dataset.form = fm;
+} catch {}
+</script>
+<title>箱庭 · Hakoniwa</title>
+<meta name="description" content="箱庭（Hakoniwa）：以我为中心的个人数字空间与生活操作系统，统一理顺日常、经历轨迹、认知沉淀、目标、人脉、账本、项目、健康与资源。">
+<meta name="theme-color" content="#F7F5F2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#141210" media="(prefers-color-scheme: dark)">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+<link rel="stylesheet" href="/static/ui/tokens.css">
+<link rel="stylesheet" href="/static/ui/components.css">
+<link rel="stylesheet" href="/static/app.css">
+<!-- 手写落款体，不挡首屏渲染 -->
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Klee+One:wght@400;600&display=swap" media="print" onload="this.media='all'">
+</head>
+<body>
+<div class="shell">
+  <header class="top" id="top">
+    <div class="brand-row">
+      <a class="brand" href="#/today" aria-label="箱庭 · Hakoniwa 首页">
+        <img class="brand-logo brand-logo-img" src="/static/icon.svg" alt="" width="36" height="36" decoding="async" fetchpriority="high">
+        <svg class="brand-logo brand-logo-svg" viewBox="0 0 32 32" aria-hidden="true"><circle cx="19.5" cy="11.5" r="4.2" fill="currentColor"/><path d="M6.8 20.8c0-4.4 2.9-7.1 6.8-7.1s6.6 2.6 6.6 6.8c0 2.6-1.9 3.9-6.4 3.9-4.6 0-7-1.1-7-3.6z" fill="currentColor" opacity="0.85"/></svg>
+        <span class="brand-copy">
+          <span class="brand-title-row">
+            <span class="brand-name">箱庭</span>
+            <span class="brand-badge" id="brand-badge" hidden></span>
+          </span>
+          <span class="brand-sub wide-only" id="brand-sub">HAKONIWA</span>
+        </span>
+      </a>
+      <div class="top-mobile-acts">
+        <a href="#/search" class="icon-btn" id="mob-search" aria-label="全局搜索" hidden>
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="M13.5 13.5L17 17" stroke-linecap="round"/></svg>
+        </a>
+        <button type="button" class="icon-btn" id="theme-btn-mob" aria-label="切换主题" title="切换浅色/深色主题">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="10" cy="10" r="4"/><path d="M10 2v2M10 16v2M2 10h2M16 10h2M4.3 4.3l1.4 1.4M14.3 14.3l1.4 1.4M15.7 4.3l-1.4 1.4M5.7 14.3l-1.4 1.4" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <a href="#/search" class="quick-search" id="quick-search" hidden>
+      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="M13.5 13.5L17 17" stroke-linecap="round"/></svg>
+      <span>搜索…</span>
+      <kbd>⌘K</kbd>
+    </a>
+
+    <nav class="tabs" id="tabs" aria-label="主导航" hidden>
+      <div class="nav-group wide-only">
+        <a href="#/space" data-page="space" class="enter-game-stage-link" title="进入光学空间（台面 / 听歌 / 对话 / 自留地）">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M10 3v14M3 10h14" stroke-linecap="round" opacity="0.45"/><circle cx="10" cy="10" r="2.2" fill="currentColor"/></svg>
+          <span>光学空间</span>
+        </a>
+        <span class="nav-section-label">日常</span>
+        <a href="#/today" data-page="today">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="3" y="4" width="14" height="13" rx="2"/><path d="M3 8h14M7 2.5v3M13 2.5v3" stroke-linecap="round"/></svg>
+          <span>今天</span>
+        </a>
+        <a href="#/chat" data-page="chat">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M10 3c4.4 0 7.8 2.8 7.8 6.3s-3.4 6.3-7.8 6.3c-1.2 0-2.3-.2-3.3-.6L3.2 16.5l1-3C3 12.3 2.2 10.9 2.2 9.3 2.2 5.8 5.6 3 10 3Z" stroke-linejoin="round"/><circle cx="7.3" cy="9.3" r="1" fill="currentColor"/><circle cx="10" cy="9.3" r="1" fill="currentColor"/><circle cx="12.7" cy="9.3" r="1" fill="currentColor"/></svg>
+          <span>对话</span>
+        </a>
+
+        <span class="nav-section-label">主线</span>
+        <a href="#/goals" data-page="goals">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="10" cy="10" r="7"/><circle cx="10" cy="10" r="3.5"/><circle cx="10" cy="10" r="1" fill="currentColor"/></svg>
+          <span>目标</span>
+        </a>
+        <a href="#/projects" data-page="projects">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="3" y="3.5" width="6" height="6" rx="1.2"/><rect x="11" y="3.5" width="6" height="6" rx="1.2"/><rect x="3" y="11.5" width="6" height="5" rx="1.2"/><rect x="11" y="11.5" width="6" height="5" rx="1.2"/></svg>
+          <span>项目</span>
+        </a>
+        <a href="#/reviews" data-page="reviews">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M4 4.5h12v11H4z"/><path d="M7 8h6M7 11.5h4" stroke-linecap="round"/></svg>
+          <span>回顾</span>
+        </a>
+
+        <span class="nav-section-label">人情与家当</span>
+        <a href="#/people" data-page="people">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="8" cy="7" r="3"/><path d="M3 16c.8-2.8 2.7-4.2 5-4.2s4.2 1.4 5 4.2M13.5 6.5a2.5 2.5 0 0 1 0 4.5M15 16c-.4-1.8-1.4-3-3-3.6" stroke-linecap="round"/></svg>
+          <span>人脉</span>
+        </a>
+        <a href="#/finance" data-page="finance">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="2.5" y="4.5" width="15" height="11" rx="2"/><path d="M2.5 8.5h15M6 12.5h3" stroke-linecap="round"/></svg>
+          <span>账本</span>
+        </a>
+        <a href="#/mail" data-page="mail">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="2.5" y="4.5" width="15" height="11" rx="2"/><path d="M3 5.5l7 5.5 7-5.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>邮箱</span>
+        </a>
+        <a href="#/resources" data-page="resources">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="3" y="4" width="14" height="5" rx="1.5"/><rect x="3" y="11" width="14" height="5" rx="1.5"/><circle cx="6" cy="6.5" r=".8" fill="currentColor"/><circle cx="6" cy="13.5" r=".8" fill="currentColor"/></svg>
+          <span>资源</span>
+        </a>
+
+        <span class="nav-section-label">身心与轨迹</span>
+        <a href="#/life" data-page="life">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M5 3.5v13M5 6h9l-2 2.5L14 11H5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>轨迹</span>
+        </a>
+        <a href="#/health" data-page="health">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M2.5 10.5h3.5l2-4.5 3.5 8 2-3.5h4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>健康</span>
+        </a>
+      </div>
+
+      <!-- 手机底部导航 -->
+      <a href="#/today" data-page="today" class="narrow-only">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="3" y="4" width="14" height="13" rx="2"/><path d="M3 8h14" stroke-linecap="round"/></svg>
+        <span>今天</span>
+      </a>
+      <a href="#/chat" data-page="chat" class="narrow-only">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M10 3c4.4 0 7.8 2.8 7.8 6.3s-3.4 6.3-7.8 6.3c-1.2 0-2.3-.2-3.3-.6L3.2 16.5l1-3C3 12.3 2.2 10.9 2.2 9.3 2.2 5.8 5.6 3 10 3Z" stroke-linejoin="round"/><circle cx="7.3" cy="9.3" r="1" fill="currentColor"/><circle cx="10" cy="9.3" r="1" fill="currentColor"/><circle cx="12.7" cy="9.3" r="1" fill="currentColor"/></svg>
+        <span>对话</span>
+      </a>
+      <a href="#/goals" data-page="goals" class="narrow-only">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="10" cy="10" r="7"/><circle cx="10" cy="10" r="3.5"/><circle cx="10" cy="10" r="1" fill="currentColor"/></svg>
+        <span>目标</span>
+      </a>
+      <a href="#/more" data-page="more" class="narrow-only">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="3" y="3.5" width="6" height="6" rx="1.2"/><rect x="11" y="3.5" width="6" height="6" rx="1.2"/><rect x="3" y="11.5" width="6" height="5" rx="1.2"/><rect x="11" y="11.5" width="6" height="5" rx="1.2"/></svg>
+        <span>档案</span>
+      </a>
+    </nav>
+
+    <div class="sidebar-foot wide-only">
+      <a href="#/settings" data-page="settings" class="foot-link" title="系统设置">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="10" cy="10" r="2.8"/><path d="M10 3v2M10 15v2M3 10h2M15 10h2M5 5l1.4 1.4M13.6 13.6L15 15M15 5l-1.4 1.4M6.4 13.6L5 15" stroke-linecap="round"/></svg>
+        <span>设置</span>
+      </a>
+      <span class="who" id="who" hidden></span>
+      <button type="button" class="theme-toggle" id="theme-btn" aria-label="切换浅色或深色外观" title="切换外观主题">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="10" cy="10" r="4"/><path d="M10 2v2M10 16v2M2 10h2M16 10h2M4.3 4.3l1.4 1.4M14.3 14.3l1.4 1.4M15.7 4.3l-1.4 1.4M5.7 14.3l-1.4 1.4" stroke-linecap="round"/></svg>
+        <span id="theme-label">自动</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="page" id="page" aria-live="polite">
+    <p class="loading">读取中</p>
+  </main>
+</div>
+<div id="toast-host" popover="manual" class="toast-pop" aria-live="polite"></div>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

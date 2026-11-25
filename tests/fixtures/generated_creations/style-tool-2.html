@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>待办清单</title>
+<style>
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  background: transparent;
+  color: var(--hk-text, #fff8ee);
+  font-family: system-ui, sans-serif;
+  font-size: 15px;
+}
+main { width: 100%; min-width: 0; padding: 20px; }
+header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+h1 { margin: 0; font-size: 23px; }
+.hk-muted { color: var(--hk-muted, #d8d0c4); }
+#remaining { margin: 0; font-variant-numeric: tabular-nums; }
+label[for="task-input"] { display: block; margin: 22px 0 8px; }
+.hk-actions { display: flex; gap: 8px; align-items: center; min-width: 0; }
+input[type="text"] {
+  width: 100%; min-width: 0; flex: 1; min-height: 44px;
+  padding: 10px 12px; border: 1px solid var(--hk-line, #746b5c);
+  border-radius: 8px; background: var(--hk-field, #302d27);
+  color: var(--hk-text, #fff8ee); font: inherit;
+}
+input::placeholder { color: var(--hk-muted, #d8d0c4); opacity: 1; }
+button {
+  min-height: 44px; padding: 10px 14px; border: 1px solid var(--hk-line, #746b5c);
+  border-radius: 8px; background: transparent; color: var(--hk-text, #fff8ee);
+  font: inherit; cursor: pointer; flex-shrink: 0;
+}
+button.hk-primary {
+  background: var(--hk-accent, #f5cd73); color: var(--hk-on-accent, #211f1b);
+  border-color: var(--hk-accent, #f5cd73); font-weight: 600;
+}
+button:disabled, input:disabled { cursor: not-allowed; }
+button:focus-visible, input:focus-visible {
+  outline: 2px solid var(--hk-accent, #f5cd73); outline-offset: 3px;
+}
+ul { list-style: none; padding: 0; margin: 18px 0 0; }
+li {
+  display: flex; align-items: flex-start; gap: 8px;
+  padding: 10px 0; border-bottom: 1px solid var(--hk-line, #746b5c);
+}
+.task-label { display: flex; align-items: flex-start; flex: 1; min-width: 0; cursor: pointer; }
+.task-label input {
+  width: 22px; height: 22px; margin: 11px; flex-shrink: 0;
+  accent-color: var(--hk-accent, #f5cd73);
+}
+.task-text { padding: 11px 0; line-height: 1.5; overflow-wrap: anywhere; min-width: 0; }
+.done .task-text { text-decoration: line-through; color: var(--hk-muted, #d8d0c4); }
+.delete { border-color: transparent; color: var(--hk-muted, #d8d0c4); }
+.delete:hover { border-color: var(--hk-line, #746b5c); color: var(--hk-text, #fff8ee); }
+#empty { padding: 24px 0; margin: 0; text-align: center; }
+.status-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+#status { margin: 0; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+#error { margin: 8px 0 0; color: var(--hk-text, #fff8ee); }
+[hidden] { display: none !important; }
+@media (max-width: 400px) { main { padding: 16px; } }
+</style>
+</head>
+<body>
+<main aria-labelledby="title">
+  <header>
+    <h1 id="title">待办清单</h1>
+    <p id="remaining" class="hk-muted" aria-live="polite">剩余 — 项</p>
+  </header>
+
+  <label for="task-input">新待办</label>
+  <div class="hk-actions">
+    <input id="task-input" type="text" placeholder="写下要做的事" maxlength="500" autocomplete="off" disabled aria-describedby="error">
+    <button id="add" type="button" class="hk-primary" disabled>添加</button>
+  </div>
+  <p id="error" role="alert" hidden></p>
+
+  <ul id="tasks" aria-label="待办事项"></ul>
+  <p id="empty" class="hk-muted" hidden>暂无待办，添加第一件小事吧。</p>
+
+  <div class="status-row">
+    <p id="status" class="hk-muted" role="status">正在读取清单…</p>
+    <button id="retry" type="button" hidden>重试</button>
+  </div>
+</main>
+<script>
+(() => {
+  'use strict';
+  const KEY = 'hakoniwa.todo-list.v1';
+  const input = document.getElementById('task-input');
+  const add = document.getElementById('add');
+  const list = document.getElementById('tasks');
+  const remaining = document.getElementById('remaining');
+  const empty = document.getElementById('empty');
+  const status = document.getElementById('status');
+  const retry = document.getElementById('retry');
+  const error = document.getElementById('error');
+  let tasks = [];
+  let loaded = false;
+  let revision = 0;
+  let request = null;
+  let timer = null;
+  let sequence = 0;
+
+  function requestId() {
+    return 'todo-' + Date.now() + '-' + (++sequence);
+  }
+
+  function setStatus(text, canRetry = false) {
+    status.textContent = text;
+    retry.hidden = !canRetry;
+  }
+
+  function render() {
+    remaining.textContent = '剩余 ' + tasks.filter(task => !task.done).length + ' 项';
+    empty.hidden = tasks.length !== 0;
+    list.replaceChildren();
+    tasks.forEach(task => {
+      const row = document.createElement('li');
+      if (task.done) row.className = 'done';
+      const label = document.createElement('label');
+      label.className = 'task-label';
+      const check = document.createElement('input');
+      check.type = 'checkbox';
+      check.checked = task.done;
+      check.id = 'task-' + task.id;
+      label.htmlFor = check.id;
+      const text = document.createElement('span');
+      text.className = 'task-text';
+      text.textContent = task.text;
+      check.addEventListener('change', () => {
+        task.done = check.checked;
+        changed();
+      });
+      label.append(check, text);
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'delete';
+      remove.textContent = '删除';
+      remove.setAttribute('aria-label', '删除：' + task.text);
+      remove.addEventListener('click', () => {
+        const index = tasks.findIndex(item => item.id === task.id);
+        tasks.splice(index, 1);
+        changed();
+        const next = list.children[Math.min(index, list.children.length - 1)];
+        if (next) next.querySelector('.delete').focus();
+        else input.focus();
+      });
+      row.append(label, remove);
+      list.append(row);
+    });
+  }
+
+  function fail(kind) {
+    clearTimeout(timer);
+    request = null;
+    setStatus(kind === 'get'
+      ? '读取失败，尚未修改已有清单。请重试。'
+      : '保存失败，改动暂留在当前页面，请重试保存。', true);
+  }
+
+  function send(kind, value) {
+    const reqId = requestId();
+    request = { kind, reqId, revision };
+    timer = setTimeout(() => {
+      if (request && request.reqId === reqId) fail(kind);
+    }, 10000);
+    try {
+      const message = { type: 'kv.' + kind, key: KEY, reqId };
+      if (kind === 'set') message.value = value;
+      parent.postMessage(message, '*');
+    } catch (_) {
+      fail(kind);
+    }
+  }
+
+  function load() {
+    if (request) return;
+    setStatus('正在读取清单…');
+    send('get');
+  }
+
+  function save() {
+    if (!loaded || request) return;
+    setStatus('正在保存…');
+    send('set', JSON.stringify({ version: 1, tasks }));
+  }
+
+  function changed() {
+    revision++;
+    render();
+    save();
+  }
+
+  function addTask() {
+    if (!loaded) return;
+    const text = input.value.trim();
+    if (!text) {
+      error.textContent = '请先输入待办内容。';
+      error.hidden = false;
+      input.setAttribute('aria-invalid', 'true');
+      input.focus();
+      return;
+    }
+    tasks.push({ id: requestId(), text, done: false });
+    input.value = '';
+    error.hidden = true;
+    input.removeAttribute('aria-invalid');
+    changed();
+    input.focus();
+  }
+
+  add.addEventListener('click', addTask);
+  input.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault();
+      addTask();
+    }
+  });
+  input.addEventListener('input', () => {
+    error.hidden = true;
+    input.removeAttribute('aria-invalid');
+  });
+  retry.addEventListener('click', () => loaded ? save() : load());
+
+  window.addEventListener('message', event => {
+    if (event.source !== parent) return;
+    const data = event.data;
+    if (!data || !request || data.reqId !== request.reqId ||
+        data.type !== 'kv.' + request.kind + '.result') return;
+    const current = request;
+    clearTimeout(timer);
+    if (data.ok !== true) {
+      fail(current.kind);
+      return;
+    }
+    request = null;
+    if (current.kind === 'get') {
+      try {
+        let restored = [];
+        if (data.value !== null && data.value !== undefined) {
+          const parsed = JSON.parse(data.value);
+          if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.tasks)) throw new Error();
+          const ids = new Set();
+          restored = parsed.tasks.map(task => {
+            if (!task || typeof task.id !== 'string' || !task.id ||
+                typeof task.text !== 'string' || typeof task.done !== 'boolean' ||
+                ids.has(task.id)) throw new Error();
+            ids.add(task.id);
+            return { id: task.id, text: task.text, done: task.done };
+          });
+        }
+        tasks = restored;
+        loaded = true;
+        input.disabled = false;
+        add.disabled = false;
+        render();
+        setStatus('清单已读取');
+      } catch (_) {
+        setStatus('清单数据无法读取，未覆盖已有数据。请重试。', true);
+      }
+    } else {
+      if (revision !== current.revision) save();
+      else setStatus('已保存');
+    }
+  });
+
+  load();
+})();
+</script>
+</body>
+</html>

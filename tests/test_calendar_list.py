@@ -33,8 +33,8 @@ async def test_calendar_range_through_hakoniwa_list(pool, clean, settings, monke
         her = await create_key(c, "her", ["read", "sealed", "nijika"])
         for eid, title, day, hour in (("lab", "研究室组会", wed, 15), ("gym", "健身房", wed + timedelta(days=1), 19), ("old", "上个月的牙医", today - timedelta(days=30), 10)):
             start = datetime(day.year, day.month, day.day, hour, tzinfo=TZ)
-            await c.execute("""INSERT INTO calendar_events(id, account, calendar_id, event_id, summary, location, start_at, end_at, sync_state)
-                               VALUES ($1, 'me@example.com', 'primary', $2, $3, $4, $5, $6, 'synced')""",
+            await c.execute("""INSERT INTO calendar_events(id, account, calendar_id, event_id, summary, location, start_at, end_at, sync_state, source_kind, organizer_self)
+                               VALUES ($1, 'me@example.com', 'primary', $2, $3, $4, $5, $6, 'synced', 'gcal', false)""",
                             f"me@example.com/primary/{eid}", eid, sealer.seal(title), sealer.seal("大学 3 号馆") if eid == "lab" else "",
                             start, start + timedelta(hours=1))
         await c.execute("INSERT INTO people(name, birthday, created_by) VALUES ($1, $2, 'test')", "阿肥", wed.strftime("%m-%d"))

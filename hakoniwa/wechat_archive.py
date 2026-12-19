@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 import asyncpg
 
-from . import life_recall
+from . import life_recall, search_index
 from .seal import Sealer
 
 DEFAULT_GAP_MINUTES = 30
@@ -26,6 +26,7 @@ WECHAT_HIT_CAP = 12
 EXCERPT_CHARS = 420
 FULL_TEXT_CAP = 20_000
 SYNC_LAST_KEY = "wechat.sync.last_run"
+SEARCH_ENTITY_KIND = "wechat_sessions"
 MAX_IMPORT_BYTES = 10 * 1024 * 1024
 # 只过滤纯无义表情/拍一拍占位符；保留 [语音通话] / [转账] / [文件] / [图片] / [视频] 等有事实意义的事件记录
 _PLACEHOLDER_ONLY_RE = re.compile(r"^(?:\[(?:动画表情|表情|表情包|拍了拍|撤回了一条消息)\]\s*)+$")
@@ -226,6 +227,45 @@ def chunk_messages(
     return out
 
 
+def _session_index_blob(disp: str, remark: str, speakers_json: str, transcript: str) -> str:
+    return f"{disp}\n{remark}\n{speakers_json}\n{transcript}"
+
+
+async def _index_chat_sessions_for_talker(
+    conn: asyncpg.Connection,
+    sealer: Sealer,
+    talker_id: str,
+    disp: str,
+    remark: str,
+    *,
+    skip_ids: set[int] | None = None,
+) -> int:
+    """当会话名或备注变更时，刷新该 talker_id 下已有对话块的盲索引。"""
+    if not sealer.ready:
+        return 0
+    rows = await conn.fetch(
+        "SELECT id, started_at, speakers, transcript FROM wechat_sessions WHERE talker_id=$1",
+        talker_id,
+    )
+    count = 0
+    for r in rows:
+        sid = int(r["id"])
+        if skip_ids and sid in skip_ids:
+            continue
+        try:
+            sp_raw = sealer.open(r["speakers"]) if r["speakers"] else "[]"
+            transcript = sealer.open(r["transcript"]) if r["transcript"] else ""
+        except Exception:  # noqa: BLE001
+            continue
+        blob = _session_index_blob(disp, remark, sp_raw, transcript)
+        await search_index.upsert_entity(
+            conn, sealer, SEARCH_ENTITY_KIND, sid,
+            plain_text="", sealed_text=blob, occurred_at=r["started_at"],
+        )
+        count += 1
+    return count
+
+
 async def import_chats(
     conn: asyncpg.Connection,
     sealer: Sealer,
@@ -267,77 +307,108 @@ async def import_chats(
         }
 
     async with conn.transaction():
-        for chat, blocks in prepared:
-            tid = str(chat["talker_id"]).strip()
-            ctype = str(chat.get("chat_type") or "dm")
-            disp = str(chat.get("display_name") or tid).strip()
-            remark = str(chat.get("remark") or "").strip()
-            await conn.execute(
-                """INSERT INTO wechat_chats(talker_id, chat_type, display_name, remark, import_batch)
-                   VALUES ($1, $2, $3, $4, $5)
-                   ON CONFLICT (talker_id) DO UPDATE
-                   SET chat_type=EXCLUDED.chat_type,
-                       display_name=EXCLUDED.display_name,
-                       remark=CASE WHEN $6 <> '' THEN EXCLUDED.remark ELSE wechat_chats.remark END,
-                       import_batch=EXCLUDED.import_batch,
-                       updated_at=now()""",
-                tid,
-                ctype if ctype in ("dm", "group") else "dm",
-                sealer.seal(disp),
-                sealer.seal(remark) if remark else "",
-                batch,
-                remark,
-            )
-            keys = [b["session_key"] for b in blocks]
-            existing = {
-                r["session_key"]: r["content_sha256"]
-                for r in await conn.fetch(
-                    "SELECT session_key, content_sha256 FROM wechat_sessions WHERE session_key = ANY($1::text[])",
-                    keys,
+        await search_index.mark_indexing_tx(conn, SEARCH_ENTITY_KIND)
+        try:
+            for chat, blocks in prepared:
+                tid = str(chat["talker_id"]).strip()
+                ctype = str(chat.get("chat_type") or "dm")
+                disp = str(chat.get("display_name") or tid).strip()
+                remark = str(chat.get("remark") or "").strip()
+                prev_chat = await conn.fetchrow(
+                    "SELECT display_name, remark FROM wechat_chats WHERE talker_id=$1",
+                    tid,
                 )
-            }
-            for b in blocks:
-                prev_sha = existing.get(b["session_key"])
-                if prev_sha == b["content_sha256"]:
-                    skipped += 1
-                    continue
+                prev_disp = prev_remark = None
+                if prev_chat is not None:
+                    try:
+                        prev_disp = sealer.open(prev_chat["display_name"]) if prev_chat["display_name"] else tid
+                        prev_remark = sealer.open(prev_chat["remark"]) if prev_chat["remark"] else ""
+                    except Exception:  # noqa: BLE001
+                        prev_disp, prev_remark = None, None
+                eff_remark = remark if remark else (prev_remark or "")
+                meta_changed = prev_chat is not None and (prev_disp != disp or prev_remark != eff_remark)
+
                 await conn.execute(
-                    """INSERT INTO wechat_sessions(
-                           session_key, talker_id, on_date, started_at, ended_at,
-                           msg_count, my_msg_count, speakers, transcript, content_sha256, import_batch
-                       )
-                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-                       ON CONFLICT (session_key) DO UPDATE
-                       SET on_date=EXCLUDED.on_date, started_at=EXCLUDED.started_at, ended_at=EXCLUDED.ended_at,
-                           msg_count=EXCLUDED.msg_count, my_msg_count=EXCLUDED.my_msg_count,
-                           speakers=EXCLUDED.speakers, transcript=EXCLUDED.transcript,
-                           content_sha256=EXCLUDED.content_sha256, import_batch=EXCLUDED.import_batch,
+                    """INSERT INTO wechat_chats(talker_id, chat_type, display_name, remark, import_batch)
+                       VALUES ($1, $2, $3, $4, $5)
+                       ON CONFLICT (talker_id) DO UPDATE
+                       SET chat_type=EXCLUDED.chat_type,
+                           display_name=EXCLUDED.display_name,
+                           remark=CASE WHEN $6 <> '' THEN EXCLUDED.remark ELSE wechat_chats.remark END,
+                           import_batch=EXCLUDED.import_batch,
                            updated_at=now()""",
-                    b["session_key"], tid, b["on_date"], b["started_at"], b["ended_at"],
-                    b["msg_count"], b["my_msg_count"],
-                    sealer.seal(json.dumps(b["speakers"], ensure_ascii=False)),
-                    sealer.seal(b["transcript"]),
-                    b["content_sha256"], batch,
+                    tid,
+                    ctype if ctype in ("dm", "group") else "dm",
+                    sealer.seal(disp),
+                    sealer.seal(remark) if remark else "",
+                    batch,
+                    remark,
                 )
-                if prev_sha is None:
-                    added += 1
-                else:
-                    updated += 1
-            await conn.execute(
-                """UPDATE wechat_chats c
-                   SET message_count = COALESCE(s.mc, 0),
-                       session_count = COALESCE(s.sc, 0),
-                       first_at = s.fa,
-                       last_at = s.la,
-                       updated_at = now()
-                   FROM (
-                       SELECT COALESCE(SUM(msg_count), 0) AS mc, COUNT(*) AS sc,
-                              MIN(started_at) AS fa, MAX(ended_at) AS la
-                       FROM wechat_sessions WHERE talker_id = $1
-                   ) s
-                   WHERE c.talker_id = $1""",
-                tid,
-            )
+                keys = [b["session_key"] for b in blocks]
+                existing = {
+                    r["session_key"]: r["content_sha256"]
+                    for r in await conn.fetch(
+                        "SELECT session_key, content_sha256 FROM wechat_sessions WHERE session_key = ANY($1::text[])",
+                        keys,
+                    )
+                }
+                indexed_ids: set[int] = set()
+                for b in blocks:
+                    prev_sha = existing.get(b["session_key"])
+                    if prev_sha == b["content_sha256"]:
+                        skipped += 1
+                        continue
+                    sp_json = json.dumps(b["speakers"], ensure_ascii=False)
+                    sid = await conn.fetchval(
+                        """INSERT INTO wechat_sessions(
+                               session_key, talker_id, on_date, started_at, ended_at,
+                               msg_count, my_msg_count, speakers, transcript, content_sha256, import_batch
+                           )
+                           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                           ON CONFLICT (session_key) DO UPDATE
+                           SET on_date=EXCLUDED.on_date, started_at=EXCLUDED.started_at, ended_at=EXCLUDED.ended_at,
+                               msg_count=EXCLUDED.msg_count, my_msg_count=EXCLUDED.my_msg_count,
+                               speakers=EXCLUDED.speakers, transcript=EXCLUDED.transcript,
+                               content_sha256=EXCLUDED.content_sha256, import_batch=EXCLUDED.import_batch,
+                               updated_at=now()
+                           RETURNING id""",
+                        b["session_key"], tid, b["on_date"], b["started_at"], b["ended_at"],
+                        b["msg_count"], b["my_msg_count"],
+                        sealer.seal(sp_json),
+                        sealer.seal(b["transcript"]),
+                        b["content_sha256"], batch,
+                    )
+                    if sid is not None and sealer.ready:
+                        sid_int = int(sid)
+                        indexed_ids.add(sid_int)
+                        blob = _session_index_blob(disp, eff_remark, sp_json, b["transcript"])
+                        await search_index.upsert_entity(
+                            conn, sealer, SEARCH_ENTITY_KIND, sid_int,
+                            plain_text="", sealed_text=blob, occurred_at=b["started_at"],
+                        )
+                    if prev_sha is None:
+                        added += 1
+                    else:
+                        updated += 1
+                if meta_changed:
+                    await _index_chat_sessions_for_talker(conn, sealer, tid, disp, eff_remark, skip_ids=indexed_ids)
+                await conn.execute(
+                    """UPDATE wechat_chats c
+                       SET message_count = COALESCE(s.mc, 0),
+                           session_count = COALESCE(s.sc, 0),
+                           first_at = s.fa,
+                           last_at = s.la,
+                           updated_at = now()
+                       FROM (
+                           SELECT COALESCE(SUM(msg_count), 0) AS mc, COUNT(*) AS sc,
+                                  MIN(started_at) AS fa, MAX(ended_at) AS la
+                           FROM wechat_sessions WHERE talker_id = $1
+                       ) s
+                       WHERE c.talker_id = $1""",
+                    tid,
+                )
+        finally:
+            await search_index.clear_indexing_tx(conn)
 
     return {
         "ok": True,
@@ -384,36 +455,118 @@ async def list_chats(conn: asyncpg.Connection, sealer: Sealer, *, limit: int = 1
 
 
 async def undo(conn: asyncpg.Connection, *, batch: str | None = None, talker_id: str | None = None) -> dict[str, Any]:
-    """按 talker_id 或 import_batch 撤销归档，并清理无会话残留的 chat。"""
+    """按 talker_id 或 import_batch 撤销归档，并清理无会话残留的 chat 与盲索引行。"""
     tid = (talker_id or "").strip()
     b = (batch or "").strip()
     if not tid and not b:
         raise ValueError("请指定 --talker 或 --batch")
     async with conn.transaction():
-        if tid:
-            deleted_sessions = await conn.fetchval(
-                "WITH d AS (DELETE FROM wechat_sessions WHERE talker_id=$1 RETURNING 1) SELECT count(*) FROM d",
-                tid,
+        await search_index.mark_indexing_tx(conn, SEARCH_ENTITY_KIND)
+        try:
+            if tid:
+                del_rows = await conn.fetch(
+                    "DELETE FROM wechat_sessions WHERE talker_id=$1 RETURNING id",
+                    tid,
+                )
+                deleted_chats = await conn.fetchval(
+                    "WITH d AS (DELETE FROM wechat_chats WHERE talker_id=$1 RETURNING 1) SELECT count(*) FROM d",
+                    tid,
+                )
+            else:
+                del_rows = await conn.fetch(
+                    "DELETE FROM wechat_sessions WHERE import_batch=$1 RETURNING id",
+                    b,
+                )
+                deleted_chats = await conn.fetchval(
+                    """WITH d AS (
+                           DELETE FROM wechat_chats c
+                           WHERE (c.import_batch=$1 OR NOT EXISTS (SELECT 1 FROM wechat_sessions s WHERE s.talker_id=c.talker_id))
+                           AND NOT EXISTS (SELECT 1 FROM wechat_sessions s WHERE s.talker_id=c.talker_id)
+                           RETURNING 1
+                       ) SELECT count(*) FROM d""",
+                    b,
+                )
+            del_ids = [int(r["id"]) for r in del_rows]
+            if del_ids:
+                await conn.execute(
+                    "DELETE FROM search_tokens_index WHERE entity_kind=$1 AND entity_id = ANY($2::bigint[])",
+                    SEARCH_ENTITY_KIND, del_ids,
+                )
+        finally:
+            await search_index.clear_indexing_tx(conn)
+    return {"ok": True, "deleted_sessions": len(del_ids), "deleted_chats": int(deleted_chats or 0)}
+
+
+async def rebuild_search_index(conn: asyncpg.Connection, sealer: Sealer, *, batch: int = 500) -> dict[str, Any]:
+    """在单事务内原子重建全部 wechat_sessions 的零明文 GIN 盲索引（纯封存行，不落任何明文）。"""
+    if not sealer.ready:
+        return {"ok": False, "error": "sealer_not_ready", "indexed": 0}
+    if not await conn.fetchval("SELECT to_regclass('public.wechat_sessions') IS NOT NULL"):
+        return {"ok": True, "indexed": 0, "truncated": 0}
+
+    total = truncated_cnt = 0
+    last_id = 0
+    batch_sz = max(50, min(int(batch or 500), 2000))
+    async with conn.transaction():
+        await conn.execute("LOCK TABLE wechat_sessions IN SHARE MODE")
+        await conn.execute("DELETE FROM search_tokens_index WHERE entity_kind=$1", SEARCH_ENTITY_KIND)
+        chat_meta: dict[str, tuple[str, str]] = {}
+        for cr in await conn.fetch("SELECT talker_id, display_name, remark FROM wechat_chats"):
+            try:
+                disp = sealer.open(cr["display_name"]) if cr["display_name"] else cr["talker_id"]
+                rem = sealer.open(cr["remark"]) if cr["remark"] else ""
+            except Exception:  # noqa: BLE001
+                disp, rem = cr["talker_id"], ""
+            chat_meta[cr["talker_id"]] = (disp, rem)
+
+        while True:
+            rows = await conn.fetch(
+                """SELECT id, talker_id, started_at, speakers, transcript
+                   FROM wechat_sessions
+                   WHERE id > $1
+                   ORDER BY id ASC
+                   LIMIT $2""",
+                last_id, batch_sz,
             )
-            deleted_chats = await conn.fetchval(
-                "WITH d AS (DELETE FROM wechat_chats WHERE talker_id=$1 RETURNING 1) SELECT count(*) FROM d",
-                tid,
-            )
-        else:
-            deleted_sessions = await conn.fetchval(
-                "WITH d AS (DELETE FROM wechat_sessions WHERE import_batch=$1 RETURNING 1) SELECT count(*) FROM d",
-                b,
-            )
-            deleted_chats = await conn.fetchval(
-                """WITH d AS (
-                       DELETE FROM wechat_chats c
-                       WHERE (c.import_batch=$1 OR NOT EXISTS (SELECT 1 FROM wechat_sessions s WHERE s.talker_id=c.talker_id))
-                       AND NOT EXISTS (SELECT 1 FROM wechat_sessions s WHERE s.talker_id=c.talker_id)
-                       RETURNING 1
-                   ) SELECT count(*) FROM d""",
-                b,
-            )
-    return {"ok": True, "deleted_sessions": int(deleted_sessions or 0), "deleted_chats": int(deleted_chats or 0)}
+            if not rows:
+                break
+            recs: list[tuple[str, int, bool, datetime, list[str], bool]] = []
+            for r in rows:
+                sid = int(r["id"])
+                last_id = sid
+                disp, rem = chat_meta.get(r["talker_id"], (r["talker_id"], ""))
+                try:
+                    sp_raw = sealer.open(r["speakers"]) if r["speakers"] else "[]"
+                    transcript = sealer.open(r["transcript"]) if r["transcript"] else ""
+                except Exception:  # noqa: BLE001
+                    continue
+                blob = _session_index_blob(disp, rem, sp_raw, transcript)
+                toks, is_trunc = search_index.build_tokens(sealer, SEARCH_ENTITY_KIND, blob)
+                if is_trunc:
+                    truncated_cnt += 1
+                if toks or is_trunc:
+                    recs.append((SEARCH_ENTITY_KIND, sid, True, r["started_at"], toks, is_trunc))
+                total += 1
+            if recs:
+                await conn.executemany(
+                    """INSERT INTO search_tokens_index(entity_kind, entity_id, is_sealed, occurred_at, tokens, truncated)
+                       VALUES ($1, $2, $3, $4, $5::text[], $6)
+                       ON CONFLICT (entity_kind, entity_id, is_sealed) DO UPDATE
+                       SET occurred_at = EXCLUDED.occurred_at,
+                           tokens = EXCLUDED.tokens,
+                           truncated = EXCLUDED.truncated""",
+                    recs,
+                )
+        await conn.execute(
+            """INSERT INTO search_index_watermark(entity_kind, max_entity_id, row_count, rebuilt_at)
+               VALUES ($1, $2, $3, now())
+               ON CONFLICT (entity_kind) DO UPDATE
+               SET max_entity_id = GREATEST(search_index_watermark.max_entity_id, EXCLUDED.max_entity_id),
+                   row_count = EXCLUDED.row_count,
+                   rebuilt_at = now()""",
+            SEARCH_ENTITY_KIND, last_id, total,
+        )
+    return {"ok": True, "indexed": total, "truncated": truncated_cnt, "max_entity_id": last_id}
 
 
 def _parse_day_arg(val: date | str | None) -> date | None:
@@ -616,30 +769,83 @@ async def search_sessions(
         scanned += len(pre_rows)
         hits.extend(_scan_rows_to_hits(pre_rows, sealer, q_lower, tokens, require_all, lim, seen_ids))
 
+    used_blind_idx = False
     if len(hits) < lim:
-        rows = await conn.fetch(
-            """SELECT s.id, s.talker_id, s.on_date, s.started_at, s.ended_at,
-                      s.msg_count, s.speakers, s.transcript,
-                      c.chat_type, c.display_name, c.remark
-               FROM wechat_sessions s
-               JOIN wechat_chats c ON c.talker_id = s.talker_id
-               WHERE ($1::date IS NULL OR s.on_date = $1)
-                 AND ($2::date IS NULL OR s.on_date >= $2)
-                 AND ($3::date IS NULL OR s.on_date <= $3)
-               ORDER BY s.on_date DESC, s.started_at DESC, s.id DESC
-               LIMIT $4""",
-            on_d, from_d, to_d, WECHAT_SCAN_CAP,
-        )
+        rows = None
+        if sealer.ready and await search_index.is_kind_ready(conn, SEARCH_ENTITY_KIND, "wechat_sessions"):
+            if require_all:
+                idx_query = " ".join(tokens) if tokens else q
+                q_toks = search_index.query_tokens(sealer, SEARCH_ENTITY_KIND, idx_query)
+                if q_toks:
+                    used_blind_idx = True
+                    rows = await conn.fetch(
+                        """SELECT s.id, s.talker_id, s.on_date, s.started_at, s.ended_at,
+                                  s.msg_count, s.speakers, s.transcript,
+                                  c.chat_type, c.display_name, c.remark
+                           FROM search_tokens_index idx
+                           JOIN wechat_sessions s ON s.id = idx.entity_id
+                           JOIN wechat_chats c ON c.talker_id = s.talker_id
+                           WHERE idx.entity_kind = $5
+                             AND idx.is_sealed = TRUE
+                             AND (idx.tokens @> $6::text[] OR idx.truncated = TRUE)
+                             AND ($1::date IS NULL OR s.on_date = $1)
+                             AND ($2::date IS NULL OR s.on_date >= $2)
+                             AND ($3::date IS NULL OR s.on_date <= $3)
+                           ORDER BY s.on_date DESC, s.started_at DESC, s.id DESC
+                           LIMIT $4""",
+                        on_d, from_d, to_d, WECHAT_SCAN_CAP, SEARCH_ENTITY_KIND, q_toks,
+                    )
+            elif tokens:
+                branch_toks = [search_index.query_tokens(sealer, SEARCH_ENTITY_KIND, t) for t in tokens]
+                if all(bt for bt in branch_toks):
+                    or_heads = list(dict.fromkeys(bt[0] for bt in branch_toks))
+                    used_blind_idx = True
+                    rows = await conn.fetch(
+                        """SELECT s.id, s.talker_id, s.on_date, s.started_at, s.ended_at,
+                                  s.msg_count, s.speakers, s.transcript,
+                                  c.chat_type, c.display_name, c.remark
+                           FROM search_tokens_index idx
+                           JOIN wechat_sessions s ON s.id = idx.entity_id
+                           JOIN wechat_chats c ON c.talker_id = s.talker_id
+                           WHERE idx.entity_kind = $5
+                             AND idx.is_sealed = TRUE
+                             AND (idx.tokens && $6::text[] OR idx.truncated = TRUE)
+                             AND ($1::date IS NULL OR s.on_date = $1)
+                             AND ($2::date IS NULL OR s.on_date >= $2)
+                             AND ($3::date IS NULL OR s.on_date <= $3)
+                           ORDER BY s.on_date DESC, s.started_at DESC, s.id DESC
+                           LIMIT $4""",
+                        on_d, from_d, to_d, WECHAT_SCAN_CAP, SEARCH_ENTITY_KIND, or_heads,
+                    )
+        if rows is None:
+            rows = await conn.fetch(
+                """SELECT s.id, s.talker_id, s.on_date, s.started_at, s.ended_at,
+                          s.msg_count, s.speakers, s.transcript,
+                          c.chat_type, c.display_name, c.remark
+                   FROM wechat_sessions s
+                   JOIN wechat_chats c ON c.talker_id = s.talker_id
+                   WHERE ($1::date IS NULL OR s.on_date = $1)
+                     AND ($2::date IS NULL OR s.on_date >= $2)
+                     AND ($3::date IS NULL OR s.on_date <= $3)
+                   ORDER BY s.on_date DESC, s.started_at DESC, s.id DESC
+                   LIMIT $4""",
+                on_d, from_d, to_d, WECHAT_SCAN_CAP,
+            )
         scanned += len(rows)
         scan_truncated = len(rows) >= WECHAT_SCAN_CAP
         hits.extend(_scan_rows_to_hits(rows, sealer, q_lower, tokens, require_all, lim - len(hits), seen_ids))
+
+    empty_corpus = (scanned == 0)
+    if empty_corpus and used_blind_idx:
+        empty_corpus = not bool(await conn.fetchval("SELECT 1 FROM wechat_sessions LIMIT 1"))
 
     return {
         "ok": True,
         "hits": hits[:lim],
         "scanned": scanned,
         "scan_truncated": scan_truncated,
-        "empty_corpus": scanned == 0,
+        "search_indexed": used_blind_idx,
+        "empty_corpus": empty_corpus,
     }
 
 
@@ -652,7 +858,7 @@ async def get_session_segment(
     end: int | None = None,
     max_chars: int = FULL_TEXT_CAP,
 ) -> dict[str, Any]:
-    """按偏移读取单段封存微信对话原文（供助手核验/分析）。"""
+    """按偏移读取单段封存微信对话原文（供虹夏核验/分析）。"""
     if not await conn.fetchval("SELECT to_regclass('public.wechat_sessions') IS NOT NULL"):
         return {"ok": False, "error": "missing_source", "completeness": "missing_source"}
     r = await conn.fetchrow(
@@ -705,10 +911,14 @@ async def cli_undo(conn: asyncpg.Connection, *, batch: str | None = None, talker
     return await undo(conn, batch=batch, talker_id=talker_id)
 
 
+async def cli_reindex(conn: asyncpg.Connection, sealer: Sealer, *, batch: int = 500) -> dict[str, Any]:
+    return await rebuild_search_index(conn, sealer, batch=batch)
+
+
 async def get_status(conn: asyncpg.Connection) -> dict[str, Any]:
     """返回脱敏的微信归档总览与最近同步状态（不含任何正文或联系人名）。"""
     if not await conn.fetchval("SELECT to_regclass('public.wechat_chats') IS NOT NULL"):
-        return {"ok": True, "chats": 0, "sessions": 0, "messages": 0, "first_at": None, "last_at": None, "last_sync": None}
+        return {"ok": True, "chats": 0, "sessions": 0, "messages": 0, "first_at": None, "last_at": None, "last_sync": None, "search_indexed": False}
     row = await conn.fetchrow(
         """SELECT count(*) AS chats, COALESCE(sum(session_count), 0) AS sessions,
                   COALESCE(sum(message_count), 0) AS messages,
@@ -722,6 +932,7 @@ async def get_status(conn: asyncpg.Connection) -> dict[str, Any]:
             last_sync = json.loads(raw_sync)
         except json.JSONDecodeError:
             last_sync = {"parse_error": True}
+    search_indexed = await search_index.is_kind_ready(conn, SEARCH_ENTITY_KIND, "wechat_sessions")
     return {
         "ok": True,
         "chats": int(row["chats"] or 0) if row else 0,
@@ -730,6 +941,7 @@ async def get_status(conn: asyncpg.Connection) -> dict[str, Any]:
         "first_at": row["first_at"].isoformat() if row and row["first_at"] else None,
         "last_at": row["last_at"].isoformat() if row and row["last_at"] else None,
         "last_sync": last_sync,
+        "search_indexed": search_indexed,
     }
 
 
@@ -826,12 +1038,7 @@ def routes() -> list[Any]:
         raw = await request.body()
         if len(raw) > MAX_IMPORT_BYTES:
             return http_core._json(413, {"error": "payload_too_large", "detail": "单批体积超过 10MB 上限"})
-        try:
-            body = json.loads(raw.decode("utf-8")) if raw else {}
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError(f"JSON 格式无效：{exc}") from exc
-        if not isinstance(body, dict):
-            raise ValueError("请求体必须是 JSON 对象")
+        body = await http_core._body(request)
         chats = body.get("chats")
         if not isinstance(chats, list):
             raise ValueError("chats 必须是数组")
@@ -860,8 +1067,8 @@ def routes() -> list[Any]:
             return http_core._json(200, await get_status(conn))
 
     async def api_wechat_link(request: Request, who: Any) -> Any:
-        body = await request.json()
-        links = body.get("links") if isinstance(body, dict) else None
+        body = await http_core._body(request)
+        links = body.get("links")
         if not isinstance(links, dict) or not links:
             raise ValueError("links 必须是 {talker_id: 人物编号} 的对象")
         async with http_core.state.pool.acquire() as conn:
@@ -869,8 +1076,21 @@ def routes() -> list[Any]:
         await http_core.audit(who, "wechat_link", {"input": len(links)}, {k: out[k] if k != "missing" else len(out[k]) for k in ("linked", "unlinked", "missing")})
         return http_core._json(200, out)
 
+    async def api_wechat_reindex(request: Request, who: Any) -> Any:
+        body = await http_core._body(request)
+        batch_sz = int(body.get("batch") or 500)
+        async with http_core.state.pool.acquire() as conn:
+            out = await rebuild_search_index(conn, http_core.state.sealer, batch=batch_sz)
+        await http_core.audit(
+            who, "wechat_reindex",
+            {"batch": batch_sz},
+            {"ok": out.get("ok"), "indexed": out.get("indexed"), "truncated": out.get("truncated")},
+        )
+        return http_core._json(200, out)
+
     return [
         Route("/api/wechat/link", http_core.api("write", allow=lambda w: w.can("sealed"), allow_hint="需要 write 和 sealed 作用域")(api_wechat_link), methods=["POST"]),
         Route("/api/wechat/import", http_core.api("write", allow=lambda w: w.can("sealed"), allow_hint="需要 write 和 sealed 作用域")(api_wechat_import), methods=["POST"]),
+        Route("/api/wechat/reindex", http_core.api("write", allow=lambda w: w.can("sealed"), allow_hint="需要 write 和 sealed 作用域")(api_wechat_reindex), methods=["POST"]),
         Route("/api/wechat/status", http_core.api("read", allow=lambda w: w.can("sealed"), allow_hint="需要 read 和 sealed 作用域")(api_wechat_status), methods=["GET"]),
     ]

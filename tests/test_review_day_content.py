@@ -4,7 +4,7 @@
 - 凌晨 04:27「这是聊天组件上线验收。请仅用 terminal 执行 printf chat-ui-ok…」，是 agent 借对话框做验收发的，进了时间线和自动日记；
 - 随身总结露出 analysis / chunkIDs / UUID / 整段逐句转写（end：2026-11-14T15:13:29…），标题写着「在地点5…」，时间是同步时刻不是发生时刻；
 - 凌晨 02:45 挂着 10 份作废、重做中的工坊交付，写着 revising / discarded；
-- 地名是「1-1, Kanda Nishikicho」，录音标题拿门牌地址当名字；
+- 地名是「23-1, Kanda Nishikicho 3-Chōme」，录音标题拿门牌地址当名字；
 - 足迹第 1 站标题是内神田，下面却写着南麻布；
 - 「声音 29：……」没被当成说话人，整句连前缀一起当成了正文。
 """
@@ -26,9 +26,9 @@ C1, C2 = "603FAF9F-919C-47BC-9F88-F93B8134AFFD", "C08E7BA4-917C-485E-B4D4-79073F
 
 CHUNK_SUMMARY = f"""analysis：
   addressings：
-    - callQuote：示例联系人大哥，你儿子要不要来参加一下？
+    - callQuote：老王大哥，你儿子要不要来参加一下？
       callerSpeaker：0
-      term：示例联系人大哥
+      term：老王大哥
   analyzedAt：2026-11-14T17:30:59.452+09:00
   noCommitmentReason：对话均为聚会落座寒暄。
 at：2026-11-14T15:09:00.982+09:00
@@ -54,13 +54,13 @@ end：2026-11-14T15:39:01.038+09:00
 firstChunkStart：2026-11-14T15:09:00.982+09:00
 sentences：
   - end：2026-11-14T15:13:29.792+09:00
-    speakerName：示例联系人
+    speakerName：陈老师
     start：2026-11-14T15:13:27.622+09:00
     text：好，大家下午好。"""
 
 
 def test_place_names_read_like_places() -> None:
-    assert place_names.name("1-1, Kanda Nishikicho") == "神田錦町3丁目"
+    assert place_names.name("23-1, Kanda Nishikicho 3-Chōme") == "神田錦町3丁目"
     assert place_names.area("Tokyo Chiyoda Kanda Nishikicho", label="神田錦町3丁目") == "千代田区"
     assert place_names.name("7, Minamiazabu 1-Chōme") == "南麻布1丁目"
     assert place_names.name("東京大学") == "東京大学"                       # 已经是日文的不动
@@ -74,12 +74,18 @@ def test_agent_acceptance_messages_are_not_his_words() -> None:
     assert daytalk.is_probe("【验收】看看主页能不能打开")
     assert not daytalk.is_probe("昨天那个上线验收怎么样了")       # 他自己提到「验收」不算
     assert not daytalk.is_probe("我希望esc键可以退出到上一层")
-    # 会话标题 / 自留地作品名：可能丢掉【】，仍按验收残留认
+    # 会话标题 / 自留地作品名：可能丢掉【】或使用【演练归档】标记，仍按验收/演练残留认
+    assert daytalk.is_probe("【演练】拟真多轮测试")
+    assert daytalk.is_probe("【演练归档】4项卡点修复复验")
+    assert not daytalk.is_probe("今天去参加了消防演练")
     assert daytalk.is_probe_label("【验收】计数器")
+    assert daytalk.is_probe_label("【演练归档】拟真多轮聊天体检")
+    assert daytalk.is_probe_label("演练归档：体检")
     assert daytalk.is_probe_label("验收查询今日日")
     assert daytalk.is_probe_label("chat-ui-acceptance-counter")
     assert not daytalk.is_probe_label("昨天那个上线验收怎么样了")
-    assert not daytalk.is_probe_label("和助手的对话")
+    assert not daytalk.is_probe_label("今天去参加了消防演练")
+    assert not daytalk.is_probe_label("和虹夏的对话")
 
 
 def test_speaker_like_voice_n_is_a_speaker() -> None:
@@ -108,13 +114,13 @@ async def test_timeline_only_has_his_day_in_plain_words(pool, clean, settings) -
                 """INSERT INTO day_recordings (client_id, device, started_at, ended_at, on_date, lang, transcript, flagged, created_by)
                    VALUES ($1, '饭耳', $2, $3, $4, 'zh', $5, false, 'owner')""",
                 f"fanear:{cid}", datetime(2026, 11, 14, h, m, tzinfo=JST), datetime(2026, 11, 14, h, m + 14, tzinfo=JST), DAY,
-                sealer.seal("示例联系人：好，大家下午好，今天我们来到朋友的新办公室，先请大家依次做一下自我介绍，讲讲最近在忙的项目。\n"
+                sealer.seal("陈老师：好，大家下午好，今天我们来到朋友的新办公室，先请大家依次做一下自我介绍，讲讲最近在忙的项目。\n"
                             "声音 29：我认识的，我就是小唐带我来的，我们在一个论坛认识的，最近在做卡牌和AI相关的合作项目。"))
         await conn.execute(
             """INSERT INTO place_visits(client_id, arrived_at, departed_at, on_date, name, area, created_by)
                VALUES ('visit-1', $1, $2, $3, $4, $5, 'owner')""",
             datetime(2026, 11, 14, 13, 42, tzinfo=JST), datetime(2026, 11, 14, 17, 20, tzinfo=JST), DAY,
-            sealer.seal("1-1, Kanda Nishikicho"), sealer.seal("Tokyo Chiyoda Kanda Nishikicho"))
+            sealer.seal("23-1, Kanda Nishikicho 3-Chōme"), sealer.seal("Tokyo Chiyoda Kanda Nishikicho"))
         start = datetime(2026, 11, 14, 4, 27, tzinfo=JST)
         probe = await conn.fetchval(
             "INSERT INTO butler_runs(job, trigger, model, input, status, started_at) VALUES ('ask','owner','hermes-nijika',$1,'done',$2) RETURNING id",
@@ -199,21 +205,21 @@ def test_fallback_title_names_only_people_he_knows() -> None:
 
 
 def test_bare_speaker_alias_does_not_stick_and_home_uses_place_title() -> None:
-    """裸「说话人」不能靠全局别名变成示例联系人；回家后旁音场应用地点轨迹标题（2026-11-15）。"""
+    """裸「说话人」不能靠全局别名变成华维；回家后旁音场应用地点轨迹标题（2026-11-15）。"""
     assert review_hub._is_generic_speaker_label("说话人")
     assert review_hub._is_generic_speaker_label("说话人 0")
-    assert not review_hub._is_generic_speaker_label("示例联系人")
+    assert not review_hub._is_generic_speaker_label("华维")
     hit = review_hub._resolve_speaker(
-        "说话人", {}, {"说话人": {"person_id": 2, "display_name": "示例联系人"}},
-        {2: {"name": "示例联系人"}}, {"示例联系人": 2},
+        "说话人", {}, {"说话人": {"person_id": 2, "display_name": "华维"}},
+        {2: {"name": "华维"}}, {"华维": 2},
     )
     assert hit["label"] == "说话人" and hit["person_id"] is None and hit["trust"] == "anonymous"
     hit2 = review_hub._resolve_speaker(
-        "说话人", {"说话人": {"name": "示例联系人", "person_id": 2, "is_self": False}},
-        {"说话人": {"person_id": 2, "display_name": "示例联系人"}},
-        {2: {"name": "示例联系人"}}, {"示例联系人": 2},
+        "说话人", {"说话人": {"name": "华维", "person_id": 2, "is_self": False}},
+        {"说话人": {"person_id": 2, "display_name": "华维"}},
+        {2: {"name": "华维"}}, {"华维": 2},
     )
-    assert hit2["label"] == "示例联系人" and hit2["person_id"] == 2 and hit2["trust"] == "session"
+    assert hit2["label"] == "华维" and hit2["person_id"] == 2 and hit2["trust"] == "session"
     clean = {"turns": [
         {"idx": 0, "scene": "transit", "keep": False},
         {"idx": 1, "scene": "transit", "keep": False},
@@ -225,49 +231,49 @@ def test_bare_speaker_alias_does_not_stick_and_home_uses_place_title() -> None:
         [], "casual", datetime(2026, 11, 9, 18, 21, tzinfo=JST), "弥生町2丁目", [],
         prev_place="西池袋1丁目", duration_minutes=45, clean=clean,
     )
-    assert "西池袋" in title and "弥生町" in title and "示例联系人" not in title
+    assert "西池袋" in title and "弥生町" in title and "华维" not in title
 
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_people_aka_does_not_auto_bind_asr_labels(pool, clean, settings) -> None:
-    """示例联系人＝示例联系人没错，但饭耳会把别人也标成示例联系人：只 suggested，标题不认（2026-11-15）。"""
+    """华哥＝华维没错，但饭耳会把别人也标成华哥：只 suggested，标题不认（2026-11-15）。"""
     sealer = Sealer(settings.seal_key.get_secret_value())
     async with pool.acquire() as conn:
         await domains.create(
             conn, domains.COLLECTIONS["people"],
-            {"name": "示例联系人", "aka": "示例联系人"}, sealer, "owner", "test",
+            {"name": "华维", "aka": "华哥"}, sealer, "owner", "test",
         )
         people_by_id, people_by_name, aliases, people_by_aka = await review_hub._load_people_maps(conn, sealer)
-    assert "示例联系人" in people_by_name and "示例联系人" in people_by_aka and "示例联系人" not in people_by_name
+    assert "华维" in people_by_name and "华哥" in people_by_aka and "华哥" not in people_by_name
     hit = review_hub._resolve_speaker(
-        "示例联系人", {}, aliases, people_by_id, people_by_name, people_by_aka,
+        "华哥", {}, aliases, people_by_id, people_by_name, people_by_aka,
     )
-    assert hit["label"] == "示例联系人" and hit["person_id"] is None and hit["trust"] == "suggested"
-    assert hit["hint_name"] == "示例联系人"
+    assert hit["label"] == "华哥" and hit["person_id"] is None and hit["trust"] == "suggested"
+    assert hit["hint_name"] == "华维"
     hit_n = review_hub._resolve_speaker(
-        "示例联系人", {}, aliases, people_by_id, people_by_name, people_by_aka,
+        "华维", {}, aliases, people_by_id, people_by_name, people_by_aka,
     )
-    assert hit_n["trust"] == "suggested" and hit_n["person_id"] is None and hit_n["hint_name"] == "示例联系人"
+    assert hit_n["trust"] == "suggested" and hit_n["person_id"] is None and hit_n["hint_name"] == "华维"
     # 未确认的 suggested 不进标题
     turns = [{
         "person_id": None, "is_self": False, "trust": "suggested",
-        "speaker_label": "示例联系人", "hint_person_id": hit["hint_person_id"],
+        "speaker_label": "华哥", "hint_person_id": hit["hint_person_id"],
     }]
     title = review_hub._default_session_title(
         turns, "substantive", datetime(2026, 11, 10, 15, 0, tzinfo=JST), "西新宿", [],
         duration_minutes=75,
     )
-    assert "示例联系人" not in title and "示例联系人" not in title
+    assert "华维" not in title and "华哥" not in title
     # 本场确认后才进标题
     turns_ok = [{
         "person_id": hit["hint_person_id"], "is_self": False, "trust": "session",
-        "speaker_label": "示例联系人",
+        "speaker_label": "华维",
     }]
     title_ok = review_hub._default_session_title(
         turns_ok, "substantive", datetime(2026, 11, 10, 15, 0, tzinfo=JST), "西新宿", [],
         duration_minutes=75,
     )
-    assert "示例联系人" in title_ok
+    assert "华维" in title_ok
 
 
 async def _aw(conn, sealer: Sealer, at: datetime, seconds: int, app: str) -> None:
@@ -338,7 +344,7 @@ async def test_mentor_is_not_told_zero_spending_when_nothing_was_recorded(pool, 
                 """INSERT INTO dev_deliverables(event_id, project, title, state, head_sha, branch, test_passed, coder_hand, updated_at)
                    VALUES ($1, '箱庭', $1, $2, 'abc', 'nijika/x', 9, 'grok-cli', $3)""",
                 f"m{i}", state, datetime(2026, 11, 14, 18, 0, tzinfo=JST))
-        # 用煤炉信用卡买的水和饭记在公司账上（11-15 需求说明明）：个人账仍然「没记」，但煤炉账要单列出来
+        # 用煤炉信用卡买的水和饭记在公司账上（11-15 预期明）：个人账仍然「没记」，但煤炉账要单列出来
         await conn.execute(
             """INSERT INTO transactions(on_date, direction, amount, currency, category, merchant, owner, created_by, source)
                VALUES ($1, '支出', 1200, 'JPY', '餐饮', 'ローソン', '公司', 'test', 'test')""", DAY)
@@ -375,7 +381,7 @@ async def test_footprint_names_do_not_shift_when_visits_outnumber_stops(pool, cl
     }
     visits = [("12:25", "12:32", "7, Minamiazabu 1-Chōme"), ("12:32", "12:38", "20-14, Mita 2-Chōme"), ("12:38", "12:52", "20-12, Mita 2-Chōme"),
               ("12:52", "13:06", "3-2, Mita 3-Chōme"), ("13:06", "13:19", "34-6, Shiba 5-Chōme"), ("13:25", "13:36", "2-3, Uchikanda 3-Chōme"),
-              ("13:36", "13:42", "25, Kanda Nishikicho 1-Chōme"), ("13:42", "17:27", "1-1, Kanda Nishikicho"),
+              ("13:36", "13:42", "25, Kanda Nishikicho 1-Chōme"), ("13:42", "17:27", "23-1, Kanda Nishikicho 3-Chōme"),
               ("17:27", None, "1-14, Uchikanda 1-Chōme"), ("17:40", "17:49", "3-4, Otemachi 2-Chōme")]
     async with pool.acquire() as conn:
         for i, (a, b, n) in enumerate(visits):
@@ -439,7 +445,7 @@ async def test_stop_event_reaches_the_itinerary_the_page_renders(pool, clean, se
 
 def test_self_speaker_guess_must_be_a_speaker_in_the_script() -> None:
     turns = [{"speaker_label": "声音 29", "has_explicit_speaker": True, "is_self": False},
-             {"speaker_label": "示例联系人", "has_explicit_speaker": True, "is_self": False}]
+             {"speaker_label": "陈老师", "has_explicit_speaker": True, "is_self": False}]
     assert review_hub._clean_self_speaker("声音 29", turns) == "声音 29"
     assert review_hub._clean_self_speaker("声音 99", turns) == ""                      # 剧本里没有这个人
     assert review_hub._clean_self_speaker("声音 29", turns + [{"speaker_label": "我", "has_explicit_speaker": True, "is_self": True}]) == ""
@@ -582,3 +588,43 @@ async def test_e2e_cross_midnight_sleep_qq_chatter_filtered_and_interview_diary(
     # 收口动作是采访式日记入口，绝无硬拼伪日记
     kinds = [w["payload"]["kind"] for w in snap19["wrapup_actions"]]
     assert "diary_interview" in kinds and "journal" not in kinds
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_daily_review_finance_totals_not_truncated_by_display_limit(pool, clean, settings) -> None:
+    """一日复盘：个人账与煤炉账超过 40 笔展示上限时，全天总额与总笔数必须全量汇总，不被 LIMIT 40 截断。"""
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    d = date(2026, 11, 22)
+    async with pool.acquire() as conn:
+        # 43 笔个人 JPY 支出（每笔 100）+ 1 笔个人 USD 支出（12.5）+ 1 笔个人 JPY 收入（5000）= 45 笔
+        for i in range(43):
+            await conn.execute(
+                """INSERT INTO transactions(on_date, direction, amount, currency, category, merchant, owner, book, note, created_by, source)
+                   VALUES ($1, '支出', 100, 'JPY', '餐饮', $2, '个人', '个人收支', '', 'owner', 'test')""",
+                d, f"小店{i}",
+            )
+        await conn.execute(
+            """INSERT INTO transactions(on_date, direction, amount, currency, category, merchant, owner, book, note, created_by, source)
+               VALUES ($1, '支出', 12.5, 'USD', '其他', '海外店', '个人', '个人收支', '', 'owner', 'test'),
+                      ($1, '收入', 5000, 'JPY', '收入', '返现', '个人', '个人收支', '', 'owner', 'test')""",
+            d,
+        )
+        # 45 笔公司（煤炉）JPY 支出（每笔 200 -> 总额 9000）
+        for i in range(45):
+            await conn.execute(
+                """INSERT INTO transactions(on_date, direction, amount, currency, category, merchant, owner, book, note, created_by, source)
+                   VALUES ($1, '支出', 200, 'JPY', '公司经营', $2, '公司', '合伙卡牌', '', 'owner', 'test')""",
+                d, f"进货{i}",
+            )
+        snap = await review_hub.build_daily_review(
+            conn, sealer, settings, on_d=d, today_d=d, now_dt=datetime(2026, 11, 22, 22, 0, tzinfo=JST),
+        )
+
+    ps = snap["kpis"]["personal_spend"]
+    assert ps["expense_jpy"] == 4300
+    assert ps["income_jpy"] == 5000
+    assert ps["other_currencies"] == {"USD": 12.5}
+    assert ps["tx_count"] == 45
+    assert ps["business_expense_jpy"] == 9000
+    assert "个人账 45 笔" in ps["sub"] and "¥9,000" in ps["sub"]
+    assert len(snap["finance"]["items"]) == 40

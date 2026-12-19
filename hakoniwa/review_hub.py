@@ -1,4 +1,4 @@
-"""复盘模块（一日复盘 + 录音复盘 + 足迹地图，2026-11-14 年轮  / ）。
+"""复盘模块（一日复盘 + 录音复盘 + 足迹地图，2026-11-14 年轮 ref / ref）。
 
 核心设计原则：
 1. 自然日切日窗口：[当日 00:00, 次日 00:00)。
@@ -28,14 +28,14 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import calendar_hub, daytalk, domains, gdrive, life_sense, living_desk, observatory, place_names, footprint, recording_text, review_analysis, review_auto, review_day24, review_footprints, review_rhythm, screen_time, transcript_clean, viewer, voice
+from . import calendar_hub, clock, cognition_retrieval, daytalk, domains, gdrive, ics_recurrence, life_sense, life_state_math, living_desk, observatory, place_names, footprint, recording_text, review_analysis, review_auto, review_day24, review_footprints, review_rhythm, screen_time, transcript_clean, viewer, voice
 from .auth import Principal
 # 录音逐句的读法、拼行、说话人代号和清洗指纹都在 recording_text（规范 4：录音一个出处）；这里留原名给调用方
 from .recording_text import GENERIC_SPEAKER, TURN_BREAK_GAP_S, TURN_MAX_CHARS, attach_sentences, turns_hash, voice_label  # noqa: F401
 from . import card_actions as actions, confirm_cards as butler_items
 from .brain import llm as brain_llm
 from .config import Settings
-from .seal import Sealer
+from .seal import Sealer, open_if_sealed as _safe_open
 
 log = logging.getLogger("hakoniwa.review_hub")
 
@@ -59,7 +59,7 @@ _HEALTH_CATEGORY_ORDER = (
     "其他体征",
 )
 
-# 说话人前缀识别：如「说话人A：」「[02:14] 说话人 1:」「我：」「导师：」「Speaker B:」
+# 说话人前缀识别：如「说话人A：」「[02:14] 说话人 1:」「我：」「及川教授：」「Speaker B:」
 _SPEAKER_LINE_RE = recording_text.SPEAKER_LINE_RE
 _SELF_LABELS = recording_text.SELF_LABELS
 _KANA_RE = re.compile(r"[\u3040-\u30ff]")
@@ -77,15 +77,9 @@ class ReviewError(Exception):
         self.code = code
 
 
-def review_window(on_d: date, tz: ZoneInfo) -> tuple[datetime, datetime]:
-    """复盘自然日窗口：[当日 00:00, 次日 00:00)。"""
-    lo = datetime(on_d.year, on_d.month, on_d.day, 0, 0, tzinfo=tz)
-    return lo, lo + timedelta(days=1)
-
-
-def logical_review_date(dt: datetime, tz: ZoneInfo) -> date:
-    """自然日归属：按所在时区的真实日历日归属。"""
-    return dt.astimezone(tz).date()
+# 自然日窗口与逻辑复盘日统一复用 review_rhythm（零重复定义）
+review_window = review_rhythm.review_window
+logical_review_date = review_rhythm.logical_review_date
 
 
 def parse_target_date(raw: str | None, today_d: date) -> date:
@@ -98,15 +92,6 @@ def parse_target_date(raw: str | None, today_d: date) -> date:
         except ValueError:
             pass
     return today_d
-
-
-def _safe_open(sealer: Sealer, val: str | None) -> str:
-    if not val:
-        return ""
-    try:
-        return sealer.open(val) or ""
-    except Exception:  # noqa: BLE001
-        return ""
 
 
 def _fmt_yen_or_cur(amount: float, currency: str = "JPY") -> str:
@@ -317,7 +302,7 @@ def _resolve_speaker(
                 return _hit(disp, pid=None, is_self=True, trust=SPEAKER_TRUST_DURABLE)
             return _hit(disp, pid=None, is_self=False, trust=SPEAKER_TRUST_DURABLE)
 
-    # 姓名或 aka 撞车：只建议，不自动认人（饭耳会把别人也标成「示例联系人」）
+    # 姓名或 aka 撞车：只建议，不自动认人（饭耳会把别人也标成「华哥」）
     key = raw.lower()
     hint_pid = people_by_name.get(key) or aka_map.get(key)
     if hint_pid and hint_pid in people_by_id:
@@ -370,7 +355,7 @@ def parse_transcript_turns(
         ch_flagged = bool(ch.get("flagged"))
         cid = str(ch.get("client_id") or "")
 
-        # 拆行和「合成说话人的碎句照旧用本场认过的代号」都在 recording_text.chunk_lines，给助手的录音文字也是这一套
+        # 拆行和「合成说话人的碎句照旧用本场认过的代号」都在 recording_text.chunk_lines，给虹夏的录音文字也是这一套
         for ln in recording_text.chunk_lines(ch, smap):
             raw_spk, utter, m, st, et = ln["who"], ln["text"], ln["explicit"], ln["started_at"], ln["ended_at"]
             seq_from, seq_to, voice_kind, vp = ln["seq_from"], ln["seq_to"], ln["voice"], ln["unit"]
@@ -1790,7 +1775,7 @@ def _clean_for_turns(clean: dict[str, Any] | None, turns: list[dict[str, Any]]) 
     """清洗结果还对不对得上现在的对话行；对不上返回空（当作没清洗过，下次剖析前会重洗，旧的那份在 review_runs 里）。
 
     清洗按行号给每一行打标签。转写改了、或者拼行的规则变了，行号就错位：11-14 第 2 场清洗后多出 6 行，标签全挪了位置。
-    怎么判对得上在 recording_text.clean_matches：给助手的录音文字用同一条规则决定收不收清洗收起的行。
+    怎么判对得上在 recording_text.clean_matches：给虹夏的录音文字用同一条规则决定收不收清洗收起的行。
     """
     if not clean or not clean.get("turns"):
         return clean or {}
@@ -1828,11 +1813,11 @@ def _attach_clean_to_turns(turns: list[dict[str, Any]], clean: dict[str, Any] | 
     return transcript_clean.annotate_turns_for_analysis(turns, clean)
 
 
-async def _owner_clean_hint(conn: asyncpg.Connection, sealer: Sealer) -> str:
+async def _owner_clean_hint(conn: asyncpg.Connection, sealer: Sealer, today: date) -> str:
     """拉取极简已确认本人背景线索（供无声纹混录时区分哪条第一人称是主人，查不到返回空）。"""
     try:
         rows = await conn.fetch(
-            """SELECT facet, text FROM portrait_items
+            """SELECT facet, text, status, seen_at FROM portrait_items
                WHERE status='confirmed' AND facet IN ('focus', 'want', 'drive', 'state')
                ORDER BY seen_at DESC, id DESC LIMIT 4"""
         )
@@ -1840,6 +1825,9 @@ async def _owner_clean_hint(conn: asyncpg.Connection, sealer: Sealer) -> str:
         return ""
     bits: list[str] = []
     for r in rows:
+        # 当前本人线索，不是录音当日的历史快照。巡检落库前也要遵守画像有效期。
+        if not cognition_retrieval.is_live_portrait_row(r, today):
+            continue
         txt = _safe_open(sealer, r["text"]).strip()
         if txt:
             bits.append(txt[:60])
@@ -1890,13 +1878,15 @@ async def clean_recording_session(
         out["note"] = "已有清洗结果"
         return out
     tidy_note = ""
+    curr_turns_hash = turns_hash(turns)
+    curr_chunk_digest = _chunk_digest(chunks)
     if not turns:
         clean = transcript_clean.empty_clean([])
         clean["source"] = "empty"
         clean["usable_summary"] = "没有可清洗的原话"
     else:
         names = [str(p["name"]) for p in people_by_id.values() if not p["archived"] and p["name"]]
-        owner_hint = await _owner_clean_hint(conn, sealer)
+        owner_hint = await _owner_clean_hint(conn, sealer, daytalk.diary_date(clock.now(settings.timezone)))
         cross_ctx = await load_cross_session_context(
             conn,
             sealer,
@@ -1911,6 +1901,20 @@ async def clean_recording_session(
             can_mail=False,
         )
         existing_plan = existing.get("v3_plan") if reuse and not force and isinstance(existing.get("v3_plan"), dict) else None
+
+        async def _checkpoint_plan(plan: dict[str, Any]) -> None:
+            """Step 1 规划产出后先落盘 v3_plan 断点，防止 Step 2 超时/中断导致下轮重复消耗整场规划。"""
+            partial = transcript_clean.build_v3_clean(turns, plan, None, user_note=user_note)
+            if rescue or raw_existing.get("user_rescued"):
+                partial["user_rescued"] = True
+            partial["input_hash"] = curr_turns_hash
+            partial["chunk_digest"] = curr_chunk_digest
+            await conn.execute(
+                "UPDATE recording_sessions SET clean_sealed = $2, updated_at = now() WHERE id = $1",
+                session_id,
+                sealer.seal(json.dumps(partial, ensure_ascii=False)),
+            )
+
         clean_v3, err_note = await transcript_clean.clean_session_v3(
             turns=turns,
             on_d=on_d,
@@ -1920,6 +1924,7 @@ async def clean_recording_session(
             owner_hint=owner_hint,
             cross_context=cross_ctx["clean_context_block"],
             existing_plan=existing_plan,
+            on_plan=_checkpoint_plan if not transcript_clean.tidy_complete(existing) else None,
             conn=conn,
             sealer=sealer,
             llm_transport=llm_transport,
@@ -1936,8 +1941,8 @@ async def clean_recording_session(
         clean = clean_v3
     if rescue or raw_existing.get("user_rescued"):
         clean["user_rescued"] = True
-    clean["input_hash"] = turns_hash(turns)
-    clean["chunk_digest"] = _chunk_digest(chunks)
+    clean["input_hash"] = curr_turns_hash
+    clean["chunk_digest"] = curr_chunk_digest
     clean_eval = transcript_clean.evaluate_clean_session(turns, clean, flagged=bool(r["flagged"]))
     new_kind = str(r["session_kind"] or "")
     new_title_sealed = r["title"]
@@ -2223,7 +2228,7 @@ _sync_analysis_items = review_trends.sync_analysis_items
 build_audio_trends = review_trends.build_audio_trends
 
 
-# ---- 每晚自动剖析（2026-11-15 需求说明：「要，每晚剖析」） ----
+# ---- 每晚自动剖析（2026-11-15 需求：「要，每晚剖析」） ----
 # hakoniwa-review.timer 在 22:30、23:30 剖析当天已有的正事录音，04:30、05:30 补前一天后来新录的；
 # 一次把该剖析的都剖析完，同一场最多试 3 次（模型不通时不反复打）。
 # 只剖析正事场和标了重点的；闲聊、自言自语、杂音不剖析。约定、往来照旧要用户点「记下」才入库。
@@ -2550,7 +2555,7 @@ async def bind_session_speaker(
 
 
 # ============================================================================
-# 一日复盘（自然日 00:00 → 24:00 客观底片 + 助手清醒导师对账）
+# 一日复盘（自然日 00:00 → 24:00 客观底片 + 虹夏清醒导师对账）
 # ============================================================================
 
 
@@ -2653,7 +2658,8 @@ async def build_daily_review(
             phone_slot_app[slot] = str(h_entry.get("top_app") or "")
             phone_slot_live[slot] = bool(h_entry.get("live"))
 
-    # 足迹停留点
+    # 足迹停留点（复用已保存常用地点锚点归拢已知家庭/常用地址）
+    place_anchors = await review_footprints.load_place_anchors(conn, sealer)
     visit_rows = await conn.fetch(
         """SELECT id, arrived_at, departed_at, name, area
            FROM place_visits
@@ -2670,9 +2676,15 @@ async def build_daily_review(
         if arr < win_lo - timedelta(hours=2) or arr >= win_hi:
             continue
         dep = (vr["departed_at"] or (vr["arrived_at"] + timedelta(hours=1))).astimezone(tz)
-        name = place_names.name(_safe_open(sealer, vr["name"]))
-        lbl = name or place_names.area(_safe_open(sealer, vr["area"]))
-        area = place_names.area(_safe_open(sealer, vr["area"]), label=lbl)
+        raw_vname = _safe_open(sealer, vr["name"])
+        anc_hit = review_footprints.match_anchor_by_name(raw_vname, place_anchors)
+        if anc_hit is not None:
+            lbl = anc_hit["name"]
+            area = ""
+        else:
+            name = place_names.name(raw_vname)
+            lbl = name or place_names.area(_safe_open(sealer, vr["area"]))
+            area = place_names.area(_safe_open(sealer, vr["area"]), label=lbl)
         if not lbl:
             continue
         places.append({
@@ -2688,24 +2700,11 @@ async def build_daily_review(
             if 0 <= sl < 24:
                 place_slots[sl] = lbl
 
-    # 身体指标（睡眠、步数、静息心率：绝不伪造默认值）
-    hm_rows = await conn.fetch(
-        """SELECT kind, value, unit, note
-           FROM health_metrics
-           WHERE on_date = $1
-           ORDER BY id DESC""",
-        on_d,
-    )
-    hm_by_kind: dict[str, dict[str, Any]] = {}
-    for hr in hm_rows:
-        hm_by_kind.setdefault(str(hr["kind"]), {
-            "value": float(hr["value"]),
-            "unit": hr["unit"] or "",
-            "note": _safe_open(sealer, hr["note"]),
-        })
-    sleep_hours = round(hm_by_kind["睡眠"]["value"], 1) if "睡眠" in hm_by_kind else None
-    steps_val = int(round(hm_by_kind["步数"]["value"])) if "步数" in hm_by_kind else None
-    resting_hr = int(round(hm_by_kind["静息心率"]["value"])) if "静息心率" in hm_by_kind else None
+    # 身体指标（睡眠、步数、静息心率：统一走 domains.health_day_metrics / combine_day 口径，绝不伪造默认值）
+    hm_by_kind = await domains.health_day_metrics(conn, on_d)
+    sleep_hours = round(float(hm_by_kind["睡眠"]["value"]), 1) if "睡眠" in hm_by_kind else None
+    steps_val = int(round(float(hm_by_kind["步数"]["value"]))) if "步数" in hm_by_kind else None
+    resting_hr = int(round(float(hm_by_kind["静息心率"]["value"]))) if "静息心率" in hm_by_kind else None
 
     # 读取前一日、当日、次日的真实睡眠备注与真实分段样本（只认真实睡眠/卧床记录，绝不靠心率或熄屏臆测）
     prev_d = on_d - timedelta(days=1)
@@ -2714,15 +2713,19 @@ async def build_daily_review(
         """SELECT on_date, note FROM health_samples
            WHERE kind = ANY($1::text[]) AND on_date = ANY($2::date[]) AND note <> ''
            ORDER BY id DESC LIMIT 30""",
-        ["睡眠", "卧床时间"],
+        domains.health_kind_aliases_for(["睡眠", "卧床时间"]),
         [prev_d, on_d, next_d],
     )
     adj_hm_rows = await conn.fetch(
-        "SELECT on_date, note FROM health_metrics WHERE on_date = ANY($1::date[]) AND kind = '睡眠' AND note <> ''",
+        "SELECT on_date, note FROM health_metrics WHERE on_date = ANY($1::date[]) AND kind = ANY($2::text[]) AND note <> ''",
         [prev_d, next_d],
+        domains.health_kind_aliases_for(["睡眠"]),
     )
     prev_sleep_notes: list[str] = []
-    cur_sleep_notes = [hm_by_kind["睡眠"]["note"]] if ("睡眠" in hm_by_kind and hm_by_kind["睡眠"]["note"]) else []
+    cur_sleep_notes = [
+        nt for raw in (hm_by_kind.get("睡眠", {}).get("notes") or [])
+        if (nt := _safe_open(sealer, raw))
+    ]
     nxt_sleep_notes: list[str] = []
     for ahr in adj_hm_rows:
         nt_plain = _safe_open(sealer, ahr["note"])
@@ -2779,21 +2782,16 @@ async def build_daily_review(
         sample_segments=sample_segs_daily,
         active_spans=active_spans_for_sleep,
     )
-    sleep_inferred_tag = ""
-    sleep_extends_only = False
-    sleep_extends_label = ""
-    sleep_mentor_note = ""
-    if sleep_spans and any(sp["source"] in ("health_segments", "health_window", "in_bed") for sp in sleep_spans):
-        # 24h 时间轴按自然日切片展示，但睡眠 KPI 与导师评价一律按完整整觉时长（醒来日归属），绝不拿午夜腰斩后的半截报睡眠不足
-        slp_sum = review_day24.summarize_day_sleep(sleep_spans, on_d)
-        sleep_hours = slp_sum["eval_hours"]
-        sleep_inferred_tag = slp_sum["tag"]
-        sleep_extends_only = bool(slp_sum["extends_only"])
-        sleep_extends_label = str(slp_sum["extends_label"] or "")
-        sleep_mentor_note = str(slp_sum["mentor_note"] or "")
-    elif sleep_hours is None and "卧床时间" in hm_by_kind and hm_by_kind["卧床时间"]["value"] > 0:
-        sleep_hours = round(hm_by_kind["卧床时间"]["value"], 1)
-        sleep_inferred_tag = "按卧床记录"
+    _sl_res = life_state_math.resolve_review_sleep_state(
+        sleep_hours=sleep_hours, sleep_spans=sleep_spans, hm_by_kind=hm_by_kind,
+        sample_segs_daily=sample_segs_daily, on_d=on_d, tz=tz, summarize_fn=review_day24.summarize_day_sleep,
+    )
+    sleep_hours = _sl_res["sleep_hours"]
+    sleep_inferred_tag = _sl_res["sleep_inferred_tag"]
+    sleep_extends_only = _sl_res["sleep_extends_only"]
+    sleep_extends_label = _sl_res["sleep_extends_label"]
+    sleep_mentor_note = _sl_res["sleep_mentor_note"]
+    sleep_account = _sl_res["sleep_account"]
 
     # 睡眠在光谱上的估算段：按还原出的真实睡眠时段对齐小时槽位
     sleep_slots: set[int] = set()
@@ -2860,46 +2858,13 @@ async def build_daily_review(
     # 3. 计划 vs 实况对账（日程、未完顺延约定/步骤、编程手交付）
     day_lo_cal = datetime.combine(on_d, time.min, tz)
     day_hi_cal = day_lo_cal + timedelta(days=1)
-    ev_rows = await conn.fetch(
-        """SELECT * FROM calendar_events
-           WHERE status <> 'cancelled' AND start_at < $2
-             AND (end_at > $1 OR (end_at IS NULL AND start_at >= $1))
-           ORDER BY all_day DESC, start_at ASC, id ASC""",
-        day_lo_cal,
-        day_hi_cal,
-    )
-    events = [calendar_hub.serialize_event_row(er, sealer, tz) for er in ev_rows if er["start_at"]]
+    expanded_evs = await calendar_hub.events_in_window(conn, sealer, day_lo_cal, day_hi_cal, tz_name=tz.key, all_day_first=True)
+    events = [calendar_hub.serialize_event_row(er, sealer, tz) for er in expanded_evs if er["start_at"]]
 
-    # 未兑现约定与连续顺延天数检测
+    # 2026-11-26 用户明确要求去掉自动提取的「顺延」挂账（多为不重要琐事，且会制造红签焦虑）
     people_rows = await conn.fetch("SELECT id, name FROM people")
     p_names = {int(pr["id"]): str(pr["name"]) for pr in people_rows}
-    open_prom_rows = await conn.fetch(
-        """SELECT id, person_id, direction, what, due, created_at
-           FROM promises
-           WHERE NOT done
-             AND (due <= $1 OR (due IS NULL AND created_at < $2))
-           ORDER BY due ASC NULLS LAST, id ASC
-           LIMIT 12""",
-        on_d,
-        win_hi,
-    )
     carryovers: list[dict[str, Any]] = []
-    for pr in open_prom_rows:
-        what_txt = _safe_open(sealer, pr["what"]).strip()
-        if not what_txt:
-            continue
-        anchor_d = pr["due"] or pr["created_at"].astimezone(tz).date()
-        overdue_days = max(0, (on_d - anchor_d).days)
-        pname = p_names.get(int(pr["person_id"])) if pr["person_id"] else ""
-        carryovers.append({
-            "kind": "promise",
-            "id": int(pr["id"]),
-            "title": what_txt,
-            "direction": pr["direction"],
-            "person_name": pname,
-            "due": pr["due"].isoformat() if pr["due"] else "",
-            "overdue_days": overdue_days,
-        })
 
     # 今日编程手交付（dev_deliverables）
     deliv_rows = await conn.fetch(
@@ -2923,17 +2888,10 @@ async def build_daily_review(
         for dr in deliv_rows
     ]
 
-    # 4. 个人花销（只算「个人收支」这本账：煤炉生意和代购都不混进来；退货了的不算）
-    tx_rows = await conn.fetch(
-        """SELECT id, direction, amount, currency, category, merchant, note
-           FROM transactions
-           WHERE dup_of IS NULL AND void_reason = '' AND book = '个人收支' AND on_date = $1
-           ORDER BY id DESC LIMIT 40""",
-        on_d,
-    )
+    # 4. 个人花销（只算「个人收支」这本账中的真实支出与收入，排除内部转账：全天全量汇总总额与笔数，展示明细只留前 40 笔）
+    tx_rows = await domains.personal_day_cashflow(conn, on_d, include_note=True, order_desc=True)
     tx_items: list[dict[str, Any]] = []
-    exp_jpy = 0.0
-    inc_jpy = 0.0
+    exp_jpy = inc_jpy = 0.0
     other_cur_bag: dict[str, float] = {}
     inc_other_bag: dict[str, float] = {}
     for tr in tx_rows:
@@ -2949,24 +2907,24 @@ async def build_daily_review(
                 inc_jpy += amt
             else:
                 inc_other_bag[cur] = inc_other_bag.get(cur, 0.0) + amt
-        sign = "-" if tr["direction"] == "支出" else ("+" if tr["direction"] == "收入" else "")
-        tx_items.append({
-            "id": int(tr["id"]),
-            "direction": tr["direction"],
-            "amount": amt,
-            "currency": cur,
-            "amount_text": f"{sign}{_fmt_yen_or_cur(amt, cur)}",
-            "title": (tr["merchant"] or tr["category"] or "日常流水").strip(),
-            "category": tr["category"] or "日常",
-            "note": _safe_open(sealer, tr["note"])[:120],
-        })
+        if len(tx_items) < 40:
+            sign = "-" if tr["direction"] == "支出" else ("+" if tr["direction"] == "收入" else "")
+            tx_items.append({
+                "id": int(tr["id"]),
+                "direction": tr["direction"],
+                "amount": amt,
+                "currency": cur,
+                "amount_text": f"{sign}{_fmt_yen_or_cur(amt, cur)}",
+                "title": (tr["merchant"] or tr["category"] or "日常流水").strip(),
+                "category": tr["category"] or "日常",
+                "note": _safe_open(sealer, tr["note"])[:120],
+            })
 
-    # 4b. 煤炉（公司）账当天的支出：只汇总给人看、给点评用，不混进个人账（2026-11-15：11-14 用煤炉信用卡买水和饭、
-    #     场贩买卡是合伙进货，个人账一笔没有，页面写「¥0」、点评说成没花钱）
+    # 4b. 煤炉（公司）账当天的支出：全天全量汇总，不混进个人账，展示样本只取前 5 笔
     biz_rows = await conn.fetch(
         """SELECT amount, currency, category, merchant FROM transactions
            WHERE dup_of IS NULL AND void_reason = '' AND owner = '公司' AND on_date = $1 AND direction = '支出'
-           ORDER BY id DESC LIMIT 40""",
+           ORDER BY id DESC""",
         on_d,
     )
     biz_exp_jpy = sum(float(r["amount"] or 0.0) for r in biz_rows if (r["currency"] or "JPY").upper() == "JPY")
@@ -2974,21 +2932,18 @@ async def build_daily_review(
 
     # 5. 今日聊天原话与已存日记（按自然日 00:00–24:00 窗口拉取）
     talk_lines = await daytalk.lines(conn, sealer, on_d, tz, window_override=(win_lo, win_hi))
-    j_rows = await conn.fetch(
-        "SELECT id, mood, body, tags FROM journal WHERE on_date = $1 ORDER BY id DESC LIMIT 5",
-        on_d,
-    )
+    j_items = await domains.list_items(conn, domains.COLLECTIONS["journal"], sealer, since=on_d, until=on_d, limit=5)
     journals = [
         {
             "id": int(jr["id"]),
-            "mood": int(jr["mood"]) if jr["mood"] is not None else None,
-            "body": _safe_open(sealer, jr["body"]),
-            "tags": jr["tags"] or "",
+            "mood": int(jr["mood"]) if jr.get("mood") is not None else None,
+            "body": str(jr.get("body") or ""),
+            "tags": jr.get("tags") or "",
         }
-        for jr in j_rows
+        for jr in j_items
     ]
-    web_cnt = sum(1 for ln in talk_lines if (ln.get("where") or "对话") in ("对话", "助手书房"))
-    qq_cnt = sum(1 for ln in talk_lines if (ln.get("where") or "对话") not in ("对话", "助手书房"))
+    web_cnt = sum(1 for ln in talk_lines if (ln.get("where") or "对话") in ("对话", "虹夏书房", "小夏书房"))
+    qq_cnt = sum(1 for ln in talk_lines if (ln.get("where") or "对话") not in ("对话", "虹夏书房", "小夏书房"))
 
     # 收集今日录音里尚未入库的承诺（供右侧一键收口胶囊使用）
     pending_session_promises: list[dict[str, Any]] = []
@@ -3038,7 +2993,6 @@ async def build_daily_review(
     llm_facts = {
         "date": on_d.isoformat(),
         "scheduled_events": [{"title": e["title"], "start_time": e["start_time"]} for e in events[:10]],
-        "carryovers": carryovers[:8],
         "mac_screen": {"synced": mac_synced, "total_minutes": int(round(mac_active_total)) if mac_synced else "没同步",
                        "deep_minutes": int(round(mac_deep_total)) if mac_synced else "没同步", "top_apps": mac_top_apps},
         "phone_screen": {"synced": phone_synced, "minutes": int(round(phone_usage["minutes"])) if phone_usage else "没同步",
@@ -3046,8 +3000,8 @@ async def build_daily_review(
         "places": [{"label": p["label"], "start_time": p["start_time"], "end_time": p["end_time"]} for p in places[:12]],
         "sleep_hours": sleep_hours if sleep_hours is not None else (sleep_mentor_note or "没测"),
         "steps": steps_val if steps_val is not None else "没测",
-        "personal_expense_jpy": int(round(exp_jpy)) if tx_items else "没记账",
-        "personal_expense_recorded": bool(tx_items),
+        "personal_expense_jpy": int(round(exp_jpy)) if tx_rows else "没记账",
+        "personal_expense_recorded": bool(tx_rows),
         "business_expense_jpy": int(round(biz_exp_jpy)) if biz_rows else "没记账",
         "business_expense_items": biz_items,
         "recording_sessions": [
@@ -3079,33 +3033,18 @@ async def build_daily_review(
         except ValueError:
             mentor_obj = det_mentor
 
-    if refresh_mentor and not cached_fresh:
+    mentor_refresh_status = "cached" if cached_fresh else "deterministic"
+    if refresh_mentor:
         llm_mentor = await _call_daily_mentor_llm(conn, sealer, llm_facts, llm_transport=llm_transport)
         if llm_mentor:
             llm_mentor["facts_hash"] = facts_hash
             mentor_obj = llm_mentor
+            mentor_refresh_status = "refreshed"
+        else:
+            mentor_refresh_status = "failed"
 
-    # 7. 组装 1～3 个无框 30 秒收口胶囊（每个都走可撤销入库）
+    # 7. 组装 1～2 个无框 30 秒收口胶囊（每个都走可撤销入库；已移除自动顺延挂账胶囊）
     wrapup_actions: list[dict[str, Any]] = []
-    if carryovers:
-        top_co = carryovers[0]
-        next_day_iso = (max(on_d, today_d) + timedelta(days=1)).isoformat()
-        co_key = f"daily_postpone_promise:{top_co['id']}:{next_day_iso}"
-        wrapup_actions.append({
-            "item_key": co_key,
-            "label": f"将「{top_co['title'][:20]}」顺延至 {next_day_iso[5:]}",
-            "sub": f"已经拖了 {top_co['overdue_days']} 天" if top_co["overdue_days"] > 0 else "没做完的约定挪到明天",
-            "payload": {
-                "scope": "daily",
-                "on_date": on_d.isoformat(),
-                "item_key": co_key,
-                "kind": "postpone_promise",
-                "title": f"顺延约定：{top_co['title'][:40]}",
-                "promise_id": top_co["id"],
-                "due": next_day_iso,
-            },
-            "applied": applied_daily.get(co_key),
-        })
 
     if pending_session_promises:
         batch_key = f"daily_batch_promises:{on_d.isoformat()}"
@@ -3136,7 +3075,7 @@ async def build_daily_review(
             "applied": applied_daily.get(batch_key),
         })
 
-    # 不再预生成硬拼的 AI 假日记：没有日记时改为「先和助手聊聊今天」，由她采访出本人的思考后再整理落库
+    # 不再预生成硬拼的 AI 假日记：没有日记时改为「先和虹夏聊聊今天」，由她采访出本人的思考后再整理落库
     has_day_substance = bool(day_sessions or events or places or mac_active_total >= 30)
     if not journals and has_day_substance:
         clues: list[str] = []
@@ -3155,7 +3094,7 @@ async def build_daily_review(
         interview_sub = (
             f"围绕今天的{len(day_sessions)}场重点对话和行程聊几句，把你的想法聊完再写成日记"
             if day_sessions
-            else "先让助手问你几个关于今天的问题，聊完你的想法再整理成日记"
+            else "先让小夏问你几个关于今天的问题，聊完你的想法再整理成日记"
         )
         interview_prompt = (
             f"帮我做一下 {on_d.isoformat()} 的日记采访。"
@@ -3223,11 +3162,12 @@ async def build_daily_review(
         tz=tz,
         active_sessions=active_sessions,
         compact=True,
+        place_anchors=place_anchors,
     )
     # 一日总览仅保留本人在书房/对话里说的话（不再用脆弱正则猜闲聊/指令）
     day_talk_lines = [
         ln for ln in talk_lines
-        if (ln.get("where") or "对话") in ("对话", "助手书房") and str(ln.get("text") or "").strip()
+        if (ln.get("where") or "对话") in ("对话", "虹夏书房", "小夏书房") and str(ln.get("text") or "").strip()
     ]
     real_deliverables = [d for d in deliverables if _is_real_deliverable(d)]
     timeline = _build_day_timeline(
@@ -3240,33 +3180,12 @@ async def build_daily_review(
         journals=journals,
     )
 
-    if sleep_hours is not None:
-        sleep_disp = f"{sleep_hours:.1f}h"
-        base_bits: list[str] = []
-        if sleep_inferred_tag:
-            base_bits.append(sleep_inferred_tag)
-        if steps_val is not None:
-            base_bits.append(f"步数 {steps_val:,}")
-        if resting_hr:
-            base_bits.append(f"静息 {resting_hr} bpm")
-        sleep_sub = " · ".join(base_bits) if base_bits else "已同步今日睡眠"
-    elif sleep_extends_only:
-        sleep_disp = sleep_extends_label or "已早睡"
-        base_bits = [sleep_inferred_tag] if sleep_inferred_tag else []
-        if steps_val is not None:
-            base_bits.append(f"步数 {steps_val:,}")
-        if resting_hr:
-            base_bits.append(f"静息 {resting_hr} bpm")
-        sleep_sub = " · ".join(base_bits) if base_bits else "当晚提前入睡至次日"
-    elif steps_val is not None:
-        sleep_disp = f"{steps_val:,} 步"
-        sleep_sub = "当日无睡眠记录" + (f" · 静息 {resting_hr} bpm" if resting_hr else "")
-    elif resting_hr is not None:
-        sleep_disp = f"{resting_hr} bpm"
-        sleep_sub = "静息心率 · 当日无睡眠记录"
-    else:
-        sleep_disp = "未同步"
-        sleep_sub = "身体数据待同步"
+    sleep_kpi = life_state_math.build_review_sleep_kpi(
+        sleep_account=sleep_account, sleep_hours=sleep_hours, sleep_inferred_tag=sleep_inferred_tag,
+        sleep_extends_only=sleep_extends_only, sleep_extends_label=sleep_extends_label,
+        steps_val=steps_val, resting_hr=resting_hr,
+    )
+    sleep_disp, sleep_sub = sleep_kpi["display"], sleep_kpi["sub"]
 
     conv_sub_parts: list[str] = []
     if pending_session_promises:
@@ -3386,15 +3305,7 @@ async def build_daily_review(
                 "synced_until": phone_horizon_daily.astimezone(tz).isoformat() if phone_horizon_daily is not None else None,
                 "pending_after": phone_horizon_hm or None,
             },
-            "sleep": {
-                "synced": bool(sleep_hours is not None or sleep_extends_only),
-                "any_body_synced": bool(sleep_hours is not None or sleep_extends_only or steps_val is not None or resting_hr is not None),
-                "hours": sleep_hours,
-                "steps": steps_val,
-                "resting_hr": resting_hr,
-                "display": sleep_disp,
-                "sub": sleep_sub,
-            },
+            "sleep": sleep_kpi,
             "conversations": {
                 "session_count": len(day_sessions),
                 "total_session_count": len(active_sessions),
@@ -3408,42 +3319,27 @@ async def build_daily_review(
                 "income_jpy": int(round(inc_jpy)),
                 "other_currencies": other_cur_bag,
                 "other_income_currencies": inc_other_bag,
-                "tx_count": len(tx_items),
-                "recorded": bool(tx_items),
+                "tx_count": len(tx_rows),
+                "recorded": bool(tx_rows),
                 "business_expense_jpy": int(round(biz_exp_jpy)),
                 # 一笔没记时写「没记」，不写 ¥0：没记账不等于没花钱
-                "display": (" + ".join(exp_parts) if exp_parts else _fmt_yen_or_cur(0, "JPY")) if tx_items else "没记",
+                "display": (" + ".join(exp_parts) if exp_parts else _fmt_yen_or_cur(0, "JPY")) if tx_rows else "没记",
                 "sub": " · ".join(x for x in (
-                    f"个人账 {len(tx_items)} 笔" if tx_items else "点一下跟助手说花了什么",
+                    f"个人账 {len(tx_rows)} 笔" if tx_rows else "点一下跟小夏说花了什么",
                     f"煤炉账 {_fmt_yen_or_cur(biz_exp_jpy, 'JPY')}" if biz_rows else "",
                 ) if x),
             },
         },
-        "reconcile": {
-            "events": events,
-            "carryovers": carryovers,
-            "deliverables": deliverables,
-        },
-        "finance": {
-            "items": tx_items,
-            "expense_text": " + ".join(exp_parts),
-            "income_text": " ".join(inc_parts),
-        },
-        "sessions": {
-            "items": active_sessions,
-            "noise_count": len(noise_sessions),
-        },
+        "reconcile": {"events": events, "carryovers": carryovers, "deliverables": deliverables},
+        "finance": {"items": tx_items, "expense_text": " + ".join(exp_parts), "income_text": " ".join(inc_parts)},
+        "sessions": {"items": active_sessions, "noise_count": len(noise_sessions)},
         "daytalk": {
-            "total_lines": len(talk_lines),
-            "web_lines": web_cnt,
-            "qq_lines": qq_cnt,
-            "samples": [
-                {"at": ln["at"], "where": ln.get("where") or "对话", "text": ln["text"][:140]}
-                for ln in talk_lines[:6]
-            ],
+            "total_lines": len(talk_lines), "web_lines": web_cnt, "qq_lines": qq_cnt,
+            "samples": [{"at": ln["at"], "where": ln.get("where") or "对话", "text": ln["text"][:140]} for ln in talk_lines[:6]],
             "journals": journals,
         },
         "mentor": mentor_obj,
+        "mentor_refresh_status": mentor_refresh_status,
         "wrapup_actions": wrapup_actions[:3],
     }
 

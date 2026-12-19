@@ -1,6 +1,6 @@
 """到访地点的名字给人看（2026-11-15）。
 
-「日々 Hibi」11-15 之前用手机默认语言反查地址，推上来的是「1-1, Kanda Nishikicho」「Tokyo Chiyoda Kanda Nishikicho」，
+「日々 Hibi」11-15 之前用手机默认语言反查地址，推上来的是「23-1, Kanda Nishikicho 3-Chōme」「Tokyo Chiyoda Kanda Nishikicho」，
 一日复盘的时间线、足迹和录音标题都直接拿来用。Hibi 已改成按日语反查；这里只管显示：
 - 门牌号不要（「23-1, 」），「3-Chōme」写成「3丁目」；
 - 东京 23 区、11-09 起库里出现过的町名换成日文；没收录的保持原样，不猜；
@@ -19,10 +19,10 @@ WARDS = {
     "shibuya": "渋谷区", "nakano": "中野区", "suginami": "杉並区", "toshima": "豊島区", "kita": "北区", "arakawa": "荒川区",
     "itabashi": "板橋区", "nerima": "練馬区", "adachi": "足立区", "katsushika": "葛飾区", "edogawa": "江戸川区",
 }
-# Common Tokyo town romaji-to-kanji lookup table
+# 11-09 至 11-15 库里出现过的町名（共 24 条到访）；以后 Hibi 推上来的就是日文了
 TOWNS = {
     "kanda nishikicho": "神田錦町", "uchikanda": "内神田", "otemachi": "大手町", "mita": "三田", "minamiazabu": "南麻布",
-    "shiba": "芝", "yayoicho": "弥生町", "takadanobaba": "高田馬場", "nishiikebukuro": "西池袋",
+    "shiba": "芝", "yayoicho": "弥生町", "takadanobaba": "高田馬場", "nishiwaseda": "西早稲田", "nishiikebukuro": "西池袋",
     "nishishinjuku": "西新宿",
 }
 _DROP = {"tokyo", "東京都", "東京", "japan", "日本"}
@@ -55,11 +55,11 @@ def _words(text: str) -> list[str]:
     return out
 
 
-_JA_BANCHI_RE = re.compile(r"^(?P<town>\D*?[\u3040-\u30ff\u4e00-\u9fff])(?P<chome>\d+)-\d+(?:-\d+)?$")
+_JA_BANCHI_RE = re.compile(r"^(?P<town>\D*?[\u3040-\u30ff\u4e00-\u9fff])(?P<chome>\d+)(?:丁目-?|-)\d+(?:-\d+)?$")
 
 
 def name(raw: str) -> str:
-    """「1-1, Kanda Nishikicho」→「神田錦町3丁目」；日文的「弥生町1-19-6」→「弥生町2丁目」（门牌不要）。"""
+    """「23-1, Kanda Nishikicho 3-Chōme」→「神田錦町3丁目」；日文的「弥生町2-19-6」「和田1丁目3-14」→「弥生町2丁目」「和田1丁目」（门牌不要）。"""
     s = (raw or "").strip()
     if not s:
         return s

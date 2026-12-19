@@ -1,4 +1,4 @@
-"""测试助手自留地零信任沙盒 (sanctuary.py)。
+"""测试虹夏自留地零信任沙盒 (sanctuary.py)。
 
 覆盖核心不变量：
 1. 自留地造物表与 CRUD：
@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import pytest
 import pytest_asyncio
@@ -303,3 +304,79 @@ async def test_sanctuary_http_routes(pool, setup_059, test_sealer, monkeypatch):
         assert "nosniff" in r_render.headers["X-Content-Type-Options"]
         assert "SAMEORIGIN" in r_render.headers["X-Frame-Options"]
         assert "<!DOCTYPE html>" in r_render.text
+
+        base = "/api/sanctuary/creations"
+        async with pool.acquire() as conn:
+            made = await sanctuary.create_creation(conn, slug="test-cost-step", title="试算", kind="mini_tool",
+                                                    code_html='<input id="price" type="range" data-chat-state>')
+            # 没碰滑块就要求加一个参数，也要知道具体是哪件作品。
+            focus = await sanctuary.kit_focus(conn, test_sealer, {"area":"sanctuary", "object":"slug:test-cost-step"},
+                                              None, Principal("owner", "test"))
+            assert (focus["id"], focus["version"], focus["reader_state"]) == ("test-cost-step", 1, {})
+        path = base + "/test-cost-step"
+        assert (await client.get(path + "?preview=previous")).status_code == 404
+        r = await client.post(path + "/heart", json={"heart":1, "shelf_area":"economy"})
+        assert r.status_code == 200 and r.json()["shelf_area"] == "economy"
+        assert (await client.post(path + "/heart", json={"heart":1, "shelf_area":"elsewhere"})).status_code == 400
+        async with pool.acquire() as conn:
+            await sanctuary.update_creation(conn, "test-cost-step", base_version=1, code_html="<p>加上包装</p>")
+            await sanctuary.create_creation(conn, slug="test-another", title="别的", kind="mini_tool", code_html="<p>新</p>")
+        preview = (await client.get(path + "?preview=previous")).json()
+        assert preview["preview"] and preview["id"] == made["id"] and preview["version"] == 1
+        assert "reader_script" not in preview and "price" in preview["code_html"]
+        saved = (await client.get(base + "?saved=1&limit=1")).json()
+        assert [(s["slug"],s["shelf_area"],s["version"]) for s in saved] == [("test-cost-step","economy",2)]
+        assert "code_html" not in saved[0]
+        assert (await client.post(path + "/heart", json={"heart":0})).json()["shelf_area"] is None
+        assert not any(c["slug"]=="test-cost-step" for c in (await client.get(base+"?saved=1")).json())
+        assert (await client.get(path)).json()["code_html"] == "<p>加上包装</p>"
+
+        async with pool.acquire() as conn:
+            await sanctuary.create_creation(
+                conn, slug="test-kit-merge", kind="mini_tool", title="进度", placement="desk",
+                widget_type="board", widget_spec={"title": "进度", "sections": [
+                    {"id": "list", "type": "checklist", "title": "清单", "allow_add": True,
+                     "items": [{"id": "a", "label": "甲"}, {"id": "b", "label": "乙"}]},
+                ]},
+            )
+        kv = "/api/sanctuary/creations/test-kit-merge/kv/kit_state"
+
+        async def save(state):
+            response = await client.put(kv, json={"value": json.dumps(state)})
+            assert response.status_code == 200, response.text
+
+        # 模拟旧版 iOS 的整份快照，然后从两个连接各改一项。
+        old_snapshot = {"sections": {"list": {"checked": {}, "added": []}}, "updated_at": "2026-12-01T00:00:00Z"}
+        await save(old_snapshot)
+        await asyncio.gather(
+            save({"sections": {"list": {"checked": {"a": True}, "added": [{"id": "u_a", "label": "新增甲"}]}}}),
+            save({"sections": {"list": {"checked": {"b": True}, "added": [{"id": "u_b", "label": "新增乙"}]}}}),
+        )
+        # 旧应用照样能发勾选与取消勾选，重放已带上的新增项也不会重复。
+        await save({"sections": {"list": {"checked": {"a": False}, "added": [{"id": "u_a", "label": "新增甲"}]}},
+                    "updated_at": "2026-12-01T00:01:00Z"})
+        result = await client.get(kv)
+        assert result.status_code == 200, result.text
+        saved = json.loads(result.json()["value"])["sections"]["list"]
+        assert saved["checked"] == {"a": False, "b": True}
+        assert sorted(it["id"] for it in saved["added"]) == ["u_a", "u_b"]
+
+
+def test_web_inject_strict_csp_prepends_head_and_opens_body_for_bare_scripts():
+    import subprocess
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parent.parent
+    code = """
+import assert from 'node:assert/strict';
+globalThis.document = { documentElement: { dataset: {} } };
+globalThis.window = { matchMedia: () => ({ matches: false }) };
+const { injectStrictCsp } = await import('./hakoniwa/static/space/sanctuary-view.js');
+const bare = injectStrictCsp('<!-- <head> --><script>document.body.innerHTML="ok"</script>');
+assert.match(bare, /^<!DOCTYPE html><head><meta charset="utf-8"><meta name="viewport"[^>]*><meta http-equiv="Content-Security-Policy"/i);
+assert.ok(bare.indexOf('</head><body><!-- <head> --><script>') > 0, 'bare script must run inside open <body>');
+const emb = injectStrictCsp('<div>hi</div>', { embedded: true });
+assert.ok(emb.includes('ResizeObserver') && emb.endsWith('</body>'));
+"""
+    r = subprocess.run(["node", "--input-type=module", "-e", code], cwd=repo, capture_output=True, text=True, timeout=15)
+    assert r.returncode == 0, r.stdout + r.stderr

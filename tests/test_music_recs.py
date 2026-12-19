@@ -123,7 +123,11 @@ async def test_in_library_respects_version_tags_and_does_not_cross_substitute():
 @pytest.mark.asyncio
 async def test_junk_avoided_and_queued_songs_are_left_out_while_missing_dur_tv_size_and_long_songs_pass():
     pool = await music_recs.build(
-        [lib("k1", "夜の歌 (オリジナル・カラオケ)", "甲歌手", plays=0), lib("ok", "夜の歌", "甲歌手"),
+        [lib("k1", "夜の歌 (オリジナル・カラオケ)", "甲歌手", plays=0),
+         lib("mc_hot", "MC2", "ヰ世界情緒", album="CANDY LIVE", plays=8),
+         lib("mc_live", "MC12I SCREAM LIVE", "花譜", album="I SCREAM LIVE", plays=5),
+         lib("drama_hot", "ボーナスドラマ", "THE IDOLM@STER", plays=4),
+         lib("ok", "夜の歌", "甲歌手"),
          lib("banned_alt", "少放的歌 (Cover)", "丙歌手")],
         {"ytm_home": [on("youtube:nodur", "没时长", "乙歌手", dur=0), on("youtube:long", "两小时合集", "乙歌手", dur=7200),
                       on("youtube:tv", "青春 (TV Size)", "乙歌手", dur=89), on("youtube:epic", "十五分钟长曲", "乙歌手", dur=900),
@@ -131,7 +135,7 @@ async def test_junk_avoided_and_queued_songs_are_left_out_while_missing_dur_tv_s
                       on("youtube:banned", "少放的歌", "丙歌手"), on("youtube:good", "昼の歌", "乙歌手")]},
         sig=music_recs.signals([]), avoid={"online:youtube:queued"}, heard=set(), long_ago=LONG_AGO,
         avoided=[{"title": "少放的歌", "artist": "丙歌手"}])
-    # 没时长、TV Size、15分钟正规长曲全部放行；纯伴奏、2小时合集、队列已有、拉黑曲（含曲库他版）全部滤掉
+    # 没时长、TV Size、15分钟正规长曲全部放行；纯伴奏、高频播过的整专 MC/广播剧、2小时合集、队列已有、拉黑曲全部滤掉
     assert sorted(s["id"] for s in pool) == ["ok", "online:youtube:epic", "online:youtube:good", "online:youtube:nodur", "online:youtube:tv"]
 
 
@@ -267,7 +271,7 @@ async def test_explore_asks_platforms_for_adjacent_artists_instead_of_more_of_th
     oc = Online()
     seeds = [{"title": "听完的歌", "artist": "乙歌手", "outcome": "finished"}]
     await music_recs.online_candidates(oc, {"title": "正在放", "artist": "甲歌手"}, ["甲歌手"], random.Random(1), style="explore", seeds=seeds)
-    assert [c for c in oc.calls if c[0] == "fm"] == [("fm", {}), *[("fm", {"mode": "EXPLORE"})] * music_recs.EXPLORE_FM_CALLS]
+    assert [c for c in oc.calls if c[0] == "fm"] == [("fm", {"batches": "4"}), *[("fm", {"mode": "EXPLORE", "batches": "3"})] * music_recs.EXPLORE_FM_CALLS]
     assert ("ytm-radio", {"q": "听完的歌 乙歌手"}) in oc.calls and ("ytm-radio", {"q": "正在放 甲歌手"}) in oc.calls
     assert not [c for c in oc.calls if c[0] == "search"]                        # 探索时不去搜常听歌手的歌
 
@@ -299,3 +303,170 @@ async def test_style_is_remembered_and_only_known_styles_are_taken(pool, clean):
         with pytest.raises(ValueError):
             await music_recs.set_style(conn, "wild", "owner")
         assert await music_recs.get_style(conn) == "explore"
+
+
+@pytest.mark.asyncio
+async def test_recent_session_skips_demotes_skipped_artist_in_pool_for():
+    """最近 2 小时内被切掉的歌与同歌手其他歌在 pool_for 候选打分里立刻降权，超出窗口的不受影响。"""
+    music_recs._CACHE.clear()
+    now_dt = datetime(2026, 11, 27, 6, 55, tzinfo=timezone.utc)
+    recent = [
+        {"song_id": "online:youtube:skip1", "title": "旧天地", "artist": "被切歌手", "outcome": "skipped", "started_at": "2026-11-27T06:45:00+00:00"},
+        {"song_id": "online:youtube:old1", "title": "老切歌", "artist": "老歌手", "outcome": "skipped", "started_at": "2026-11-27T02:00:00+00:00"},
+        {"song_id": "online:youtube:fin1", "title": "听完的歌", "artist": "好听歌手", "outcome": "finished", "started_at": "2026-11-27T06:50:00+00:00"},
+    ]
+    skips = music_recs.recent_session_skips(recent, now_dt)
+    assert [x["id"] for x in skips] == ["online:youtube:skip1"]
+
+    class MiniOnline:
+        async def browse(self, kind, params):
+            if kind == "ytm-home":
+                return {"tracks": [
+                    on("youtube:skip1", "旧天地", "被切歌手"),
+                    on("youtube:skip2", "同歌手另一首", "被切歌手"),
+                    on("youtube:fresh1", "全新好歌", "新歌手甲"),
+                ]}
+            return {"tracks": []}
+
+        async def search(self, *a, **kw):
+            return {"tracks": []}
+
+    pool = await music_picks.pool_for(
+        Library(),
+        {"top_artists": []},
+        None,
+        set(),
+        set(),
+        random.Random(1),
+        online=MiniOnline(),
+        plays=[],
+        style="explore",
+        recent=recent,
+        local_now=now_dt,
+    )
+    by_id = {s["id"]: s for s in pool}
+    assert "online:youtube:skip1" not in by_id
+    assert by_id["online:youtube:fresh1"]["score"] > by_id["online:youtube:skip2"]["score"]
+
+
+@pytest.mark.asyncio
+async def test_fsrs_rediscovery_lifts_dormant_favorite_above_recently_looped_song():
+    now_dt = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+    recent_played = (now_dt - timedelta(hours=6)).isoformat()
+    dormant_played = (now_dt - timedelta(days=45)).isoformat()
+    skipped_played = (now_dt - timedelta(days=20)).isoformat()
+
+    # 边界保护：缺失/非法/未来时间均返回 0.0，不影响既有合成夹具
+    assert music_recs.fsrs_rediscovery_delta({"playCount": 5}, 3, 0, now=now_dt) == 0.0
+    assert music_recs.fsrs_rediscovery_delta({"played": "bad-ts"}, 3, 0, now=now_dt) == 0.0
+    assert music_recs.fsrs_rediscovery_delta({"played": "2099-01-01T00:00:00Z"}, 3, 0, now=now_dt) == 0.0
+
+    # FSRS 幂律遗忘提取单调性：久违佳曲 > 2–7天平滑期 > 近期刚听；切歌主导不触发重逢加分
+    d45 = music_recs.fsrs_rediscovery_delta({"played": dormant_played, "playCount": 6, "starred": True}, 4, 0, now=now_dt)
+    d14 = music_recs.fsrs_rediscovery_delta({"played": (now_dt - timedelta(days=14)).isoformat(), "playCount": 6, "starred": True}, 4, 0, now=now_dt)
+    d3 = music_recs.fsrs_rediscovery_delta({"played": (now_dt - timedelta(days=3)).isoformat(), "playCount": 6, "starred": True}, 4, 0, now=now_dt)
+    d6h = music_recs.fsrs_rediscovery_delta({"played": recent_played, "playCount": 6, "starred": True}, 4, 0, now=now_dt)
+    d_skip = music_recs.fsrs_rediscovery_delta({"played": skipped_played, "playCount": 4, "starred": False}, 1, 3, now=now_dt)
+    assert d45 > d14 > d3 > 0.0
+    assert d6h < -0.2
+    assert d_skip == 0.0
+
+    sig = music_recs.signals(plays(
+        *[("循环歌", "甲歌手", "finished")] * 4,
+        *[("沉睡红心", "甲歌手", "finished")] * 4,
+        ("切歌多", "甲歌手", "finished"),
+        ("切歌多", "甲歌手", "skipped"),
+        ("切歌多", "甲歌手", "skipped"),
+        ("切歌多", "甲歌手", "skipped"),
+    ))
+    pool = await music_recs.build(
+        [
+            lib("L-recent", "循环歌", "甲歌手", plays=6, played=recent_played, starred=True),
+            lib("L-dormant", "沉睡红心", "甲歌手", plays=6, played=dormant_played, starred=True),
+            lib("L-skip", "切歌多", "甲歌手", plays=4, played=skipped_played, starred=False),
+        ],
+        {},
+        sig=sig,
+        avoid=set(),
+        heard={"L-recent", "L-dormant", "L-skip"},
+        long_ago=(now_dt - timedelta(days=30)).isoformat(),
+        now=now_dt,
+    )
+    assert [s["id"] for s in pool] == ["L-dormant", "L-recent", "L-skip"]
+    assert pool[0]["status"] == "很久没听"
+
+
+
+# ---------- 推荐批次：记下从哪个入口推的，按批次和播放对上（迁移 208） ----------
+
+async def _play(conn, pid, sid, outcome, *, batch="", by="user", started=None, source=""):
+    await conn.execute("""INSERT INTO music_plays(owner, play_id, song_id, reason, outcome, queued_by, started_at, rec_batch, play_source)
+                          VALUES ('owner', $1, $2, 'ended', $3, $4, $5, $6, $7)""",
+                       pid, sid, outcome, by, started or datetime.now(timezone.utc), batch, source)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_log_picks_records_where_the_batch_came_from_and_its_order(pool, clean):
+    songs = [{"id": "s1", "title": "一", "artist": "甲", "routes": ["ytm_home"]},
+             {"id": "s2", "title": "二", "artist": "乙", "routes": ["ne_daily"]},
+             {"id": "", "title": "没有编号的不记"}]
+    async with pool.acquire() as conn:
+        await music_recs.log_picks(conn, "owner", "b-radio", songs, surface="radio", station="radar")
+        await music_recs.log_picks(conn, "owner", "b-plain", songs)                       # 不说来处：还是原来的 pick
+        await music_recs.log_picks(conn, "owner", "b-odd", songs, surface="不认识的来处")  # 来处不认识也退回 pick，不写脏值
+        rows = await conn.fetch("SELECT batch, song_id, surface, station, slot FROM music_rec_picks ORDER BY id")
+    assert [tuple(r) for r in rows] == [
+        ("b-radio", "s1", "radio", "radar", 1), ("b-radio", "s2", "radio", "radar", 2),
+        ("b-plain", "s1", "pick", "", 1), ("b-plain", "s2", "pick", "", 2),
+        ("b-odd", "s1", "pick", "", 1), ("b-odd", "s2", "pick", "", 2),
+    ]
+
+
+def test_tag_batch_stamps_every_song_with_its_batch_and_surface():
+    songs = [{"id": "s1", "title": "一"}, {"id": "s2", "title": "二"}]
+    assert music_recs.tag_batch(songs, "b1", "radio") == [
+        {"id": "s1", "title": "一", "recBatch": "b1", "recSurface": "radio"},
+        {"id": "s2", "title": "二", "recBatch": "b1", "recSurface": "radio"},
+    ]
+    assert "recBatch" not in songs[0]      # 不改调用方手里的那一份
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_route_stats_match_plays_by_batch_and_fall_back_to_the_time_window_only_for_old_plays(pool, clean):
+    async with pool.acquire() as conn:
+        await music_recs.log_picks(conn, "owner", "new", [{"id": "s1", "title": "一", "artist": "甲", "routes": ["ytm_home"]}])
+        await music_recs.log_picks(conn, "owner", "new2", [{"id": "s2", "title": "二", "artist": "乙", "routes": ["ne_daily"]}])
+        await music_recs.log_picks(conn, "owner", "old", [{"id": "s3", "title": "三", "artist": "丙", "routes": ["lib_artist"]}])
+        soon = datetime.now(timezone.utc) + timedelta(minutes=5)
+        # s1：带批次的播放，就算是「用户」排的也认 —— 电台和新发现是他自己点的，不是她排进队列的
+        await _play(conn, "p1", "s1", "finished", batch="new", by="user")
+        # s2：推出去 12 小时内放过同一首，但那次播放属于别的批次：不算这一批推中的
+        await _play(conn, "p2", "s2", "finished", batch="some-other-batch", by="nijika", started=soon)
+        # s3：老的播放记录没带批次，还是按原来的办法认
+        await _play(conn, "p3", "s3", "skipped", by="nijika", started=soon)
+        stats = await music_recs.route_stats(conn, "owner")
+    assert stats["ytm_home"] == {"picked": 1, "played": 1, "finished": 1, "skipped": 0}
+    assert stats["ne_daily"] == {"picked": 1, "played": 0, "finished": 0, "skipped": 0}     # 推了还没放：不当作不爱听
+    assert stats["lib_artist"] == {"picked": 1, "played": 1, "finished": 0, "skipped": 1}
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_surface_stats_separate_each_entry_point(pool, clean):
+    async with pool.acquire() as conn:
+        for surface in ("radio", "foryou_daily", "nijika"):
+            await music_recs.log_picks(conn, "owner", f"b-{surface}", [
+                {"id": f"{surface}-1", "title": "一", "artist": "甲", "routes": ["ytm_home"]},
+                {"id": f"{surface}-2", "title": "二", "artist": "乙", "routes": ["ne_daily"]},
+                {"id": f"{surface}-3", "title": "三", "artist": "丙", "routes": ["lib_artist"]}], surface=surface)
+        await _play(conn, "r1", "radio-1", "finished", batch="b-radio", source="radio")
+        await _play(conn, "r2", "radio-2", "skipped", batch="b-radio", source="radio")
+        await _play(conn, "d1", "foryou_daily-1", "skipped", batch="b-foryou_daily", source="foryou_daily")
+        await _play(conn, "n1", "nijika-1", "finished", batch="b-nijika", source="nijika")
+        await _play(conn, "n2", "nijika-2", "finished", batch="b-nijika", source="nijika")
+        await _play(conn, "n3", "nijika-3", "finished", batch="b-nijika", source="nijika")
+        got = await music_recs.surface_stats(conn, "owner")
+    assert got == {
+        "radio": {"picked": 3, "generated": 3, "presented": 0, "chosen": 2, "batches": 1, "played": 2, "finished": 1, "skipped": 1},
+        "foryou_daily": {"picked": 3, "generated": 3, "presented": 0, "chosen": 1, "batches": 1, "played": 1, "finished": 0, "skipped": 1},
+        "nijika": {"picked": 3, "generated": 3, "presented": 0, "chosen": 3, "batches": 1, "played": 3, "finished": 3, "skipped": 0},
+    }

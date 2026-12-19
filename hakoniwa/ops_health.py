@@ -1,11 +1,11 @@
 """箱庭自身外部能力的故障信号。
 
 调用方在成功 / 失败时记一笔。连续失败达到阈值后 open_since 有值，算「开着的故障」；
-成功则清掉。界面和助手读 list_open，不再把长期坏着的东西叫「暂时」。
+成功则清掉。界面和虹夏读 list_open，不再把长期坏着的东西叫「暂时」。
 
 阈值：连续失败 ≥ OPEN_AFTER_FAILS，或首次失败后超过 OPEN_AFTER 仍没成功。
 
-KNOWN 里只列真的接了信号的（2026-11-15 审查：原来列了六项，只有汇率在记，助手的工具说明却写着曲库、邮件、模型网关也有）。
+KNOWN 里只列真的接了信号的（2026-11-15 审查：原来列了六项，只有汇率在记，虹夏的工具说明却写着曲库、邮件、模型网关也有）。
 要加一项：先让调用方记成功和失败，再加进 KNOWN。
 """
 
@@ -53,6 +53,11 @@ def bind_pool(pool: asyncpg.Pool | None) -> None:
     global _pool
     _pool = pool
     _noted.clear()
+
+
+def get_pool() -> asyncpg.Pool | None:
+    """读取当前进程绑定的连接池（供 brain/llm.py 记账复用，不跨模块摸私有变量 _pool）。"""
+    return _pool
 
 
 async def note(key: str, ok: bool, error: str = "", *, pool: asyncpg.Pool | None = None) -> None:

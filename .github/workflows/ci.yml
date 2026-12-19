@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: pgvector/pgvector:pg16
         env:
           POSTGRES_USER: hakoniwa
           POSTGRES_PASSWORD: hakoniwa_ci_password
@@ -39,7 +39,7 @@ jobs:
 
       - name: Check JS module syntax
         run: |
-          for f in $(find hakoniwa/static -name '*.js' ! -path '*/vendor/*' ! -path '*/agent-ui/*'); do
+          for f in $(find hakoniwa/static -name '*.js' ! -path '*/vendor/*' ! -path '*/agent-ui/*' ! -path '*/dist/*'); do
             node --input-type=module --check < "$f"
           done
 

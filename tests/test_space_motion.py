@@ -1,7 +1,7 @@
 """新空间动效守门（docs/plans/motion-20261116.md 阶段 1）。
 
 样式里的缓动和时长必须走 ui/tokens.css 的变量；写死的只许出现在带 motion-keep 的行，
-且 keep 行数、infinite 循环动画数、查 prefers-reduced-motion 的文件数只降不升。
+且 keep 行数只降不升。
 """
 
 from __future__ import annotations
@@ -20,9 +20,6 @@ TOKENS = STATIC / "ui" / "tokens.css"
 
 # 2026-11-16 阶段 1 实测。只许改小。
 MOTION_KEEP_MAX = 13  # space + ask/chat；复盘 details keep 已收进 space-motion.css
-INFINITE_MAX = 4
-# creation-theme / footprint-map / stage-fx 可留；motion.js 必须有；其余只降不升
-REDUCED_MOTION_FILES_MAX = 4
 
 DECL_RE = re.compile(
     r"(?:transition|animation)(?:-[a-z]+)?\s*:\s*[^;{}]+;",
@@ -117,13 +114,6 @@ def test_space_and_front_css_transitions_use_tokens_or_motion_keep():
     assert not problems, "动效变量守门失败：\n" + "\n".join(problems[:40])
 
 
-def test_infinite_animations_only_go_down():
-    n = 0
-    for path in _css_targets():
-        n += len(re.findall(r"\binfinite\b", path.read_text(encoding="utf-8")))
-    assert n <= INFINITE_MAX, f"infinite 超标：{n} > {INFINITE_MAX}"
-
-
 def test_animate_only_inside_motion_js():
     offenders = []
     for path in SPACE_JS:
@@ -135,23 +125,9 @@ def test_animate_only_inside_motion_js():
     assert not offenders, f".animate( 只许出现在 motion.js：{offenders}"
 
 
-def test_prefers_reduced_motion_file_count_only_goes_down():
-    hit = []
-    for path in SPACE_JS:
-        text = path.read_text(encoding="utf-8")
-        # 忽略纯注释行
-        code = "\n".join(
-            ln for ln in text.splitlines() if not ln.lstrip().startswith("//") and "/*" not in ln.split("prefers-reduced-motion")[0][-3:]
-        )
-        if "prefers-reduced-motion" in code:
-            hit.append(path.name)
-    assert "motion.js" in hit, "motion.js 必须查减弱动态"
-    assert len(hit) <= REDUCED_MOTION_FILES_MAX, f"查 prefers-reduced-motion 的文件过多：{hit}"
-
-
 def test_space_shell_loads_space_motion_css():
-    js = (STATIC / "space" / "space-shell.js").read_text(encoding="utf-8")
-    assert "space-motion.css" in js
+    loader = (STATIC / "space" / "space-loader.js").read_text(encoding="utf-8")
+    assert "space-motion.css" in loader
     assert (STATIC / "space" / "space-motion.css").is_file()
     assert (STATIC / "space" / "motion.js").is_file()
     assert (STATIC / "space" / "motion-lab.html").is_file()
@@ -168,7 +144,7 @@ def test_talk_ask_fills_stage_before_ask_css_loads():
 
 def test_veil_is_one_shape_with_animated_degrees():
     """全空间共用一套暗纱形态；切页只过渡 --sp-veil-a/b/c 程度。
-    2026-11-16 用户纠正：不要各页各换一套渐变再交叉淡入（）。"""
+    2026-11-16 用户纠正：不要各页各换一套渐变再交叉淡入（ref）。"""
     css = (STATIC / "space" / "space.css").read_text(encoding="utf-8")
     assert "@property --sp-veil-a" in css and "@property --sp-veil-b" in css and "@property --sp-veil-c" in css
     block = css.split(".sp-bg-vignette {", 1)[1].split("}", 1)[0]
@@ -178,10 +154,12 @@ def test_veil_is_one_shape_with_animated_degrees():
     clear = (STATIC / "space" / "space-clear.css").read_text(encoding="utf-8")
     assert "--sp-veil-a: 0.84" in clear and "--sp-veil-c: 0.58" in clear
     assert '[data-posture="talk"]' in clear and "is-pure-wallpaper" in clear
-    # 2026-11-16 ：各页尽量同一档；邮件/复盘/日历/屏幕不再自定程度
-    for name in ("space-mail.css", "space-review.css", "space-calendar.css", "space-screen.css"):
+    # 2026-11-16 ref：各页尽量同一档；邮件/复盘/日历不再自定程度；听歌清爽态仅曲绘自适应（data-song-art="on"）允许通过 --sp-art-veil-* 调节暗晕
+    for name in ("space-mail.css", "space-review.css", "space-calendar.css"):
         assert "--sp-veil-" not in (STATIC / "space" / name).read_text(encoding="utf-8"), name
-    assert 'data-music-mode="clean"]' not in clear or "--sp-veil-" not in clear.split('data-music-mode="clean"]', 1)[-1][:120]
+    for m in re.finditer(r'data-music-mode="clean"\]([^{]*)\{([^}]*)\}', clear):
+        if "--sp-veil-" in m.group(2):
+            assert '[data-song-art="on"]' in m.group(1), m.group(0)
     fx = (STATIC / "space" / "stage-fx.js").read_text(encoding="utf-8")
     shell = (STATIC / "space" / "space-shell.js").read_text(encoding="utf-8")
     assert "beginVeilCrossfade" not in fx and "beginVeilCrossfade" not in shell

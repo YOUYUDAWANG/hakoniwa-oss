@@ -1,6 +1,6 @@
-"""发版只跑受影响的测试（用户 2026-11-12 定的，年轮 ），所以挑漏了就等于没测。
+"""发版只跑受影响的测试（用户 2026-11-12 定的，年轮 ref），所以挑漏了就等于没测。
 
-2026-11-15 全量里悄悄红了 5 个测试，引入它们的提交一个都没挑中对应测试（年轮 ）。
+2026-11-15 全量里悄悄红了 5 个测试，引入它们的提交一个都没挑中对应测试（年轮 ref）。
 下面先用当时漏挑的真实改动把挑选规则钉住，再在一个小的假仓库里把每条规则单独验一遍。
 """
 
@@ -145,11 +145,12 @@ def test_unreadable_symlinked_asset_dir_does_not_break_selection(toy_repo, tmp_p
     # 线上 hakoniwa/static/nijika 是指向网盘挂载的软链，挂载断了一 stat 就是 Input/output error（2026-11-15 部署后实测）
     outside = tmp_path_factory.mktemp("s10")
     (outside / "elsewhere.js").write_text("export const x = 1\n", encoding="utf-8")
-    (toy_repo / "hakoniwa/static/nijika").symlink_to(outside, target_is_directory=True)
+    broken_dir = toy_repo / "hakoniwa/static/nijika"
+    broken_dir.symlink_to(outside, target_is_directory=True)
     real_stat = Path.stat
 
     def broken_mount(self, *args, **kwargs):
-        if "nijika" in str(self):
+        if self == broken_dir or broken_dir in self.parents:
             raise OSError(5, "Input/output error", str(self))
         return real_stat(self, *args, **kwargs)
 
@@ -206,6 +207,9 @@ def test_deploy_gate_picks_only_the_necessary_tests_by_default(monkeypatch, caps
     assert "tests/test_auth.py" in fixture_picked and "tests/test_backend_standard.py" in fixture_picked
     assert "tests/test_space_ask_gate.py" in affected_tests.select_necessary(REPO, ["frontend/src/ask.tsx"])
     assert "tests/test_deploy_script.py" in affected_tests.select_necessary(REPO, ["scripts/some_helper.py"])
+    assert {"tests/test_ingest_gate.py", "tests/test_self_evolve.py"}.issubset(affected_tests.select_necessary(REPO, ["deploy/ingest-gate.sh"]))
+    assert "tests/test_self_evolve.py" in affected_tests.select_necessary(REPO, ["evalbench/helper.py"])
+    assert {"tests/test_t3_dispatch.py", "tests/test_self_evolve.py"}.issubset(affected_tests.select_necessary(REPO, ["deploy/hands/self_evolve_lifecycle.py"]))
 
     # 命令行：默认是必要的那套，--wide 才是连带的那套
     monkeypatch.setattr(affected_tests, "collect_changed_files", lambda *a, **k: quota_fix)
@@ -215,3 +219,136 @@ def test_deploy_gate_picks_only_the_necessary_tests_by_default(monkeypatch, caps
     assert affected_tests.main(["--repo", str(REPO), "--wide"]) == 0
     assert len(capsys.readouterr().out.split()) > len(default_out)
 
+
+
+def test_finance_and_ebook_changes_select_their_own_regressions():
+    for path in ("hakoniwa/finance.py", "hakoniwa/shop.py"):
+        assert "tests/test_books.py" in affected_tests.select_tests_for_paths(REPO, [path])
+    for path in ("hakoniwa/books.py", "hakoniwa/books_http.py"):
+        selected = affected_tests.select_tests_for_paths(REPO, [path])
+        assert "tests/test_ebooks.py" in selected
+        assert "tests/test_books.py" not in selected
+        assert affected_tests.select_necessary(REPO, [path]) == ["tests/test_ebooks.py"]
+
+
+def test_mac_align_worker_change_picks_its_regressions():
+    changed = ["deploy/mac/music-lyrics-align.py"]
+    assert "tests/test_music_lyrics_offset.py" in affected_tests.select_necessary(REPO, changed)
+    assert "tests/test_music_lyrics_offset.py" in affected_tests.select_tests_for_paths(REPO, changed)
+
+
+def test_select_necessary_auto_fallback_and_subdir_and_indirect_db_fixtures(tmp_path):
+    """未登记模块自动回退最专一直接/1跳测试、扫描子目录属性测试、多行括号注释 import 不丢、间接 DB fixture 不漏检。"""
+    r = tmp_path
+    _write(r, "hakoniwa/__init__.py", "")
+    _write(r, "hakoniwa/helper_mod.py", "def h():\n    return 1\n")
+    _write(r, "hakoniwa/sub_inner.py", "def inner():\n    return 2\n")
+    _write(r, "hakoniwa/caller_mod.py", "from .sub_inner import (\n    inner,  # 含右括号注释 (ok)\n)\n")
+    _write(r, "tests/test_caller_mod.py", "from hakoniwa import caller_mod\ndef test_c():\n    assert caller_mod\n")
+    _write(r, "tests/property/test_prop_helper.py", "from hakoniwa import helper_mod\ndef test_h():\n    assert helper_mod.h() == 1\n")
+    _write(
+        r,
+        "tests/test_indirect_db.py",
+        "import pytest\n@example.com\ndef app_client(clean):\n    return clean\ndef test_uses_db(app_client):\n    assert app_client\n",
+    )
+    _write(
+        r,
+        "tests/test_usefixtures_db.py",
+        "import pytest\n@example.com('pool')\ndef test_mark_db():\n    assert True\n",
+    )
+    assert affected_tests.select_necessary(r, ["hakoniwa/helper_mod.py"]) == ["tests/property/test_prop_helper.py"]
+    assert affected_tests.select_necessary(r, ["hakoniwa/sub_inner.py"]) == ["tests/test_caller_mod.py"]
+    assert affected_tests.tests_need_database(r, ["tests/test_indirect_db.py"]) is True
+    assert affected_tests.tests_need_database(r, ["tests/test_usefixtures_db.py"]) is True
+    # 真实仓库中 http_core 与无同名测试的关键模块不再返回空集
+    assert affected_tests.select_necessary(REPO, ["hakoniwa/http_core.py"]) == ["tests/test_api_wrapper.py"]
+    assert affected_tests.select_necessary(REPO, ["hakoniwa/workshop_rules.py"]) != []
+    assert affected_tests.select_necessary(REPO, ["hakoniwa/music_integrity_cache.py"]) != []
+
+
+def test_select_necessary_complement_scan_importer_specificity_and_extended_db_detection(tmp_path):
+    """回归覆盖（Grok 4.7 Blocking #4 & Non-blocking #6/#7）：
+    1) 多个属性测试排在前面时仍扫描全列表补齐业务互补测试（不只看 direct[1]）；
+    2) 1 跳上游回退优先依赖数更少的专一模块，而非字典序靠前的大杂烩入口；
+    3) autouse DB fixture、间接地 usefixtures、直接 create_pool() 调用均能正确检出需要数据库。
+    """
+    r = tmp_path
+    _write(r, "hakoniwa/__init__.py", "")
+    _write(r, "hakoniwa/target_mod.py", "def run():\n    return 1\n")
+    _write(r, "hakoniwa/leaf_inner.py", "def v():\n    return 1\n")
+    _write(r, "hakoniwa/extra_a.py", "x = 1\n")
+    _write(r, "hakoniwa/extra_b.py", "x = 2\n")
+    # aaa_hub 字典序靠前但依赖 3 个模块；zzz_specific 字典序靠后但只依赖 leaf_inner
+    _write(r, "hakoniwa/aaa_hub.py", "from . import leaf_inner, extra_a, extra_b\n")
+    _write(r, "hakoniwa/zzz_specific.py", "from . import leaf_inner\n")
+    _write(r, "tests/test_aaa_hub.py", "from hakoniwa import aaa_hub\ndef test_a(): pass\n")
+    _write(r, "tests/test_zzz_specific.py", "from hakoniwa import zzz_specific\ndef test_z(): pass\n")
+    # 两个更专一的 property 测试排在前面，业务测试排在第 3 位
+    _write(r, "tests/property/test_prop_a.py", "from hakoniwa import target_mod\ndef test_p1(): pass\n")
+    _write(r, "tests/property/test_prop_b.py", "from hakoniwa import target_mod\ndef test_p2(): pass\n")
+    _write(r, "tests/test_target_biz.py", "from hakoniwa import target_mod, extra_a\ndef test_b(): pass\n")
+
+    picked = affected_tests.select_necessary(r, ["hakoniwa/target_mod.py"])
+    assert "tests/property/test_prop_a.py" in picked
+    assert "tests/test_target_biz.py" in picked
+    assert len(picked) == 2
+
+    assert affected_tests.select_necessary(r, ["hakoniwa/leaf_inner.py"]) == ["tests/test_zzz_specific.py"]
+
+    # DB 检测：autouse、间接 usefixtures、直接 create_pool
+    _write(
+        r,
+        "tests/test_autouse_db.py",
+        "import pytest\n@example.com(autouse=True)\ndef _seed(clean):\n    return clean\ndef test_ok(): pass\n",
+    )
+    _write(
+        r,
+        "tests/test_indirect_usefixtures_db.py",
+        "import pytest\n@example.com\ndef db_ready(pool):\n    return pool\n"
+        "@pytest.mark.usefixtures('db_ready')\ndef test_ok(): pass\n",
+    )
+    _write(
+        r,
+        "tests/test_direct_pool_call.py",
+        "from hakoniwa import db\nasync def test_raw():\n    p = await db.create_pool('dsn')\n",
+    )
+    _write(
+        r,
+        "tests/test_pure_stub_create_pool.py",
+        "async def create_pool(dsn):\n    return None\ndef test_stub():\n    assert True\n",
+    )
+    assert affected_tests.tests_need_database(r, ["tests/test_autouse_db.py"]) is True
+    assert affected_tests.tests_need_database(r, ["tests/test_indirect_usefixtures_db.py"]) is True
+    assert affected_tests.tests_need_database(r, ["tests/test_direct_pool_call.py"]) is True
+    assert affected_tests.tests_need_database(r, ["tests/test_pure_stub_create_pool.py"]) is False
+    # 真实仓库验证：autouse/direct pool 的测试文件不再漏判
+    if (REPO / "tests/test_stage2_outing_and_signals.py").is_file():
+        assert affected_tests.tests_need_database(REPO, ["tests/test_stage2_outing_and_signals.py"]) is True
+    # 核心安全/路由/媒体模块绝不可零覆盖
+    for critical in ("hakoniwa/http_core.py", "hakoniwa/privacy_scan.py", "hakoniwa/cinema_extras.py"):
+        assert affected_tests.select_necessary(REPO, [critical]), f"核心模块 {critical} 返回空集"
+
+
+def test_runtime_invariants_mapping_and_db_detection():
+    """27 条运行时不变量已纳入日常影响筛选与数据库按需检测，且不误伤无关模块。"""
+    bridge_lease_picked = set(affected_tests.select_necessary(REPO, ["hakoniwa/bridge_lease.py"]))
+    assert {
+        "tests/runtime_invariants/test_f1_identity_and_fifo.py",
+        "tests/runtime_invariants/test_f3_lease_and_recovery.py",
+        "tests/test_bridge_lease.py",
+    } <= bridge_lease_picked
+
+    exit_gate_picked = set(affected_tests.select_necessary(REPO, ["deploy/runtime/exit_gate/__init__.py"]))
+    assert {
+        "tests/runtime_invariants/test_f4_privilege_and_taint.py",
+        "tests/runtime_invariants/test_f5_attribution_and_cards.py",
+    } <= exit_gate_picked
+
+    harness_picked = set(affected_tests.select_necessary(REPO, ["tests/runtime_invariants/_pg_runtime.py"]))
+    assert set(affected_tests.RUNTIME_INVARIANT_FILES) <= harness_picked
+
+    assert affected_tests.tests_need_database(REPO, ["tests/runtime_invariants/test_f1_identity_and_fifo.py"]) is True
+    assert affected_tests.tests_need_database(REPO, ["tests/runtime_invariants/test_f4_privilege_and_taint.py"]) is True
+
+    obs_picked = affected_tests.select_tests_for_paths(REPO, ["hakoniwa/observatory.py"])
+    assert not any(p.startswith("tests/runtime_invariants/") for p in obs_picked)

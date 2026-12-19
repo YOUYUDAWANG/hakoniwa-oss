@@ -1,8 +1,9 @@
-"""agent_host_15 侧一次性密钥零知识落地、0600 权限、日志脱敏与回合结束覆写销毁单测。"""
+"""WSL 侧一次性密钥零知识落地、0600 权限、日志脱敏与回合结束覆写销毁单测。"""
 
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import stat
 import sys
@@ -10,7 +11,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-WSL_DIR = ROOT / "deploy" / "agent_host_15"
+WSL_DIR = ROOT / "deploy" / "runtime"
 
 
 def _load_wsl_module(mod_name: str, filename: str):
@@ -21,6 +22,33 @@ def _load_wsl_module(mod_name: str, filename: str):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def test_generated_ui_uses_hermes_result_and_keeps_source_out_of_chat():
+    from hakoniwa.chat_bridge_runtime import extract_tool_log
+    from hakoniwa.nijika_bridge import _build_bridge_transcript
+    from hakoniwa.plain_chat import nijika_ops
+
+    daemon = _load_wsl_module("_test_daemon_inline", "nijika_hermes_daemon.py")
+    tb = daemon._tb
+    tool = "mcp_alife_hakoniwa_nijika_sanctuary"
+    args = {"op": "inline", "title": "视角", "code_html": "<script>private()</script>"}
+    receipt = {"ok": True, "slug": "ui-abc", "inline_markdown": "[视角](hakoniwa://creation/ui-abc)"}
+    assert "code_html" not in daemon.sanitize_args_preview(args)
+    for envelope in ({"result": json.dumps(receipt)}, {"result": receipt}, {"structuredContent": receipt}):
+        raw = json.dumps(envelope)
+        ref = daemon.sanitize_args_preview(tb.chat_tool_args(tool, args, raw))
+        assert ref == {"op": "inline", "slug": "ui-abc"}
+        calls = [{"tool": tool, "args": ref, "ok": True}]
+        log = extract_tool_log(_build_bridge_transcript("", "看这里", calls, []))
+        assert nijika_ops({"tool_log": log}) == [{"type": "page", "slug": "ui-abc"}]
+        assert not tb.is_awaiting_user_selection_result(tool, raw)
+    for envelope in ({"result": {**receipt, "ok": False}}, {"error": "denied", "result": receipt}, None):
+        assert "slug" not in tb.chat_tool_args(tool, {**args, "slug": "unbound"}, envelope)
+    assert tb.chat_tool_args("terminal", {}, receipt) == {}
+    assert tb.is_awaiting_user_selection_result("mcp_alife_hakoniwa_chat_interact", {
+        "result": json.dumps({"ok": True, "end_turn_reason": "awaiting_user_selection"}),
+    })
 
 
 def test_wsl_ephemeral_secret_materialize_prompt_and_shred(tmp_path):
@@ -94,14 +122,14 @@ async def test_web_secret_reaches_wsl_consumer_and_is_erased(pool, clean, settin
     expected = hmac.digest(value.encode(), b"delivery challenge", "sha256")
     monkeypatch.setattr(plain_chat, "NIJIKA_POLL", 0.01)
     async with running(settings, monkeypatch, Gateway()) as ac:
-        await pool.execute("UPDATE nijika_bridge_state SET host='agent_host_15-nijika', last_seen_at=now() WHERE id=1")
+        await pool.execute("UPDATE nijika_bridge_state SET host='wsl-nijika', last_seen_at=now() WHERE id=1")
         tid = await new_thread(ac)
         send = asyncio.create_task(ac.post(f"/api/chat/threads/{tid}/secret", json={
             "secret_name": "DELIVERY_TEST", "label": "隔离验收", "value": value,
         }))
         try:
             await until(lambda: plain_chat._jobs and newest_job().run_id is not None)
-            task = (await nijika_bridge.poll_and_claim(pool, server.state.sealer, host="agent_host_15-nijika",
+            task = (await nijika_bridge.poll_and_claim(pool, server.state.sealer, host="wsl-nijika",
                                                         wait_sec=0, lane="chat"))["task"]
             assert task and task["run_id"] == newest_job().run_id
             ctx = task["context"]

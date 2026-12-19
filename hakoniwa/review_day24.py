@@ -249,7 +249,8 @@ def resolve_day_sleep_spans(
     for item in results:
         s_dt, e_dt = item["start"], item["end"]
         end_lbl = "24:00" if e_dt >= win_hi else e_dt.strftime("%H:%M")
-        if merged_out and s_dt <= merged_out[-1]["end"] + timedelta(minutes=15):
+        same_source = merged_out and merged_out[-1].get("source") == item.get("source")
+        if same_source and s_dt <= merged_out[-1]["end"] + timedelta(minutes=15):
             prev = merged_out[-1]
             prev["end"] = max(prev["end"], e_dt)
             prev["minutes"] = int(round((prev["end"] - prev["start"]).total_seconds() / 60.0))
@@ -1044,14 +1045,14 @@ def _attach_companions_and_format(
             kind = "sleep"
             badge = "睡眠"
             # 找对应的睡眠来源说明与跨午夜连贯标注
-            hit_sp = next((
+            block_lo = win_lo + timedelta(minutes=r["start_off"])
+            block_hi = win_lo + timedelta(minutes=r["end_off"])
+            overlaps = [
                 sp for sp in sleep_spans
-                if _overlap_minutes(
-                    win_lo + timedelta(minutes=r["start_off"]),
-                    win_lo + timedelta(minutes=r["end_off"]),
-                    sp["start"], sp["end"],
-                ) >= 15
-            ), None)
+                if _overlap_minutes(block_lo, block_hi, sp["start"], sp["end"]) >= 15
+            ]
+            staged = [sp for sp in overlaps if sp.get("source") != "in_bed"]
+            hit_sp = (staged or overlaps or [None])[0]
             if r["start_off"] >= 1080:
                 title = "夜间入睡"
             elif r["start_off"] >= 660:

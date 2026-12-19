@@ -1,8 +1,8 @@
 """实际在跑什么：到各台机器上看一眼，整理成一份清单（inventory 表）。
 
 来源和采集方式：
-- cloud_server（Oracle Linux）：systemd 系统和用户服务、定时器、podman 容器、监听端口、cloudflared 隧道的域名路由、规格、密钥文件的位置。
-- macbook、workstation_4（macOS）：launchd 常驻任务、监听端口、容器、brew 服务、隧道路由、本地仓库、规格、密钥文件和钥匙串条目的位置。
+- oci（Oracle Linux）：systemd 系统和用户服务、定时器、podman 容器、监听端口、cloudflared 隧道的域名路由、规格、密钥文件的位置。
+- macbook、macmini（macOS）：launchd 常驻任务、监听端口、容器、brew 服务、隧道路由、本地仓库、规格、密钥文件和钥匙串条目的位置。
 - home（Windows）：规格、显卡、非微软的服务和计划任务、监听端口。
 - github：仓库列表（gh）。
 - cpa：模型网关接了哪些模型厂商（用管家配的 key 拉 /models）。
@@ -56,14 +56,25 @@ _secret_files() {  # $1 $2 是 stat 的参数（两个平台写法不同），�
 }
 _secret_scan() {  # 在自己放服务和项目的目录里按文件名找像密钥的文件（环境变量文件、.key、.pem、名字带 token/secret 的）；源码和依赖目录不看
   local IFS=$'\n' roots=() r
-  for r in "$HOME/services" "$HOME/projects"; do [ -d "$r" ] && roots+=("$r"); done
+  for r in "$HOME/services" "$HOME/claude code" "$HOME/Developer"; do [ -d "$r" ] && roots+=("$r"); done
   [ ${#roots[@]} -gt 0 ] || return 0
   set -f
   _secret_files "$1" "$2" $(find "${roots[@]}" -maxdepth 3 -type f \
     \( -name '.env*' -o -name '*.env' -o -name '*.key' -o -name '*.pem' -o -name '*token*' -o -name '*secret*' -o -name 'credentials*' \) \
-    -not -path '*/node_modules/*' -not -path '*/.venv/*' -not -path '*/.git/*' -not -path '*/site-packages/*' -not -path '*/tests/*' \
+    -not -path '*/node_modules/*' -not -path '*/.venv/*' -not -path '*/.git/*' -not -path '*/site-packages/*' -not -path '*/tests/*' -not -path '*/hakoniwa-worktrees/*' -not -path '*/.build/*' -not -path '*/dist/*' \
     -not -name '*.py' -not -name '*.js' -not -name '*.ts' -not -name '*.tsx' -not -name '*.go' -not -name '*.rs' -not -name '*.md' -not -name '*.sh' \
     -not -name '*.html' -not -name '*.css' -not -name '*.lock' -not -name 'cert*.pem' -not -name '*cert.pem' 2>/dev/null | sort | head -500)
+  set +f
+}
+_config_secret_scan() {  # ~/.config 与 ~/.hakoniwa 里的凭据/API Key 位置（只记路径、权限、改动时间、.env 变量名，绝不读值）
+  local IFS=$'\n' roots=() r
+  for r in "$HOME/.config" "$HOME/.hakoniwa"; do [ -d "$r" ] && roots+=("$r"); done
+  [ ${#roots[@]} -gt 0 ] || return 0
+  set -f
+  _secret_files "$1" "$2" $(find "${roots[@]}" -maxdepth 2 -type f \
+    \( -name '.env*' -o -name '*.env' -o -name '*.key' -o -name '*.pem' -o -name '*.pass' -o -name '*-key' -o -name '*api_key*' -o -name '*api-key*' -o -name '*token*' -o -name '*secret*' -o -name 'credentials*' -o -name 'hosts.yml' \) \
+    -not -path '*/cache/*' -not -path '*/tmp/*' -not -path '*/runtime/*' -not -path '*/backups/*' -not -path '*/logs/*' \
+    -not -name '*.py' -not -name '*.js' -not -name '*.ts' -not -name '*.md' -not -name '*.sh' -not -name '*.lock' -not -name '*.log' -not -name '*.bak*' -not -name '*.plist*' 2>/dev/null | sort | head -200)
   set +f
 }
 """
@@ -113,6 +124,7 @@ sec containers p_containers
 sec listen p_listen
 p_secrets() {
   _secret_scan -c '%a|%Y'
+  _config_secret_scan -c '%a|%Y'
   _secret_files -c '%a|%Y' "$HOME"/.ssh/id_* "$HOME"/.config/rclone/rclone.conf "$HOME"/.agent-autoloop/master.key "$HOME"/.cloudflared/*.json "$HOME"/.config/gh/hosts.yml
 }
 sec tunnel p_tunnel
@@ -158,7 +170,7 @@ p_listen() {  # lsof 什么都没找到也退出 1：有输出就算采到了
   printf '%s\n' "$out" | LC_ALL=C awk 'NR>1{print $9"|"$1}' | LC_ALL=C sort -u
 }
 p_containers() {  # 没装 docker 就是没有容器。OrbStack / Docker Desktop 的 socket 不在默认位置：依次试默认、OrbStack、/var/run、Docker Desktop。
-  # 引擎没开（socket 不存在、没人听：workstation_3 的 OrbStack 就是，docker 报 dial unix ...docker.sock: no such file；Docker Desktop 留下的旧 socket 报 connection refused）
+  # 引擎没开（socket 不存在、没人听：Mac mini 的 OrbStack 就是，docker 报 dial unix ...docker.sock: no such file；Docker Desktop 留下的旧 socket 报 connection refused）
   # = 没有在跑的容器，按空算；别的错（权限、超时……）才是真出错，算没采到。
   command -v docker >/dev/null || return 0
   local fmt='{{.Names}}|{{.Image}}|{{.State}}|{{.Status}}|{{.Ports}}' out s rc real="" tmp
@@ -197,7 +209,7 @@ p_tunnel() {
 }
 p_repos() {
   local d r
-  for d in "$HOME/projects"/*/; do
+  for d in "$HOME/claude code"/*/; do
     [ -d "$d/.git" ] || continue
     r=$(git -C "$d" remote get-url origin 2>/dev/null || git -C "$d" remote get-url github 2>/dev/null)
     echo "$(basename "$d")|$r|$(git -C "$d" log -1 --format=%cI 2>/dev/null)|$(git -C "$d" status --porcelain 2>/dev/null | wc -l | tr -d ' ')|$(git -C "$d" rev-parse --abbrev-ref HEAD 2>/dev/null)"
@@ -212,6 +224,7 @@ sec containers p_containers
 sec brew p_brew
 p_secrets() {
   _secret_scan -f '%Lp|%m'
+  _config_secret_scan -f '%Lp|%m'
   _secret_files -f '%Lp|%m' "$HOME"/.ssh/id_* "$HOME"/.config/rclone/rclone.conf "$HOME"/.agent-autoloop/master.key "$HOME"/.cloudflared/*.json "$HOME"/.config/gh/hosts.yml \
     "$HOME"/.codex/auth.json "$HOME"/.claude/.credentials.json "$HOME"/.gemini/oauth_creds.json "$HOME"/.aws/credentials
 }
@@ -223,7 +236,7 @@ p_keychain() {  # 只看条目名和改动时间：不带 -d，不解密、不�
     /"svce"<blob>="/ { s = $0; sub(/.*"svce"<blob>="/, "", s); sub(/"$/, "", s); svce = s }
     /"mdat"<timedate>=/ { if (match($0, /"[0-9]{14}Z/)) mdat = substr($0, RSTART + 1, 14) }
     END { if (svce != "") print svce "|" mdat }' \
-    | grep -iE '^(nenrin|hakoniwa|autoloop|agent-autoloop|antigravity|cursor|codex|grok|claude)' | sort -u
+    | grep -iE '^(nenrin|alife|hakoniwa|autoloop|agent-autoloop|cpa|mercari|selection|roleworld|antigravity|cursor|codex|grok|claude|uk\.hachimi)' | sort -u
   return 0
 }
 sec tunnel p_tunnel
@@ -298,7 +311,7 @@ SYSTEM_UNIT_RE = re.compile(r"^(systemd-|dbus|getty@|user@|user-runtime-dir@|pod
 
 
 # 分区：采集按分区报告采全了没有，只有采全的分区才拿来判断谁不见了。
-# 分区名是采集端（Mac 上的 collect）和写库端（cloud_server 上的 ingest）的约定，两边版本可能不一样，别随便改名。
+# 分区名是采集端（Mac 上的 collect）和写库端（OCI 上的 ingest）的约定，两边版本可能不一样，别随便改名。
 PARTS: dict[str, tuple[str, ...]] = {
     "linux": ("host", "system_units", "user_units", "containers", "listen", "tunnel", "secrets"),
     "macos": ("host", "launchd", "brew", "containers", "listen", "tunnel", "repos", "secrets", "keychain"),
@@ -312,7 +325,7 @@ PART_LABELS = {"host": "规格", "system_units": "系统服务", "user_units": "
                "secrets": "密钥文件", "keychain": "钥匙串"}
 GONE_AFTER = 2  # 连续几次完整采集都没看到才算消失
 GITHUB_LIMIT = 300
-FUTURE_SLACK = timedelta(minutes=10)  # 采集端和 cloud_server 的时钟允许差这么多
+FUTURE_SLACK = timedelta(minutes=10)  # 采集端和 OCI 的时钟允许差这么多
 
 
 class CollectError(Exception):
@@ -456,7 +469,7 @@ def _units(lines: list[str], user: bool) -> list[dict[str, Any]]:
     return out
 
 
-_SECRET_OWNER = re.compile(r"^~/(?:services|projects)/([^/]+)/")
+_SECRET_OWNER = re.compile(r"^~/(?:services|claude code|Developer|\.config)/([^/]+)/")
 
 
 def _when(epoch: str) -> str | None:
@@ -638,13 +651,29 @@ def parse_models(models: list[str]) -> list[dict[str, Any]]:
 
 
 async def _run(cmd: list[str], stdin: str | None = None, timeout: float = 90) -> str:
-    proc = await asyncio.create_subprocess_exec(*cmd, stdin=asyncio.subprocess.PIPE if stdin is not None else None,
-                                                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
     try:
         out, err = await asyncio.wait_for(proc.communicate(stdin.encode() if stdin is not None else None), timeout)
     except asyncio.TimeoutError as exc:
-        proc.kill()
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        await proc.wait()
         raise CollectError(f"{timeout:.0f} 秒没回") from exc
+    except asyncio.CancelledError:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+        raise
     text = out.decode("utf-8", "replace")
     if proc.returncode not in (0, None) and not text.strip():
         msg = "\n".join(ln for ln in err.decode("utf-8", "replace").splitlines() if "post-quantum" not in ln and not ln.startswith("**"))
@@ -678,7 +707,7 @@ async def collect(source: str, local: set[str], models_fn=None) -> dict[str, Any
         parts = {"repos": {"ok": False, "error": f"列到了上限 {GITHUB_LIMIT} 个，可能没列全"} if len(items) >= GITHUB_LIMIT else {"ok": True}}
     elif platform == "cpa":
         if models_fn is None:
-            raise CollectError("要在 cloud_server 上跑（用管家配的 key）")
+            raise CollectError("要在 OCI 上跑（用管家配的 key）")
         items = parse_models(await models_fn())
         parts = {"models": {"ok": True} if items else {"ok": False, "error": "网关没返回任何模型"}}
     else:

@@ -1,4 +1,4 @@
-"""助手把一件事写进他的日程：新增、排队推外部、他能撤销、没写权限也能先留下；从 Google 同步来的不能改（改删见 test_schedule_change.py）。"""
+"""虹夏把一件事写进他的日程：新增、排队推外部、他能撤销、没写权限也能先留下；从 Google 同步来的不能改（改删见 test_schedule_change.py）。"""
 
 from __future__ import annotations
 
@@ -98,15 +98,15 @@ async def test_she_writes_a_dated_event_and_he_can_undo_it(pool, clean, settings
         action={"type": "schedule_add", "title": "快开始的一件", "date": soon.date().isoformat(), "time": soon.strftime("%H:%M")})
     assert near["ok"] is True
     async with pool.acquire() as c:
+        assert await gcal.remind(c, sealer) == 1
         assert await gcal.remind(c, sealer) == 0
-        assert await c.fetchval("SELECT count(*) FROM events WHERE source='gcal' AND kind='starting'") == 0
         await c.execute(
             """INSERT INTO calendar_events(id, account, calendar_id, event_id, status, summary, location, start_at, end_at, all_day)
                VALUES ('me@example.com/primary/soon', 'me@example.com', 'primary', 'soon', 'confirmed', $1, '', $2, $3, false)""",
             sealer.seal("外部组会"), soon, soon + timedelta(hours=1))
         assert await gcal.remind(c, sealer) == 1
-        title = await c.fetchval("SELECT title FROM events WHERE source='gcal' AND kind='starting'")
-        assert "外部组会" in sealer.open(title) and "快开始的一件" not in sealer.open(title)
+        titles = [sealer.open(row["title"]) for row in await c.fetch("SELECT title FROM events WHERE source='gcal' AND kind='starting'")]
+        assert len(titles) == 2 and any("外部组会" in t for t in titles) and any("快开始的一件" in t for t in titles)
 
     async with pool.acquire() as c:
         undone = await items.undo(c, env, rec["item"], OWNER)
@@ -153,8 +153,8 @@ async def test_she_cannot_change_an_event_already_on_his_schedule(pool, clean, s
     start = datetime(2026, 11, 14, 10, 0, tzinfo=TOKYO)
     async with pool.acquire() as c:
         await c.execute(
-            """INSERT INTO calendar_events(id, account, calendar_id, event_id, status, summary, location, description, start_at, end_at, all_day)
-               VALUES ($1, 'me@example.com', 'primary', 'existing', 'confirmed', $2, '', '', $3, $4, false)""",
+            """INSERT INTO calendar_events(id, account, calendar_id, event_id, status, summary, location, description, start_at, end_at, all_day, organizer_self)
+               VALUES ($1, 'me@example.com', 'primary', 'existing', 'confirmed', $2, '', '', $3, $4, false, false)""",
             gid, sealer.seal("组会"), start, start + timedelta(hours=1))
         before = dict(await c.fetchrow("SELECT * FROM calendar_events WHERE id=$1", gid))
 
@@ -169,7 +169,7 @@ async def test_she_cannot_change_an_event_already_on_his_schedule(pool, clean, s
         actions.parse({"type": "schedule_add", "title": "会", "date": "11月14日"})
 
     async with pool.acquire() as c:
-        with pytest.raises(actions.ActionError, match="Google 日历同步来的"):
+        with pytest.raises(actions.ActionError, match="他人组织的谷歌日历邀请"):
             await actions.execute(c, env, {"type": "schedule_delete", "id": gid}, actions.BUTLER, ref="nope", said=True)
         with pytest.raises(actions.ActionError, match="不是写进他日程"):
             await actions.undo(c, env, {"type": "remove_schedule", "id": gid, "summary": "组会", "all_day": False,
@@ -300,7 +300,7 @@ async def test_undo_during_inflight_create_keeps_cancel_when_response_is_lost(po
                 "start": body["start"],
                 "end": body["end"],
                 # 远端编号是对方生成的，iCalUID 也被换过。扩展属性还在，靠它认回。
-                "iCalUID": "google-rewritten-orphan@example.com",
+                "iCalUID": "user@example.com",
                 "extendedProperties": body.get("extendedProperties") or {},
                 "htmlLink": "https://calendar.google.com/event?eid=orphan",
                 "updated": "2026-11-14T01:02:03Z",
@@ -310,7 +310,7 @@ async def test_undo_during_inflight_create_keeps_cancel_when_response_is_lost(po
             await release.wait()
             raise httpx.ReadError("创建响应丢失")
         if request.method == "GET" and path == "/calendar/v3/calendars/primary/events":
-            if request.url.params.get("privateExtendedProperty"):
+            if posted.is_set() and request.url.params.get("privateExtendedProperty"):
                 return httpx.Response(503, json={"error": {"message": "lookup unavailable"}})
             return httpx.Response(200, json={"items": list(remote.values()), "nextSyncToken": "tok-after-lost-create"})
         if request.method == "DELETE" and path.startswith("/calendar/v3/calendars/primary/events/"):
@@ -416,7 +416,7 @@ async def test_stale_pull_after_uid_delete_does_not_resurrect_cancelled_create(p
                 "start": body["start"],
                 "end": body["end"],
                 # 创建不带资源编号。远端 iCalUID 可能是我们的 uid，也可能被换成别的；清理按扩展属性找到并删掉。
-                "iCalUID": body.get("iCalUID") or "stale-remote-9@example.com",
+                "iCalUID": body.get("iCalUID") or "user@example.com",
                 "extendedProperties": body.get("extendedProperties") or {},
                 "htmlLink": "https://calendar.google.com/event?eid=stale",
                 "updated": "2026-11-14T01:02:03Z",
@@ -547,7 +547,7 @@ async def test_stale_pull_after_remapped_delete_does_not_resurrect_cancelled_cre
                 "start": body["start"],
                 "end": body["end"],
                 # 远端编号是对方生成的，iCalUID 也被换过。扩展属性还在，第一次拉取才能对上并改写主键。
-                "iCalUID": "google-rewritten-remap@example.com",
+                "iCalUID": "user@example.com",
                 "extendedProperties": body.get("extendedProperties") or {},
                 "htmlLink": "https://calendar.google.com/event?eid=remap",
                 "updated": "2026-11-14T01:02:03Z",
@@ -559,7 +559,7 @@ async def test_stale_pull_after_remapped_delete_does_not_resurrect_cancelled_cre
             await release.wait()
             raise httpx.ReadError("创建响应丢失")
         if request.method == "GET" and path == "/calendar/v3/calendars/primary/events":
-            if request.url.params.get("privateExtendedProperty"):
+            if posted.is_set() and request.url.params.get("privateExtendedProperty"):
                 return httpx.Response(503, json={"error": {"message": "lookup unavailable"}})
             # 删除完成后，列表仍交还删除前就拿到的那份 confirmed。远端其实已经没了。
             items = list(snapshot) if serve_stale else list(remote.values())
@@ -700,7 +700,7 @@ async def test_pull_paused_after_cancel_check_does_not_insert_after_undo_and_del
                 "description": body.get("description") or "",
                 "start": body["start"],
                 "end": body["end"],
-                "iCalUID": body.get("iCalUID") or "interleaved-remote-7@example.com",
+                "iCalUID": body.get("iCalUID") or "user@example.com",
                 "extendedProperties": body.get("extendedProperties") or {},
                 "htmlLink": "https://calendar.google.com/event?eid=interleaved7",
                 "updated": "2026-11-14T02:03:04Z",
@@ -875,7 +875,7 @@ async def test_new_schedule_push_uses_remote_short_id_and_the_account_round_succ
     11-15 起创建请求带上本地那条 32 位编号，对方回 400。只要还有一条待推，能写的账号整轮同步都失败。
     现在创建不带编号，扩展属性照旧留着；整轮同步把这条推上去，主键换成对方的短编号，uid 还是原来的。
     """
-    from hakoniwa import mail
+    from hakoniwa import google_oauth
 
     sealer = _sealer(settings)
     async with pool.acquire() as c:
@@ -913,8 +913,8 @@ async def test_new_schedule_push_uses_remote_short_id_and_the_account_round_succ
     async def access_token(http, client, refresh):
         return "tok"
 
-    monkeypatch.setattr(mail, "load_client", load_client)
-    monkeypatch.setattr(mail, "access_token", access_token)
+    monkeypatch.setattr(google_oauth, "load_client", load_client)
+    monkeypatch.setattr(google_oauth, "access_token", access_token)
     remote: dict = {}
     posts: list = []
     async with httpx.AsyncClient(transport=_rejects_client_event_id(remote, posts)) as http:

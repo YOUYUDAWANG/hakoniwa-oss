@@ -1,0 +1,6 @@
+*.xcodeproj/
+DerivedData/
+/Info.plist
+/Yinqi.entitlements
+/macOS/Info.plist
+/macOS/YinqiMac.entitlements

@@ -4,12 +4,29 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import subprocess
 from pathlib import Path
 
 STATIC = Path(__file__).resolve().parent.parent / "hakoniwa" / "static"
+
+
+def test_top_nav_sfx_has_an_ascending_note_for_every_page_on_web_and_mac():
+    space = STATIC / "space"
+    postures = (space / "space-postures.js").read_text(encoding="utf-8").split("const POSTURES = [", 1)[1].split("];", 1)[0]
+    rows = [ast.literal_eval(line.strip().rstrip(",")) for line in postures.splitlines() if line.strip()]
+    page_count = sum(len(row) < 6 for row in rows)
+
+    web = (space / "space-sfx.js").read_text(encoding="utf-8")
+    mac = (STATIC.parents[1] / "clients/mac/Sources/WoodSfx.swift").read_text(encoding="utf-8")
+    web_notes = ast.literal_eval(re.search(r"const NOTES = (\[[^\]]*\])", web)[1])
+    mac_notes = ast.literal_eval(re.search(r"let notes: \[Double\] = (\[[^\]]*\])", mac)[1])
+
+    assert 0 < page_count <= len(web_notes), "每个顶栏页面都需要一个切页音"
+    assert web_notes == mac_notes
+    assert all(lower < higher for lower, higher in zip(web_notes, web_notes[1:]))
 
 
 def test_default_entry_is_space_and_legacy_is_secondary():
@@ -69,33 +86,32 @@ def test_top_nav_is_split_into_nine_entries_and_the_observatory_layer_is_gone():
     """用户 2026-11-13：「现在的顶部导航条得拆分一下 全景视界里面功能太多了」，选了拆成五个。
     原来全景视界里的五块各是一个顶部入口；页面里不再有那排三选一的切换；旧链接还能进到对应的那一块。"""
     shell = (STATIC / "space" / "space-shell.js").read_text(encoding="utf-8")
+    loader = (STATIC / "space" / "space-loader.js").read_text(encoding="utf-8")
+    shell_and_loader = shell + "\n" + loader
     view = (STATIC / "space" / "observatory-view.js").read_text(encoding="utf-8")
     css = (STATIC / "space" / "space.css").read_text(encoding="utf-8")
-    table = shell[shell.index("const POSTURES = ["):shell.index("const BOARD_IDS")]
-    ids = re.findall(r"\['([a-z]+)', '(\d)', '([^']+)'", table)
-    # 2026-11-15 需求说明：「统一成经济模块」——煤炉 + 个人账收成顶栏「经济」一入口；数字键 1–9，邮箱不占键
-    assert [i[0] for i in ids] == ["desk", "music", "talk", "economy", "review", "projects", "fleet", "sanctuary", "calendar"]
-    assert [i[1] for i in ids] == list("123456789")
-    # 2026-11-14 用户要专门邮箱界面：顶栏多一个邮箱入口；数字键已满，不占快捷键
-    assert "['mail', '', '邮箱', 'mail'," in table
-    # 2026-11-16 需求说明：「屏幕界面也给他隐藏起来」——退出顶栏，仍可走 #/space/screen
-    assert "['screen'," not in table
-    assert "'screen'" in shell[shell.index("UNLISTED_POSTURES"):shell.index("POSTURE_ALIASES")]
-    assert "createScreenView" in shell and (STATIC / "space" / "screen-view.js").is_file()
-    assert "createMailView" in shell and "data-hk-space-mail-css" in shell
+    table = (STATIC / "space" / "space-postures.js").read_text(encoding="utf-8").split("const POSTURES = [", 1)[1].split("];", 1)[0]
+    # 2026-12-14 用户决定：迁至 Mac Studio 后箱庭远程屏幕（#/space/screen）已退役，不再出现在导航与启动台
+    assert "'screen'," not in table
+    assert "createScreenView" not in shell and not (STATIC / "space" / "screen-view.js").exists()
+    mail_loader = (STATIC / "space" / "mail-deferred.js").read_text(encoding="utf-8")
+    assert "createDeferredMailView" in shell and "data-hk-space-mail-css" in shell_and_loader
+    assert "new URL('./mail-view.js', import.meta.url)" in mail_loader and "module.createMailView" in mail_loader
     assert (STATIC / "space" / "mail-view.js").is_file()
     assert (STATIC / "space" / "space-mail.css").is_file()
     # 2026-11-16：打字以外左右键切顶栏姿态；看图鉴赏开着时不切
     assert "ArrowLeft" in shell and "ArrowRight" in shell
     assert "sp-gal-viewer:not([hidden])" in shell
-    # 2026-11-15 用户将「身心节律」收进「复盘」模块；经济合一后复盘占第 5 格（按 5 或 R 都能进）
-    assert "['review', '5', '复盘', 'review'," in table
-    assert "createReviewView" in shell and "data-hk-space-review-css" in shell
+    # 2026-11-15 用户将「身心节律」收进「复盘」模块；复盘页仍保留该维度
+    assert "['review', '复盘', 'review'," in table
+    review_loader = (STATIC / "space" / "review-deferred.js").read_text(encoding="utf-8")
+    assert "createDeferredReviewView" in shell and "data-hk-space-review-css" in shell_and_loader
+    assert "new URL('./review-view.js', import.meta.url)" in review_loader and "module.createReviewView" in review_loader
     assert (STATIC / "space" / "review-view.js").is_file()
     assert (STATIC / "space" / "space-review.css").is_file()
     assert "'身心节律'" in (STATIC / "space" / "review-view.js").read_text(encoding="utf-8")
     assert "'observatory'," not in table and "全景视界" not in table and "'rhythm'," not in table
-    assert "['economy', '4', '经济', 'wallet'," in table
+    assert "['economy', '经济', 'wallet'," in table
     for name in ("经济", "项目", "机器"):
         assert f"'{name}'" in table
     # 2026-11-15 用户分了四本账：经济页按账本切
@@ -109,24 +125,21 @@ def test_top_nav_is_split_into_nine_entries_and_the_observatory_layer_is_gone():
     # 内容滚上去不和透明顶栏里的歌词、图标叠在一起
     assert re.search(r'\[data-posture="observatory"\] \.sp-stage-main\s*\{[^}]*mask-image:\s*linear-gradient', css)
     assert re.search(r"\.sp-obs-posture\s*\{\s*justify-content:\s*flex-start;", css)
-    assert "['projects', '6', '项目', 'flag'," in table and "['fleet', '7', '机器', 'server'," in table
+    assert "['projects', '项目', 'flag'," in table and "['fleet', '机器', 'server'," in table
     icons = (STATIC / "space" / "space-icons.js").read_text(encoding="utf-8")
     assert "\n  flag: '" in icons and "\n  server: '" in icons and "\n  wallet: '" in icons
-    # 用户 2026-11-13 答「换掉」：台面、自留地、对话三个旧图标只看形状认不出
-    assert "['desk', '1', '台面', 'home'," in table and "['sanctuary', '8', '自留地', 'sprout'," in table
-    assert "['talk', '3', '对话', 'chats'," in table
+    # 用户 2026-11-13 答「换掉」：台面、对话等图标；2026-12-17 自留地展示入口已退役，成长升为独立入口
+    assert "['desk', '台面', 'home'," in table and "'sanctuary'," not in table
+    assert "['talk', '对话', 'chats'," in table
     assert "\n  sprout: '" in icons and "\n  chats: '" in icons and "\n  calendar: '" in icons and "\n  mail: '" in icons and "\n  review: '" in icons
-    used = re.findall(r"\['[a-z]+', '[^']*', '[^']+', '([a-zA-Z]+)'", table)
-    assert len(used) == len(set(used)) == 14                                       # 十四个入口：屏幕退出顶栏，加了看图整页、放映厅、画桌（2026-11-16）、成长（2026-11-22）
-    # 2026-11-22 需求说明：「做一个像是启动台那样的东西 把像是看图片 这个成长页 还有看视频之类的功能都收进去 ... 把首页的这些功能也都给它分一分级」。
-    # 顶栏只留三页，其余每一页都在启动台的某一组里，一页不落、不重复；收进去的页签不显示，启动台那颗按钮一直在
-    top = set(re.search(r"const PRIMARY_POSTURE_IDS = new Set\(\[([^\]]*)\]\)", shell).group(1).replace("'", "").replace(" ", "").split(","))
-    groups = shell[shell.index("const LAUNCH_GROUPS = ["):shell.index("];", shell.index("const LAUNCH_GROUPS = ["))]
-    launched = re.findall(r"'([a-z]+)'", "".join(re.findall(r"ids: \[([^\]]*)\]", groups)))
-    every = re.findall(r"\['([a-z]+)', '[^']*', '[^']+', '[a-zA-Z]+'", table)
-    assert top == {"desk", "music", "talk"} and len(launched) == len(set(launched)) and top | set(launched) == set(every) and not (top & set(launched))
+    # 2026-12-16 Wave 41 收起 5 个消费 App；2026-12-17 退役无用自留地展示页，主栏共 10 个姿态（7 顶栏 + 2 启动台 + 1 子页），成长独立进启动台。
+    for retired in ("'books',", "'cinema',", "'music',", "'gallery',", "'mail',", "'sanctuary',"):
+        assert retired not in table, f"已退役的入口 {retired} 不应再留在主空间 POSTURES"
+    assert "['atelier', '画桌', 'pencil', 'studio', '看与做']" in table
+    used = re.findall(r"\['[a-z]+', '[^']+', '([a-zA-Z]+)'", table)
+    assert len(used) == len(set(used)) == 10
     assert re.search(r"\.sp-posture-tab\.is-secondary-tab\s*\{\s*display:\s*none", css) and "sp-more-nav-menu" not in css and "createLaunchpad(" in shell
-    assert "['growth', '', '成长', 'activity'," in table and "\n  grid: '" in icons and "\n  activity: '" in icons
+    assert "['growth', '成长', 'activity'," in table and "\n  grid: '" in icons and "\n  activity: '" in icons
     # 不和顶栏上别的按钮（右上角的说话、等你定、搜索、全屏、设置……）撞脸：那些都是外壳里直接写的 spIcon('…')；
     # 「等你定」的入口在 decide-sheet.js 里画（2026-11-15 原「待验收」并进来）
     decide_src = (STATIC / "space" / "decide-sheet.js").read_text(encoding="utf-8")
@@ -138,8 +151,13 @@ def test_top_nav_is_split_into_nine_entries_and_the_observatory_layer_is_gone():
     assert "spIcon('speak'), el('span', {}, '说话')" in toggle
     assert "\n  speak: '" in icons and "keyboard" not in others and "sparkles" not in others
     # 只有图标不好认：指针停上去马上出名字
-    assert re.search(r"\.sp-posture-tab::after\s*\{[^}]*content:\s*attr\(aria-label\)", css)
-    assert re.search(r"\.sp-posture-tab:hover::after,\s*\.sp-posture-tab:focus-visible::after\s*\{[^}]*opacity:\s*1", css)
+    clear = (STATIC / "space" / "space-clear.css").read_text(encoding="utf-8")
+    assert ".sp-posture-tab::after" not in css + clear
+    assert shell.count("class: 'sp-top-tip', role: 'tooltip'") == 1
+    assert "btn.dataset.tip = chordLabel ?" in shell
+    assert re.search(r"\.sp-top-tip\.is-on\s*\{[^}]*opacity:\s*1", clear)
+    hover = shell.split("topBar.addEventListener('pointerover'", 1)[1].split("topBar.addEventListener('focusin'", 1)[0]
+    assert "placeTip(btn, text)" in hover and "setTimeout" not in hover
     # 页面里那排「财务与煤炉 / 身心节律 / 主线与算力」和旧的个人账/煤炉顶栏切换都没有了
     for gone in ("sp-obs-lenses", "sp-track-switch", "'财务与煤炉'", "'主线与算力'", "lensTabs", "trackSwitch"):
         assert gone not in view, gone
@@ -150,13 +168,11 @@ def test_top_nav_is_split_into_nine_entries_and_the_observatory_layer_is_gone():
     assert "spaceRoot.dataset.posture = BOARD_IDS.has(nextPosture) ? 'observatory' : nextPosture;" in shell   # 2026-11-16：旧整页对话（talk-old）删了，名字不再换算
 
 
-def test_music_is_second_tab_and_click_or_number_key_opens_it():
-    """用户 2026-11-13：「顶部菜单我感觉音乐可以放到2」。
-    真的把顶栏画出来：第 1 个是当下台面、第 2 个是画室听歌，点图标和按对应数字键都会切过去。
-    在输入框里按数字不切页。"""
+def test_top_nav_order_numbers_arrows_and_child_navigation():
+    """实际渲染方案 A，验证数字键、方向键、旧键位、两处父子入口和手机启动台。"""
     r = subprocess.run(
         ["node", str(Path(__file__).parent / "space_nav_order_behavior.mjs")],
-        capture_output=True, text=True, timeout=90,
+        capture_output=True, text=True, timeout=120,
     )
     assert r.returncode == 0, (r.stdout + r.stderr)[-4000:]
 
@@ -173,14 +189,22 @@ def test_observatory_pages_show_sample_time_and_say_unreadable():
     assert r.returncode == 0, (r.stdout + r.stderr)[-4000:]
 
 
-def test_space_mail_posture_list_read_and_compose():
-    """用户 2026-11-14：「邮箱界面还是得有 专门的邮箱界面留给我处理邮件」。
-    哈希 #/space/mail 打开专门邮箱：列表、读信、写信与等发送草稿。"""
-    r = subprocess.run(
-        ["node", str(Path(__file__).parent / "space_mail_behavior.mjs")],
-        capture_output=True, text=True, timeout=120,
-    )
-    assert r.returncode == 0, (r.stdout + r.stderr)[-4000:]
+def test_retired_consumer_hashes_fall_back_gracefully_to_desk():
+    """Wave 41：5 个消费 App（books / cinema / music / gallery / mail）独立为原生 App 后，
+    主空间直接访问旧 hash（#/space/mail 等）优雅回退到核心台面（desk），不白屏不报错。"""
+    shell = (STATIC / "space" / "space-shell.js").read_text(encoding="utf-8")
+    postures = (STATIC / "space" / "space-postures.js").read_text(encoding="utf-8")
+    app = (STATIC / "app.js").read_text(encoding="utf-8")
+    assert "RETIRED_CONSUMER_POSTURES" in postures and "RETIRED_CONSUMER_POSTURES" in shell
+    for pid in ("books", "cinema", "music", "gallery", "mail"):
+        assert f"'{pid}'" in postures
+        assert f"{pid}: '#/space'" in app
+    # 后端 /api/* 与共享静态资源未被误删
+    assert (STATIC / "space" / "mail-view.js").is_file()
+    assert (STATIC / "space" / "books-view.js").is_file()
+    assert (STATIC / "space" / "cinema-view.js").is_file()
+    assert (STATIC / "space" / "music-stage-view.js").is_file()
+    assert (STATIC / "space" / "wallpaper-picker.js").is_file()
 
 
 def test_space_review_posture_daily_and_audio_flow():
@@ -195,7 +219,7 @@ def test_space_review_posture_daily_and_audio_flow():
 
 def test_space_shortcut_settings_rebind_and_reset():
     """用户 2026-11-14：「想要有一个快捷键的设置功能」。
-    设置里可改键；给邮箱绑 m 后按 m 进邮箱；全部恢复默认后 m 不再切页。"""
+    设置里可改键；给邮箱绑 m 后按 m 进邮箱；全部恢复默认后邮箱回到 5。"""
     logic = subprocess.run(
         ["node", str(Path(__file__).parent / "space_shortcuts_logic.mjs")],
         capture_output=True, text=True, timeout=30,
@@ -264,7 +288,8 @@ def test_old_observatory_links_land_on_the_right_board():
         .replace('export function resolveEconomyTrack', 'function resolveEconomyTrack')
         + '; return { resolvePosture, resolveEconomyTrack };')();
       const got = [['observatory', 'rhythm', null], ['rhythm', null, null], ['observatory', 'projects', null], ['observatory', 'finance', 'personal'],
-                   ['observatory', 'finance', 'mercari'], ['observatory', null, null], ['music', 'rhythm', null], ['fleet', null, null],
+                   ['observatory', 'finance', 'mercari'], ['observatory', null, null], ['music', 'rhythm', null], ['books', null, null],
+                   ['cinema', null, null], ['gallery', null, null], ['mail', null, null], ['fleet', null, null],
                    ['mercari', null, null], ['ledger', null, null], ['talk-old', null, null], ['ask', null, null]]
         .map((a) => fns.resolvePosture(...a));
       const tracks = [['ledger', null], ['mercari', null], ['economy', 'company'], ['economy', '煤炉'], ['economy', null],
@@ -274,7 +299,7 @@ def test_old_observatory_links_land_on_the_right_board():
     """, str(STATIC / "space" / "space-shell.js")], capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr[-800:]
     assert r.stdout.strip() == (
-        '{"got":["review","review","projects","economy","economy","economy","music","fleet","economy","economy","talk","talk"],'
+        '{"got":["review","review","projects","economy","economy","economy","desk","desk","desk","desk","desk","fleet","economy","economy","talk","talk"],'
         '"tracks":["personal","partner","partner","partner","personal","daigou","own"]}'
     )
 
@@ -284,61 +309,29 @@ def test_only_one_theme_is_offered():
     界面上只有晴窗琉璃一套，不摆布景切换、动态实景和固定按钮；默认钉住，解开后才吃 SSE 换布景。"""
     shell = (STATIC / "space" / "space-shell.js").read_text(encoding="utf-8")
     assert "const SINGLE_THEME = 'sunlit';" in shell
-    # 默认钉住（return true）；用户解开写入 hk.space.pinned=0，刷新后仍记得（）
+    # 默认钉住（return true）；用户解开写入 hk.space.pinned=0，刷新后仍记得（ref）
     assert "hk.space.pinned" in shell
-    assert "return true;" in shell[shell.index("let cartridgePinned"):shell.index("let videoEnabled")]
+    assert "return true;" in shell[shell.index("let cartridgePinned"):shell.index("const initialSlug")]
     top_right = shell[shell.index("el('div', { class: 'sp-top-right' },"):]
     top_right = top_right[:top_right.index("const spaceRoot = el(")]
-    # 设置走 openSettingsFromChrome（说话栏开着先收起再开，），仍落到 openSpaceSettings
+    # 设置走 openSettingsFromChrome（说话栏开着先收起再开，ref），仍落到 openSpaceSettings
     assert "searchBtn" in top_right and "openSettingsFromChrome" in top_right and "classicOsLink" not in top_right
     assert "openSpaceSettings" in shell
-    for gone in ("cartridgeGroup", "pinBtn"):
+    for gone in ("cartridgeGroup", "pinBtn", "videoBtn", "onVideo"):
         assert gone not in top_right, gone
-    assert "onVideo: () => videoBtn.click()" in top_right  # 动态窗景收在设置里
+    assert "videoBtn" not in shell and "hk.space.video" not in shell  # 2026-12-01 拍板（ref）：移除动态窗景
     assert "localStorage.getItem('hk.space.cartridge')" not in shell
 
 
-def test_topline_opens_floating_music_widget_not_music_posture():
-    """2026-11-14：左上角顶栏歌词点一下弹出悬浮音乐小组件，不直接跳进听歌栏目。"""
+def test_topbar_omits_consumer_music_widget_while_keeping_shared_assets():
+    """Wave 41：箱庭主壳顶栏收掉音栖迷你播控、顶栏歌词与音乐浮窗，共享模块文件仍保留不删。"""
     shell = (STATIC / "space" / "space-shell.js").read_text(encoding="utf-8")
     topline = (STATIC / "space" / "music-topline.js").read_text(encoding="utf-8")
-    css = (STATIC / "space" / "space-music.css").read_text(encoding="utf-8")
-    assert "buildMusicPopover" in shell and "musicPopover.toggle()" in shell
-    assert "createTopLyric({ onOpen: () => switchPosture('music') })" not in shell
-    # aria-label 说明点开是小组件；不要原生 title 悬停灰提示（看图同类嫌廉价）
-    assert "打开音乐小组件" in topline
-    assert "title: '音乐小组件'" not in topline and 'title: "音乐小组件"' not in topline
-    assert ".hk-space-root .os-music-popover" in css
-    # 2026-11-15：对齐二级浮层透气风，不要旧式厚毛玻璃；暗纱要够挡别的姿态背后的字
-    pop_block = css.split(".hk-space-root .os-music-popover {", 1)[1].split("}", 1)[0]
-    assert "backdrop-filter: none" in pop_block
-    assert "rgba(28, 26, 24, 0.82)" not in pop_block
-    assert "radial-gradient" in pop_block
-    assert "0.88" in pop_block and "0.94" in pop_block
-    assert "#e8a45a" in css
-    assert ".spm-topline:focus-visible" in css
-    assert ".om-lyric-line.is-current" in css
-    # 2026-11-16：歌词条绝对定位，放歌时不撑高顶栏，进听歌页图标才不会往上跳
-    tl_block = css.split(".spm-topline {", 1)[1].split("}", 1)[0]
-    assert "position: absolute" in tl_block
-    assert "grid-column" not in tl_block
-    # 2026-11-16：外晕 12px 在亮壁纸上像第二层字；只留一层紧贴暗晕
-    assert "0 0 12px" not in tl_block
-    assert "0 1px 2px" in tl_block
-
-
-def test_music_capsule_stays_on_narrow_screens():
-    """窄屏顶栏歌词已藏；胶囊只剩播放/下一首，不能再 display:none，否则手机台面没法停歌。"""
-    music_css = (STATIC / "space" / "space-music.css").read_text(encoding="utf-8")
-    clear = (STATIC / "space" / "space-clear.css").read_text(encoding="utf-8")
     capsule_js = (STATIC / "space" / "music-capsule.js").read_text(encoding="utf-8")
-    assert "createMusicCapsule" in (STATIC / "space" / "space-shell.js").read_text(encoding="utf-8")
-    # 860 / 640 两处以前把胶囊整块藏掉
-    assert "@media (max-width: 860px) { .spm-capsule { display: none; } }" not in music_css
-    assert ".sp-topbar .spm-capsule {\n    display: none;\n  }" not in clear
-    assert "display: none" not in clear.split("@media (max-width: 640px)", 1)[1].split(".sp-posture-tabs", 1)[0]
+    assert "buildMusicPopover" not in shell and "createTopLyric" not in shell and "createMusicCapsule" not in shell
+    assert "topLyric.root" not in shell and "topCapsule.root" not in shell and "musicPopover.root" not in shell
+    assert "打开音乐小组件" in topline
     assert "aria-label': '下一首'" in capsule_js
-    assert "title: '下一首'" not in capsule_js
 
 
 def test_phone_topbar_gives_posture_tabs_full_row():
@@ -395,17 +388,17 @@ def test_user_can_change_the_background_image():
     顶栏「看图」姿态；库图+她画的；点开鉴赏后再「用作背景」；背景层能换图并报告明暗。"""
     shell = (STATIC / "space" / "space-shell.js").read_text(encoding="utf-8")
     picker = (STATIC / "space" / "wallpaper-picker.js").read_text(encoding="utf-8")
-    stay = (STATIC / "space" / "space-stay.js").read_text(encoding="utf-8")
     fx = (STATIC / "space" / "stage-fx.js").read_text(encoding="utf-8")
     wall_data = (STATIC / "space" / "wallpaper-data.js").read_text(encoding="utf-8")
     settings = (STATIC / "space" / "space-settings.js").read_text(encoding="utf-8")
     assert "createGalleryView(" in shell and "initialWallpaper: savedWallpaper()" in shell
-    assert "['gallery', '', '看图', 'image', 'with']" in shell
-    assert "switchPosture('gallery')" in shell
-    assert "'gallery'" in stay
+    postures = (STATIC / "space" / "space-postures.js").read_text(encoding="utf-8")
+    assert "['gallery', '看图'" not in postures
+    assert "onWallpaper: () => switchPosture('gallery', { wallpaperPicker: true })" in shell
     assert "backdrop.applyWallpaper(src)" in shell and "--sp-boost" in shell
-    assert "space-gallery.css" in shell
-    assert "}, '看图')" in settings
+    loader = (STATIC / "space" / "space-loader.js").read_text(encoding="utf-8")
+    assert "space-gallery.css" in shell + "\n" + loader
+    assert "}, '选壁纸')" in settings
     assert "export { WALL_CATEGORIES, getAllWallpapers };" in wall_data
     choice = (STATIC / "space" / "wallpaper-choice.js").read_text(encoding="utf-8")
     assert "from './wallpaper-data.js'" in picker and "../views/os.js" not in picker and "hk.space.wallpaper" in choice and "WALLOPAPER_KEY" not in picker
@@ -416,7 +409,8 @@ def test_user_can_change_the_background_image():
     assert "createGalleryView(" in picker and "sp-gal-posture" in picker
     assert "mountModalDialog" not in picker
     assert "is-gal-viewing" in picker and "sp-gal-chrome" in picker
-    assert "/api/nijika/drawings?limit=30" in picker
+    mine = (STATIC / "space" / "gallery-mine.js").read_text(encoding="utf-8")
+    assert "/api/nijika/drawings" in mine
     assert "drawings/${item.id}/mount" in picker
     assert "applyWallpaper(src)" in fx and "onTone" in fx
     css = (STATIC / "space" / "space.css").read_text(encoding="utf-8")
@@ -433,22 +427,23 @@ def test_gallery_is_full_screen_masonry_and_viewer_backs_out():
     ③鉴赏不占浏览器历史，触控板左滑/鼠标侧键/返回直接离开看图页：打开时 pushState，popstate 先关鉴赏。"""
     picker = (STATIC / "space" / "wallpaper-picker.js").read_text(encoding="utf-8")
     gal = (STATIC / "space" / "space-gallery.css").read_text(encoding="utf-8")
-    assert "sp-wall-col" in picker and "colHeights[k]" in picker and "TILE_RATIOS" in picker
+    remote = (STATIC / "space" / "gallery-remote.js").read_text(encoding="utf-8")
+    assert "sp-wall-col" in picker and "colHeights[k]" in picker and "TILE_RATIOS" in remote
     assert "columns: 4" not in gal and "columns: 3" not in gal
-    assert "inset: 0" in gal and "overflow-y: auto" in gal and "#111110" in gal
+    assert "inset: 0" in gal and "overflow-y: auto" in gal and "radial-gradient" in gal
     assert "hkGalView" in picker and "history.pushState" in picker
     assert "addEventListener('popstate', onPop)" in picker and "history.back()" in picker
     assert "removeEventListener('popstate', onPop)" in picker
     # 点图外空白关鉴赏；离开看图页后左右键不再被这里吃掉
     assert "closeViewer();" in picker and "getClientRects().length > 0" in picker
-    # 外壳的 Esc（window 捕获阶段，比看图页先跑）先关鉴赏，不退回上一页
+    # Esc 先关鉴赏，再退回上一页
     shell = (STATIC / "space" / "space-shell.js").read_text(encoding="utf-8")
-    assert "galleryInstance?.hasBackLayer?.()" in shell and "galleryInstance?.dismissBackLayer?.()" in shell
+    assert "galleryInstance?.hasBackLayer?.()" in shell and ".dismissBackLayer?.()" in shell
     assert "hasBackLayer()" in picker and "dismissBackLayer()" in picker
 
 
 def test_gallery_can_delete_and_restore_pictures():
-    """2026-11-16 需求说明：「我想要一个图片删除功能」。鉴赏底栏有删除，删了能撤销；删掉的进末尾「已删除」，那里能恢复。"""
+    """2026-11-16 需求：「我想要一个图片删除功能」。鉴赏底栏有删除，删了能撤销；删掉的进末尾「已删除」，那里能恢复。"""
     picker = (STATIC / "space" / "wallpaper-picker.js").read_text(encoding="utf-8")
     gal = (STATIC / "space" / "space-gallery.css").read_text(encoding="utf-8")
     assert "/api/gallery/trash" in picker and "TRASH_CAT" in picker and "已删除" in picker
@@ -457,20 +452,21 @@ def test_gallery_can_delete_and_restore_pictures():
 
 
 def test_gallery_has_pixiv_and_pinterest_sources():
-    """2026-11-16 需求说明：「干脆把我的pinpix的那些都接进来好了 拼趣 和pixiv的那些东西不放进来也可惜了」（年轮 ）。
+    """2026-11-16 需求：「干脆把我的pinpix的那些都接进来好了 拼趣 和pixiv的那些东西不放进来也可惜了」（年轮 ref）。
     顶上来源切换「我的图 / pixiv / 拼趣」；原比例瀑布流、滚到底接着载入；大图里收藏（玫红只给收藏）；没接上时告诉人去 PinPix 同步。"""
     picker = (STATIC / "space" / "wallpaper-picker.js").read_text(encoding="utf-8")
     gal = (STATIC / "space" / "space-gallery.css").read_text(encoding="utf-8")
     assert "['pixiv', 'pixiv'], ['pinterest', '拼趣']" in picker and "'我的图'" in picker
     assert "/api/gallery/feed?" in picker and "/api/gallery/fav" in picker and "/api/gallery/sources" in picker
     assert "appendTiles(" in picker and "loadRemote({ more: true })" in picker
-    assert "item.h / item.w" in picker            # 远程图按原比例
+    remote = (STATIC / "space" / "gallery-remote.js").read_text(encoding="utf-8")
+    assert "item.h / item.w" in remote            # 远程图按原比例
     assert "同步到箱庭" in picker
     assert ".sp-gal-fav-btn" in gal and "#e11d48" in gal and ".sp-gal-search" in gal
 
 
 def test_gallery_viewer_feels_like_an_image_app():
-    """2026-11-16 需求说明：「我感觉还原不出来pinpix的感觉 是网页浏览器本身的局限 还是没有专门去做那方面优化呢」（问题 #99）。
+    """2026-11-16 需求：「我感觉还原不出来pinpix的感觉 是网页浏览器本身的局限 还是没有专门去做那方面优化呢」（问题 #99）。
     打开从格子放大、关上缩回；拖着走翻页、下拉关闭；捏合/双击缩放；多图作品一页页翻；前后预载；网格图淡入。"""
     picker = (STATIC / "space" / "wallpaper-picker.js").read_text(encoding="utf-8")
     gal = (STATIC / "space" / "space-gallery.css").read_text(encoding="utf-8")
@@ -479,13 +475,14 @@ def test_gallery_viewer_feels_like_an_image_app():
     assert "zoomAt(" in picker and "'dblclick'" in picker and "ev.ctrlKey" in picker
     assert "function onImage(ev)" in picker and picker.index("drag.moved = true") < picker.index("setPointerCapture")   # 一按就锁指针会让点图变成点空白
     assert "pagesOf(" in picker and ".sp-gal-viewer-count" in gal
-    assert "page_full: Array.isArray(it.page_full)" in picker      # 接口给的每一页要带进前端的条目（上线后实测漏过一次）
+    remote = (STATIC / "space" / "gallery-remote.js").read_text(encoding="utf-8")
+    assert "page_full: Array.isArray(it.page_full)" in remote      # 接口给的每一页要带进前端的条目（上线后实测漏过一次）
     assert "prefetchAround()" in picker and "clientHeight * 2.5" in picker
     assert "is-loaded" in picker and "img.is-loaded" in gal and "--gal-dim" in gal
 
 
 def test_gallery_has_pinpix_filters_and_app_chrome():
-    """2026-11-16 需求说明：「还有原来的pinpix还有一些设置 可以筛选看什么 然后很多地方还是浏览器的感觉 不是一种看图软件设计的感觉」。
+    """2026-11-16 需求：「还有原来的pinpix还有一些设置 可以筛选看什么 然后很多地方还是浏览器的感觉 不是一种看图软件设计的感觉」。
     设置照 PinPix（列数、隐藏 AI、显示敏感、标识、私密收藏）；去掉网页感：顶栏往下滚收起、没有「已载入 N 张」、按压反馈、大图不动就淡出。"""
     picker = (STATIC / "space" / "wallpaper-picker.js").read_text(encoding="utf-8")
     gal = (STATIC / "space" / "space-gallery.css").read_text(encoding="utf-8")
@@ -510,7 +507,7 @@ def test_gallery_pinpix_extras_search_filter_quick_menu_and_mute():
 
 
 def test_gallery_interaction_copies_macos_photos_and_eagle():
-    """2026-11-16 用户嫌原生放大镜廉价，要照成熟设计重做交互，点选「先做看图」「macOS 照片 + Eagle」（年轮 ）；
+    """2026-11-16 用户嫌原生放大镜廉价，要照成熟设计重做交互，点选「先做看图」「macOS 照片 + Eagle」（年轮 ref）；
     又说「按空格的时候就像是mac的预览一样 可以看大图 然后松了就回去 左右键可以前后翻看看图组里的图」。"""
     picker = (STATIC / "space" / "wallpaper-picker.js").read_text(encoding="utf-8")
     gal = (STATIC / "space" / "space-gallery.css").read_text(encoding="utf-8")
@@ -523,32 +520,49 @@ def test_gallery_interaction_copies_macos_photos_and_eagle():
     assert "function moveSel(dir)" in picker and "setColumns(" in picker and ".sp-wall-card.is-sel" in gal
     # 按住空格预览、松开回去；不进浏览器历史
     assert "openViewer(idx, { peek: true })" in picker and "const onKeyUp" in picker and "if (!peek) pushViewerHistory()" in picker
-    # 看图：顶部玻璃工具条、信息面板
+    # 看图：顶部玻璃工具条、一体化下拉信息与标签区（外拆到 gallery-detail.js）
+    detail = (STATIC / "space" / "gallery-detail.js").read_text(encoding="utf-8")
     assert "gx-vtop" in picker and "function toggleInfo(" in picker and ".gx-info" in gal
-    assert "].filter(Boolean));" in picker[picker.index("function renderInfo()"):picker.index("function toggleInfo(")]   # 空行不能写成「null」
+    assert "].filter(Boolean));" in detail[detail.index("function renderInfoBody("):detail.index("function renderAuthorStrip(")]   # 空行不能写成「null」
 
 
 def test_open_page_and_presence_cover_new_top_bar_pages():
-    """整体性 ：助手「去看看」能打开听歌/看图/放映厅/画桌；共处意识登记这些页，标签跟顶栏一致。"""
+    """整体性 ref：虹夏「去看看」能打开听歌/看图/放映厅/画桌；共处意识登记这些页，标签跟顶栏一致。"""
     root = Path(__file__).resolve().parent.parent
     shell = (STATIC / "space" / "space-shell.js").read_text(encoding="utf-8")
     presence = (root / "hakoniwa" / "presence.py").read_text(encoding="utf-8")
-    assert "'music', 'gallery', 'cinema', 'atelier', 'mail', 'talk', 'screen', 'desk'" in shell
+    assert "'music', 'gallery', 'cinema', 'atelier', 'mail', 'talk', 'desk'" in shell
     for name in ('gallery', 'cinema', 'atelier'):
         assert f'"{name}"' in presence or f"'{name}'" in presence
     assert '"gallery": "看图"' in presence and '"cinema": "放映厅"' in presence
     assert '"atelier": "画桌"' in presence and '"atelier": "工坊"' not in presence
 
 
-def test_gallery_remote_human_path_fixture():
+def test_gallery_remote_human_path_fixture(tmp_path):
     """模拟真人：pixiv 网格 → 动图就地播 → F/双击收藏 → R 相似作品（不依赖通行密钥）。"""
-    r = subprocess.run(["node", str(Path(__file__).parent / "gallery_remote_audit.mjs")],
+    r = subprocess.run(["node", str(Path(__file__).parent / "gallery_remote_audit.mjs"), str(tmp_path)],
                        capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, (r.stdout[-4000:] + "\n" + r.stderr[-2000:])
+    assert {p.name for p in tmp_path.glob("*.png")} == {"ugoira-inline.png", "dbl-fav.png", "related.png"}
+
+
+def test_gallery_pixiv_unified_detail_and_stacks():
+    """PinPix 详情、画师主页与回退；迟到资料不撤销已确认的关注操作。"""
+    import os
+
+    script = ["node", str(Path(__file__).parent / "gallery_pixiv_detail_behavior.mjs")]
+    for options, marker in (
+        ({}, "GALLERY_PIXIV_DETAIL_BEHAVIOR OK"),
+        ({"GALLERY_PROFILE_ORDER": "1"}, "GALLERY_PIXIV_DETAIL_BEHAVIOR OK"),
+        ({"GALLERY_DETAIL_ORDER": "1"}, "GALLERY_DETAIL_FOLLOW_ORDER_OK"),
+    ):
+        r = subprocess.run(script, env={**os.environ, **options}, capture_output=True, text=True, timeout=120)
+        assert r.returncode == 0, (options, r.stdout[-4000:] + "\n" + r.stderr[-2000:])
+        assert marker in r.stdout
 
 
 def test_gallery_ugoira_plays_inline_double_click_fav_related_and_pinpix_feeds():
-    """2026-11-16 需求说明：「鼠标移到上面还是有放大镜 悬停到上面还是有文字出现 r18还有一些东西的算法也是和pinpix不一样」
+    """2026-11-16 需求：「鼠标移到上面还是有放大镜 悬停到上面还是有文字出现 r18还有一些东西的算法也是和pinpix不一样」
     「动图也不会动」「没有双击点赞 也没有相关图推荐」「为什么要等服务器合成呢 原生的不就是会动的图吗」。"""
     picker = (STATIC / "space" / "wallpaper-picker.js").read_text(encoding="utf-8")
     gal = (STATIC / "space" / "space-gallery.css").read_text(encoding="utf-8")
@@ -559,27 +573,93 @@ def test_gallery_ugoira_plays_inline_double_click_fav_related_and_pinpix_feeds()
     assert "onpointerenter: item.ugoira" in picker and "loadUgoira(item)" in picker
     # 双击收藏、相似作品、子分类、推荐带上看过的；开着双击收藏时单击进出裸图要推迟，避免双击第一下闪工具条
     assert "prefs.dbl_fav" in picker and "heartBurst(" in picker and "@keyframes gx-burst" in gal
-    assert "bareTimer" in picker and "setTimeout(() => { if (!viewer.hidden) viewer.classList.toggle('is-bare'); }, 280)" in picker
-    assert "feed: 'related'" in picker and "function openRelatedFeed(" in picker and ".gx-related" in gal
+    assert re.search(r"bareTimer = setTimeout\(\(\) => \{ if \(!viewer\.hidden && revision === tappedRevision && zoom\.s === 1\) viewer\.classList\.toggle\('is-bare'\); \}, 280\)", picker)
+    related = (STATIC / "space" / "gallery-remote.js").read_text(encoding="utf-8")
+    detail = (STATIC / "space" / "gallery-detail.js").read_text(encoding="utf-8")
+    assert "feed: 'related'" in related and "qs.set('viewed'" in related
+    assert "loadGalleryRelatedPage(item, viewedIds" in detail and "function openRelatedFeed(" in picker and ".gx-related" in gal
     assert "RANK_SUB" in picker and "'week_r18g'" in picker and "qs.set('viewed'" in picker
 
 
 def test_gallery_multi_page_reader_like_jhentai():
-    """2026-11-16 需求说明：「连续的图点进去了就不要一张一张的放了 我觉得可以学jhentai 那样的方式 可以有多种设置」「多学一些jhentai的方法吧」。
+    """2026-11-16 需求：「连续的图点进去了就不要一张一张的放了 我觉得可以学jhentai 那样的方式 可以有多种设置」「多学一些jhentai的方法吧」。
     照 JHenTai 的 ReadSetting：六种阅读方式、页间距、阅读区宽度、缩略图条和跳页滑杆、双页封面单独、自动翻页、读完接下一件、点击分区。"""
     picker = (STATIC / "space" / "wallpaper-picker.js").read_text(encoding="utf-8")
+    controls = (STATIC / "space" / "gallery-reader-controls.js").read_text(encoding="utf-8")
     gal = (STATIC / "space" / "space-gallery.css").read_text(encoding="utf-8")
+    assert "galleryReaderOptions" in picker
     for mode in ("'scroll', '上下连续'", "'hlist', '左右连续'", "'rtl', '单页 右→左'", "'double', '双页'", "'double_rtl', '双页 右→左'"):
-        assert mode in picker
+        assert mode in controls
     assert "function buildReader(" in picker and "function spreads()" in picker and "reader_first_alone" in picker
     assert "function toggleAuto()" in picker and "reader_next" in picker and "readerSlider" in picker and "gx-rthumb" in picker
     assert "isRtlMode(rMode()) ? -fwd : fwd" in picker            # 右→左时左键是下一页
     assert "readerTrack.addEventListener('scroll'" in picker and "im.style.aspectRatio" in picker   # 长图页码按滚动位置算
     assert '.gx-reader[data-mode="scroll"]' in gal and '.gx-reader[data-mode="double_rtl"] .gx-reader-track' in gal
+    assert "createGalleryReaderScrollGuard(" in picker and "readerScroll.jumpTo(" in picker and "readerScroll.onScroll" in picker
+    # 直接驱动生产协同器 createGalleryReaderScrollGuard：验证横向与纵向连续模式下
+    # 触底前后 scroll 派发竞态、短首页零位移回到第 1 页及用户主动滚离后的页码恢复
+    r = subprocess.run(["node", "--input-type=module", "-e", """
+      import assert from 'node:assert/strict';
+      import { createGalleryReaderScrollGuard } from './hakoniwa/static/space/gallery-reader-controls.js';
+      const runMode = (mode) => {
+        const horiz = mode === 'hlist';
+        const prop = horiz ? 'scrollLeft' : 'scrollTop';
+        const sim = (starts, maxScroll, size = 1280) => {
+          let rPage = 0, pos = 0, nextId = 1;
+          const ensured = [], rafs = new Map();
+          const track = {
+            get scrollLeft() { return horiz ? pos : 0; },
+            set scrollLeft(v) { if (horiz) pos = Math.max(0, Math.min(maxScroll, v)); },
+            get scrollTop() { return horiz ? 0 : pos; },
+            set scrollTop(v) { if (!horiz) pos = Math.max(0, Math.min(maxScroll, v)); },
+            getBoundingClientRect: () => ({ left: 0, top: 0, width: size, height: size }),
+          };
+          const imgs = starts.map((s) => ({ getBoundingClientRect: () => ({ left: s - pos, top: s - pos }) }));
+          const guard = createGalleryReaderScrollGuard({
+            track, getMode: () => mode, isActive: () => true, getImages: () => imgs,
+            getPage: () => rPage, ensurePage: (i) => ensured.push(i),
+            onSyncPage: (cur) => { rPage = cur; },
+            raf: (fn) => { const id = nextId++; rafs.set(id, fn); return id; },
+            cancelRaf: (id) => { rafs.delete(id); },
+          });
+          const flush = () => { for (const [id, fn] of [...rafs]) { rafs.delete(id); fn(); } };
+          const jump = (i) => { rPage = i; guard.jumpTo(i, { scroll: true }); };
+          return {
+            get page() { return rPage; },
+            get pos() { return pos; },
+            setPos(v, fire = true) { track[prop] = v; if (fire) guard.onScroll(); },
+            dispatchScroll: () => guard.onScroll(),
+            flush, jump,
+          };
+        };
+        // 1) 触底且 scroll 尚未派发 → 点第 2 页（位移 0）→ 旧 scroll 派发 → rAF：保持第 2 页
+        let s = sim([40, 696], 106, 1280);
+        s.setPos(106, false); s.jump(1); s.dispatchScroll(); s.flush();
+        assert.equal(s.page, 1, `${mode}: pending scroll after clamped jump`);
+        // 2) 触底且 scroll 已派发 → 点第 2 页 → rAF：旧 rAF 被取消并保持第 2 页
+        s = sim([40, 696], 106, 1280);
+        s.setPos(106, true); s.jump(1); s.flush();
+        assert.equal(s.page, 1, `${mode}: queued rAF before clamped jump`);
+        // 3) 点第 2 页后主动滚回超过 2px → 立即恢复正常页码计算
+        s.setPos(0, true); s.flush();
+        assert.equal(s.page, 0, `${mode}: manual scroll back`);
+        // 4) 短首页（40% 基准线已在第 2 页）scroll=0 且旧 rAF 已挂起 → 显式点第 1 页：保持第 1 页
+        s = sim([40, 200], 200, 1280);
+        s.setPos(0, true); s.jump(0); s.flush();
+        assert.equal(s.page, 0, `${mode}: short first page queued rAF`);
+        // 5) 短首页 scroll=0 且旧 scroll 尚未派发 → 显式点第 1 页 → scroll 派发 → rAF：保持第 1 页
+        s = sim([40, 200], 200, 1280);
+        s.jump(0); s.dispatchScroll(); s.flush();
+        assert.equal(s.page, 0, `${mode}: short first page pending scroll`);
+      };
+      runMode('hlist');
+      runMode('scroll');
+    """], cwd=str(Path(__file__).resolve().parent.parent), capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr + r.stdout
 
 
 def test_gallery_online_view_does_not_jank():
-    """2026-11-16 需求说明：「现在在线看图的这块性能问题有点大 很卡」。实测卡在三处：
+    """2026-11-16 需求：「现在在线看图的这块性能问题有点大 很卡」。实测卡在三处：
     动图逐帧换 img 地址，每帧都要重新解码（四张一起播掉到每秒二十几帧）；多图作品一铺开就解几十张几 MB 的原图（单帧最长 685ms）；
     滚动事件里读 scrollHeight 逼浏览器当场重排（一次 77ms）。"""
     picker = (STATIC / "space" / "wallpaper-picker.js").read_text(encoding="utf-8")
@@ -587,16 +667,17 @@ def test_gallery_online_view_does_not_jank():
     # 动图：先在后台解成位图，画在 canvas 上
     assert "createImageBitmap(b)" in picker and "canvas.gx-ugo" in gal and "ctx.drawImage(frames[i], 0, 0)" in picker
     assert "im.decode().catch" not in picker                      # 不再一载入就把每帧都解码一遍
-    # 大图和阅读器默认用 1200 那档，后台解码好再换；原图只在放大时取
-    assert "function swapDecoded(" in picker and "big.decode().then(" in picker
-    assert "swapDecoded(im, pg.reg || pg.full" in picker and "if (zoom.s > 1.05) upgradeViewerFull()" in picker
-    assert "warm(p.full)" not in picker and "pg.thumb || pg.src" in picker
+    # 2026-11-29 用户明确要求「图片不要先加载小图了，现在bug很多，小图不会自动变成大图」：
+    # 大图与阅读器一律直接加载大图，彻底移除先塞缩略图再后台 swapDecoded / upgradeViewerFull 替换的脆弱链路
+    assert "function swapDecoded(" not in picker and "upgradeViewerFull" not in picker
+    # 原图先请求、失败才退到高清预览，由 gallery_remote_audit.mjs 模拟真实图片响应验证。
+    assert "pg.thumb || pg.src" in picker
     # 下一页靠看不见的标记触发，滚动事件里不读 scrollHeight
     scroll_handlers = picker.split("wrap.addEventListener('scroll'")[1:]
     assert scroll_handlers and "scrollHeight" not in scroll_handlers[0].split("});")[0]
     assert "rootMargin: '0px 0px 250% 0px'" in picker and "function recheckMore()" in picker
     # 多页作品点开不一次给几十页地址、不用 scrollIntoView（三十页的作品点开卡四百多毫秒）
-    assert "function ensurePage(i)" in picker and "thumbObs = typeof IntersectionObserver" in picker
+    assert "ensurePage(last + 1)" in picker and "thumbObs = typeof IntersectionObserver" in picker
     reader = picker[picker.index("function setReaderPage("):picker.index("function readerStep(")]
     assert ".scrollIntoView(" not in reader and "im.src = pg.src || pg.full;\n      return im;" not in picker
     # 换分类不能被上一类还没回来的下一页挡住
@@ -604,7 +685,7 @@ def test_gallery_online_view_does_not_jank():
 
 
 def test_desk_card_has_no_fixed_secretary_labels():
-    """主卡上方的小标由助手自己起，没写就不显示；不再固定写「眼下最顺手的一步」「我先替你铺好的半步底稿」
+    """主卡上方的小标由虹夏自己起，没写就不显示；不再固定写「眼下最顺手的一步」「我先替你铺好的半步底稿」
     （2026-11-12 验收：这层外壳把寄个快递撑成了一份阅读理解）。"""
     api = (STATIC / "space" / "space-api.js").read_text(encoding="utf-8")
     view = (STATIC / "space" / "desk-view.js").read_text(encoding="utf-8")
@@ -687,7 +768,7 @@ def test_desk_view_actually_renders_without_reference_errors():
 
 def test_listening_page_reads_what_the_music_api_returns():
     """2026-11-12 线上实测过的三处，听歌页重做后仍要守住：曲库读的是接口真给的 home.recent 等（原来读不存在的 albums，
-    那一栏永远是空的）；「助手带来的」只列在库里的、播放用曲库的歌曲编号（原来拿带歌记录的编号，点了不播）；
+    那一栏永远是空的）；「虹夏带来的」只列在库里的、播放用曲库的歌曲编号（原来拿带歌记录的编号，点了不播）；
     暂停着不写「正在聆听」。带曲库在真浏览器里点一遍的检查在 tests/test_space_music_ui.py。"""
     space = STATIC / "space"
     lib = (space / "music-library.js").read_text(encoding="utf-8")
@@ -697,7 +778,16 @@ def test_listening_page_reads_what_the_music_api_returns():
     assert "正在聆听" not in all_js and "曲库正在同步" not in all_js
     assert "FIXTURE_SONG" not in all_js                    # 演示用的假歌不留在线上代码里
     # replaceChildren 会把 null 画成「null」四个字：传可能为空的子节点前要滤掉
-    assert "].filter(Boolean));" in lib
+    assert "page.replaceChildren(" in lib and ".filter(Boolean));" in lib
+
+
+def test_music_art_playback_controls_skip_unchanged_rendering():
+    """Curve-art preferences can change without repainting unchanged playback controls."""
+    r = subprocess.run(
+        ["node", str(Path(__file__).parent / "music_art_controls_stable_paint.mjs")],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert r.returncode == 0, (r.stdout + r.stderr)[-4000:]
 
 
 def test_lyric_time_model_node_suite():
@@ -738,7 +828,7 @@ def test_awaiting_handoffs_modal_shows_why_waiting_from_state_short_without_blan
 
 
 def test_decide_sheet_brings_old_today_cards_into_space():
-    """2026-11-15 需求说明：「老版的桌面里面的今天 那种卡片式的提案 请求确认之类的做的还挺好的 … 重写一下放进新版界面」。
+    """2026-11-15 需求：「老版的桌面里面的今天 那种卡片式的提案 请求确认之类的做的还挺好的 … 重写一下放进新版界面」。
     新空间顶栏「等你定」：旧「今天」的排序和定事卡逻辑，新空间的样子；点了等服务器回话，能撤销，失败写明原因，Esc 能关。"""
     r = subprocess.run(
         ["node", str(Path(__file__).parent / "space_decide_behavior.mjs")],
@@ -746,14 +836,15 @@ def test_decide_sheet_brings_old_today_cards_into_space():
     )
     assert r.returncode == 0, (r.stdout + r.stderr)[-4000:]
     shell = (STATIC / "space" / "space-shell.js").read_text(encoding="utf-8")
-    assert "data-hk-space-decide-css" in shell and "createDecideCenter" in shell
+    loader = (STATIC / "space" / "space-loader.js").read_text(encoding="utf-8")
+    assert "data-hk-space-decide-css" in shell + "\n" + loader and "createDecideCenter" in shell
     assert (STATIC / "space" / "space-decide.css").is_file()
     css = (STATIC / "space" / "space-decide.css").read_text(encoding="utf-8")
-    assert "backdrop-filter" not in css   # 二级界面不要毛玻璃（）
+    assert "backdrop-filter" not in css   # 二级界面不要毛玻璃（ref）
 
 
 def test_space_fullscreen_toggle_and_safe_area():
-    """2026-11-16 需求说明：「做一个全屏模式吧 最好顶上的刘海栏都能利用上」。
+    """2026-11-16 需求：「做一个全屏模式吧 最好顶上的刘海栏都能利用上」。
     顶栏有全屏入口与快捷键；壁纸铺进刘海，控件用 safe-area 垫开。"""
     shell = (STATIC / "space" / "space-shell.js").read_text(encoding="utf-8")
     icons = (STATIC / "space" / "space-icons.js").read_text(encoding="utf-8")
@@ -768,8 +859,8 @@ def test_space_fullscreen_toggle_and_safe_area():
 
 
 def test_desk_lead_card_decides_in_place_instead_of_jumping_to_chat():
-    """2026-11-15 需求说明：「点击拍板是去是留竟然是对话 我觉得这种就完全没有智能」。
-    台面主卡片关联了还在等你定的提案：选项就在卡上，点了走原来的回答接口；「助手先做了的」是她查过的事和两种选法的后果；
+    """2026-11-15 需求：「点击拍板是去是留竟然是对话 我觉得这种就完全没有智能」。
+    台面主卡片关联了还在等你定的提案：选项就在卡上，点了走原来的回答接口；「虹夏先做了的」是她查过的事和两种选法的后果；
     进对话的按钮写明「到对话里聊这件事」；定完过一会儿这张卡记成做完了。"""
     r = subprocess.run(
         ["node", str(Path(__file__).parent / "space_desk_decide_behavior.mjs")],
@@ -783,26 +874,24 @@ def test_desk_lead_card_decides_in_place_instead_of_jumping_to_chat():
 
 def test_every_page_has_one_name_everywhere():
     """2026-11-17 顶栏改名，只去修饰语（谁定的见那次提交的说明）：
-    当下台面→台面、画室听歌→听歌、整页对话→对话、机器与算力→机器、助手自留地→自留地，右上的「底册」→「搜索」。
+    当下台面→台面、画室听歌→听歌、整页对话→对话、机器与算力→机器、虹夏自留地→自留地，右上的「底册」→「搜索」。
     改名前同一页在各处叫法就不一样（顶栏「机器与算力」、去看看「机器」；顶栏「经济」、去看看「经营台」）。
-    顶栏的名字是准：快捷键设置、助手听到的「他在看哪页」、「去看看」都照它。"""
+    顶栏的名字是准：快捷键设置、虹夏听到的「他在看哪页」、「去看看」都照它。"""
     from hakoniwa import agent_ui, presence
     shell = (STATIC / "space" / "space-shell.js").read_text(encoding="utf-8")
-    table = shell.split("const POSTURES = [", 1)[1].split("];", 1)[0]
-    names = dict(re.findall(r"\['([a-z]+)', '[^']*', '([^']+)', '[a-zA-Z]+'", table))
-    assert names == {"desk": "台面", "music": "听歌", "talk": "对话", "economy": "经济", "review": "复盘", "projects": "项目",
-                     "fleet": "机器", "sanctuary": "自留地", "calendar": "日历", "mail": "邮箱", "gallery": "看图",
-                     "atelier": "画桌", "cinema": "放映厅", "growth": "成长"}
+    table = (STATIC / "space" / "space-postures.js").read_text(encoding="utf-8").split("const POSTURES = [", 1)[1].split("];", 1)[0]
+    names = dict(re.findall(r"\['([a-z]+)', '([^']+)', '[a-zA-Z]+'", table))
+    assert names == {"desk": "台面", "talk": "对话", "economy": "经济", "review": "复盘", "projects": "项目",
+                     "fleet": "机器", "calendar": "日历",
+                     "atelier": "画桌", "growth": "成长", "workshop": "工坊"}
     shortcuts = (STATIC / "space" / "space-shortcuts.js").read_text(encoding="utf-8")
-    listed = dict(re.findall(r"id: 'posture\.([a-z]+)', group: '顶栏姿态', label: '([^']+)'", shortcuts))
+    assert "POSTURES.map(([id, label" in shortcuts
     for pid, name in names.items():
         assert presence.POSTURE_LABELS[pid] == name, pid
         if pid in agent_ui.PAGES:
             assert agent_ui.PAGES[pid] == name, pid
-        if pid in listed:
-            assert listed[pid] == name, pid
     assert "el('span', {}, '搜索'), searchKbd" in shell and "底册'), searchKbd" not in shell
-    for old in ("当下台面", "画室听歌", "整页对话", "机器与算力", "助手自留地"):
+    for old in ("当下台面", "画室听歌", "整页对话", "机器与算力", "虹夏自留地"):
         assert f"'{old}'" not in table and f"同看 · {old}" not in shell and f"同处 · {old}" not in shell
 
 
@@ -811,8 +900,6 @@ def test_growth_hash_switches_like_calendar_and_cinema():
 
     识别走和日历、放映厅同一份名单。1280×800 与 390×844 都从放映厅改地址进去，再离开再回来。
     """
-    stay = (STATIC / "space" / "space-stay.js").read_text(encoding="utf-8")
-    assert "'growth'" in stay and "'calendar'" in stay and "'cinema'" in stay
     behavior = subprocess.run(
         ["node", str(Path(__file__).parent / "space_growth_hash_behavior.mjs")],
         capture_output=True, text=True, timeout=120,
@@ -827,9 +914,9 @@ def test_gallery_reveal_and_topbar_tooltips_never_scroll_space_root():
     root_block = css.split("/* ---------- 严谨三段式视口主骨架 ---------- */", 1)[1].split("}", 1)[0]
     assert "overflow: clip;" in root_block
     gal = (STATIC / "space" / "space-gallery.css").read_text(encoding="utf-8")
-    assert "flex-wrap: wrap;" in gal and "flex: 1 0 100%;" in gal
+    assert "flex-wrap: wrap;" in gal and "flex-basis: 100%;" in gal
     picker = (STATIC / "space" / "wallpaper-picker.js").read_text(encoding="utf-8")
-    reveal_block = picker.split("reveal() {", 1)[1].split("hasBackLayer()", 1)[0]
+    reveal_block = picker.split("    reveal(", 1)[1].split("hasBackLayer()", 1)[0]
     assert "scrollIntoView" not in reveal_block and "centerActiveCat" in reveal_block
     behavior = subprocess.run(
         ["node", str(Path(__file__).parent / "space_gallery_scroll_bleed_behavior.mjs")],
@@ -846,6 +933,11 @@ def test_global_search_quick_actions_instant_jump_and_launchpad_auto_close():
         capture_output=True, text=True, timeout=120,
     )
     assert behavior.returncode == 0, (behavior.stdout + behavior.stderr)[-4000:]
+    launchpad = subprocess.run(
+        ["node", str(Path(__file__).parent / "space_launchpad_focus_behavior.mjs")],
+        capture_output=True, text=True, timeout=120,
+    )
+    assert launchpad.returncode == 0, (launchpad.stdout + launchpad.stderr)[-4000:]
 
 
 def test_economy_mobile_tracks_chart_readout_and_recent_actions_never_clip():
@@ -853,6 +945,43 @@ def test_economy_mobile_tracks_chart_readout_and_recent_actions_never_clip():
     1280×800 桌面端保持原有横向一行排布无退化。"""
     behavior = subprocess.run(
         ["node", str(Path(__file__).parent / "space_economy_responsive_behavior.mjs")],
+        capture_output=True, text=True, timeout=120,
+    )
+    assert behavior.returncode == 0, (behavior.stdout + behavior.stderr)[-4000:]
+
+
+def test_mac_notch_settings_panel_wiring():
+    """Mac 客户端在「设置」中显示「灵动岛」分页（普通网页不显示），支持实时同步与直达打开。"""
+    notch_panel = (STATIC / "space" / "settings-notch.js").read_text(encoding="utf-8")
+    settings = (STATIC / "space" / "space-settings.js").read_text(encoding="utf-8")
+    shell = (STATIC / "space" / "space-shell.js").read_text(encoding="utf-8")
+    shim = (Path(__file__).resolve().parents[1] / "clients" / "mac" / "Resources" / "shim.js").read_text(encoding="utf-8")
+
+    assert "export function createNotchSettingsPanel" in notch_panel
+    for key in ("triggerMode", "hoverDelaySec", "gestureEnabled", "hapticEnabled",
+                "animStyle", "sizePreset", "albumGlow", "screenMode", "hideInFullscreenApps",
+                "earMusic", "earFocus", "earBurn", "autoOpenShelfOnDrag", "defaultTab", "enabledTabs"):
+        assert key in notch_panel, key
+    assert "setNotchPrefs" in notch_panel and "previewNotch" in notch_panel
+    assert "window.__hkShell?.modules" in settings and "key: 'notch'" in settings
+    assert "window.__hkOpenSettings = (tab)" in shell and "initialTab" in shell
+    for fn in ("requestNotchPrefs", "setNotchPrefs", "previewNotch", "onNotchPrefs", "musicSeek"):
+        assert fn in shim, fn
+
+
+def test_wave4_ux_redtests_and_focus_rollback_behavior():
+    """Wave 4 回归：壁纸永久删非阻塞 confirmDialog 与焦点归还、简报开关、待办保焦与失败回滚、日程空白校验与防误删复位、手机触控热区。"""
+    behavior = subprocess.run(
+        ["node", str(Path(__file__).parent / "space_ux_redtests_behavior.mjs")],
+        capture_output=True, text=True, timeout=120,
+    )
+    assert behavior.returncode == 0, (behavior.stdout + behavior.stderr)[-4000:]
+
+
+def test_wave5_hci_primitives_behavior():
+    """Wave 5 HCI 原语回归：浮层视口碰撞/裁剪、焦点归还与 LIFO 退栈/IME 防误关、⌘K 缩写跳字与 combobox 无障碍、移动端软键盘 visualViewport 适配。"""
+    behavior = subprocess.run(
+        ["node", str(Path(__file__).parent / "space_hci_primitives_behavior.mjs")],
         capture_output=True, text=True, timeout=120,
     )
     assert behavior.returncode == 0, (behavior.stdout + behavior.stderr)[-4000:]

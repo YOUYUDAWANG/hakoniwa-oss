@@ -64,24 +64,24 @@ export const DELIVERABLE_STATES = {
     "open": true
   },
   "needs_fix": {
-    "label": "没过关，等你定改还是不要",
+    "label": "检查没过关，正在后台处理",
     "short": "没过关",
     "fact": "还没上线",
-    "awaiting": true,
+    "awaiting": false,
     "open": true
   },
   "conflict_blocked": {
-    "label": "和最新的改动有冲突，等你拿主意",
+    "label": "和最新的改动有冲突，已转后台重做",
     "short": "有冲突",
     "fact": "还没上线",
-    "awaiting": true,
+    "awaiting": false,
     "open": true
   },
   "failed": {
-    "label": "上线检查没通过，等你拿主意",
+    "label": "上线检查没通过，已转后台排查",
     "short": "没上成",
     "fact": "还没上线",
-    "awaiting": true,
+    "awaiting": false,
     "open": true
   },
   "queued_mac": {

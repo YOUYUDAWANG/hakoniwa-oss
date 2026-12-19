@@ -1,5 +1,5 @@
 // 看图远程源夹具：双击收藏、相似作品、动图就地播（不依赖真账号 / 通行密钥）。
-// 用法：node tests/gallery_remote_audit.mjs
+// 用法：node tests/gallery_remote_audit.mjs [截图目录]
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -9,7 +9,7 @@ import { launchChromium } from './_playwright_helper.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const STATIC = path.join(ROOT, 'hakoniwa', 'static');
-const SHOTS = path.join(ROOT, 'docs/screenshots/ux-polish-1116/gallery-remote');
+const SHOTS = process.argv[2];
 
 // 64×64 PNG（红 / 蓝）：动图两帧；太小会让真人鼠标双击点不中图面（1×1 曾假失败）
 const PNG_RED = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAT0lEQVR42u3PQQkAAAgEsItz/fMYxgi+hcEKLNO+FgEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQGBywLzk8EPlvGqjQAAAABJRU5ErkJggg==', 'base64');
@@ -88,7 +88,7 @@ const UGOIRA_ZIP = zipStore([
 const cover = 'data:image/png;base64,' + PNG_RED.toString('base64');
 const items = [
   { id: '101', source: 'pixiv', type: 'illust', name: '静图 A', author: '夹具', author_id: '9',
-    src: cover, full: cover, regular: cover, w: 800, h: 1200, pages: 1, faved: false, tags: ['a'], ugoira: '' },
+    src: cover, full: '/fixture/img/unavailable', regular: '/fixture/img/preview', w: 800, h: 1200, pages: 1, faved: false, tags: ['a'], ugoira: '' },
   { id: '202', source: 'pixiv', type: 'ugoira', name: '动图 B', author: '夹具', author_id: '9',
     src: cover, full: cover, regular: cover, w: 600, h: 600, pages: 1, faved: false, tags: ['ugo'],
     ugoira: '/api/gallery/ugoira/202' },
@@ -99,6 +99,18 @@ const related = [
 ];
 
 const favPosts = [];
+let failInitialFeed = true; // W01：在明确点击首屏重试前，重复进源或自动快重试都返回网关 502。
+let initialFeedAttempts = 0;
+let nextPageFails = true;
+const recommendedCursors = [];
+let boardRequests = 0;
+let imagesRecovered = false;
+const imageHits = [];
+const recoveredItem = { ...items[0], id: '401', name: '翻页恢复图', full: '/fixture/img/recover-full', regular: '/fixture/img/recover-preview' };
+const readerItem = { ...items[0], id: '501', name: '翻页续载多图', pages: 2,
+  page_full: ['/fixture/img/unavailable', '/fixture/img/recover-reader-full'],
+  page_reg: ['/fixture/img/preview', '/fixture/img/recover-reader-preview'], page_src: [cover, cover] };
+const W01_SHOT = process.env.GALLERY_W01_SHOT || '';
 const API = {
   '/api/auth/passkeys': { you: 'passkey:test', passkeys: [] },
   '/api/butler': { config: { enabled: false, ready: false }, prefs: {}, loop: false, runs: [], usage: null, chat_turns: [], chat_titles: [] },
@@ -117,7 +129,7 @@ const API = {
   '/api/nijika/drawings': { items: [] },
   '/api/gallery/media': { items: [] },
   '/api/gallery/trash': { items: [] },
-  '/api/gallery/sources': { pixiv: { connected: true }, pinterest: { connected: false } },
+  '/api/gallery/sources': { pixiv: { connected: true }, pinterest: { connected: true } },
   '/api/gallery/prefs': { prefs: { columns: 4, dbl_fav: true, badge_saved: true, show_sensitive: true, hide_ai: false } },
   '/api/space/wallpaper': { url: '', revision: '' },
   '/api/connect/gphotos': { connected: false },
@@ -181,11 +193,50 @@ const server = http.createServer((req, res) => {
   }
   if (url.pathname === '/api/gallery/feed') {
     const feed = url.searchParams.get('feed');
+    const cursor = url.searchParams.get('next');
+    if (feed === 'boards') {
+      if (++boardRequests === 1) {
+        res.writeHead(500, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'fixture_board_error', detail: '画板暂时读不到' }));
+      }
+      if (boardRequests === 2) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({}));
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ boards: [{ id: 'sample', name: '合成画板' }] }));
+    }
+    if (url.searchParams.get('source') === 'pinterest') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ items: [{ ...items[0], source:'pinterest', name: '保留拼趣推荐图' }], next: '' }));
+    }
+    if (feed === 'recommended' && !cursor && failInitialFeed) {
+      initialFeedAttempts += 1;
+      res.writeHead(502, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<html><body>502 Bad Gateway</body></html>');
+      return;
+    }
+    if (feed === 'recommended' && cursor) recommendedCursors.push(cursor);
+    if (cursor === 'second' && nextPageFails) {
+      nextPageFails = false;
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'fixture_page_error', detail: '下一页暂时失败' }));
+      return;
+    }
     const body = feed === 'related'
       ? { items: related, next: '' }
-      : { items, next: '' };
+      : cursor === 'second' ? { items: [recoveredItem], next: 'third' }
+        : cursor === 'third' ? { items: [readerItem, readerItem], next: recommendedCursors.length <= 4 ? 'second' : '' }
+          : feed === 'search' ? { items: [], next: '' } : { items, next: 'second' };
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify(body));
+    return;
+  }
+  if (url.pathname.startsWith('/fixture/img/')) {
+    imageHits.push(url.pathname);
+    const ok = url.pathname.endsWith('/preview') || (imagesRecovered && url.pathname.includes('recover-'));
+    res.writeHead(ok ? 200 : 503, { 'content-type': 'image/png', 'cache-control': 'no-store' });
+    res.end(ok ? PNG_RED : undefined);
     return;
   }
   if (req.method === 'POST' && url.pathname === '/api/gallery/fav') {
@@ -228,7 +279,7 @@ const server = http.createServer((req, res) => {
 
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const port = server.address().port;
-fs.mkdirSync(SHOTS, { recursive: true });
+if (SHOTS) fs.mkdirSync(SHOTS, { recursive: true });
 const browser = await launchChromium();
 
 const rows = [];
@@ -240,26 +291,61 @@ const record = (row) => {
 try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
   page.on('pageerror', (e) => console.error('PAGE', e.message));
-  await page.goto(`http://127.0.0.1:${port}/hk-harness.html#/space/gallery`, { waitUntil: 'domcontentloaded' });
+  await page.goto(`http://127.0.0.1:${port}/hk-harness.html#/space/desk`, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => document.documentElement.dataset.spaceReady || document.documentElement.dataset.spaceError, null, { timeout: 25000 });
   const bootErr = await page.evaluate(() => document.documentElement.dataset.spaceError || '');
   assert.equal(bootErr, '', bootErr);
+  await page.evaluate(() => window.__hkSpaceShell.switchPosture('gallery', { wallpaperPicker: true }));
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'gallery', null, { timeout: 10000 });
 
-  // 切到 pixiv（等来源条/动图角标，避免还停在「我的图」本地壁纸库）
+  // 切到 pixiv：先触发 W01（上游 502 HTML），核实不死卡「正在载入…」、弹出错误文案与「重试」按钮、搜索栏仍在
+  const openedAt = performance.now();
   await page.getByRole('button', { name: 'pixiv', exact: true }).click();
+  const feedRetry = page.locator('.sp-wall-wrap > .sp-wall-empty:first-child.is-error').getByRole('button', { name: '重试', exact: true });
+  const visibleRetries = page.locator('.sp-wall-retry:visible');
+  await feedRetry.waitFor({ state: 'visible', timeout: 6000 });
+  assert.equal(initialFeedAttempts, 2, '网关失败应只发一次原始请求和一次快速重试');
+  console.log('initial gallery fallback: '+Math.round(performance.now()-openedAt)+' ms, '+initialFeedAttempts+' requests');
+  const errState = await page.evaluate(() => ({
+    msg: document.querySelector('.sp-wall-empty-msg')?.textContent?.trim() || '',
+    busy: Boolean(document.querySelector('.sp-wall-foot.is-busy')),
+    searchVisible: Boolean(document.querySelector('.gx-search') && getComputedStyle(document.querySelector('.gx-search')).display !== 'none'),
+  }));
+  record({
+    scene: 'pixiv 502 失败态', key: 'W01 错误与重试', expect: '退出载入态并显示错误+重试按钮+搜索栏保留',
+    actual: JSON.stringify(errState),
+    ok: Boolean(errState.msg) && !errState.busy && errState.searchVisible,
+  });
+  if (W01_SHOT) {
+    fs.mkdirSync(path.dirname(W01_SHOT), { recursive: true });
+    await page.screenshot({ path: W01_SHOT });
+  }
+  assert.equal(await visibleRetries.count(), 1, '首屏失败时只显示一个重试入口');
+  failInitialFeed = false;
+  await feedRetry.click();
   await page.waitForFunction(() => {
-    const root = document.querySelector('[data-source="pixiv"], .sp-gal-posture[data-source="pixiv"]');
     const anim = document.querySelectorAll('.sp-wall-badge.is-anim').length;
-    return anim >= 1 || document.body.innerText.includes('pixiv 还没接上');
+    const emptyHidden = document.querySelector('.sp-wall-empty')?.hidden === true;
+    return anim >= 1 && emptyHidden;
   }, null, { timeout: 12000 });
   const tileCount = await page.locator('.sp-wall-card').count();
   const animCount = await page.locator('.sp-wall-badge.is-anim').count();
   const src = await page.evaluate(() => document.querySelector('[data-source]')?.getAttribute('data-source') || '');
   record({
-    scene: 'pixiv 网格', key: '进源', expect: '有远程图块（含动图角标）',
+    scene: 'pixiv 网格', key: '重试恢复进源', expect: '点重试后出远程图块（含动图角标）',
     actual: `tiles=${tileCount} anim=${animCount} source=${src}`,
     ok: tileCount >= 2 && animCount >= 1,
   });
+  const pageRetry = page.locator('.sp-wall-more + .sp-wall-empty .sp-wall-retry');
+  await pageRetry.waitFor({ state: 'visible' });
+  assert.equal(await visibleRetries.count(), 1, '翻页失败时只显示一个重试入口');
+  await pageRetry.click();
+  await page.locator('.sp-wall-card[aria-label^="翻页恢复图"]').waitFor();
+  await page.locator('.sp-wall-card[aria-label^="翻页续载多图"]').first().waitFor();
+  await page.waitForTimeout(380);
+  assert.deepEqual(recommendedCursors, ['second','second','third'], 'a cursor that goes back to an already accepted page must stop auto-loading');
+  assert.equal(await page.locator('.sp-wall-card[aria-label^="翻页续载多图"]').count(), 1, 'duplicate IDs within the same remote response should only be painted once');
+  assert.equal(await pageRetry.count(), 0, '重试成功后清掉旧错误，并自动接着加载下一页');
 
   // 动图：悬停预取 + 进视野就地播（canvas.gx-ugo）
   const ugoCard = page.locator('.sp-wall-card', { has: page.locator('.sp-wall-badge.is-anim') }).first();
@@ -274,7 +360,7 @@ try {
     actual: `canvas=${ugoPlaying}`,
     ok: ugoPlaying,
   });
-  await page.screenshot({ path: path.join(SHOTS, 'ugoira-inline.png') });
+  if (SHOTS) await page.screenshot({ path: path.join(SHOTS, 'ugoira-inline.png') });
 
   // 打开静图大图 → 双击收藏
   await page.locator('.sp-wall-card').first().click();
@@ -296,6 +382,11 @@ try {
     const root = document.querySelector('.gx-vtop')?.parentElement;
     return root && !root.hidden;
   }, null, { timeout: 5000 });
+  await page.waitForFunction(() => {
+    const img = document.querySelector('.sp-gal-viewer-img');
+    return img.src.endsWith('/fixture/img/preview') && img.complete && img.naturalWidth > 0;
+  });
+  assert.deepEqual(imageHits.slice(0, 2), ['/fixture/img/unavailable', '/fixture/img/preview']);
 
   favPosts.length = 0;
   // 先用 F 确认收藏通路；再测双击（真人路径：开大图 → 双击）
@@ -335,7 +426,7 @@ try {
     actual: `posts=${JSON.stringify(favPosts)} burst≈${burst} heartOn=${heartOn} hit=${JSON.stringify(hit)}`,
     ok: favOk,
   });
-  await page.screenshot({ path: path.join(SHOTS, 'dbl-fav.png') });
+  if (SHOTS) await page.screenshot({ path: path.join(SHOTS, 'dbl-fav.png') });
 
   // 相似作品：R
   await page.keyboard.press('r');
@@ -355,7 +446,64 @@ try {
     actual: JSON.stringify(relatedState),
     ok: relatedState.tiles >= 1 && relatedState.panelHidden === false,
   });
-  await page.screenshot({ path: path.join(SHOTS, 'related.png') });
+  if (SHOTS) await page.screenshot({ path: path.join(SHOTS, 'related.png') });
+
+  const viewer = page.locator('.sp-gal-viewer');
+  const imageRetry = viewer.getByRole('button', { name: '图片没载入 · 重试' });
+  await page.locator('.gx-back').evaluate(button => button.click());
+  await viewer.waitFor({ state: 'hidden' });
+  await page.locator('.sp-wall-card[aria-label^="翻页恢复图"]').click();
+  await imageRetry.waitFor({ state: 'visible' });
+  assert.equal(await visibleRetries.count(), 1, '单图加载失败时只显示一个重试入口');
+  assert.equal(await viewer.locator('.sp-gal-viewer-img').getAttribute('src'), null);
+  imagesRecovered = true;
+  await imageRetry.click();
+  await page.waitForFunction(() => document.querySelector('.sp-gal-viewer-img')?.naturalWidth > 0);
+  assert.equal(await imageRetry.count(), 0);
+
+  await page.locator('.gx-back').evaluate(button => button.click());
+  await viewer.waitFor({ state: 'hidden' });
+  imagesRecovered = false;
+  await page.locator('.sp-wall-card[aria-label^="翻页续载多图"]').click();
+  await page.waitForFunction(() => {
+    const img = document.querySelector('.gx-rpage[data-i="0"]');
+    return img?.src.endsWith('/fixture/img/preview') && img.complete && img.naturalWidth > 0;
+  });
+  await viewer.getByRole('button', { name: '第 2 页', exact: true }).click();
+  await imageRetry.waitFor({ state: 'visible' });
+  assert.equal(await visibleRetries.count(), 1, '阅读器加载失败时只显示一个重试入口');
+  imagesRecovered = true;
+  await imageRetry.click();
+  await page.waitForFunction(() => document.querySelector('.gx-rpage[data-i="1"]')?.naturalWidth > 0);
+  assert.equal(await imageRetry.count(), 0);
+
+  await page.locator('.gx-back').evaluate(button => button.click());
+  await viewer.waitFor({ state: 'hidden' });
+  await page.locator('.gx-search').click();
+  const search = page.locator('.gx-spot-input');
+  await search.fill('找不到的图');
+  await search.press('Enter');
+  const empty = page.locator('.sp-wall-empty-msg').filter({ hasText: '没搜到' });
+  await empty.waitFor();
+  assert.equal(await page.locator('.sp-wall-empty:not([hidden])').textContent(), '没搜到');
+
+  await page.getByRole('button',{name:'拼趣',exact:true}).click();
+  const retained = page.locator('.sp-wall-card[aria-label^="保留拼趣推荐图"]');
+  await retained.waitFor();
+  const original = await retained.elementHandle();
+  const retryBoard = page.getByRole('button',{name:'重试读取画板',exact:true});
+  await retryBoard.waitFor({timeout:1500});
+  assert.equal(boardRequests,1);
+  await retryBoard.click();
+  await retryBoard.waitFor();
+  assert.equal(boardRequests,2,'a malformed board page offers another explicit retry');
+  await retryBoard.click();
+  const recoveredBoard = page.getByRole('tab',{name:'合成画板',exact:true});
+  await recoveredBoard.waitFor();
+  assert.equal(boardRequests,3);
+  assert.ok(await retained.evaluate((n,o)=>n===o,original),'board recovery does not refresh the visible feed');
+  assert.equal(await retryBoard.count(),0);
+  assert.equal(await recoveredBoard.evaluate(n=>document.activeElement===n),true,'keyboard focus follows first recovered board');
 
   const failed = rows.filter((r) => !r.ok);
   console.log(JSON.stringify({ summary: { pass: rows.length - failed.length, fail: failed.length }, rows }, null, 2));

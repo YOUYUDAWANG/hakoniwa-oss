@@ -31,7 +31,7 @@ import anyio
 import asyncpg
 import httpx
 
-from . import attention, backfill, connectors, daylog, domains, github_hook, heart, notify, photos, quotas
+from . import apns, attention, backfill, clock, cluster_epoch, connectors, daylog, domains, github_hook, heart, jimoty, life_outing, life_state, machine_metrics, notify, photos, quotas, screen_time, task_events
 from .config import Settings
 from .db import heartbeat
 from .nenrin import NenrinClient, NenrinError
@@ -57,7 +57,27 @@ class Env:
     nenrin: NenrinClient | None = None
     brain: Any = None
     loop: Any = None
-    today_fn: Callable[[], date] = date.today
+    today_fn: Callable[[], date] = clock.today
+    pinned_epoch: int | None = None
+
+
+async def _epoch_active(env: Env, conn: asyncpg.Connection | None = None) -> bool:
+    """核对当前主节点代际号、node_id 主权与只读/备库状态；一旦落后于新主或处于只读/备库态立即停止路由与变更流消费。"""
+    cfg = getattr(env, "settings", None)
+    if cluster_epoch.is_read_only_config(cfg):
+        return False
+    pinned = cluster_epoch.resolve_pinned_epoch(env)
+    nid = cluster_epoch.resolve_node_id(env)
+    if pinned is None and not nid:
+        return True
+    if conn is not None:
+        active = await cluster_epoch.is_writer_active(conn, pinned, node_id=nid)
+    else:
+        async with env.pool.acquire() as c:
+            active = await cluster_epoch.is_writer_active(c, pinned, node_id=nid)
+    if not active:
+        log.warning("events fenced by stale_epoch (pinned=%s, node_id=%s); skipping execution", pinned, nid)
+    return active
 
 
 @dataclass
@@ -236,9 +256,12 @@ async def ingest(conn: asyncpg.Connection, sealer: Sealer, *, source: str, kind:
     elif source == "iphone" and kind in (
         "battery_state", "audio_route", "motion_activity", "device_state",
         "photos", "network_state", "calendar_events", "reminders",
+        "geofence_transition", "photo_ocr", "watch_bookmark",
     ):
         urgency = "quiet"
     elif source in ("shortcuts", "shortcut") and kind == "reading":
+        urgency = "quiet"
+    elif source in ("books", "music", "cinema", "gallery"):
         urgency = "quiet"
     if urgency not in URGENCIES:
         raise domains.Invalid(f"urgency 只能是 {', '.join(URGENCIES)}")
@@ -246,11 +269,16 @@ async def ingest(conn: asyncpg.Connection, sealer: Sealer, *, source: str, kind:
     if len(raw.encode()) > MAX_PAYLOAD:
         raise domains.Invalid("payload 超过 64KB")
     ext = str(external_id)[:200] if external_id not in (None, "") else None
+    occ = parse_when(occurred_at)
     row = await conn.fetchrow(
         """INSERT INTO events(source, kind, external_id, hash, occurred_at, actor, title, payload, urgency)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING RETURNING id""",
-        source, kind, ext, digest(payload), parse_when(occurred_at), actor[:80], sealer.seal(title[:200]) if title else "", sealer.seal(raw), urgency)
+        source, kind, ext, digest(payload), occ, actor[:80], sealer.seal(title[:200]) if title else "", sealer.seal(raw), urgency)
     if row:
+        if source == "mac-collector" and kind in (screen_time.MAC, screen_time.SYNCED_KIND):
+            await screen_time.maybe_upsert_hourly_on_ingest(
+                conn, sealer, kind=kind, payload=payload, occurred_at=occ, event_id=int(row["id"]),
+            )
         return {"id": row["id"], "created": True}
     if ext is not None:
         old = await conn.fetchval("SELECT id FROM events WHERE source=$1 AND external_id=$2", source, ext)
@@ -291,21 +319,23 @@ def _text(v: Any, n: int = 200) -> str:
 
 @rule("nenrin")
 async def _nenrin(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
-    """年轮变更：人生自己写的跳过；关闭和到期不打扰；待办进收件箱（提到用户的算紧急）；别的 agent 对用户画像的观察进管家笔记；
+    """年轮变更：箱庭自身与虹夏本机（nijika-home）写的直接跳过防回流；关闭和到期不打扰；
+    待办进收件箱（提到用户的算 normal 缓冲）；用户画像不再反向抄镜像笔记（直接读年轮身份层）；
     目标项目的决定进收件箱；其余决定、约束、失败经验和验证、背景只记不显（2026-11-16 起，用户同意）。
-    外部新写入的 decision / verified 或关闭的 next 会静默触发对在挂「等你定」与「心事」的核销对账（不进收件箱、不推送）。"""
+    外部新写入的 decision / verified 或关闭的 next 会静默触发对箱庭在挂「等你定」与「心事」的单向核销对账。"""
     p = ev["payload"]
     f = p.get("fact") or {}
     change_kind = str(p.get("kind") or "")
-    cat, project, text = f.get("category"), f.get("project", ""), _text(f.get("text"), 600)
+    cat, project, text = f.get("category"), f.get("project", ""), _text(f.get("text"), 900)
+    self_clients = {env.settings.nenrin_client_name, "nijika-home"}
     if change_kind == "closed" and cat == "next":
         return Outcome("ignored", note=f"年轮 {change_kind}", reconcile={
             "fact_id": f.get("id"), "project": project, "category": str(cat or "next"), "text": text, "change_kind": "closed",
         })
     if change_kind != "created":
         return Outcome("ignored", note=f"年轮 {change_kind}")
-    if f.get("created_by") == env.settings.nenrin_client_name:
-        return Outcome("ignored", note="人生自己写的")
+    if f.get("created_by") in self_clients:
+        return Outcome("ignored", note="箱庭/虹夏自己写的")
     title = f"年轮 · {project} · {cat}"
     reconcile = (
         {"fact_id": f.get("id"), "project": project, "category": str(cat), "text": text, "change_kind": "created"}
@@ -313,16 +343,14 @@ async def _nenrin(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Out
         else None
     )
     if project == PROFILE_PROJECT:
-        key = f"nenrin:{f.get('id')}"
-        await conn.execute("""INSERT INTO butler_notes(key, body) VALUES ($1, $2)
-                              ON CONFLICT (key) DO UPDATE SET body=EXCLUDED.body, updated_at=now()""", key, env.sealer.seal(text[:600]))
-        return Outcome("routed", routed_to=f"butler_note:{key}", note="别的 agent 的用户画像观察，进管家笔记", title=title, urgency="quiet", reconcile=reconcile)
+        # 2026-11-26 记忆架构治本（阶段 1）：不再把年轮画像反向抄成 butler_notes(nenrin:*) 镜像，
+        # 消除双份副本与思考层双灌；虹夏上下文直接按需读取年轮身份层。
+        return Outcome("ignored", note="年轮画像事实：直读年轮身份层，不再抄镜像笔记", title=title, urgency="quiet", reconcile=reconcile)
     if cat == "next":
-        # 只有明写了「待用户」的才算要用户本人处理、推到手机和中台（QQ）；其余的年轮待办只进收件箱，不推送
-        # （用户 2026-11-10：推了很多没内容的通知；问到没写「待用户」的要不要推手机，答「不推，只进收件箱」）。
-        # 推送带上待办说了什么：有「待用户」就从那里起，没有就取开头。
+        # 只有明写了「待用户」的才进入 30 分钟静默缓冲并交给虹夏；其余年轮待办静默留存不打扰。
+        # 2026-11-26：不再 0 秒标 urgent 惊动手机/QQ——在电脑会话当场定完并关掉的，30 分钟内自动消音不重问。
         at = text.find("待用户")
-        return Outcome("inbox", title=f"年轮待办 · {project}", urgency="urgent" if at >= 0 else "quiet", note="要人处理的待办",
+        return Outcome("inbox", title=f"年轮待办 · {project}", urgency="normal" if at >= 0 else "quiet", note="要人处理的待办",
                        body=_brief(text[at:] if at >= 0 else text))
     if project == GOALS_PROJECT and cat == "decision":
         return Outcome("inbox", title=f"目标相关决定 · {project}", urgency="normal", reconcile=reconcile)
@@ -430,7 +458,7 @@ async def _health(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Out
 
 @rule("hg", "quota")
 async def _hg_quota(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
-    """workstation_3 每 5 分钟推来的「HG 管理台额度页现在显示的条目」（deploy/mac/hg-quota-push.py）：照抄进 quotas 表，
+    """Mac mini 每 5 分钟推来的「HG 管理台额度页现在显示的条目」（deploy/mac/hg-quota-push.py）：照抄进 quotas 表，
     HG 这次没再报的由 quotas.ingest 标成「没再看到」。带 error 的是 HG 那边这次没采到，只记一笔失败，数不动。静默，不进收件箱、不推送。"""
     batch = quotas.hg_batch(ev["payload"], env.settings.timezone, ev["occurred_at"])
     out = await quotas.ingest(conn, batch)
@@ -438,6 +466,29 @@ async def _hg_quota(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> O
         return Outcome("routed", routed_to="quota_runs", note=f"这次没采到：{batch['error']}", urgency="quiet")
     hidden = ev["payload"].get("hidden")
     return Outcome("routed", routed_to="quotas", note=json.dumps(out | {"hidden": hidden}, ensure_ascii=False), urgency="quiet")
+
+
+@rule("cockpit", "quota")
+@rule("magpie", "quota")
+@rule("t3_pool", "quota")
+async def _telemetry_quota(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
+    """MacBook 端侧只读推送的 Cockpit Tools / Magpie 额度与本地计量快照：静默入 quota_runs.snapshot，供按需统一视图对账，不进收件箱、不进日历、不推送。"""
+    src = str(ev["source"])
+    out = await quotas.store_telemetry_snapshot(conn, src, ev["payload"], ev["occurred_at"])
+    if not out.get("ok"):
+        return Outcome("routed", routed_to="quota_runs", note=f"{src} 这次没采到：{out.get('error') or ''}", urgency="quiet")
+    return Outcome("routed", routed_to="quota_runs", note=json.dumps(out, ensure_ascii=False), urgency="quiet")
+
+
+@rule("machine", "metrics")
+async def _machine_metrics(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
+    """常驻节点（如 Mac mini 的 launchd）推来的真实机器瞬时负载样本，直接落入 machine_samples，不依赖 MacBook 开盖。"""
+    raw = ev["payload"]
+    batches = raw.get("batches") if isinstance(raw, dict) else None
+    if not isinstance(batches, list) or not batches:
+        return Outcome("ignored", note="缺少有效机器样本 batches", urgency="quiet")
+    out = await machine_metrics.ingest_samples(conn, [b for b in batches if isinstance(b, dict)])
+    return Outcome("routed", routed_to="machine_samples", note=json.dumps(out, ensure_ascii=False), urgency="quiet")
 
 
 @rule("daylog")
@@ -486,7 +537,7 @@ async def _mac_heartbeat(env: Env, conn: asyncpg.Connection, ev: dict[str, Any])
 
 @rule("mac-collector", "activitywatch")
 async def _mac_collector_activitywatch(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
-    """电脑每小时应用时长摘要（已剥离 title/url）：静默存库供脉搏与助手日报汇总，不进收件箱、不推送打扰。"""
+    """电脑每小时应用时长摘要（已剥离 title/url）：静默存库供脉搏与虹夏日报汇总，不进收件箱、不推送打扰。"""
     p = _sanitize_activitywatch(ev.get("payload") or {})
     total_sec = p.get("total_active_sec") or p.get("active_seconds") or 0
     return Outcome("routed", routed_to="activitywatch", note=f"active_sec={total_sec}", urgency="quiet")
@@ -494,14 +545,14 @@ async def _mac_collector_activitywatch(env: Env, conn: asyncpg.Connection, ev: d
 
 @rule("mac-collector", "activity.detail")
 async def _mac_collector_activity_detail(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
-    """电脑每小时窗口主题与网页域名摘要：静默存库供复盘与助手了解具体工作内容。"""
+    """电脑每小时窗口主题与网页域名摘要：静默存库供复盘与虹夏了解具体工作内容。"""
     p = _sanitize_activity_detail(ev.get("payload") or {})
     return Outcome("routed", routed_to="activity_detail", note=f"windows={len(p['windows'])} web={len(p['web_domains'])}", urgency="quiet")
 
 
 @rule("mac-collector", "git.commits")
 async def _mac_collector_git_commits(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
-    """本机代码仓库提交摘要：静默存库供复盘与助手了解当日开发产出。"""
+    """本机代码仓库提交摘要：静默存库供复盘与虹夏了解当日开发产出。"""
     p = _sanitize_git_commits(ev.get("payload") or {})
     return Outcome("routed", routed_to="git_commits", note=f"commits={len(p['commits'])}", urgency="quiet")
 
@@ -531,12 +582,187 @@ async def _iphone_app_switch(env: Env, conn: asyncpg.Connection, ev: dict[str, A
 @rule("iphone", "motion_activity")
 @rule("iphone", "device_state")
 @rule("iphone", "network_state")
+@rule("iphone", "geofence_transition")
+async def _iphone_device_signal(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
+    """手机端上报的充电插拔、耳机连接、运动状态、网络连接与围栏进出信号：静默留存并标脏当天生活态。"""
+    tz = ZoneInfo(env.settings.timezone)
+    local_day = parse_when(ev.get("occurred_at")).astimezone(tz).date()
+    await life_state.mark_dirty(conn, {local_day}, reason=f"iphone:{ev.get('kind') or 'signal'}")
+    return Outcome("routed", routed_to=f"iphone:{ev.get('kind') or 'signal'}", urgency="quiet")
+
+
 @rule("iphone", "calendar_events")
 @rule("iphone", "reminders")
-async def _iphone_device_signal(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
-    """手机端上报的充电插拔、耳机连接、运动状态、网络连接及原生日历与提醒事项快照：静默留存供 24h 作息复原与上下文参考。"""
-    del env, conn
-    return Outcome("routed", routed_to=f"iphone:{ev.get('kind') or 'signal'}", urgency="quiet")
+async def _iphone_eventkit_snapshot(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
+    """原生日历与提醒事项分代快照：按 (installation_id, kind) 收齐完整代才替换，缺块/截断不删旧项。"""
+    kind = str(ev.get("kind") or "calendar_events")
+    out = await life_outing.ingest_eventkit_snapshot(conn, env.sealer, kind=kind, payload=ev.get("payload") or {})
+    # R6 P1-C：完整非截断多片快照生效后，取出全部合并后的 merged_items（从 note 中移除防明文外泄）扫描完整 24h 时间窗，绝不漏掉前片会议
+    merged_items = out.pop("merged_items", None) if isinstance(out, dict) else None
+    if (
+        kind == "calendar_events"
+        and isinstance(out, dict)
+        and out.get("accepted") is True
+        and out.get("complete") is True
+        and not bool(out.get("truncated"))
+    ):
+        items = merged_items if isinstance(merged_items, list) else (ev.get("payload") or {}).get("items")
+        if isinstance(items, list):
+            now_utc = datetime.now(timezone.utc)
+            for item in items:
+                if not isinstance(item, dict) or item.get("all_day") or item.get("allDay"):
+                    continue
+                ev_id = str(item.get("event_id") or item.get("id") or item.get("uid") or "").strip()
+                ev_title = str(item.get("title") or item.get("summary") or "").strip()
+                raw_start = str(item.get("start_at") or item.get("startAt") or item.get("start") or "").strip()
+                attendees = item.get("attendees")
+                has_meeting = bool(attendees) or any(k in ev_title for k in ("会议", "面谈", "面试", "评审", "复盘", "Meeting", "Sync"))
+                if not (ev_id and ev_title and raw_start and has_meeting):
+                    continue
+                try:
+                    dt_s = parse_when(raw_start).astimezone(timezone.utc)
+                    if now_utc <= dt_s <= now_utc + timedelta(hours=24):
+                        async with conn.transaction():
+                            await task_events.maybe_enqueue_schedule_prep_trigger(
+                                conn,
+                                env.sealer,
+                                event_id=f"{ev_id}@{dt_s.strftime('%Y%m%dT%H%M')}",
+                                title=ev_title,
+                                start_iso=dt_s.isoformat(),
+                                attendees=", ".join(str(a) for a in attendees[:6]) if isinstance(attendees, list) else str(attendees or ""),
+                            )
+                except Exception:  # noqa: BLE001
+                    task_events.ENQUEUE_ERROR_COUNT += 1
+                    log.warning("task_events: enqueue eventkit schedule candidate failed for %s", ev_id, exc_info=True)
+    await life_state.mark_dirty(conn, {env.today_fn()}, reason=f"iphone:{kind}")
+    return Outcome("routed", routed_to=f"iphone:{kind}", note=json.dumps(out, ensure_ascii=False), urgency="quiet")
+
+
+@rule("iphone", "photo_ocr")
+async def _iphone_photo_ocr(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
+    """手机端侧 Apple Vision OCR 结构化摘记（零原图字节离机）：密文落 photo_ocr_notes 并标脏当天生活态。"""
+    tz = ZoneInfo(env.settings.timezone)
+    try:
+        out = await life_outing.ingest_photo_ocr(conn, env.sealer, ev.get("payload") or {}, tz)
+    except ValueError as exc:
+        return Outcome("failed", note=str(exc), urgency="quiet")
+    await life_state.mark_dirty(conn, {date.fromisoformat(out["local_day"])}, reason="iphone:photo_ocr")
+    return Outcome("routed", routed_to=f"photo_ocr:{out['asset_id']}", note=json.dumps(out, ensure_ascii=False), urgency="quiet")
+
+
+@rule("iphone", "watch_bookmark")
+async def _iphone_watch_bookmark(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
+    """Apple Watch 操作按钮/双指互点时间书签：落 watch_bookmarks 并优先切出 -45s..+30s 录音片段。"""
+    tz = ZoneInfo(env.settings.timezone)
+    out = await life_outing.ingest_watch_bookmark(conn, env.sealer, ev.get("payload") or {}, tz)
+    await life_state.mark_dirty(conn, {date.fromisoformat(out["local_day"])}, reason="iphone:watch_bookmark")
+    return Outcome("routed", routed_to=f"watch_bookmark:{out['id']}", note=json.dumps(out, ensure_ascii=False), urgency="quiet")
+
+
+@rule("iphone", "watch_sensor")
+@rule("watch", "watch_sensor")
+async def _iphone_watch_sensor(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
+    """Apple Watch 贴身感知实时快照（心率/HRV/步数/动静/环境分贝）：加密落 settings 并追踪连续静坐起点，供生活态与防打扰闸门使用。"""
+    p = ev.get("payload") or {}
+    tz = ZoneInfo(env.settings.timezone)
+    when = parse_when(p.get("captured_at") or ev["occurred_at"]).astimezone(tz)
+    prev_raw = await conn.fetchval("SELECT value FROM settings WHERE key = 'life.watch_sensor_latest' AND updated_by='watch_sensor'")
+    prev: dict[str, Any] = {}
+    if prev_raw:
+        try:
+            opened = env.sealer.open(prev_raw) if str(prev_raw).startswith("enc:") else str(prev_raw)
+            parsed = json.loads(opened)
+            if isinstance(parsed, dict):
+                prev = parsed
+        except Exception:  # noqa: BLE001
+            prev = {}
+
+    activity = _text(p.get("activity_state") or p.get("activityState"), 32)
+    stationary_since = None
+    if activity == "静坐":
+        stationary_since = (life_state.stationary_start(prev, when) or when).isoformat()
+
+    snap = {
+        "heart_rate": p.get("heart_rate") if p.get("heart_rate") is not None else p.get("heartRate"),
+        "hrv_ms": p.get("hrv_ms") if p.get("hrv_ms") is not None else p.get("hrvMs"),
+        "steps_today": p.get("steps_today") if p.get("steps_today") is not None else p.get("stepsToday"),
+        "activity_state": activity,
+        "ambient_db": p.get("ambient_db") if p.get("ambient_db") is not None else p.get("ambientDb"),
+        "captured_at": when.isoformat(),
+        "stationary_since": stationary_since,
+    }
+    sealed = env.sealer.seal(json.dumps(snap, ensure_ascii=False))
+    await conn.execute(
+        """INSERT INTO settings (key, value, updated_at, updated_by)
+           VALUES ('life.watch_sensor_latest', $1, $2, 'watch_sensor')
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at, updated_by = EXCLUDED.updated_by
+           WHERE settings.updated_at <= EXCLUDED.updated_at""",
+        sealed,
+        when,
+    )
+    await life_state.mark_dirty(conn, {when.date()}, reason="iphone:watch_sensor")
+    return Outcome("routed", routed_to="watch_sensor", urgency="quiet")
+
+
+@rule("books", "reading.session")
+async def _books_reading_session(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
+    """书箱阅读时长增量影子事件：静默归档供日页对账，绝不进收件箱、不触发主动提醒。"""
+    p = ev.get("payload") or {}
+    sid = p.get("session_id")
+    bid = p.get("book_id")
+    target = f"books_shadow:session:{sid}" if sid is not None else f"books_shadow:book:{bid or ''}"
+    return Outcome("routed", routed_to=target[:200], note=f"delta_seconds={p.get('delta_seconds') or 0}", urgency="quiet")
+
+
+@rule("books", "reading.highlight")
+async def _books_reading_highlight(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
+    """书箱划线增删改影子事件：静默归档供日页对账，绝不进收件箱、不触发主动提醒。"""
+    p = ev.get("payload") or {}
+    hid = p.get("highlight_id")
+    act = str(p.get("action") or "update").strip().lower()
+    target = f"books_shadow:highlight:{hid}:{act}" if hid is not None else f"books_shadow:highlight:{act}"
+    return Outcome("routed", routed_to=target[:200], note=f"action={act}", urgency="quiet")
+
+
+@rule("music", "play.recorded")
+async def _music_play_recorded(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
+    """音乐有效播放影子事件：静默归档供日页对账，绝不进收件箱、不触发主动提醒。"""
+    p = ev.get("payload") or {}
+    pid = str(p.get("play_id") or "").strip()
+    sid = str(p.get("song_id") or "").strip()
+    target = f"media_shadow:music:play:{pid}" if pid else f"media_shadow:music:song:{sid}"
+    return Outcome("routed", routed_to=target[:200], note=f"outcome={p.get('outcome') or ''}", urgency="quiet")
+
+
+@rule("cinema", "watch.recorded")
+async def _cinema_watch_recorded(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
+    """放映厅观看记录/进度影子事件：静默归档供日页对账，绝不进收件箱、不触发主动提醒。"""
+    p = ev.get("payload") or {}
+    wid = str(p.get("watch_id") or "").strip()
+    iid = str(p.get("item_id") or "").strip()
+    target = f"media_shadow:cinema:watch:{wid}" if wid else f"media_shadow:cinema:item:{iid}"
+    note = f"watched={round(float(p.get('watched') or 0))}s finished={bool(p.get('finished'))}"
+    return Outcome("routed", routed_to=target[:200], note=note, urgency="quiet")
+
+
+@rule("gallery", "photo.observed")
+async def _gallery_photo_observed(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
+    """Apple Photos 个人生活感知影子事件：静默归档供日页对账，绝不进收件箱、不触发主动提醒。"""
+    p = ev.get("payload") or {}
+    uid = str(p.get("uuid") or "").strip()
+    target = f"media_shadow:photos:asset:{uid}" if uid else "media_shadow:photos:asset"
+    note = f"on_date={p.get('on_date') or ''} trashed={bool(p.get('trashed'))}"
+    return Outcome("routed", routed_to=target[:200], note=note, urgency="quiet")
+
+
+@rule("gallery", "photo.curated")
+async def _gallery_photo_curated(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
+    """画廊鉴赏元数据影子事件（壁纸/画作/曲绘，与 Apple Photos 个人生活感知隔离）：静默归档，绝不进收件箱、不触发主动提醒。"""
+    p = ev.get("payload") or {}
+    gkind = str(p.get("kind") or "").strip()
+    lkey = str(p.get("local_key") or p.get("media_id") or "").strip()
+    target = f"media_shadow:gallery:curated:{gkind}:{lkey}" if (gkind or lkey) else "media_shadow:gallery:curated"
+    return Outcome("routed", routed_to=target[:200], note=f"domain={p.get('domain') or 'gallery_curation'}", urgency="quiet")
 
 
 @rule("shortcuts", "reading")
@@ -589,6 +815,16 @@ async def _mac_photos(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) ->
     default_lib = "iphone" if ev.get("source") == "iphone" else ""
     lib = str(p.get("library") or default_lib)
     out = await photos.upsert(conn, env.sealer, lib, items, env.settings.timezone)
+    tz = ZoneInfo(env.settings.timezone)
+    ph_days: set[date] = set()
+    for it in items:
+        if isinstance(it, dict) and it.get("taken_at"):
+            try:
+                ph_days.add(parse_when(it["taken_at"]).astimezone(tz).date())
+            except Exception:  # noqa: BLE001
+                pass
+    if ph_days:
+        await life_state.mark_dirty(conn, ph_days, reason="photos")
     return Outcome("routed", routed_to="photo_assets", note=json.dumps(out, ensure_ascii=False), urgency="quiet")
 
 
@@ -600,7 +836,7 @@ async def _qq_said(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Ou
 
 @rule("nijika-home", "brought")
 async def _home_brought(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
-    """助手在自己电脑上、自己的时间里想带给用户的东西（安静归档，2026-11-23 取消每天仅限 1 样的硬上限）。"""
+    """虹夏在自己电脑上、自己的时间里想带给用户的东西（安静归档，2026-11-23 取消每天仅限 1 样的硬上限）。"""
     p = ev["payload"]
     text = str(p.get("text") or "").strip()
     day = str(p.get("date") or env.today_fn().isoformat())[:10]
@@ -621,7 +857,7 @@ async def _home_brought(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) 
 
 @rule("nijika-home", "making")
 async def _home_making(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
-    """助手书房自由时间制物（已由 /api/ingest 幂等同步进 briefs）：静默归档，不进收件箱。"""
+    """虹夏书房自由时间制物（已由 /api/ingest 幂等同步进 briefs）：静默归档，不进收件箱。"""
     p = ev.get("payload") or {}
     slug = str(p.get("slug") or "").strip()[:80]
     return Outcome("routed", routed_to=f"making:{slug}" if slug else "making", note="自由时间制物已归档", urgency="quiet")
@@ -629,14 +865,14 @@ async def _home_making(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -
 
 @rule("qq", "heard")
 async def _qq_heard(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
-    """同学在群里说的话：只记流水。只当背景和记往来的依据，不算需求说明的话。"""
+    """同学在群里说的话：只记流水。只当背景和记往来的依据，不算预期的话。"""
     return Outcome("routed", routed_to="group_chat", note="群里同学说的话", urgency="quiet")
 
 
 @rule("github")
 async def _github(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
-    """GitHub webhook（已由 github_hook.summarize 压成要点）：CI 红了、安全告警紧急进收件箱；别人开的 PR、issue、评论、review 进收件箱推手机；
-    自己的提交和操作、CI 通过只记流水。"""
+    """GitHub webhook（已由 github_hook.summarize 压成要点）：安全告警紧急进收件箱；别人开的 PR、issue、评论、review 进收件箱推手机；
+    自己的提交和操作、常规 CI（workflow_run，含失败，2026-11-11 用户决定年轮 ref）只记流水不打扰，保留失败计数与历史。"""
     p = ev["payload"]
     event, action, me = str(p.get("event") or ""), str(p.get("action") or ""), bool(p.get("self"))
     if event == "ping":
@@ -646,9 +882,8 @@ async def _github(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Out
     if event == "push":
         return Outcome("routed", routed_to="github", note=f"{p.get('commit_count', 0)} 次提交到 {p.get('branch', '')}", urgency="quiet")
     if event == "workflow_run":
-        if p.get("bad"):
-            return Outcome("inbox", note=f"CI 红了：{p.get('conclusion', '')}", urgency="urgent")
-        return Outcome("routed", routed_to="github", note=f"CI {p.get('conclusion', '')}", urgency="quiet")
+        note = f"CI 红了：{p.get('conclusion', '')}" if p.get("bad") else f"CI {p.get('conclusion', '')}"
+        return Outcome("routed", routed_to="github", note=note, urgency="quiet")
     if event in ("pull_request", "pull_request_review", "pull_request_review_comment", "issues", "issue_comment", "discussion", "discussion_comment"):
         if me:
             return Outcome("routed", routed_to="github", note="自己的操作", urgency="quiet")
@@ -661,7 +896,7 @@ async def _github(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Out
 
 async def github_activity(conn: asyncpg.Connection, sealer: Sealer, start: datetime, end: datetime) -> dict[str, Any]:
     """一段时间里 GitHub 上的动静：每个仓库提交了几次、CI 红了几次（最近一次红在哪个分支）、还有几条别人的事等着看。
-    「今天」页（github_today）和助手的项目材料（近 7 天，计划阶段 3.2）同一个出处。"""
+    「今天」页（github_today）和虹夏的项目材料（近 7 天，计划阶段 3.2）同一个出处。"""
     rows = await conn.fetch("SELECT * FROM events WHERE source='github' AND occurred_at >= $1 AND occurred_at < $2 ORDER BY occurred_at LIMIT 1000",
                             start, end)
     repos: dict[str, dict[str, Any]] = {}
@@ -705,6 +940,15 @@ async def _gcal_invite(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -
 
 @rule("gcal", "starting")
 async def _gcal_starting(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
+    # 已排队的旧提醒只在 external_id 里带日程编号。
+    rid = ev["payload"].get("calendar_event_id")
+    ext = ev.get("external_id") or ""
+    if not rid and ext.startswith("starting:"):
+        rid = ext.removeprefix("starting:")
+    if rid and await conn.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM calendar_events WHERE id=$1 AND status = 'cancelled')", rid
+    ):
+        return Outcome("ignored", note="日程已取消")
     return Outcome("inbox", note="日程快开始了", urgency="urgent")
 
 
@@ -727,6 +971,188 @@ async def _watch_down(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) ->
 @rule("watch", "up")
 async def _watch_up(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
     return Outcome("inbox", urgency="normal", note="之前交给她的那个服务恢复了", body=_brief(_text(ev["payload"].get("text"), 300), 200))
+
+
+_JIMOTY_CHAT_POSTER: Callable[..., Awaitable[dict[str, Any] | None]] | None = None
+_JIMOTY_REACH_LOGGER: Callable[..., Awaitable[Any]] | None = None
+_JIMOTY_RESOURCE_EMITTER: Callable[[str], None] | None = None
+_JIMOTY_THREAD_SYNCER: Callable[[asyncpg.Connection], Awaitable[Any]] | None = None
+_MAIL_CACHE_INVALIDATOR: Callable[[], None] | None = None
+
+
+def set_jimoty_deliver_hooks(
+    *,
+    chat_poster: Callable[..., Awaitable[dict[str, Any] | None]] | None = None,
+    reach_logger: Callable[..., Awaitable[Any]] | None = None,
+    resource_emitter: Callable[[str], None] | None = None,
+    thread_syncer: Callable[[asyncpg.Connection], Awaitable[Any]] | None = None,
+    mail_cache_invalidator: Callable[[], None] | None = None,
+) -> None:
+    """由上层（plain_chat / server）注册站内信直达主对话、留痕与刷新钩子，保持底层零向上引用。"""
+    global _JIMOTY_CHAT_POSTER, _JIMOTY_REACH_LOGGER, _JIMOTY_RESOURCE_EMITTER, _JIMOTY_THREAD_SYNCER, _MAIL_CACHE_INVALIDATOR
+    if chat_poster is not None:
+        _JIMOTY_CHAT_POSTER = chat_poster
+    if reach_logger is not None:
+        _JIMOTY_REACH_LOGGER = reach_logger
+    if resource_emitter is not None:
+        _JIMOTY_RESOURCE_EMITTER = resource_emitter
+    if thread_syncer is not None:
+        _JIMOTY_THREAD_SYNCER = thread_syncer
+    if mail_cache_invalidator is not None:
+        _MAIL_CACHE_INVALIDATOR = mail_cache_invalidator
+
+
+async def deliver_jimoty_notice(
+    conn: asyncpg.Connection,
+    sealer: Sealer,
+    *,
+    notice: dict[str, str],
+    delivery_key: str,
+    subject_key: str,
+    state_hash: str,
+    collapse_id: str,
+) -> dict[str, Any] | None:
+    """将ジモティー站内信直达正文（或首次阻塞提示）原子写入主对话并排入 APNs 告警队列。"""
+    told: dict[str, Any] | None = None
+    tid: int | None = None
+    mid: int | None = None
+    if _JIMOTY_CHAT_POSTER is not None:
+        told = await _JIMOTY_CHAT_POSTER(conn, sealer, text=notice["chat_text"], allow_silence=False)
+        if told is not None:
+            tid, mid = int(told["thread_id"]), int(told["message_id"])
+            if _JIMOTY_REACH_LOGGER is not None:
+                await _JIMOTY_REACH_LOGGER(
+                    conn,
+                    sealer,
+                    message_id=mid,
+                    held="",
+                    tell_class="event",
+                    sources=["jimoty/message"],
+                    text=notice["chat_text"],
+                    delivery_key=delivery_key[:160],
+                    subject_key=subject_key[:160],
+                    state_hash=state_hash[:64],
+                )
+    await apns.enqueue_for_active_endpoints(
+        conn,
+        push_type="alert",
+        dedupe_key=delivery_key[:160],
+        template_key="her_message",
+        title=notice["title"],
+        subtitle=notice.get("subtitle") or "",
+        body=notice["apns_body"] or notice["chat_text"],
+        category="HAKONIWA_CHAT",
+        thread_id=f"chat-{tid}" if tid is not None else "chat-main",
+        collapse_id=collapse_id[:64],
+        action_meta=({"chat_thread_id": tid, "message_id": mid} if tid is not None and mid is not None else None),
+        url=f"hakoniwa://chat?thread={tid}" if tid is not None else "hakoniwa://chat",
+    )
+    return told
+
+
+@rule("jimoty", "message")
+async def _jimoty_message(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
+    """ジモティー站内信新回复直达通知：按帖子/会话与回复 ID 去重，正文直带发送者和原话，联动结办同帖邮件待办与查看卡。"""
+    if ev.get("_attention_effect") in ("mute", "quiet"):
+        return Outcome("ignored", routed_to="jimoty:attention_muted", note="命中静默/静音规则，未标记已读亦未结办邮件待办", urgency="quiet")
+    p = ev["payload"]
+    raw_mids = p.get("mail_ids")
+    mail_ids = [str(x).strip() for x in raw_mids if str(x).strip()] if isinstance(raw_mids, list) else []
+    if p.get("mail_id") and str(p["mail_id"]).strip():
+        mail_ids.append(str(p["mail_id"]).strip())
+    res = await jimoty.record_message(
+        conn,
+        env.sealer,
+        conversation_id=str(p.get("conversation_id") or p.get("thread_id") or ""),
+        post_title=str(p.get("post_title") or p.get("title") or ""),
+        poster=str(p.get("poster") or ""),
+        sender=str(p.get("sender") or p.get("author") or p.get("poster") or ""),
+        reply_id=str(p.get("reply_id") or ""),
+        body=str(p.get("body") or p.get("text") or ""),
+        sent_at=p.get("sent_at"),
+        mail_ids=mail_ids,
+        now=ev.get("occurred_at"),
+    )
+    if res.get("closed_mail_ids"):
+        if _JIMOTY_THREAD_SYNCER is not None:
+            await _JIMOTY_THREAD_SYNCER(conn)
+        if _JIMOTY_RESOURCE_EMITTER is not None:
+            _JIMOTY_RESOURCE_EMITTER("mail")
+    if res.get("closed_dossiers") and _JIMOTY_RESOURCE_EMITTER is not None:
+        _JIMOTY_RESOURCE_EMITTER("desk")
+    if res.get("empty_body"):
+        if res.get("suppressed"):
+            return Outcome("routed", routed_to="jimoty:empty_suppressed", note="站内信正文为空且已提醒过，未标已读", urgency="quiet")
+        dkey = f"jimoty:err:{res['conversation_key']}:{res['error_hash']}:{res['notified_ts']}"
+        await deliver_jimoty_notice(
+            conn,
+            env.sealer,
+            notice=res["notice"],
+            delivery_key=dkey,
+            subject_key=f"jimoty:{res['conversation_key']}",
+            state_hash=str(res["error_key"]),
+            collapse_id=f"jimoty-err-{res['conversation_key'][-16:]}",
+        )
+        return Outcome("routed", routed_to="jimoty:empty_error", note="站内信正文为空，已诚实告知阻塞且未标已读", urgency="quiet")
+    if res["duplicate"]:
+        return Outcome("routed", routed_to="jimoty:deduped", note="该条站内信回复已通知过，已幂等清理重复展示", urgency="quiet")
+    dkey = f"jimoty:{res['conversation_key']}:{res['reply_id']}"
+    await deliver_jimoty_notice(
+        conn,
+        env.sealer,
+        notice=res["notice"],
+        delivery_key=dkey,
+        subject_key=f"jimoty:{res['conversation_key']}",
+        state_hash=str(res["reply_id"]),
+        collapse_id=f"jimoty-{res['conversation_key'][-16:]}",
+    )
+    return Outcome(
+        "routed",
+        routed_to=f"jimoty:{res['conversation_key']}:{res['reply_id']}"[:200],
+        note="已直接通知站内信发送者与原话并联动结办同帖邮件",
+        title=res["notice"]["title"],
+        body=res["notice"]["apns_body"],
+        urgency="quiet",
+    )
+
+
+@rule("jimoty", "read_error")
+async def _jimoty_read_error(env: Env, conn: asyncpg.Connection, ev: dict[str, Any]) -> Outcome:
+    """ジモティー站内信真实读取失败：绝不冒充已读或结办邮件，同阻塞不每隔一段时间重弹查看卡。"""
+    if ev.get("_attention_effect") in ("mute", "quiet"):
+        return Outcome("ignored", routed_to="jimoty:error_muted", note="命中静默/静音规则，未记阻塞亦未标已读", urgency="quiet")
+    p = ev["payload"]
+    res = await jimoty.record_read_error(
+        conn,
+        env.sealer,
+        conversation_id=str(p.get("conversation_id") or p.get("thread_id") or ""),
+        post_title=str(p.get("post_title") or p.get("title") or ""),
+        poster=str(p.get("poster") or ""),
+        reason=str(p.get("reason") or p.get("error") or ""),
+        error_key=str(p.get("error_key") or ""),
+        mail_id=str(p.get("mail_id") or ""),
+        now=ev.get("occurred_at"),
+    )
+    if res["suppressed"]:
+        return Outcome("routed", routed_to="jimoty:error_suppressed", note="同读取阻塞已提醒过，抑制重复弹卡", urgency="quiet")
+    dkey = f"jimoty:err:{res['conversation_key']}:{res['error_key']}:{res['notified_ts']}"
+    await deliver_jimoty_notice(
+        conn,
+        env.sealer,
+        notice=res["notice"],
+        delivery_key=dkey,
+        subject_key=f"jimoty:{res['conversation_key']}",
+        state_hash=str(res["error_key"]),
+        collapse_id=f"jimoty-err-{res['conversation_key'][-16:]}",
+    )
+    return Outcome(
+        "routed",
+        routed_to=f"jimoty:err:{res['conversation_key']}"[:200],
+        note="已记录真实读取失败并告知一次，未标已读",
+        title=res["notice"]["title"],
+        body=res["notice"]["apns_body"],
+        urgency="quiet",
+    )
 
 
 @rule("ops", "unit-failed")
@@ -755,6 +1181,8 @@ async def route_pending(env: Env, limit: int = 50) -> dict[str, int]:
     from . import event_coalescer
     stats = {"routed": 0, "inbox": 0, "ignored": 0, "failed": 0, "notified": 0}
     async with env.pool.acquire() as conn:
+        if not await _epoch_active(env, conn):
+            return stats
         rows = await conn.fetch("SELECT * FROM events WHERE status='new' ORDER BY id LIMIT $1", limit)
         rules = await attention.list_rules(conn)
     for r in rows:
@@ -770,13 +1198,22 @@ async def route_pending(env: Env, limit: int = 50) -> dict[str, int]:
         async with env.pool.acquire() as conn:
             try:
                 ev = _open(env.sealer, r)
-                # 规则改的业务数据和事件状态在同一个事务里提交（2026-11-09 审查 ：原来业务先提交、状态另写，
+                # 规则改的业务数据和事件状态在同一个事务里提交（2026-11-09 审查 ref：原来业务先提交、状态另写，
                 # 回写失败时事件仍是 new，下一轮再跑一遍规则，一个事件记两笔账）。先锁住这条、确认还没被别人处理。
                 async with conn.transaction():
+                    if not await _epoch_active(env, conn):
+                        return stats
                     if not await conn.fetchval("SELECT 1 FROM events WHERE id=$1 AND status='new' FOR UPDATE SKIP LOCKED", r["id"]):
                         continue
+                    payload_txt = attention.payload_search_text(ev.get("payload"))
+                    ev_title = ev.get("title") or ""
+                    hifi_orders: set[str] = set()
+                    if attention.maybe_needs_hifi_order_lookup(r["source"], ev_title, payload_txt):
+                        hifi_orders = await attention.load_mercari_shops_hifi_orders(conn, env.sealer)
                     effect, matched = attention.evaluate_event(
-                        rules, source=r["source"], kind=r["kind"], title=ev.get("title") or "", urgency=r["urgency"] or "")
+                        rules, source=r["source"], kind=r["kind"], title=ev_title, urgency=r["urgency"] or "",
+                        payload_text=payload_txt, known_hifi_orders=hifi_orders)
+                    ev["_attention_effect"] = effect
                     handler = find_rule(r["source"], r["kind"])
                     if effect == "mute" and handler is _default:
                         out = Outcome("ignored", note="注意力规则静音", urgency="quiet")
@@ -791,13 +1228,19 @@ async def route_pending(env: Env, limit: int = 50) -> dict[str, int]:
                             out = Outcome(out.status, out.routed_to, out.note, out.title, "quiet", out.body)
                     title, urgency = await mark(conn, out)
                     handed_to_her = False
-                    # 要人看的事交给她（计划阶段 1.2）：普通的攒 15 分钟一批，紧急的当场交；静音、收起的不叫她
+                    # 要人看的事交给她（计划阶段 1.2）：普通的攒 15 分钟一批（年轮「待用户」缓冲 30 分钟），紧急的当场交；静音、收起的不叫她
                     if out.status == "inbox" and urgency in ("urgent", "normal") and effect not in ("mute", "quiet") \
                             and (r["source"], r["kind"]) not in NOT_FOR_HER:
                         from . import nijika_bridge
+                        nfid = None
+                        if r["source"] == "nenrin":
+                            raw_fid = ((ev.get("payload") or {}).get("fact") or {}).get("id")
+                            if isinstance(raw_fid, int) and not isinstance(raw_fid, bool):
+                                nfid = raw_fid
                         await event_coalescer.wake_for_event(conn, env.sealer, event_id=r["id"], source=r["source"], kind=r["kind"],
                                                              title=title or ev.get("title") or r["source"], body=out.body or out.note,
-                                                             urgency=urgency)
+                                                             urgency=urgency, nenrin_fact_id=nfid,
+                                                             external_id=str(r["external_id"] or ""))
                         handed_to_her = await nijika_bridge.bridge_is_online(conn)
                     if out.reconcile:
                         await event_coalescer.enqueue_nenrin_reconcile(conn, env.sealer, **out.reconcile)
@@ -815,8 +1258,10 @@ async def route_pending(env: Env, limit: int = 50) -> dict[str, int]:
                 title, urgency = await mark(conn, out)
                 handed_to_her = False
         stats[out.status if out.status in stats else "failed"] += 1
-        # 已交由在线助手统筹（她看完要说的话会经 post_from_her 推手机）的 inbox 事件不再原地重复直推
+        # 已交由在线虹夏统筹（她看完要说的话会经 post_from_her 推手机）的 inbox 事件不再原地重复直推
         if out.status in ("inbox", "routed") and urgency != "quiet" and not (out.status == "inbox" and handed_to_her):
+            if not await _epoch_active(env):
+                return stats
             # 正文是这件事具体说了什么；规则没给就留空，不把标题再重复一遍（原来正文就是标题，推出去的是「标题：标题」）
             res = await notify.notify(env.pool, env.settings, env.loop, key=f"event-{r['id']}", title=title or f"人生 · {r['source']}",
                                       body=out.body or "", urgency=urgency)
@@ -825,43 +1270,160 @@ async def route_pending(env: Env, limit: int = 50) -> dict[str, int]:
     return stats
 
 
+_ROUTER_PING_PREFIX = "__hk_router_ping__:"
+_LISTENER_HEALTH_INTERVAL = 60.0
+_LISTENER_PING_TIMEOUT = 5.0
+_LISTENER_MAX_PING_MISSES = 2
+
+
+def _conn_is_closed(conn: Any) -> bool:
+    """安全探测 asyncpg 连接是否已关闭或已归还连接池。"""
+    fn = getattr(conn, "is_closed", None)
+    if not callable(fn):
+        return False
+    try:
+        return bool(fn())
+    except Exception:  # noqa: BLE001
+        return True
+
+
+async def _router_tick(env: Env) -> bool:
+    """单轮事件路由、生活态处理与 APNs 冲刷；任一阶段检测到失权立即 return False，严禁继续执行后续 APNs 推送冲刷与心跳。"""
+    if not await _epoch_active(env):
+        return False
+    await route_pending(env)
+    if not await _epoch_active(env):
+        return False
+    done_days: set[date] = {env.today_fn()}
+    try:   # 消费事务内登记的生活态脏窗（短事务 SKIP LOCKED + generation 防覆盖）
+        batch_res = await life_state.process_dirty_batch(env.pool, env.sealer)
+        done_days.update(batch_res.get("processed_days") or [])
+    except Exception:  # noqa: BLE001
+        log.warning("life_state dirty batch failed", exc_info=True)
+    if not await _epoch_active(env):
+        return False
+    try:   # 攒满 15 分钟的那批交给她 + 实时生活态切换唤醒 + APNs 推送出箱（均经 shield_events/push_deliveries）
+        from . import event_coalescer
+        await event_coalescer.dispatch_life_transitions(env.pool, env.sealer, done_days, tz_id=env.settings.timezone)
+        if not await _epoch_active(env):
+            return False
+        await event_coalescer.flush_apns_outbox(env.pool, env.sealer, env.settings)
+        await event_coalescer.flush_due(env.pool, env.sealer)
+    except Exception:  # noqa: BLE001
+        log.warning("flush coalesced events failed", exc_info=True)
+    if not await _epoch_active(env):
+        return False
+    async with env.pool.acquire() as c:
+        await heartbeat(c, "router")
+    return True
+
+
 async def run_router(env: Env) -> None:
     """常驻：有新事件就醒，没有也每 30 秒扫一遍。"""
     while True:
         try:
+            if not await _epoch_active(env):
+                await anyio.sleep(SWEEP_SECONDS)
+                continue
             await _router_session(env)
+            await anyio.sleep(1)
         except Exception:  # noqa: BLE001
             log.exception("router session died; restarting")
             await anyio.sleep(5)
 
 
-async def _router_session(env: Env) -> None:
+async def _router_session(
+    env: Env,
+    *,
+    sweep_seconds: float = SWEEP_SECONDS,
+    health_interval: float = _LISTENER_HEALTH_INTERVAL,
+    ping_timeout: float = _LISTENER_PING_TIMEOUT,
+    max_ping_misses: int = _LISTENER_MAX_PING_MISSES,
+) -> None:
     wake = anyio.Event()
+    expected_ping: str | None = None
+    ping_ack = anyio.Event()
+    last_listener_ok = anyio.current_time()
+    ping_misses = 0
+    ping_seq = 0
 
-    def on_notify(*_: Any) -> None:
+    def on_notify(*args: Any) -> None:
+        nonlocal last_listener_ok, ping_misses
+        payload = str(args[3]) if len(args) >= 4 and args[3] is not None else ""
+        if payload.startswith(_ROUTER_PING_PREFIX):
+            if expected_ping and payload == expected_ping:
+                last_listener_ok = anyio.current_time()
+                ping_misses = 0
+                ping_ack.set()
+            return
+        if payload == "mail_changed" or payload.startswith("mail_changed:"):
+            # 跨进程收信/实时推送通知：立刻清线程水印缓存并经 SSE 推给所有在线客户端（不空跑 events 路由）
+            last_listener_ok = anyio.current_time()
+            ping_misses = 0
+            if _MAIL_CACHE_INVALIDATOR is not None:
+                try:
+                    _MAIL_CACHE_INVALIDATOR()
+                except Exception:  # noqa: BLE001
+                    pass
+            if _JIMOTY_RESOURCE_EMITTER is not None:
+                try:
+                    _JIMOTY_RESOURCE_EMITTER("mail")
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+        last_listener_ok = anyio.current_time()
+        ping_misses = 0
         wake.set()
 
     conn = await env.pool.acquire()
     try:
         await conn.add_listener("alife_events", on_notify)
         while True:
+            # 先重置 wake 再扫库：route_pending() 期间到达的任何 NOTIFY 都会打在本次 wake 上，
+            # 循环末尾 await wake.wait() 立即返回，消除旧实现「扫完库才重建 wake」的漏唤醒窗口。
+            wake = anyio.Event()
             try:
-                await route_pending(env)
-                try:   # 攒满 15 分钟的那批交给她（夜里不交、每小时有上限，见 event_coalescer.flush_due）
-                    from . import event_coalescer
-                    await event_coalescer.flush_due(env.pool, env.sealer)
-                except Exception:  # noqa: BLE001
-                    log.warning("flush coalesced events failed", exc_info=True)
-                async with env.pool.acquire() as c:
-                    await heartbeat(c, "router")
+                if not await _router_tick(env):
+                    return
             except Exception:  # noqa: BLE001
                 log.exception("route_pending failed")
-            wake = anyio.Event()
-            with anyio.move_on_after(SWEEP_SECONDS):
+
+            if _conn_is_closed(conn):
+                log.warning("router LISTEN connection closed; reconnecting")
+                return
+
+            with anyio.move_on_after(sweep_seconds):
                 await wake.wait()
+
+            if _conn_is_closed(conn):
+                log.warning("router LISTEN connection closed after wait; reconnecting")
+                return
+
+            if not wake.is_set() and (anyio.current_time() - last_listener_ok) >= health_interval:
+                exec_fn = getattr(conn, "execute", None)
+                if callable(exec_fn):
+                    ping_seq += 1
+                    expected_ping = f"{_ROUTER_PING_PREFIX}{ping_seq}"
+                    ping_ack = anyio.Event()
+                    try:
+                        await exec_fn("SELECT pg_notify('alife_events', $1)", expected_ping)
+                    except Exception:  # noqa: BLE001
+                        log.warning("router LISTEN probe query failed; reconnecting", exc_info=True)
+                        return
+                    with anyio.move_on_after(ping_timeout):
+                        await ping_ack.wait()
+                    expected_ping = None
+                    if not ping_ack.is_set():
+                        ping_misses += 1
+                        log.warning("router LISTEN health probe timed out (%d/%d)", ping_misses, max_ping_misses)
+                        if ping_misses >= max_ping_misses:
+                            return
     finally:
         try:
-            await conn.remove_listener("alife_events", on_notify)
+            if not _conn_is_closed(conn):
+                await conn.remove_listener("alife_events", on_notify)
+        except Exception:  # noqa: BLE001
+            log.debug("router remove_listener skipped on closed connection", exc_info=True)
         finally:
             await env.pool.release(conn)
 
@@ -887,7 +1449,10 @@ def _cursor_rank(cursor: str) -> tuple[int, Any] | None:
         if raw.startswith("v2|"):
             return (2, int(raw.split("|")[1]))
         at, kind, fact_id = raw.split("|")
-        return (1, (datetime.fromisoformat(at), int(kind), int(fact_id)))
+        dt = datetime.fromisoformat(at)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (1, (dt, int(kind), int(fact_id)))
     except (ValueError, UnicodeDecodeError):
         return None
 
@@ -941,6 +1506,8 @@ async def pull_nenrin(env: Env, max_pages: int = 50) -> dict[str, int]:
     assert env.nenrin is not None
     stats = {"pages": 0, "ingested": 0, "skipped": 0, "closed": 0, "expired": 0}
     async with env.pool.acquire() as conn, conn.transaction():
+        if not await _epoch_active(env, conn):
+            return stats
         cursor = await _adopt_follow_cursor(conn)
     bootstrap = cursor is None
     archive_all = False   # 年轮要求重置却没说哪些是历史：这一轮拉到的都不发通知
@@ -987,6 +1554,8 @@ async def follow_chores(env: Env) -> bool:
     """年轮待办跟进那一侧不靠变更的事（目标重试同步、卡在 running 的建议），跑完写 follow 心跳。出错只记日志，不拖垮变更流。"""
     from . import follow
     try:
+        if not await _epoch_active(env):
+            return False
         await follow.chores(env.pool, env.nenrin, env.today_fn().isoformat())
         async with env.pool.acquire() as conn:
             await heartbeat(conn, "follow", "chores")

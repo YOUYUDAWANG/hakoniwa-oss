@@ -44,6 +44,8 @@ def _authorize(tc, client_id, session, key_id, verifier, state="st1"):
               "code_challenge": pkce_challenge(verifier), "code_challenge_method": "S256", "resource": f"{ORIGIN}/mcp"}
     page = tc.get("/oauth/authorize", params=params, cookies={"hk_session": session})
     assert page.status_code == 200 and "连接箱庭" in page.text, page.text
+    # 浏览器使用 no-referrer 时会把表单 Origin 序列化成 null，TestClient 不会代算。
+    assert page.headers["referrer-policy"] == "strict-origin"
     r = tc.post("/oauth/authorize", data={**params, "key_id": str(key_id), "decision": "allow"},
                 headers={"origin": ORIGIN}, cookies={"hk_session": session}, follow_redirects=False)
     assert r.status_code == 303, r.text
@@ -143,7 +145,11 @@ async def test_oauth_guards(pool, clean, settings):
         r = tc.get("/oauth/authorize", params={**params, "redirect_uri": "https://oauth-redirect.googleusercontent.com/r/other"},
                    cookies={"hk_session": session})
         assert r.status_code == 400 and "回调地址" in r.text
-        # 跨站提交：不发授权码
+        # 空、缺失及跨站来源都不能换取授权码。
+        for headers in ({}, {"origin": "null"}):
+            denied = tc.post("/oauth/authorize", data={**params, "key_id": str(key_id), "decision": "allow"},
+                             headers=headers, cookies={"hk_session": session}, follow_redirects=False)
+            assert denied.status_code == 403 and "location" not in denied.headers
         r = tc.post("/oauth/authorize", data={**params, "key_id": str(key_id), "decision": "allow"},
                     headers={"origin": "https://evil.example"}, cookies={"hk_session": session}, follow_redirects=False)
         assert r.status_code == 403

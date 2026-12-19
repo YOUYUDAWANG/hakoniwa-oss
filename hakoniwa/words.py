@@ -29,7 +29,7 @@ HAND_LABELS: dict[str, str] = {
     "claude-cli": "Claude Code",
 }
 
-# 口头叫法和旧名字 → 上面的名字（助手和人派活时都可能用口头叫法）
+# 口头叫法和旧名字 → 上面的名字（虹夏和人派活时都可能用口头叫法）
 HAND_ALIASES: dict[str, str] = {
     "grok": "grok-cli",
     "grok-build": "grok-cli",
@@ -93,11 +93,10 @@ class StateWords:
 DELIVERABLE_STATES: dict[str, StateWords] = {
     "ready": StateWords("改好了，等你点头才上线", "等你点头", "还没上线", awaiting=True),
     "ready_unreviewed": StateWords("改好了，还没有人复查，等你点头才上线", "等你点头", "还没有人复查过，也还没上线", awaiting=True),
-    # 非敏感的检查失败会由助手自动重改；真正落到等你定的，是敏感改动或自动重改次数用尽。
-    # 具体卡在哪由 gate_problems / status_label 现场写，这里只留兜底短句，别讲流程说明书。
-    "needs_fix": StateWords("没过关，等你定改还是不要", "没过关", "还没上线", awaiting=True),
-    "conflict_blocked": StateWords("和最新的改动有冲突，等你拿主意", "有冲突", "还没上线", awaiting=True),
-    "failed": StateWords("上线检查没通过，等你拿主意", "没上成", "还没上线", awaiting=True),
+    # 检查没过、改动撞车、上线没成一律由后台自动重做或虹夏排查，不再塞进「等你定」让本人处理（2026-11-26 用户决定）。
+    "needs_fix": StateWords("检查没过关，正在后台处理", "没过关", "还没上线", awaiting=False),
+    "conflict_blocked": StateWords("和最新的改动有冲突，已转后台重做", "有冲突", "还没上线", awaiting=False),
+    "failed": StateWords("上线检查没通过，已转后台排查", "没上成", "还没上线", awaiting=False),
     "queued_mac": StateWords("等电脑上线后自动继续", "等电脑上线"),
     # 复查超时或暂时没接上：先自动再试，不摆成等你拍板的卡。额度用完仍是 ready_unreviewed。
     "review_later": StateWords("复查没做成，过一会自动再试", "稍后重试", "先不用你定", awaiting=False),
@@ -110,18 +109,18 @@ DELIVERABLE_STATES: dict[str, StateWords] = {
 }
 
 # 同一个状态下的几种特殊情况
-# 停着没上线、但不用本人定的：归助手定（上线、让它重改、不要）。只有碰到硬底线或要按本人口味定的界面取舍才算「等你定」，
+# 停着没上线、但不用本人定的：归虹夏定（上线、让它重改、不要）。只有碰到硬底线或要按本人口味定的界面取舍才算「等你定」，
 # 见 worktree_ops.awaiting_owner。页面上这几份不进「等你定」，状态写这两句。
-NIJIKA_DECIDING_LABEL = "助手在看，由她来定，不用你管"
+NIJIKA_DECIDING_LABEL = "小夏在看，由她来定，不用你管"
 NIJIKA_DECIDING_SHORT = "她在定"
 # 归她定的停了一整天还没定下来：照实摆给本人（不靠模型的兜底）
-NIJIKA_OVERDUE_LABEL = "助手一天了还没定下来，你看一眼"
+NIJIKA_OVERDUE_LABEL = "小夏一天了还没定下来，你看一眼"
 AUTO_DEPLOYED_LABEL = "她已自动上线（可以撤回）"
 AUTO_DEPLOYED_SHORT = "她自动上线的"
 REVERT_FAILED_LABEL = "撤回没成功，现在仍在线上（可以再点撤回）"
 # 发布时自动对齐了冲突才上线：上线的是对齐后的版本，入库时那次复查看的是对齐前的。卡上的复查那一句换成这句
 ALIGNED_UNREVIEWED = "上线前和最新的改动撞上，自动对齐后上线；对齐后的版本没有再复查"
-# 助手提的「采纳上线」这类建议卡，交付单已经走到别的状态时作废，卡上写的结果
+# 虹夏提的「采纳上线」这类建议卡，交付单已经走到别的状态时作废，卡上写的结果
 DEV_CARD_EXPIRED: dict[str, str] = {
     "deployed": "这份改动已经上线了，这张卡不用再定",
     "revising": "这份改动在重改，新版本交回来再定",

@@ -1,6 +1,6 @@
 """摆台面的材料包（2026-11-12）。
 
-助手前三版台面摆的全是邮件推来的事：她一次能拿到的只有待定事项、笔记、心事和项目摘要。
+虹夏前三版台面摆的全是邮件推来的事：她一次能拿到的只有待定事项、笔记、心事和项目摘要。
 用户要的是「一个比我厉害的人 去指导我怎么去工作学习生活」——日程、截止、作息、目标、他说过的话得先摆到她眼前。
 材料包只给事实，不下结论；一块取不到只标那一块，不拖累其余。"""
 
@@ -123,8 +123,13 @@ async def test_program_does_not_hang_coder_handoffs_on_a_desk_she_curated(pool, 
     async with pool.acquire() as conn:
         await conn.execute(
             "INSERT INTO dev_deliverables(event_id, project, title, state) VALUES ('t-handoff-1', '箱庭', '修好新界面的对话', 'ready')")
+        await conn.execute(
+            """INSERT INTO t3_threads(environment_id, thread_id, project, title_sealed, status, is_dispatch, archived, settled, environment_label)
+               VALUES ('71660d1b-env', 'th-wait-pack', '箱庭', $1, 'waiting', FALSE, FALSE, FALSE, 'MacBook')""",
+            sealer.seal("等答复的手动会话"),
+        )
         system_desk = await living_desk.get_desk_snapshot(conn, sealer, today_d=TODAY)
-        assert [w["title"] for w in system_desk["manifest"]["workshop_strip"]["items"]] == ["修好新界面的对话"]
+        assert [w["title"] for w in system_desk["manifest"]["workshop_strip"]["items"]] == ["修好新界面的对话", "等答复的手动会话"]
 
         await living_desk.update_desk_manifest(
             conn, sealer,

@@ -1,4 +1,4 @@
-// 新空间顶栏顺序（2026-11-13 需求说明：「顶部菜单我感觉音乐可以放到2」）。
+// 新空间顶栏顺序（2026-11-13 需求：「顶部菜单我感觉音乐可以放到2」）。
 // 用夹具页把 space-shell 真的画出来：看第 1、第 2 个入口，点图标，再按数字键。
 // 用法：node tests/space_nav_order_behavior.mjs
 import assert from 'node:assert/strict';
@@ -10,7 +10,6 @@ import { launchChromium } from './_playwright_helper.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const STATIC = path.join(ROOT, 'hakoniwa', 'static');
-const SHOT = '/tmp/hakoniwa-nav-order.png';
 
 const HTML = `<!doctype html>
 <meta charset="utf-8">
@@ -80,45 +79,44 @@ try {
     id: t.getAttribute('data-posture-tab'),
     label: t.getAttribute('aria-label'),
     key: t.querySelector('kbd')?.textContent || '',
-    title: t.getAttribute('title') || '',
+    title: t.getAttribute('data-tip') || t.getAttribute('title') || '',
     active: t.classList.contains('is-active'),
     selected: t.getAttribute('aria-selected'),
     groupStart: t.classList.contains('is-group-start'),
     left: t.getBoundingClientRect().left,
     right: t.getBoundingClientRect().right,
+    top: t.getBoundingClientRect().top,
+    bottom: t.getBoundingClientRect().bottom,
   })));
 
+  const topOrder = ['desk', 'talk', 'workshop', 'calendar', 'economy', 'projects', 'review', 'atelier', 'fleet', 'growth'];
   const first = await tabs();
-  assert.equal(first.length, 14, JSON.stringify(first));   // 屏幕退出顶栏；加了看图整页、放映厅、画桌、成长
-  assert.deepEqual(first.slice(0, 2).map((t) => t.label), ['台面', '听歌']);
-  assert.deepEqual(first.slice(0, 2).map((t) => t.id), ['desk', 'music']);
-  assert.deepEqual(first.map((t) => t.key), ['1', '2', '3', '4', '5', '6', '7', '8', '9', '', '', '', '', '']);   // 邮箱、看图、画桌、放映厅、成长不占数字键
-  assert.deepEqual(first.slice(3).map((t) => t.id), ['economy', 'review', 'projects', 'fleet', 'sanctuary', 'calendar', 'mail', 'gallery', 'atelier', 'cinema', 'growth']);
-  assert.equal(first[4].title.includes('按 5'), true, first[4].title);
-  assert.equal(first[9].title, '邮箱');
-  assert.ok(!first.some((t) => t.id === 'screen'), '顶栏不再挂助手的屏幕');
-  assert.equal(first[1].title.includes('按 2'), true, first[1].title);
-  assert.equal(first[0].active, true);
-  assert.equal(first[1].groupStart, false, '听歌要紧跟台面，中间不留分组缝');
-  assert.equal(first[2].id, 'talk');
-  assert.equal(first[2].groupStart, false);
-  // 2026-11-22 需求说明：「做一个像是启动台那样的东西 ... 把首页的这些功能也都给它分一分级」：顶栏只露台面、听歌、对话，其余的页签收着，从启动台进
-  const shown = first.filter((t) => t.right > t.left);
-  assert.deepEqual(shown.map((t) => t.id), ['desk', 'music', 'talk']);
-  assert.ok(shown.every((t, i) => i === 0 || t.left >= shown[i - 1].left), '图标应从左到右按这个顺序排');
+  const shown = first.filter((t) => t.right > t.left && t.bottom > t.top);
+  assert.deepEqual(shown.map((t) => t.id), topOrder);
+  assert.deepEqual(shown.map((t) => t.label), ['台面', '对话', '工坊', '日历', '经济', '项目', '复盘', '画桌', '机器', '成长']);
+  assert.deepEqual(first.map((t) => t.key), ['1', '2', '3', '4', '5', '6', '7', '8', '9', '']);
+  assert.deepEqual(shown.filter((t) => t.groupStart).map((t) => t.id), ['calendar', 'atelier']);
+  assert.equal(first[5].title, '项目（按 6）');
+  assert.equal(first[0].selected, 'true');
+  assert.ok(shown.every((t, i) => i === 0 || t.top >= shown[i - 1].top), '桌面左脊柱图标应从上到下按这个顺序排');
   const launchBtn = page.locator('.sp-more-nav-btn');
   assert.equal(await launchBtn.getAttribute('aria-label'), '启动台');
-  assert.ok((await launchBtn.boundingBox()).x >= shown[2].right - 1, '启动台那颗按钮紧跟在对话后面');
-  await launchBtn.click();
+  assert.equal(await launchBtn.isVisible(), false, '桌面左脊柱已展开全部 10 页，不显示多余的启动台按钮');
+  await page.keyboard.press('0');                    // 数字键 0 仍能唤起全量启动台
   await page.waitForSelector('.sp-launchpad.is-open');
   const pad = await page.evaluate(() => [...document.querySelectorAll('.sp-launch-group')].map((g) => [g.querySelector('.sp-launch-head').textContent, [...g.querySelectorAll('.sp-launch-tile')].map((t) => t.dataset.launch)]));
-  assert.deepEqual(pad, [['打理', ['economy', 'projects', 'calendar', 'mail', 'fleet']], ['看与做', ['gallery', 'atelier', 'cinema', 'sanctuary']], ['回看', ['review', 'growth']]]);
-  await page.keyboard.type('看');                    // 打字就是筛选
-  assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('.sp-launch-tile:not([hidden])')].map((t) => t.dataset.launch)), ['gallery']);
+  assert.deepEqual(pad, [
+    ['日常', ['desk', 'talk', 'workshop']],
+    ['打理', ['calendar', 'economy', 'projects', 'fleet']],
+    ['看与做', ['atelier', 'growth']],
+    ['回看', ['review']],
+  ]);
+  await page.keyboard.type('机');                    // 打字就是筛选
+  assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('.sp-launch-tile:not([hidden])')].map((t) => t.dataset.launch)), ['fleet']);
   await page.keyboard.press('Escape');               // Esc 只收起启动台，不切页
   await page.waitForFunction(() => document.querySelector('.sp-launchpad')?.hidden === true);
   assert.equal(await page.evaluate(() => document.querySelector('.hk-space-root')?.dataset.posture), 'desk');
-  await page.keyboard.press('0');                    // 数字键 0 也能叫出来
+  await page.keyboard.press('0');                    // 再按 0 唤起后点空白处收起
   await page.waitForSelector('.sp-launchpad.is-open');
   await page.locator('.sp-launchpad').click({ position: { x: 8, y: 8 } });   // 点空白处收起
   await page.waitForFunction(() => document.querySelector('.sp-launchpad')?.hidden === true);
@@ -129,40 +127,37 @@ try {
   });
   const stage = (label) => page.locator(`.sp-stage-main [aria-label="${label}"]`);
 
-  await page.locator('[data-posture-tab="music"]').click();
-  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'music');
-  assert.equal((await posture()).posture, 'music');
-  assert.equal(await stage('画室听歌').count(), 1);
+  await page.locator('[data-posture-tab="talk"]').click();
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'talk');
+  assert.equal((await posture()).posture, 'talk');
   let now = await tabs();
-  assert.equal(now.find((t) => t.id === 'music').selected, 'true');
+  assert.equal(now.find((t) => t.id === 'talk').selected, 'true');
   assert.equal(now.find((t) => t.id === 'desk').selected, 'false');
+
+  // 直接访问已收起的 5 个消费 App hash 时优雅回退到 desk，不报错不白屏
+  for (const retired of ['books', 'cinema', 'music', 'gallery', 'mail']) {
+    await page.evaluate((id) => { location.hash = `#/space/${id}`; }, retired);
+    await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'desk');
+    assert.equal(await page.evaluate(() => location.hash), '#/space/desk', `退役入口 #/space/${retired} 应回退到 #/space/desk`);
+  }
+
+  await page.keyboard.press('7');
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'review');
+  assert.equal(await stage('复盘').count(), 1);
 
   await page.keyboard.press('1');
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'desk');
   assert.equal(await stage('当下台面').count(), 1);
-  assert.equal(await stage('画室听歌').count(), 0);
-
-  await page.keyboard.press('5');
-  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'review');
-  assert.equal(await stage('复盘').count(), 1);
-
-  await page.keyboard.press('2');
-  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'music');
-  assert.equal(await stage('画室听歌').count(), 1);
 
   await page.keyboard.press('r');
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'review');
   assert.equal(await stage('复盘').count(), 1);
 
-  await page.keyboard.press('2');
-  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'music');
-  assert.equal(await stage('画室听歌').count(), 1);
-
   await page.locator('[data-posture-tab="desk"]').click();
   await page.waitForFunction(() => document.querySelector('.sp-stage-main [aria-label="当下台面"]'));
   assert.equal((await posture()).posture, 'desk');
 
-  await page.keyboard.press('4');
+  await page.keyboard.press('5');
   await page.waitForFunction(() => {
     const root = document.querySelector('.hk-space-root');
     return root?.dataset.posture === 'observatory' && root?.dataset.board === 'economy';
@@ -175,12 +170,8 @@ try {
   await page.waitForFunction(() => document.querySelector('.sp-obs-posture')?.dataset.track === 'partner');
   await page.locator('.sp-econ-track', { hasText: '自营生意' }).click();
   await page.waitForFunction(() => document.querySelector('.sp-obs-posture')?.dataset.track === 'own');
-  await page.keyboard.press('7');
-  await page.waitForFunction(() => {
-    const root = document.querySelector('.hk-space-root');
-    return root?.dataset.posture === 'observatory' && root?.dataset.board === 'fleet';
-  });
-  assert.notEqual((await posture()).posture, 'music', '数字键 7 现在是机器与算力，不再是听歌');
+  await page.locator('[data-posture-tab="fleet"]').click();
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.board === 'fleet');
 
   await page.evaluate(() => {
     const input = document.createElement('input');
@@ -193,36 +184,135 @@ try {
   assert.deepEqual(await posture(), { posture: 'observatory', board: 'fleet' });
 
   await page.evaluate(() => document.getElementById('nav-type-guard').blur());
-  await page.keyboard.press('9');
+  await page.keyboard.press('4');
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'calendar');
   assert.equal(await stage('日历').count(), 1);
 
-  await launchBtn.click();                            // 邮箱收在启动台里：点开、点那一格
-  await page.locator('[data-launch="mail"]').click();
-  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'mail');
-  assert.equal(await stage('邮箱').count(), 1);
-  assert.equal(await page.evaluate(() => document.querySelector('.sp-launchpad')?.hidden), true);
-  assert.equal(await launchBtn.getAttribute('aria-label'), '启动台，现在在邮箱');
-  assert.equal((await launchBtn.textContent()).trim(), '邮箱');   // 人在启动台里的某一页时，按钮旁边写着那一页的名字
-  await page.waitForSelector('.sp-mail-posture .sp-mail-row', { timeout: 8000 });
+  await page.keyboard.press('0');                    // 桌面端启动台点击磁贴应真实跳页并自动关闭
+  await page.waitForSelector('.sp-launchpad.is-open');
+  await page.locator('[data-launch="growth"]').click();
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'growth');
+  assert.equal(await page.evaluate(() => document.querySelector('.sp-launchpad')?.hidden), true, '桌面点选启动台磁贴后应自动收起');
+  assert.equal(await page.evaluate(() => location.hash), '#/space/growth');
+  assert.equal(await page.locator('[data-posture-tab="growth"]').getAttribute('aria-selected'), 'true');
 
-  await page.keyboard.press('5');
-  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'review');
-  assert.equal(await stage('复盘').count(), 1);
+  const atPage = async (id) => {
+    await page.waitForFunction((next) => {
+      const root = document.querySelector('.hk-space-root');
+      return (root?.dataset.board || root?.dataset.posture) === next;
+    }, id, { timeout: 6000 });
+  };
+  const press = async (key, id) => { await page.keyboard.press(key); await atPage(id); };
+  const fullOrder = topOrder;
+  for (const [i, id] of fullOrder.slice(0, 9).entries()) await press(String(i + 1), id);
+  await press('1', 'desk');
+  for (const id of fullOrder.slice(1)) await press('ArrowRight', id);
+  await press('ArrowRight', 'desk');
+  for (const id of [...fullOrder].reverse()) await press('ArrowLeft', id);
+  assert.equal((await posture()).posture, 'desk', '左右键可以畅通完成整圈核心菜单切换');
+  await press('ArrowDown', 'talk');
+  await press('ArrowDown', 'workshop');
+  await press('ArrowUp', 'talk');
+  await press('ArrowUp', 'desk');
 
-  await page.keyboard.press('2');
-  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'music');
-  assert.equal(await stage('画室听歌').count(), 1);
+  // 回归（2026-12-03）：普通菜单点击内部 tablist 分轨/分类后，左右键不得失灵
+  for (const [pageId, btnSel, nextId] of [
+    ['economy', '.sp-econ-tracks button', 'projects'],
+    ['calendar', '.sp-cal-mode-switch button', 'economy'],
+    ['review', '.sp-rev-tablist button', 'atelier'],
+  ]) {
+    await page.evaluate((id) => window.__hkSpaceShell.switchPosture(id), pageId);
+    await atPage(pageId);
+    const btn = page.locator(btnSel).first();
+    await btn.waitFor({ state: 'visible', timeout: 6000 });
+    await btn.focus();
+    await press('ArrowRight', nextId);
+  }
+  // 回归（2026-12-03）：文本编辑光标与原生范围滑块不得被顶栏左右切页截走
+  await press('1', 'desk');
+  const caretPos = await page.evaluate(() => {
+    const inp = document.createElement('input');
+    inp.id = 'arrow-cursor-guard';
+    inp.value = 'abcd';
+    document.querySelector('.sp-stage-main').append(inp);
+    inp.focus();
+    inp.setSelectionRange(3, 3);
+    return inp.selectionStart;
+  });
+  assert.equal(caretPos, 3);
+  await page.keyboard.press('ArrowLeft');
+  await page.waitForTimeout(80);
+  assert.equal((await posture()).posture, 'desk', '文本输入框按左键只移光标，不切菜单');
+  assert.equal(await page.evaluate(() => document.getElementById('arrow-cursor-guard')?.selectionStart), 2);
+  await page.keyboard.press('ArrowRight');
+  await page.waitForTimeout(80);
+  assert.equal((await posture()).posture, 'desk', '文本输入框按右键只移光标，不切菜单');
+  assert.equal(await page.evaluate(() => document.getElementById('arrow-cursor-guard')?.selectionStart), 3);
+  await page.evaluate(() => document.getElementById('arrow-cursor-guard')?.remove());
+  await press('1', 'desk');
 
-  await page.keyboard.press('r');
-  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'review');
-  assert.equal(await stage('复盘').count(), 1);
+  // 画桌为左脊柱第 8 项（快捷键 8）
+  await press('8', 'atelier');
+  assert.equal(await page.locator('[data-posture-tab="atelier"]').getAttribute('aria-selected'), 'true');
+  await press('ArrowLeft', 'review');
+  await press('ArrowRight', 'atelier');
+  await press('ArrowRight', 'fleet');
 
-  await page.keyboard.press('2');
-  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'music');
-  assert.equal(await stage('画室听歌').count(), 1);
+  await page.locator('[data-posture-tab="growth"]').click();
+  await atPage('growth');
+  assert.equal(await page.locator('.sp-sanctuary-tabs').count(), 0);
+  assert.equal(await page.locator('[data-posture-tab="growth"]').getAttribute('aria-selected'), 'true');
+  await press('ArrowLeft', 'fleet');
+  await page.goBack();
+  await atPage('growth');
+  await press('ArrowRight', 'desk');
 
-  await page.locator('.sp-posture-tabs').screenshot({ path: SHOT });
+  await press('4', 'calendar');
+  await page.evaluate(() => { location.hash = '#/space/atelier'; });
+  await atPage('atelier');
+  await press('Escape', 'calendar');
+
+  // 旧版可以把 4 绑给成长：新默认 4 日历让给已存的设置。画桌可绑组合键。
+  await page.evaluate(() => {
+    localStorage.setItem('hk.space.shortcuts.v1', JSON.stringify({
+      'posture.economy': 'x',
+      'posture.atelier': 'mod+u',
+      'posture.growth': '4',
+      'posture.fleet': 'ArrowRight',
+    }));
+    window.dispatchEvent(new Event('hk-shortcuts-change'));
+  });
+  await press('4', 'growth');
+  await press('Control+u', 'atelier');
+  await press('x', 'economy');
+  assert.equal(await page.locator('[data-posture-tab="calendar"] kbd').isVisible(), false);
+  await press('7', 'review');
+  await page.keyboard.press('ArrowRight');
+  await atPage('fleet');
+  await page.evaluate(async () => {
+    const { resetBindings } = await import('/static/space/space-shortcuts.js');
+    resetBindings();
+  });
+  await press('1', 'desk');
+
+  // 手机常驻核心两格（台面 / 对话）+ 启动台，启动台只列核心分组，不含 5 个独立消费 App。
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForFunction(() => document.querySelector('[data-posture-tab="calendar"]').offsetWidth === 0);
+  assert.deepEqual((await tabs()).filter((t) => t.right > t.left).map((t) => t.id), ['desk', 'talk']);
+  await launchBtn.click();
+  assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('.sp-launch-group')].map((g) => [
+    g.querySelector('.sp-launch-head').textContent,
+    [...g.querySelectorAll('.sp-launch-tile')].map((t) => t.dataset.launch),
+  ])), [['打理', ['calendar', 'economy', 'projects', 'fleet']], ['看与做', ['workshop', 'atelier', 'growth']], ['回看', ['review']]]);
+  await page.locator('[data-launch="growth"]').click();
+  await atPage('growth');
+  assert.equal(await page.evaluate(() => document.querySelector('.sp-launchpad')?.hidden), true, '手机点选启动台磁贴后应自动收起');
+  assert.equal(await launchBtn.getAttribute('aria-label'), '启动台，现在在成长');
+  await press('2', 'talk');
+  await press('ArrowRight', 'workshop');
+  await press('ArrowRight', 'calendar');
+  await press('ArrowRight', 'economy');
+  await press('ArrowLeft', 'calendar');
   assert.deepEqual(errors, []);
   console.log('ok ' + JSON.stringify((await tabs()).map((t) => [t.key, t.label])));
 } finally {

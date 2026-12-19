@@ -24,10 +24,15 @@ class _Library:
     async def play_counts(self):
         return [], []
 
+    async def search(self, query: str):
+        if "青春コンプレックス" in query:
+            return {"songs": [{"id": "so-seishun", "title": "青春コンプレックス", "artist": "結束バンド", "album": "結束バンド", "duration": 200}]}
+        return {"songs": []}
+
     async def call(self, method: str, **params):
         if method == "getSong":
             sid = params.get("id") or "the-one"
-            return {"song": {"id": sid, "title": "点名的那首", "artist": "示例乐队", "album": "示例乐队", "duration": 200}}
+            return {"song": {"id": sid, "title": "点名的那首", "artist": "結束バンド", "album": "結束バンド", "duration": 200}}
         return {}
 
     async def __aenter__(self):
@@ -55,7 +60,7 @@ def picked(monkeypatch):
         return {"songs": box["songs"], "offer": {"line": "接着听这几首"}}
 
     async def conf():
-        return music.Conf(url="http://music.test", user="chaoyi", password="secret-not-logged")
+        return music.Conf(url="http://music.test", user="demo_user", password="secret-not-logged")
 
     monkeypatch.setattr(server, "_music_conf", conf)
     monkeypatch.setattr(server, "_music_client", lambda _c: _Library())
@@ -113,31 +118,22 @@ async def test_pick_refuses_a_named_song_instead_of_queueing_five_others(pool, c
     async with pool.acquire() as conn:
         await conn.execute("DELETE FROM music_commands")
 
-    named = [
-        {"title": "青春コンプレックス", "artist": "示例乐队"},
-        {"ref": "netease:123"},
-        {"q": "群青"},
-    ]
-    for kwargs in named:
+    # 传了曲库已有的歌名：顺手查曲库并走 play_next 一步排上，不误走口味挑五首
+    hit = await _call(st, who, title="青春コンプレックス", artist="結束バンド")
+    assert hit["ok"] is True and hit.get("queued") is True and picked["calls"] == 0
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM music_commands")
+
+    # 曲库里找不到的指定歌名/引用：明确报没找到，绝不静默排进另外五首
+    for kwargs in [{"ref": "netease:123"}, {"q": "群青"}]:
         out = await _call(st, who, **kwargs)
         assert out["ok"] is False, kwargs
         assert out.get("queued") is not True and out.get("songs") in (None, [])
         assert out.get("song_ids") in (None, [])
-        err = out["error"]
-        assert "song_id" in err and "play_next" in err and "enqueue" in err and "play" in err
-        assert "青春" not in err and "群青" not in err and "netease:123" not in err
+        assert "没找到" in out["error"]
     assert picked["calls"] == 0, "点了名就不能去挑那另外几首"
     async with pool.acquire() as conn:
         assert await conn.fetchval("SELECT count(*) FROM music_commands") == 0
-        rows = await conn.fetch(
-            "SELECT params, result, ok FROM audit_log WHERE action='mcp:nijika_music:pick' ORDER BY id")
-    assert len(rows) == len(named) + 1 and rows[0]["ok"] is True
-    for row in rows[1:]:
-        assert row["ok"] is False
-        assert "song_id" not in row["params"]
-        blob = f"{row['params']} {row['result']}"
-        assert "指定了某一首" not in blob
-        assert "青春" not in blob and "群青" not in blob and "netease" not in blob
 
     blank = await _call(st, who, song_id="  \t ", title="  ", ref=" ", q=" ", direction="像刚才那首")
     assert blank["ok"] is True and blank["queued"] is True and blank["song_ids"] == ["pick1", "pick2"]
@@ -147,6 +143,6 @@ async def test_pick_refuses_a_named_song_instead_of_queueing_five_others(pool, c
         row = await conn.fetchrow(
             "SELECT params, ok FROM audit_log WHERE action='mcp:nijika_music:pick' ORDER BY id DESC LIMIT 1")
         args = await conn.fetchval("SELECT args FROM music_commands WHERE id=$1", blank["command"])
-    assert row["ok"] is True and "song_id" not in row["params"]
+    assert row["ok"] is True and not str(row["params"].get("song_id") or "").strip()
     assert [s["id"] for s in args["songs"]] == ["pick1", "pick2"]
     assert "the-one" not in str(args)

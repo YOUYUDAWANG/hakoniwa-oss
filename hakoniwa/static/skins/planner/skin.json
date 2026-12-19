@@ -1,6 +1,18 @@
 {
   "id": "planner",
-  "name": "明快日程看板",
+  "name": "学园偶像 · 斜切舞台企划板",
   "defaultParadigm": "stage-planner",
-  "persona": "planner"
+  "persona": "planner",
+  "drinks": [
+    "/static/skins/planner/unpacked/drink_01.webp",
+    "/static/skins/planner/unpacked/drink_02.webp",
+    "/static/skins/planner/unpacked/drink_03.webp",
+    "/static/skins/planner/unpacked/drink_04.webp"
+  ],
+  "items": [
+    "/static/skins/planner/unpacked/item_01.webp",
+    "/static/skins/planner/unpacked/item_02.webp",
+    "/static/skins/planner/unpacked/item_03.webp",
+    "/static/skins/planner/unpacked/item_04.webp"
+  ]
 }

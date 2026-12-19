@@ -240,7 +240,7 @@ async def test_space_stream_keeps_pushing_until_server_stops(pool, clean, settin
 
 
 async def test_bridge_long_poll_returns_promptly_when_server_stops(monkeypatch):
-    """回归（2026-11-15）：家里 agent_host_15 的助手桥接长轮询 cloud_server 领任务，等满才回；每次部署重启都被这两条连接拖满 10 秒宽限期再强断。"""
+    """回归（2026-11-15）：家里 WSL 的虹夏桥接长轮询 OCI 领任务，等满才回；每次部署重启都被这两条连接拖满 10 秒宽限期再强断。"""
     from hakoniwa import nijika_bridge
     stopper = types.SimpleNamespace(should_exit=False)
     monkeypatch.setattr(server, "_SERVER", stopper)

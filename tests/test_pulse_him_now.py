@@ -20,7 +20,7 @@ async def test_pulse_says_what_he_is_doing_now(pool, clean, settings):
     async with pool.acquire() as c:
         assert await nijika_bridge._pulse_him_now(c, sealer, now) == ""                      # 什么都没有就不写
         await c.execute("""INSERT INTO health_samples(source, sample_id, kind, on_date, measured_at, value, unit, mode, created_by)
-                           VALUES ('test', 's1', 'sleep_hours', '2026-11-16', $1, 7.5, 'h', 'total', 'test')""", now - timedelta(hours=6))
+                           VALUES ('test', 's1', '睡眠', '2026-11-16', $1, 7.5, '小时', 'total', 'test')""", now - timedelta(hours=6))
         await c.execute("""INSERT INTO place_visits(client_id, arrived_at, on_date, name, area, created_by)
                            VALUES ('v1', $1, '2026-11-16', $2, '', 'test')""", now - timedelta(hours=3), sealer.seal("研究室"))
         start = now.replace(minute=0)

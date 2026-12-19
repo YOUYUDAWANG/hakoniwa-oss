@@ -1,7 +1,7 @@
 """静音护盾的账要是真的（2026-11-12）。
 
 审查时线上 shield_events 是 0 行：邮件和事件其实一直按注意力规则在静音，只是从没记过账，
-台面上却固定写着「琐碎通知都在门外替你接住了」。现在静音的那一刻记一笔；只记账，不排队、不唤醒助手。"""
+台面上却固定写着「琐碎通知都在门外替你接住了」。现在静音的那一刻记一笔；只记账，不排队、不唤醒虹夏。"""
 
 from __future__ import annotations
 
@@ -107,7 +107,7 @@ async def test_desk_whisper_counts_today_and_agrees_with_observatory(pool, clean
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_desk_whisper_is_read_live_not_frozen_when_nijika_arranged_the_desk(pool, clean, settings):
-    """助手摆台面那一刻的「今天收起了几条」不存进那一版：之后读台面每次现查，她哪天摆的都不影响这句话说的是今天。"""
+    """虹夏摆台面那一刻的「今天收起了几条」不存进那一版：之后读台面每次现查，她哪天摆的都不影响这句话说的是今天。"""
     sealer = Sealer(settings.seal_key.get_secret_value())
     today_d = datetime.now(JST).date()
     async with pool.acquire() as conn:
@@ -222,7 +222,7 @@ async def test_cellar_shield_today_recent_and_detail_align_and_speak_plain_chine
             tier="normal",
             disposition="coalesced",
             rule_key="",
-            title=" [箱庭/verified/created]",
+            title="ref [箱庭/verified/created]",
             summary="内部同步对账",
             occurred_at=today_at + timedelta(minutes=5),
         )
@@ -315,7 +315,7 @@ async def test_cellar_shield_today_recent_and_detail_align_and_speak_plain_chine
         today_blob = collect_text(today_sheet)
         for bad in forbidden:
             assert bad not in today_blob, f"today 弹层泄露了内部黑话: {bad}"
-        assert "Gemini in Ultra" not in today_blob and "" not in today_blob and "昨晚的促销邮件" not in today_blob
+        assert "Gemini in Ultra" not in today_blob and "ref" not in today_blob and "昨晚的促销邮件" not in today_blob
         assert "已按静音规则收起" in today_blob
         assert "已自动记入账本" in today_blob
         assert "已自动恢复" in today_blob
@@ -329,7 +329,7 @@ async def test_cellar_shield_today_recent_and_detail_align_and_speak_plain_chine
         assert len(recent_sheet["items"]) == 5
         recent_titles = {it["title"] for it in recent_sheet["items"]}
         assert "昨晚的促销邮件" in recent_titles
-        assert "Gemini in Ultra" not in recent_titles and " [箱庭/verified/created]" not in recent_titles
+        assert "Gemini in Ultra" not in recent_titles and "ref [箱庭/verified/created]" not in recent_titles
         recent_blob = collect_text(recent_sheet)
         for bad in forbidden:
             assert bad not in recent_blob, f"recent 弹层泄露了内部黑话: {bad}"

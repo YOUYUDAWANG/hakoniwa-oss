@@ -7,10 +7,11 @@ import asyncio
 import json
 import sys
 from datetime import date, datetime
+from typing import Any
 
 import asyncpg
 
-from .auth import SCOPES, create_key
+from .auth import SCOPES, create_key, grant_scope
 from .config import get_settings
 from .db import migrate
 
@@ -21,6 +22,35 @@ async def _conn(dsn: str | None = None) -> asyncpg.Connection:
     conn = await asyncpg.connect(dsn or get_settings().dsn)
     await _init_conn(conn)
     return conn
+
+
+async def _require_writable_primary(cfg: Any, conn_or_pool: Any = None) -> None:
+    """独立 timer / CLI 写入口统一护栏：只读模式、非 primary 角色、或 epoch/node_id 失权时立即拒绝执行（零发信、零写库、零心跳）。"""
+    from . import cluster_epoch
+    if cluster_epoch.is_read_only_config(cfg):
+        reason = "read_only_mode" if getattr(cfg, "read_only_mode", False) else f"node_role={getattr(cfg, 'node_role', '')}"
+        print(json.dumps({"error": "read_only_mode", "reason": reason, "detail": "当前节点处于只读/备库模式，拒绝执行 CLI 写入或定时任务"}, ensure_ascii=False), file=sys.stderr)
+        raise SystemExit(3)
+    node_id = cluster_epoch.resolve_node_id(None, cfg)
+    expected = getattr(cfg, "expected_epoch", None)
+    if not node_id and expected is None:
+        return
+    owned_conn = None
+    try:
+        if conn_or_pool is None:
+            owned_conn = await _conn(cfg.dsn)
+            await cluster_epoch.assert_writer_epoch(owned_conn, expected, node_id=node_id)
+        elif hasattr(conn_or_pool, "acquire"):
+            async with conn_or_pool.acquire() as conn:
+                await cluster_epoch.assert_writer_epoch(conn, expected, node_id=node_id)
+        else:
+            await cluster_epoch.assert_writer_epoch(conn_or_pool, expected, node_id=node_id)
+    except cluster_epoch.StaleEpochError as exc:
+        print(json.dumps({"error": "stale_epoch", "detail": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        raise SystemExit(3) from exc
+    finally:
+        if owned_conn is not None:
+            await owned_conn.close()
 
 
 async def key_create(a: argparse.Namespace) -> None:
@@ -48,6 +78,20 @@ async def viewer_revoke(a: argparse.Namespace) -> None:
     conn = await _conn()
     try:
         print(f"吊销了 {await viewer.revoke(conn, a.name)} 个")
+    finally:
+        await conn.close()
+
+
+async def key_grant(a: argparse.Namespace) -> None:
+    """给一把已有的钥匙加上一个作用域。不替换它原有的，也不给别的钥匙。"""
+    conn = await _conn()
+    try:
+        try:
+            scopes = await grant_scope(conn, a.name, a.scope.strip())
+        except LookupError as exc:
+            print(str(exc))
+            return
+        print(f"{a.name}\t{','.join(scopes)}")
     finally:
         await conn.close()
 
@@ -121,10 +165,12 @@ async def _jconn() -> asyncpg.Connection:
 
 
 async def inventory_collect(a: argparse.Namespace) -> None:
-    """采集几个来源。--ingest 直接写库（在 cloud_server 上跑）；不带就把结果打成 JSON，交给 cloud_server 上的 inventory ingest。"""
+    """采集几个来源。--ingest 直接写库（在 OCI 上跑）；不带就把结果打成 JSON，交给 OCI 上的 inventory ingest。"""
     import json as _json
     import sys
     from . import inventory
+    if a.ingest:
+        await _require_writable_primary(get_settings())
     local = set(a.local or [])
     models_fn = None
     conn = None
@@ -160,6 +206,7 @@ async def inventory_ingest(a: argparse.Namespace) -> None:
     import json as _json
     import sys
     from . import inventory
+    await _require_writable_primary(get_settings())
     batches = _json.loads(sys.stdin.read())
     conn = await _jconn()
     try:
@@ -167,6 +214,49 @@ async def inventory_ingest(a: argparse.Namespace) -> None:
             if b.get("source") not in inventory.SOURCES:
                 raise SystemExit(f"不认识的来源：{b.get('source')}")
             print(b["source"], await inventory.ingest(conn, b))
+    finally:
+        await conn.close()
+
+
+async def resources_list(a: argparse.Namespace) -> None:
+    import json as _json
+    from . import resources as personal_resources
+    conn = await _jconn()
+    try:
+        out = await personal_resources.list_resources(
+            conn,
+            category=a.category or "",
+            status_filter=a.status or "active",
+            query=a.query or "",
+            include_retired=bool(a.include_retired),
+            allow_secrets=True,
+            compact=True,
+        )
+        print(_json.dumps(out, ensure_ascii=False, indent=2))
+    finally:
+        await conn.close()
+
+
+async def resources_sync_index(a: argparse.Namespace) -> None:
+    import json as _json
+    from . import resources as personal_resources
+    conn = await _jconn()
+    try:
+        out = await personal_resources.sync_local_index_file(conn, path=a.output or None, force=True)
+        print(_json.dumps(out, ensure_ascii=False))
+    finally:
+        await conn.close()
+
+
+async def resources_discover(a: argparse.Namespace) -> None:
+    import json as _json
+    from . import resources as personal_resources
+    if a.save_pending:
+        await _require_writable_primary(get_settings())
+    conn = await _jconn()
+    try:
+        out = await personal_resources.discover_from_inventory(conn, actor="cli:discover", save_pending=bool(a.save_pending), allow_secrets=True)
+        print(_json.dumps(out, ensure_ascii=False, indent=2))
     finally:
         await conn.close()
 
@@ -202,10 +292,10 @@ async def machine_ingest(a: argparse.Namespace) -> None:
 
 
 async def quota_collect(a: argparse.Namespace) -> None:
-    """采额度。Codex、Claude 这些账号的额度窗口不在这里采：workstation_3 把 HG 管理台显示的条目直接推来（2026-11-15 起，
+    """采额度。Codex、Claude 这些账号的额度窗口不在这里采：Mac mini 把 HG 管理台显示的条目直接推来（2026-11-15 起，
     原来的 cpa 采集同日删掉）。
-    grok：本机 grok 命令行的 SuperGrok 额度（MacBook 上跑，同样交给 cloud_server）；
-    colab：本机 colab 命令行各账号的 CU 余额（cloud_server 上跑）；api：用设置页填的 key 查各家余额（cloud_server 上跑，要 --ingest）。"""
+    grok：本机 grok 命令行的 SuperGrok 额度（MacBook 上跑，同样交给 OCI）；
+    colab：本机 colab 命令行各账号的 CU 余额（OCI 上跑）；api：用设置页填的 key 查各家余额（OCI 上跑，要 --ingest）。"""
     import json as _json
     import sys
     from . import quotas
@@ -259,6 +349,12 @@ async def quota_retire_stale(a: argparse.Namespace) -> None:
         print(f"{'可标记' if a.dry_run else '已标记'} {len(rows)} 条退役的自动额度")
     finally:
         await conn.close()
+
+
+async def mercari_finance_upsert(a: argparse.Namespace) -> None:
+    """煤炉财务同步写库：标准输入是 Mac mini 抽出的 JSON（deploy/hands/sync-mercari-finance.py 经提交闸门送来）。"""
+    from . import mercari_finance_sync
+    await mercari_finance_sync.main_stdin()
 
 
 async def hand_report(a: argparse.Namespace) -> None:
@@ -342,7 +438,7 @@ async def colab_compute(a: argparse.Namespace) -> None:
 
 # dev-report 拒收（交付单或回执内容不合格、和交付单现在的状态冲突、找不到交付单、不是合法 JSON）时的退出码。
 # 调用方（worktree-dev.sh、worktree-release.sh、watch 里的回报重放）据此区分：拒收的不存队列、不重试；
-# 别的非零退出（连不上 cloud_server、库连不上、程序出错）才存队列等下次补传。2026-11-15 以前两者都是 1，拒收的单子每次派活都重传、永远失败。
+# 别的非零退出（连不上 OCI、库连不上、程序出错）才存队列等下次补传。2026-11-15 以前两者都是 1，拒收的单子每次派活都重传、永远失败。
 # 两种再试也不会成的拒收不走这个退出码：改动已经不要了，或门禁拒收了没点名的把关脚本。
 # 那两种在 dev_report 里写回原因、结案，并以 0 结束（见 nonretry_rejection）。直接入库仍抛原来的错。
 DEV_REPORT_REJECTED = 3
@@ -356,14 +452,16 @@ async def apply_dev_report(
     loop_client=None,
     flush_queued: bool = False,
     actor: str = "cli:dev-report",
+    trusted_coordinator: bool = False,
 ) -> dict:
-    """收一份 T3 交付单或上线/撤回结果。"""
+    """收一份 T3 交付单、独立审查结果或上线/撤回结果。"""
     from . import nijika_bridge, t3_dispatch
     from .seal import Sealer
 
     sealer = Sealer(settings.seal_key.get_secret_value())
     return await t3_dispatch.handle_dev_report_payload(
         conn, payload, actor=actor, loop_client=loop_client, sealer=sealer, bridge=nijika_bridge,
+        trusted_coordinator=trusted_coordinator,
     )
 
 
@@ -402,6 +500,32 @@ async def dev_report(a: argparse.Namespace) -> None:
     print(json.dumps(out, ensure_ascii=False))
 
 
+async def review_report(a: argparse.Namespace) -> None:
+    """受信任审查通道交回独立审查/定向复核结果（JSON 标准输入或 --file，强制 kind=review_result）。"""
+    from pathlib import Path
+
+    raw = Path(a.file).read_text(encoding="utf-8") if getattr(a, "file", None) else sys.stdin.read()
+    try:
+        payload = json.loads(raw)
+    except ValueError as exc:
+        print(f"review-report 拒绝入库：输入不是合法 JSON：{exc}", file=sys.stderr)
+        raise SystemExit(DEV_REPORT_REJECTED) from exc
+    if not isinstance(payload, dict):
+        print("review-report 拒绝入库：输入必须是 JSON 对象", file=sys.stderr)
+        raise SystemExit(DEV_REPORT_REJECTED)
+    payload = {**payload, "kind": "review_result"}
+    s = get_settings()
+    conn = await _jconn()
+    try:
+        out = await apply_dev_report(conn, payload, s, actor="cli:review-report", trusted_coordinator=True)
+    except dev_report_rejections() as exc:
+        print(f"review-report 拒绝入库：{exc}", file=sys.stderr)
+        raise SystemExit(DEV_REPORT_REJECTED) from exc
+    finally:
+        await conn.close()
+    print(json.dumps(out, ensure_ascii=False))
+
+
 async def hands_check(a: argparse.Namespace) -> None:
     """探测能力表里每一只手的 host 连通性、中台路由、modes 分级与真实登录态，输出脱敏 JSON 诊断。"""
     from . import hands
@@ -429,7 +553,7 @@ async def _insight_propose(pool, s, sealer, *, force: bool = False, limit: int =
     client = butler_llm.LLM(cfg, purpose="insight.propose")
 
     async def ask(system: str, user: str) -> tuple[str, int, int]:
-        r = await client.chat(cfg.model(True), system, [{"role": "user", "content": user}], [], max_tokens=4096)
+        r = await client.chat(cfg.model(True), system, [{"role": "user", "content": user}], [], max_tokens=8192)
         return r.text, r.tokens_in, r.tokens_out
     try:
         return await insight.propose(pool, sealer, s, ask, daytalk.diary_date(datetime.now(ZoneInfo(s.timezone))), limit=limit, force=force)
@@ -442,6 +566,7 @@ async def insight_propose(a: argparse.Namespace) -> None:
     from .db import create_pool
     from .seal import Sealer
     s = get_settings()
+    await _require_writable_primary(s)
     pool = await create_pool(s.dsn, 1, 2)
     try:
         print(json.dumps(await _insight_propose(pool, s, Sealer(s.seal_key.get_secret_value()), force=a.force, limit=a.limit), ensure_ascii=False))
@@ -451,7 +576,13 @@ async def insight_propose(a: argparse.Namespace) -> None:
 
 async def insight_sync(a: argparse.Namespace) -> None:
     """把人生、年轮、邮件摘要里变了的文档同步进思考层（Hindsight），再补建或重写落后的常驻洞察。"""
+    if not getattr(a, "dry_run", False):
+        await _require_writable_primary(get_settings())
     from . import insight, ops_health
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from . import daytalk, native_memory, portrait
     from .brain import llm as butler_llm
     from .db import create_pool, heartbeat
     from .nenrin import NenrinClient
@@ -464,38 +595,95 @@ async def insight_sync(a: argparse.Namespace) -> None:
     ok = False
     models_res: dict | None = None
     fail_reason = ""
+    today_d = daytalk.diary_date(datetime.now(ZoneInfo(s.timezone)))
     try:
-        if insight.enabled(s) and not a.dry_run:
+        if not a.dry_run:   # 共享给所有 agent 的理解：新确认的写进年轮，过期或关掉的收回。和思考层开没开无关，放在同一个定时器里跑
+            async with pool.acquire() as conn:
+                shared = await portrait.sync_shared(conn, sealer, nenrin, today_d)
+            print(json.dumps({"portrait_to_nenrin": {k: (len(v) if k != "errors" else v) for k, v in shared.items()}}, ensure_ascii=False))
+
+        # 2026-11-26 记忆架构治本（阶段 2/3）：shadow 或 native 模式下运行箱庭原生 pgvector 嵌入与周综合
+        native_ok = True
+        if insight.runs_native_shadow(s) and not a.dry_run:
+            try:
+                emb_r = await native_memory.sync_embeddings(pool, sealer, s)
+            except native_memory.NativeMemoryError as exc:
+                emb_r = {"ok": False, "degraded": True, "error": str(exc)[:200]}
+            print(json.dumps({"native_embeddings": emb_r}, ensure_ascii=False))
+            from . import cognition_retrieval
+            if cognition_retrieval.retrieval_v2_enabled(s) and (s.rag_embed_url or "").strip():
+                rag_key = cognition_retrieval._resolve_rag_api_key(s)
+                rag_model = (s.rag_embed_model or "").strip() or cognition_retrieval.DEFAULT_RAG_MODEL
+                try:
+                    async with pool.acquire() as conn:
+                        p_all = await cognition_retrieval.sync_portrait_embeddings(
+                            conn, sealer, embed_url=s.rag_embed_url, model=rag_model, api_key=rag_key,
+                            shared_only=False, timeout=15.0, allow_slow_backfill=True,
+                        )
+                        p_shared = await cognition_retrieval.sync_portrait_embeddings(
+                            conn, sealer, embed_url=s.rag_embed_url, model=rag_model, api_key=rag_key,
+                            shared_only=True, timeout=15.0, allow_slow_backfill=True,
+                        )
+                        j_rag = await cognition_retrieval.sync_journal_rag_embeddings(
+                            conn, sealer, embed_url=s.rag_embed_url, model=rag_model, api_key=rag_key,
+                            timeout=15.0, allow_slow_backfill=True,
+                        )
+                    rag_r = {"ok": True, "portrait": p_all, "portrait_shared": p_shared, "journal": j_rag}
+                except Exception as exc:  # noqa: BLE001
+                    rag_r = {"ok": False, "degraded": True, "error": f"{type(exc).__name__}: {str(exc)[:180]}"}
+                print(json.dumps({"cognition_rag_embeddings": rag_r}, ensure_ascii=False))
             async with pool.acquire() as conn:
                 llm_cfg = await butler_llm.load_config(conn, sealer)
-            cfg_sync = await insight.sync_runtime_config(s, llm_cfg, restart=True, wait_ready=True)
-            if cfg_sync.get("changed") or not cfg_sync.get("ok"):
-                print(json.dumps({"insight_config_sync": cfg_sync}, ensure_ascii=False))
-            if not cfg_sync.get("ok"):
-                fail_reason = str(cfg_sync.get("error") or "思考层配置同步失败")
-        if insight.enabled(s):   # 先清掉卡住的合成，不然这一轮存进去的也一直合成不了
-            print(json.dumps(await insight.unstick(s, dry_run=a.dry_run), ensure_ascii=False))
-        if not a.dry_run:   # 共享给所有 agent 的理解：新确认的写进年轮，过期或关掉的收回。和思考层开没开无关，放在同一个定时器里跑
-            from datetime import datetime
-            from zoneinfo import ZoneInfo
+            if llm_cfg.ready and not a.no_models:
+                async def _ask_native(purpose: str, sys_p: str, usr_p: str) -> str:
+                    use_deep = purpose != "native_memory.year_summary"
+                    cli = butler_llm.LLM(llm_cfg, purpose=purpose, timeout=90.0)
+                    try:
+                        rep = await cli.chat(llm_cfg.model(deep=use_deep), sys_p, [{"role": "user", "content": usr_p}], [])
+                        return rep.text or ""
+                    finally:
+                        await cli.aclose()
+                try:
+                    ys_r = await native_memory.ensure_year_summaries(pool, sealer, _ask_native, today_d=today_d)
+                    br_r = await native_memory.synthesize(pool, sealer, nenrin, _ask_native, native_memory.BRIEF_ID, today_d=today_d)
+                    print(json.dumps({"native_years": ys_r, "native_brief": br_r}, ensure_ascii=False))
+                except Exception as exc:  # noqa: BLE001
+                    native_ok = False
+                    fail_reason = f"原生综合失败：{type(exc).__name__}: {str(exc)[:200]}"
+                    print(json.dumps({"native_synthesis_error": fail_reason}, ensure_ascii=False))
 
-            from . import daytalk, portrait
-            async with pool.acquire() as conn:
-                shared = await portrait.sync_shared(conn, sealer, nenrin, daytalk.diary_date(datetime.now(ZoneInfo(s.timezone))))
-            print(json.dumps({"portrait_to_nenrin": {k: (len(v) if k != "errors" else v) for k, v in shared.items()}}, ensure_ascii=False))
-        r = await insight.sync(pool, nenrin, sealer, s, limit=a.limit, dry_run=a.dry_run)
-        print(json.dumps(r, ensure_ascii=False))
-        if r.get("ok") and not a.dry_run and not a.no_models:
-            models_res = await insight.ensure_models(s)
-            print(json.dumps(models_res, ensure_ascii=False))
-            if models_res.get("ok"):
-                try:   # 思考层读出来的 → 待用户确认的理解。一天一次，挂满了不跑；出错不影响同步本身
+        if insight.uses_native(s):
+            r = {"ok": native_ok, "backend": "native"}
+            if native_ok and not a.dry_run and not a.no_models:
+                try:
                     print(json.dumps(await _insight_propose(pool, s, sealer), ensure_ascii=False))
                 except Exception as exc:  # noqa: BLE001
                     print(json.dumps({"ok": False, "propose_error": str(exc)[:200]}, ensure_ascii=False))
-        ok = bool(r.get("ok")) and (models_res is None or bool(models_res.get("ok"))) and not fail_reason
-        if not ok and not fail_reason:
-            fail_reason = str((models_res or {}).get("error") or r.get("error") or "思考层同步异常")
+            ok = native_ok and not fail_reason
+        else:
+            if insight.enabled(s) and not a.dry_run and s.insight_url:
+                async with pool.acquire() as conn:
+                    llm_cfg = await butler_llm.load_config(conn, sealer)
+                cfg_sync = await insight.sync_runtime_config(s, llm_cfg, restart=True, wait_ready=True)
+                if cfg_sync.get("changed") or not cfg_sync.get("ok"):
+                    print(json.dumps({"insight_config_sync": cfg_sync}, ensure_ascii=False))
+                if not cfg_sync.get("ok"):
+                    fail_reason = str(cfg_sync.get("error") or "思考层配置同步失败")
+            if insight.enabled(s) and s.insight_url:   # 先清掉卡住的合成，不然这一轮存进去的也一直合成不了
+                print(json.dumps(await insight.unstick(s, dry_run=a.dry_run), ensure_ascii=False))
+            r = await insight.sync(pool, nenrin, sealer, s, limit=a.limit, dry_run=a.dry_run)
+            print(json.dumps(r, ensure_ascii=False))
+            if r.get("ok") and not a.dry_run and not a.no_models:
+                models_res = await insight.ensure_models(s)
+                print(json.dumps(models_res, ensure_ascii=False))
+                if models_res.get("ok"):
+                    try:   # 思考层读出来的 → 待用户确认的理解。一天一次，挂满了不跑；出错不影响同步本身
+                        print(json.dumps(await _insight_propose(pool, s, sealer), ensure_ascii=False))
+                    except Exception as exc:  # noqa: BLE001
+                        print(json.dumps({"ok": False, "propose_error": str(exc)[:200]}, ensure_ascii=False))
+            ok = bool(r.get("ok")) and (models_res is None or bool(models_res.get("ok"))) and not fail_reason
+            if not ok and not fail_reason:
+                fail_reason = str((models_res or {}).get("error") or r.get("error") or "思考层同步异常")
         if not a.dry_run:
             async with pool.acquire() as conn:
                 if ok:
@@ -525,12 +713,12 @@ def alert_key(unit: str, on: date) -> str:
 
 
 def unit_failed_text(unit: str) -> str:
-    """单元连着两天失败时给本人的那一句：说清是哪件后台的事、助手还没修好，不让他自己去翻日志。"""
-    return f"箱庭后台的定时任务 {unit.removesuffix('.service')} 连着两天没跑成，助手还没修好。"
+    """单元连着两天失败时给本人的那一句：说清是哪件后台的事、虹夏还没修好，不让他自己去翻日志。"""
+    return f"箱庭后台的定时任务 {unit.removesuffix('.service')} 连着两天没跑成，虹夏还没修好。"
 
 
 async def unit_failed_yesterday(conn: asyncpg.Connection, unit: str, today_: date) -> bool:
-    """这个单元昨天是不是也失败过：昨天交给助手的那条事件，或者昨天发过的那条提醒（改规则以前只有提醒、没有事件）。"""
+    """这个单元昨天是不是也失败过：昨天交给虹夏的那条事件，或者昨天发过的那条提醒（改规则以前只有提醒、没有事件）。"""
     from datetime import timedelta
     y = today_ - timedelta(days=1)
     return bool(await conn.fetchval(
@@ -540,10 +728,10 @@ async def unit_failed_yesterday(conn: asyncpg.Connection, unit: str, today_: dat
 
 
 def _unit_log_tail(unit: str, lines: int = 25) -> str:
-    """这个单元最近的日志，给助手看的；取不到就空着。"""
+    """这个单元最近的日志，给虹夏看的；取不到就空着。定时任务是系统单元（以 hakoniwa-svc 跑），服务账号读得到自己 UID 的那份日志。"""
     import subprocess
     try:
-        out = subprocess.run(["journalctl", "--user", "-u", unit, "-n", str(lines), "--no-pager", "-o", "cat"],
+        out = subprocess.run(["journalctl", "-u", unit, "-n", str(lines), "--no-pager", "-o", "cat"],
                              capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -551,9 +739,10 @@ def _unit_log_tail(unit: str, lines: int = 25) -> str:
 
 
 async def alert_unit(a: argparse.Namespace) -> None:
-    """systemd 单元失败：记成一条事件交给助手（带最近的日志）。本人那边只有连着两天失败才发一句人话
+    """systemd 单元失败：记成一条事件交给虹夏（带最近的日志）。本人那边只有连着两天失败才发一句人话
     （同一个单元一天一次，不受每日额度限制）：一次失败多半是抖动或她当天就能修好，不用惊动他。
     连库都查不了时不知道昨天怎样，照发：这种时候多半是整个服务出了事。"""
+    await _require_writable_primary(get_settings())
     from .db import create_pool
     from .seal import Sealer
     from . import clock, events
@@ -571,18 +760,19 @@ async def alert_unit(a: argparse.Namespace) -> None:
         finally:
             await pool.close()
     except Exception as exc:  # noqa: BLE001
-        print(f"没交给助手：{type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"没交给虹夏：{type(exc).__name__}: {exc}", file=sys.stderr)
     if not again:
-        print(json.dumps({"sent": False, "why": "昨天没失败，这次只交给助手"}, ensure_ascii=False))
+        print(json.dumps({"sent": False, "why": "昨天没失败，这次只交给虹夏"}, ensure_ascii=False))
         return
     await tell(argparse.Namespace(key=alert_key(a.unit, today_), text=unit_failed_text(a.unit)))
 
 
 async def tell(a: argparse.Namespace) -> None:
-    """经中台发一条提醒给用户（走外部代理等通道）。同一个 key 只发一次。没配中台就退出非零。"""
+    """经中台发一条提醒给用户（走爱丽丝等通道）。同一个 key 只发一次。没配中台就退出非零。"""
     from . import loop
     from .db import create_pool
     s = get_settings()
+    await _require_writable_primary(s)
     if not s.loop_url or not s.loop_source_key.get_secret_value():
         sys.exit("没配中台（HAKONIWA_LOOP_URL / HAKONIWA_LOOP_SOURCE_KEY），发不了提醒")
     pool = await create_pool(s.dsn, 1, 2)
@@ -610,6 +800,7 @@ class _CfgOnly:
 
 async def sense_sync_once(a: argparse.Namespace) -> None:
     """跑一轮确定性 life/mail→concerns（不调 LLM、不碰 Heart v1）。"""
+    await _require_writable_primary(get_settings())
     from datetime import datetime as _dt
     from zoneinfo import ZoneInfo
     from . import sense_sync
@@ -653,57 +844,103 @@ async def sense_sync_set(a: argparse.Namespace) -> None:
         await pool.close()
 
 
+async def _run_calendar_sync(pool: Any, sealer: Any) -> tuple[Any, Exception | None]:
+    """执行一轮 Google 日历双向同步并更新心跳/ops_health（供 calendar sync 与 mail sync 复用）。"""
+    import httpx
+
+    from . import gcal, ops_health
+    from .db import heartbeat
+
+    try:
+        async with httpx.AsyncClient() as http:
+            cal = await gcal.sync(pool, sealer, http)
+        # 心跳只说「日历这条管线在跑」：至少一个账号同步成了（或者根本没有要同步的账号）就记。
+        # 个别账号没给日历权限这类要用户自己去重新连接的，记在 calendar_sync.last_error 里、设置页照实显示，
+        # 不让整条管线算停了（2026-11-15 线上 3 个账号一直没给日历权限，按「有一个失败就不记」心跳永远写不上）。
+        per_account = [v for k, v in cal.items() if k != "reminders"]
+        if not per_account or any(isinstance(v, dict) for v in per_account):
+            async with pool.acquire() as conn:
+                await heartbeat(conn, "calendar")
+                await ops_health.record_ok(conn, "calendar")
+        return cal, None
+    except Exception as exc:  # noqa: BLE001 — 日历坏了不吞掉，记故障并退出非零
+        print(f"calendar sync failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        err_text = f"{type(exc).__name__}: {str(exc)[:200]}"
+        try:
+            async with pool.acquire() as conn:
+                await ops_health.record_fail(conn, "calendar", err_text)
+        except Exception:  # noqa: BLE001
+            pass
+        return f"失败：{err_text}", exc
+
+
+async def calendar_sync(a: argparse.Namespace) -> None:
+    """独立双向同步 Google 日历、发「日程快开始」提醒并记录 heartbeat.calendar。"""
+    del a
+    from . import fx, ops_health
+    from .db import create_pool
+    from .seal import Sealer
+
+    s = get_settings()
+    await _require_writable_primary(s)
+    pool = await create_pool(s.dsn, 1, 4, s.timezone)
+    fx.bind_pool(pool)
+    ops_health.bind_pool(pool)
+    sealer = Sealer(s.seal_key.get_secret_value())
+    try:
+        cal, cal_error = await _run_calendar_sync(pool, sealer)
+        print(json.dumps({"calendar": cal}, ensure_ascii=False, default=str))
+        if cal_error is not None:
+            raise cal_error
+    finally:
+        await pool.close()
+
+
 async def mail_sync(a: argparse.Namespace) -> None:
-    """收一轮信并抽取，再同步日历、发「日程快开始」的提醒（hakoniwa-mail.timer 每 2 分钟调）。
+    """收一轮信并抽取，默认兼跑日历同步（可用 --no-calendar 仅跑邮箱，兼容 hakoniwa-mail.timer）。
 
     收信和日历分开跑、各记各的心跳（2026-11-15 审查：日历挂在收信的尾巴上，收信一抛错日历就不跑）：
     - 收信：另一轮在跑（网页上点了立即同步、刚连上邮箱、手动脚本）就返回 busy，这一轮什么都没收，不记成功心跳也不算失败；
       那一轮一直不结束的话，心跳会过期，/health/deep 会看到。
-    - 日历：不看收信成没成、忙不忙，照常跑。有账号同步失败就不记心跳。
+    - 日历：若开启 with_calendar（默认 True）先跑，不看收信成没成、忙不忙、积压多久。有账号同步失败就不记心跳。
     收信抛了错，日历照跑，最后这条命令仍然退出非零（systemd 的 OnFailure 会提醒）。"""
     import httpx
 
-    from . import fx, gcal, mail, ops_health
+    from . import fx, mail, mailbox, ops_health
     from .db import create_pool, heartbeat
     from .seal import Sealer
     s = get_settings()
+    await _require_writable_primary(s)
+    with_calendar = bool(getattr(a, "with_calendar", True))
     pool = await create_pool(s.dsn, 1, 4, s.timezone)
     fx.bind_pool(pool)
     ops_health.bind_pool(pool)   # 抽取时调模型，通不通记进故障表
     sealer = Sealer(s.seal_key.get_secret_value())
     try:
+        # 日历先跑：几秒就完。收信抽取要逐封调模型，积压时一轮能跑满 600 秒被 systemd 杀掉，排在后面的日历整轮轮不到
+        # （2026-12-04 迁回 OCI 后积压四千多封，日历 11 小时没同步）。
+        out: dict = {}
+        try:
+            async with httpx.AsyncClient() as http, pool.acquire() as conn:
+                flushed = await mailbox.flush_due_queued(http, conn, sealer)
+                if flushed:
+                    out["outbox_flushed"] = len(flushed)
+        except Exception:  # noqa: BLE001 — 队列兜底失败不阻断日历与收信
+            pass
+        cal_error: Exception | None = None
+        if with_calendar:
+            cal, cal_error = await _run_calendar_sync(pool, sealer)
+            out["calendar"] = cal
         mail_error: Exception | None = None
         try:
-            out = await mail.sync_and_extract(pool, sealer, _CfgOnly(pool, sealer))
+            out.update(await mail.sync_and_extract(pool, sealer, _CfgOnly(pool, sealer)))
             if not out.get("busy"):
                 async with pool.acquire() as conn:
                     await heartbeat(conn, "mail")
-        except Exception as exc:  # noqa: BLE001 — 记下来，等日历跑完再抛
+        except Exception as exc:  # noqa: BLE001 — 记下来，打完结果再抛
             mail_error = exc
             print(f"mail sync failed: {type(exc).__name__}: {exc}", file=sys.stderr)
-            out = {"mail_error": f"{type(exc).__name__}: {str(exc)[:200]}"}
-        cal_error: Exception | None = None
-        try:
-            async with httpx.AsyncClient() as http:
-                cal = await gcal.sync(pool, sealer, http)
-            out["calendar"] = cal
-            # 心跳只说「日历这条管线在跑」：至少一个账号同步成了（或者根本没有要同步的账号）就记。
-            # 个别账号没给日历权限这类要用户自己去重新连接的，记在 calendar_sync.last_error 里、设置页照实显示，
-            # 不让整条管线算停了（2026-11-15 线上 3 个账号一直没给日历权限，按「有一个失败就不记」心跳永远写不上）。
-            per_account = [v for k, v in cal.items() if k != "reminders"]
-            if not per_account or any(isinstance(v, dict) for v in per_account):
-                async with pool.acquire() as conn:
-                    await heartbeat(conn, "calendar")
-                    await ops_health.record_ok(conn, "calendar")
-        except Exception as exc:  # noqa: BLE001 — 日历坏了不吞掉，记故障并退出非零
-            cal_error = exc
-            print(f"calendar sync failed: {type(exc).__name__}: {exc}", file=sys.stderr)
-            out["calendar"] = f"失败：{type(exc).__name__}: {str(exc)[:200]}"
-            try:
-                async with pool.acquire() as conn:
-                    await ops_health.record_fail(conn, "calendar", f"{type(exc).__name__}: {str(exc)[:200]}")
-            except Exception:  # noqa: BLE001
-                pass
+            out["mail_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
         print(json.dumps(out, ensure_ascii=False, default=str))
         if mail_error is not None:
             raise mail_error
@@ -721,6 +958,7 @@ async def watch_once(a: argparse.Namespace) -> None:
     from .db import create_pool, heartbeat
     from .nenrin import NenrinClient
     s = get_settings()
+    await _require_writable_primary(s)
     if not (s.loop_url and s.loop_source_key.get_secret_value()):
         sys.exit("没配中台来源 key（HAKONIWA_LOOP_URL / HAKONIWA_LOOP_SOURCE_KEY），盯梢发不了提醒")
     pool = await create_pool(s.dsn, 1, 4, s.timezone)
@@ -788,6 +1026,7 @@ async def voice_sync(a: argparse.Namespace) -> None:
     from .db import heartbeat
     from .seal import Sealer
     s = get_settings()
+    await _require_writable_primary(s)
     conn = await _conn()
     try:
         out = await voice.sync(conn, Sealer(s.seal_key.get_secret_value()), s, days=a.days, limit=a.limit)
@@ -813,6 +1052,7 @@ async def voice_sync(a: argparse.Namespace) -> None:
 async def voice_redecide(a: argparse.Namespace) -> None:
     from . import voice
     from .seal import Sealer
+    await _require_writable_primary(get_settings())
     conn = await _conn()
     try:
         print(json.dumps(await voice.redecide(conn, Sealer(get_settings().seal_key.get_secret_value()), a.days), ensure_ascii=False))
@@ -823,6 +1063,7 @@ async def voice_redecide(a: argparse.Namespace) -> None:
 async def voice_regroup(a: argparse.Namespace) -> None:
     from . import voice
     from .seal import Sealer
+    await _require_writable_primary(get_settings())
     conn = await _conn()
     try:
         print(json.dumps(await voice.regroup(conn, Sealer(get_settings().seal_key.get_secret_value()), a.days), ensure_ascii=False))
@@ -835,6 +1076,7 @@ async def voice_import(a: argparse.Namespace) -> None:
 
     from . import voice
     from .seal import Sealer
+    await _require_writable_primary(get_settings())
     items = json.loads(Path(a.file).read_text())
     conn = await _conn()
     try:
@@ -889,6 +1131,8 @@ async def review_backfill_sentences(a: argparse.Namespace) -> None:
     from . import fanear, review_hub
     from .seal import Sealer
     s = get_settings()
+    if not getattr(a, "dry_run", False):
+        await _require_writable_primary(s)
     sealer = Sealer(s.seal_key.get_secret_value())
     conn = await _conn()
     try:
@@ -902,6 +1146,7 @@ async def review_backfill_sentences(a: argparse.Namespace) -> None:
 
 async def day_page_freeze(a: argparse.Namespace) -> None:
     """手动定稿：补很久以前的日子，或者某一天的材料后来变了要再存一版。平时由服务里的定时循环自己做。"""
+    await _require_writable_primary(get_settings())
     from datetime import date as _date, datetime as _dt, timedelta as _td
     from zoneinfo import ZoneInfo
     from . import day_page, daytalk
@@ -959,8 +1204,52 @@ async def day_page_show(a: argparse.Namespace) -> None:
                       "counts": got["counts"], "unavailable": sorted((got["page"].get("unavailable") or {}))}, ensure_ascii=False))
 
 
+async def day_page_techo(a: argparse.Namespace) -> None:
+    """按 24h 带钟点底片为某天或某段日子生成/重跑「那一天手账」（过去日子自动重新定稿日页封存）。"""
+    await _require_writable_primary(get_settings())
+    from datetime import date as _date, datetime as _dt, timedelta as _td
+    from zoneinfo import ZoneInfo
+    from . import day_techo, daytalk, ops_health
+    from .db import create_pool
+    from .nenrin import NenrinClient
+    from .seal import Sealer
+    s = get_settings()
+    now = _dt.now(ZoneInfo(s.timezone))
+    last = daytalk.diary_date(now) - _td(days=1)
+    if a.date:
+        first = last = _date.fromisoformat(a.date)
+    elif a.since:
+        first, last = _date.fromisoformat(a.since), (_date.fromisoformat(a.until) if a.until else last)
+    else:
+        first = last
+    if (last - first).days > 30:
+        raise SystemExit("一次最多生成 31 天手账")
+    pool = await create_pool(s.dsn, 1, 2, s.timezone)
+    ops_health.bind_pool(pool)
+    nenrin = NenrinClient(s)
+    sealer = Sealer(s.seal_key.get_secret_value())
+    out, failed = [], []
+    try:
+        async with pool.acquire() as conn:
+            day = first
+            while day <= last:
+                try:
+                    t = await day_techo.generate_techo(conn, sealer, s, day, now=now, nenrin=nenrin, interactive=True)
+                    out.append({"date": day.isoformat(), "chapters": len(t.get("chapters") or []), "lead": t.get("lead") or ""})
+                except Exception as exc:  # noqa: BLE001
+                    failed.append(f"{day.isoformat()} {type(exc).__name__}: {exc}"[:240])
+                day += _td(days=1)
+    finally:
+        await nenrin.aclose()
+        await pool.close()
+    print(json.dumps({"days": len(out), "generated": out, "failed": failed}, ensure_ascii=False))
+    if failed:
+        raise SystemExit(1)
+
+
 async def review_auto(a: argparse.Namespace) -> None:
     """独立高频复盘自动整理（hakoniwa-review.timer 每 5 分钟调）：切场、精洗、重要场次剖析与晚间导师短评。"""
+    await _require_writable_primary(get_settings())
     from datetime import datetime as _dt
     from zoneinfo import ZoneInfo
     from . import ops_health, review_hub
@@ -1013,6 +1302,7 @@ async def _review_tidy(*, days: int, limit: int, settle: int) -> dict:
 
 async def review_tidy(a: argparse.Namespace) -> None:
     """最近几天还没清洗、或清洗了还没整理成能读文字的录音场次，补上（平时每小时取完新录音后自动跑；这条是手动补）。"""
+    await _require_writable_primary(get_settings())
     print(json.dumps(await _review_tidy(days=a.days, limit=a.limit, settle=a.settle), ensure_ascii=False, default=str))
 
 
@@ -1045,8 +1335,40 @@ async def chat_timing_cmd(a: argparse.Namespace) -> None:
         print(chat_timing.format_chat_timing(report))
 
 
+async def evolve_signals_cmd(a: argparse.Namespace) -> None:
+    """导出 since 之后的自进化增量信号包（设计约定/标记/卡片/慢回合/故障/虹夏经验）。"""
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    from zoneinfo import ZoneInfo
+    from . import feedback
+    from .seal import Sealer
+    s = get_settings()
+    sealer = Sealer(s.seal_key.get_secret_value())
+    tz = ZoneInfo(s.timezone)
+    now = _dt.now(_tz.utc)
+    since = None
+    if getattr(a, "since", None):
+        raw = str(a.since).strip()
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        since = _dt.fromisoformat(raw)
+    elif getattr(a, "hours", None):
+        since = now - _td(hours=max(1, int(a.hours)))
+    jobs_on = {
+        "loop": bool(s.loop_url),
+        "watch": bool(s.loop_url) and bool(s.loop_source_key.get_secret_value()),
+        "nenrin": bool(s.nenrin_key.get_secret_value()),
+    }
+    conn = await _conn()
+    try:
+        report = await feedback.evolve_signals(conn, sealer, now, tz, since=since, jobs_on=jobs_on)
+    finally:
+        await conn.close()
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+
+
 async def heartbeat_cmd(a: argparse.Namespace) -> None:
     """记一次心跳。给 shell 写的周期任务用（deploy/backup.sh、deploy/restore-drill.sh 成功后调）；名字只收登记表里有的。"""
+    await _require_writable_primary(get_settings())
     from .db import heartbeat
     conn = await _conn()
     try:
@@ -1067,6 +1389,7 @@ async def relink_events(a: argparse.Namespace) -> None:
 
 async def butler_run(a: argparse.Namespace) -> None:
     """在命令行跑一轮管家任务（跑完才返回），打印状态、步数、token 和回复开头。定时任务的「本期已跑」记号不受影响。"""
+    await _require_writable_primary(get_settings())
     from datetime import datetime as _dt
     from zoneinfo import ZoneInfo
     from . import live, loop
@@ -1112,6 +1435,8 @@ async def butler_evals(a: argparse.Namespace) -> None:
 
 async def backfill_scan(a: argparse.Namespace) -> None:
     """读一个来源的文件进暂存表（不碰业务表），打印统计。--dry-run 只扫不存。"""
+    if not getattr(a, "dry_run", False):
+        await _require_writable_primary(get_settings())
     from pathlib import Path
     from . import backfill
     from .seal import Sealer
@@ -1136,6 +1461,7 @@ async def backfill_apply(a: argparse.Namespace) -> None:
     from .brain import llm as butler_llm
     from .seal import Sealer
     s = get_settings()
+    await _require_writable_primary(s)
     sealer = Sealer(s.seal_key.get_secret_value())
     conn = await _conn()
     try:
@@ -1161,7 +1487,8 @@ async def backfill_apply(a: argparse.Namespace) -> None:
 
 
 async def backfill_understand(a: argparse.Namespace) -> None:
-    """让深思模型通读回填来的旧日记，给助手提几条对用户的理解（只是提议，用户确认前不当事实用）。只打印条数和编号，不打印内容。"""
+    """让深思模型通读回填来的旧日记，给虹夏提几条对用户的理解（只是提议，用户确认前不当事实用）。只打印条数和编号，不打印内容。"""
+    await _require_writable_primary(get_settings())
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
@@ -1193,6 +1520,7 @@ async def backfill_understand(a: argparse.Namespace) -> None:
 
 async def backfill_undo(a: argparse.Namespace) -> None:
     from . import backfill
+    await _require_writable_primary(get_settings())
     conn = await _conn()
     try:
         print(json.dumps(await backfill.undo(conn, a.source, purge=a.purge, only_extract=a.only_extract), ensure_ascii=False))
@@ -1222,6 +1550,8 @@ async def wechat_cmd(a: argparse.Namespace) -> None:
             out = await wechat_archive.cli_list(conn, sealer, limit=a.limit)
         elif a.wc_op == "undo":
             out = await wechat_archive.cli_undo(conn, batch=a.batch, talker_id=a.talker)
+        elif a.wc_op == "reindex":
+            out = await wechat_archive.cli_reindex(conn, sealer, batch=a.batch)
         else:
             raise ValueError(f"未知 wechat 操作：{a.wc_op}")
         print(json.dumps(out, ensure_ascii=False, indent=1))
@@ -1231,11 +1561,13 @@ async def wechat_cmd(a: argparse.Namespace) -> None:
 
 async def events_route(a: argparse.Namespace) -> None:
     """跑一遍事件调度（平时服务进程里的调度器自己醒；这里给手动补跑和排错）。"""
-    from . import events
+    from . import events, growth, mail_threads, plain_chat, streams
     from .db import create_pool
     from .nenrin import NenrinClient
     from .seal import Sealer
+    events.set_jimoty_deliver_hooks(chat_poster=plain_chat.post_from_her, reach_logger=growth.log_reach, resource_emitter=lambda c: streams.publish_space_event("resource_changed", {"collection": c}), thread_syncer=mail_threads.sync_threads)
     s = get_settings()
+    await _require_writable_primary(s)
     pool = await create_pool(s.dsn, 1, 4, s.timezone)
     nenrin = NenrinClient(s) if s.nenrin_key.get_secret_value() else None
     try:
@@ -1270,24 +1602,132 @@ async def push_vapid(a: argparse.Namespace) -> None:
     print(f"HAKONIWA_VAPID_PRIVATE_KEY={k['private']}\nHAKONIWA_VAPID_PUBLIC_KEY={k['public']}")
 
 
+async def life_backfill_cmd(a: argparse.Namespace) -> None:
+    from . import life_state
+    from .db import create_pool
+    from .seal import Sealer
+    s = get_settings()
+    pool = await create_pool(s.dsn, 1, 2, s.timezone)
+    try:
+        out = await life_state.backfill_recent(pool, Sealer(s.seal_key.get_secret_value()), days=a.days, tz_id=s.timezone or "Asia/Tokyo")
+        print(json.dumps(out, ensure_ascii=False))
+    finally:
+        await pool.close()
+
+
+async def epoch_show(a: argparse.Namespace) -> None:
+    """查看当前数据库持久化的主节点代际号（cluster_epoch）。"""
+    del a
+    from . import cluster_epoch
+    conn = await _conn()
+    try:
+        print(json.dumps(await cluster_epoch.current_epoch(conn), ensure_ascii=False))
+    finally:
+        await conn.close()
+
+
+async def epoch_advance(a: argparse.Namespace) -> None:
+    """原子推进主节点代际号（防双主误切）：切主脚本可直接调用。"""
+    from . import cluster_epoch
+    conn = await _conn()
+    try:
+        out = await cluster_epoch.advance_epoch(conn, a.owner, expected_epoch=a.expected)
+        print(json.dumps(out, ensure_ascii=False))
+    except cluster_epoch.EpochConflictError as exc:
+        print(json.dumps({"error": "epoch_conflict", "expected": exc.expected, "actual": exc.actual, "owner_node": exc.owner_node, "detail": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        raise SystemExit(2) from exc
+    except (ValueError, cluster_epoch.EpochError) as exc:
+        print(json.dumps({"error": "epoch_error", "detail": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        raise SystemExit(1) from exc
+    finally:
+        await conn.close()
+
+
+async def proactivity_report_cmd(a: argparse.Namespace) -> None:
+    """只读查看按来源分组的主动触达放行/拦截分布、2h/12h 真实接话率与低接话率告警。"""
+    from . import proactivity_metrics
+    conn = await _conn()
+    try:
+        report = await proactivity_metrics.build_proactivity_report(conn, days=a.days)
+    finally:
+        await conn.close()
+    if a.json:
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        print(proactivity_metrics.format_proactivity_report_text(report))
+
+
+async def profile_show_cmd(a: argparse.Namespace) -> None:
+    """只读查看分层 Core Profile 摘要（私人事实/偏好层 + 虹夏只读主观态层）。"""
+    from . import core_profile
+    from .seal import Sealer
+    sealer = Sealer(get_settings().seal_key.get_secret_value())
+    conn = await _conn()
+    try:
+        profile = await core_profile.build_core_profile(
+            conn,
+            sealer,
+            include_subjective=not bool(getattr(a, "no_subjective", False)),
+        )
+    finally:
+        await conn.close()
+    if a.json:
+        print(json.dumps(profile, ensure_ascii=False))
+    else:
+        print(core_profile.format_core_profile_text(profile))
+
+
 async def push_test(a: argparse.Namespace) -> None:
     from . import notify
     from .db import create_pool
     s = get_settings()
+    await _require_writable_primary(s)
     pool = await create_pool(s.dsn, 1, 2, s.timezone)
     try:
-        print(json.dumps(await notify.push(pool, s, title="箱庭", body=a.text, tag="cli-test"), ensure_ascii=False))
+        print(json.dumps(await notify.push(pool, s, template="test", tag="cli-test"), ensure_ascii=False))
     finally:
         await pool.close()
 
 
 
+class _ConfigChoices:
+    """argparse 的 choices。建解析器时不读配置；解析到这个参数、或打印这条命令的帮助时才读。
+    读失败就当没有可选项，migrate / heartbeat 这些用不到机器清单的子命令照常起来。"""
+
+    def __init__(self, load):
+        self._load = load
+
+    def _values(self) -> list[str]:
+        try:
+            return [str(item) for item in self._load()]
+        except Exception:
+            return []
+
+    def __contains__(self, item: object) -> bool:
+        return str(item) in self._values()
+
+    def __iter__(self):
+        return iter(self._values())
+
+    def __len__(self) -> int:
+        return len(self._values())
+
+
 def main() -> None:
+    from . import inventory, machine_metrics
     p = argparse.ArgumentParser(prog="hakoniwa")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("migrate").set_defaults(fn=lambda a: migrate(get_settings().dsn))
+    ep = sub.add_parser("epoch", help="持久化主节点代际号（primary_epoch）查看与切主推进").add_subparsers(dest="epc", required=True)
+    ep.add_parser("show", help="查看当前主节点代际号与 owner_node").set_defaults(fn=epoch_show)
+    x = ep.add_parser("advance", help="原子递增主节点代际号并切换 owner_node（支持 --expected CAS 防错切）")
+    x.add_argument("--owner", required=True, help="新主节点标识（如 macstudio / oci）")
+    x.add_argument("--expected", type=int, default=None, help="期望的当前 epoch（不匹配则拒绝推进并退出码 2）")
+    x.set_defaults(fn=epoch_advance)
     k = sub.add_parser("key").add_subparsers(dest="kc", required=True)
     x = k.add_parser("create"); x.add_argument("name"); x.add_argument("--scopes", default="read"); x.add_argument("--note"); x.set_defaults(fn=key_create)
+    x = k.add_parser("grant", help="给一把已有的钥匙加上一个作用域，不替换其余的")
+    x.add_argument("name"); x.add_argument("--scope", required=True); x.set_defaults(fn=key_grant)
     k.add_parser("list").set_defaults(fn=key_list)
     x = k.add_parser("revoke"); x.add_argument("name"); x.set_defaults(fn=key_revoke)
     vw = sub.add_parser("viewer", help="只读旁观登录（能看线上页面，不能改）").add_subparsers(dest="vc", required=True)
@@ -1295,12 +1735,16 @@ def main() -> None:
     x = vw.add_parser("revoke"); x.add_argument("name"); x.set_defaults(fn=viewer_revoke)
     sub.add_parser("import-state").set_defaults(fn=import_state)
     inv = sub.add_parser("inventory", help="采集各台机器上实际在跑的东西").add_subparsers(dest="ic", required=True)
-    x = inv.add_parser("collect"); x.add_argument("sources", nargs="+", help="Configured machine IDs or 'github'")
+    x = inv.add_parser("collect"); x.add_argument("sources", nargs="+", choices=_ConfigChoices(lambda: inventory.SOURCES))
     x.add_argument("--local", action="append", help="在本机直接跑的来源（其余走 ssh）"); x.add_argument("--ingest", action="store_true", help="直接写库")
     x.set_defaults(fn=inventory_collect)
     inv.add_parser("ingest", help="从标准输入读 collect 打出的 JSON 写库").set_defaults(fn=inventory_ingest)
+    rc = sub.add_parser("resources", help="个人统一资源目录查询、镜像同步与自动发现").add_subparsers(dest="rcmd", required=True)
+    x = rc.add_parser("list", help="列出个人资源目录"); x.add_argument("--category", default=""); x.add_argument("--status", default="active"); x.add_argument("--query", default=""); x.add_argument("--include-retired", action="store_true"); x.set_defaults(fn=resources_list)
+    x = rc.add_parser("sync-index", help="从真源重新生成本机 ~/.config/hakoniwa/resources-index.md 镜像"); x.add_argument("--output", default=""); x.set_defaults(fn=resources_sync_index)
+    x = rc.add_parser("discover", help="对照 inventory 发现尚未登记的新配置与域名"); x.add_argument("--save-pending", action="store_true"); x.set_defaults(fn=resources_discover)
     mm = sub.add_parser("machine", help="采集各台机器实时负载（CPU / 内存 / GPU / 显存）").add_subparsers(dest="mmc", required=True)
-    x = mm.add_parser("collect"); x.add_argument("sources", nargs="+", help="Configured machine IDs")
+    x = mm.add_parser("collect"); x.add_argument("sources", nargs="+", choices=_ConfigChoices(lambda: machine_metrics.MACHINE_SOURCES))
     x.add_argument("--local", action="append", help="在本机直接跑的机器标识"); x.add_argument("--ingest", action="store_true", help="直接写库")
     x.set_defaults(fn=machine_collect)
     mm.add_parser("ingest", help="从标准输入读 machine collect 打出的 JSON 写库").set_defaults(fn=machine_ingest)
@@ -1315,6 +1759,7 @@ def main() -> None:
     x.set_defaults(fn=quota_retire_stale)
     x = sub.add_parser("hand-report", help="能力表里的手交回报告（标准输入），挂到那件派活上")
     x.add_argument("event_id", help="派活时的事件编号（dispatch-…）"); x.add_argument("--hand"); x.add_argument("--mode"); x.set_defaults(fn=hand_report)
+    sub.add_parser("mercari-finance-upsert", help="煤炉财务同步写库（标准输入 JSON，经提交闸门调用）").set_defaults(fn=mercari_finance_upsert)
     x = sub.add_parser("colab-compute", help="colab 的 compute 派活：开机、干活、关机、交报告（中台的接单脚本调）")
     x.add_argument("--context", required=True, help="中台给的资料文件 context.json")
     x.add_argument("--dry-run", action="store_true", help="只做开机前的检查，不开机、不花算力"); x.set_defaults(fn=colab_compute)
@@ -1322,6 +1767,9 @@ def main() -> None:
     x.add_argument("--file", help="从 JSON 文件读取而非标准输入")
     x.add_argument("--flush-queued", action="store_true", help="顺带冲刷因 Mac 离线排队的待执行操作")
     x.set_defaults(fn=dev_report)
+    x = sub.add_parser("review-report", help="独立审查通道交回审查/定向复核结论（JSON 标准输入）")
+    x.add_argument("--file", help="从 JSON 文件读取而非标准输入")
+    x.set_defaults(fn=review_report)
     hd = sub.add_parser("hands", help="能力表（各台机器上的执行手连通性与认证诊断）").add_subparsers(dest="hc", required=True)
     x = hd.add_parser("check", help="探测每只手的 host 连通性、中台路由与认证状态，输出脱敏 JSON 诊断")
     x.add_argument("--local-only", action="store_true", help="只探测本机与库表定义，不经 SSH 访问远端机器")
@@ -1345,10 +1793,13 @@ def main() -> None:
     x.set_defaults(fn=day_page_freeze)
     x = dp.add_parser("show", help="看一天的日页有几版、每一块几条；不打印内容")
     x.add_argument("--date", required=True); x.set_defaults(fn=day_page_show)
+    x = dp.add_parser("techo", help="按 24h 带钟点底片为某天或一段日子生成/重跑那一天手账")
+    x.add_argument("--date", help="YYYY-MM-DD，只跑这一天"); x.add_argument("--since", help="YYYY-MM-DD，从这天起"); x.add_argument("--until", help="YYYY-MM-DD，到这天止")
+    x.set_defaults(fn=day_page_techo)
     rv = sub.add_parser("review", help="复盘").add_subparsers(dest="rc", required=True)
     x = rv.add_parser("auto", help="自动切场、精洗与复盘剖析最近 2 天已沉淀录音（晚间顺带刷新导师短评；hakoniwa-review.timer 每 5 分钟调）")
     x.add_argument("--limit", type=int, default=1)
-    x.add_argument("--force", action="store_true", help="强制刷新今日导师短评")
+    x.add_argument("--force", action="store_true", help="请求今日导师短评；新鲜缓存直接复用")
     x.set_defaults(fn=review_auto)
     x = rv.add_parser("tidy", help="把最近几天录完的场次洗掉旁音、整理成能读的文字（已经整理过的跳过）；可重复跑")
     x.add_argument("--days", type=int, default=2); x.add_argument("--limit", type=int, default=6)
@@ -1374,28 +1825,47 @@ def main() -> None:
     x.add_argument("--purge", action="store_true", help="连暂存表里这个来源的材料也删掉")
     x.add_argument("--only-extract", action="store_true", help="只撤模型抽出来的人、经历、结论，日记和摘抄不动"); x.set_defaults(fn=backfill_undo)
     bf.add_parser("status", help="每个来源回填到哪了").set_defaults(fn=backfill_status)
-    x = bf.add_parser("understand", help="通读回填来的旧日记，给助手提几条对用户的理解（提议，等用户确认）"); x.add_argument("--limit", type=int, default=8, help="这一轮最多提几条")
+    x = bf.add_parser("understand", help="通读回填来的旧日记，给虹夏提几条对用户的理解（提议，等用户确认）"); x.add_argument("--limit", type=int, default=8, help="这一轮最多提几条")
     x.add_argument("--model", help="指定模型，默认用管家的深思模型"); x.add_argument("--budget", type=int, default=120_000, help="一次喂给模型多少字，超过就按时间分段")
     x.add_argument("--tz", default="Asia/Tokyo"); x.set_defaults(fn=backfill_understand)
     ss = sub.add_parser("sense-sync", help="生活感知→关注同步（独立于 Heart v1，不调 LLM）").add_subparsers(dest="ssc", required=True)
     ss.add_parser("once", help="跑一轮 life/mail 同步").set_defaults(fn=sense_sync_once)
     ss.add_parser("status", help="看启停、最近成功与来源计数").set_defaults(fn=sense_sync_status)
     x = ss.add_parser("set"); x.add_argument("--on", dest="on", action="store_true"); x.add_argument("--off", dest="off", action="store_true"); x.set_defaults(fn=sense_sync_set)
+    x = sub.add_parser("life-backfill", help="按时间正序影子回填统一生活态（零通知、零唤醒副作用）")
+    x.add_argument("--days", type=int, default=28); x.set_defaults(fn=life_backfill_cmd)
+    cal = sub.add_parser("calendar", help="日历").add_subparsers(dest="cc", required=True)
+    cal.add_parser("sync", help="双向同步 Google 日历并发日程开始前提醒").set_defaults(fn=calendar_sync)
     ml = sub.add_parser("mail", help="邮箱").add_subparsers(dest="mc", required=True)
-    ml.add_parser("sync", help="收一轮信并抽取，再同步日历（timer 每 2 分钟调）").set_defaults(fn=mail_sync)
+    ms = ml.add_parser("sync", help="收一轮信并抽取（默认兼跑日历同步，可传 --no-calendar 仅跑邮箱）")
+    ms.add_argument("--with-calendar", dest="with_calendar", action="store_true", default=True, help="同步邮箱前同时跑一轮日历同步（默认兼容行为）")
+    ms.add_argument("--no-calendar", dest="with_calendar", action="store_false", help="仅跑发件箱兜底与收信抽取，不再兼跑日历同步")
+    ms.set_defaults(fn=mail_sync)
     wt = sub.add_parser("watch", help="盯梢").add_subparsers(dest="wc", required=True)
     wt.add_parser("once", help="盯梢一轮（timer 每 10 分钟调）").set_defaults(fn=watch_once)
     from . import jobs_registry
     x = sub.add_parser("heartbeat", help="记一次心跳：shell 写的周期任务（备份、恢复演练）成功后调，/health/deep 看它判断任务停没停")
     x.add_argument("name", choices=sorted(jobs_registry.HEARTBEATS)); x.add_argument("--note", default=""); x.set_defaults(fn=heartbeat_cmd)
-    x = sub.add_parser("chat-timing", help="统计近 N 天助手对话耗时分桶、首条进度、首字可见、模型来回与工具耗时")
+    x = sub.add_parser("chat-timing", help="统计近 N 天虹夏对话耗时分桶、首条进度、首字可见、模型来回与工具耗时")
     x.add_argument("--days", type=int, default=7); x.add_argument("--json", action="store_true"); x.set_defaults(fn=chat_timing_cmd)
+    x = sub.add_parser("proactivity-report", help="按来源分组统计主动触达拦截分布、2h/12h 真实用户接话率与低接话率告警")
+    x.add_argument("--days", type=int, default=14); x.add_argument("--json", action="store_true"); x.set_defaults(fn=proactivity_report_cmd)
+    pf = sub.add_parser("profile", help="分层 Core Profile 摘要视图（真源分层不变）").add_subparsers(dest="pfc", required=True)
+    x = pf.add_parser("show", help="只读查看私人事实/偏好层与虹夏只读主观态层")
+    x.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    x.add_argument("--no-subjective", action="store_true", help="不包含虹夏主观态层")
+    x.set_defaults(fn=profile_show_cmd)
+    x = sub.add_parser("evolve-signals", help="导出上次之后新增的自进化增量信号包（设计约定/标记/慢回合/故障/虹夏经验）")
+    x.add_argument("--since", default="", help="ISO8601 起始时间戳；缺省看最近 --hours 小时")
+    x.add_argument("--hours", type=int, default=24, help="无 --since 时的回溯小时数")
+    x.add_argument("--json", action="store_true", help="输出 JSON（默认即为 JSON）")
+    x.set_defaults(fn=evolve_signals_cmd)
     bl = sub.add_parser("blobs", help="加密大对象磁盘存储回填与核对（阶段 4.3）").add_subparsers(dest="blc", required=True)
     x = bl.add_parser("backfill", help="逐行把旧 bytea 列加密落盘并写入 blob_key（不清空原列，可断点续跑）")
     x.add_argument("--table", default="all", help="all 或指定表名"); x.set_defaults(fn=blobs_backfill_cmd)
     sub.add_parser("relink-events", help="给已有的经历补「一起的人」关联（迁移 029 之后跑一次）").set_defaults(fn=relink_events)
     x = sub.add_parser("tell", help="经中台发一条提醒（同一个 key 只发一次）"); x.add_argument("key"); x.add_argument("text"); x.set_defaults(fn=tell)
-    x = sub.add_parser("alert-unit", help="systemd 单元失败时由 OnFailure 调：交给助手查，并给本人发一句提醒，一天一次"); x.add_argument("unit")
+    x = sub.add_parser("alert-unit", help="systemd 单元失败时由 OnFailure 调：交给虹夏查，并给本人发一句提醒，一天一次"); x.add_argument("unit")
     x.set_defaults(fn=alert_unit)
     ev = sub.add_parser("events", help="事件进料口").add_subparsers(dest="evc", required=True)
     x = ev.add_parser("route", help="跑一遍调度（可先拉一次年轮变更）"); x.add_argument("--pull", action="store_true"); x.add_argument("--limit", type=int, default=200); x.set_defaults(fn=events_route)
@@ -1414,8 +1884,11 @@ def main() -> None:
     x.set_defaults(fn=wechat_cmd)
     x = wc.add_parser("list", help="列出已归档微信会话元信息"); x.add_argument("--limit", type=int, default=100); x.set_defaults(fn=wechat_cmd)
     x = wc.add_parser("undo", help="按批次或会话撤销微信归档"); x.add_argument("--batch"); x.add_argument("--talker"); x.set_defaults(fn=wechat_cmd)
+    x = wc.add_parser("reindex", help="重建微信封存对话块的零明文 GIN 盲索引"); x.add_argument("--batch", type=int, default=500); x.set_defaults(fn=wechat_cmd)
     a = p.parse_args()
     if a.cmd == "key" and a.kc == "create" and not set(a.scopes.split(",")) <= set(SCOPES):
+        p.error(f"作用域只能是 {SCOPES}")
+    if a.cmd == "key" and a.kc == "grant" and a.scope.strip() not in SCOPES:
         p.error(f"作用域只能是 {SCOPES}")
     from . import domain_hooks
     domain_hooks.install_domain_hooks()

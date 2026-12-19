@@ -58,7 +58,7 @@ def test_redact_links_only_replaces_long_ones():
     ("shipping", "ヤマト 集荷のご案内", "ファミリーマートで発送する", "kuronekoyamato.co.jp", "briefing", ("briefing", True)),
     # 煤炉的信一律不算要做的事（用户 11-15「上面那几类也都不要提醒」）
     ("shipping", "メルカリ 商品が売れました", "ファミリーマートで発送する", "mercari.jp", "briefing", ("none", False)),
-    ("personal", "导师：中間発表の資料", "资料发给先生", "example.ac.jp", "draft_reply", ("draft_reply", True)),
+    ("personal", "及川先生：中間発表の資料", "资料发给先生", "example.ac.jp", "draft_reply", ("draft_reply", True)),
     ("work", "客户问报价", "回复报价", "client.example.com", None, ("draft_reply", True)),                                    # 模型没说：真人来信默认能拟草稿
     ("notice", "某服务续期通知", "确认续期设置", "service.example.com", None, ("human_only", False)),                          # 模型没说且拿不准：兜底本人
     ("newsletter", "长篇周报", "", "news.example.com", "briefing", ("briefing", True)),
@@ -254,9 +254,9 @@ async def test_extract_marks_repayment_kyc_and_shipping_human_only_even_if_model
     sealer = Sealer(settings.seal_key.get_secret_value())
     now = datetime.now(timezone.utc)
     mails = [("c1", "三井住友カード ご利用代金のお知らせ", "11月分 52,300円 引き落とし日は11/27です。", "SMBC <mail@example.com>"),
-             ("c2", "【PayPay】本人確認のお願い", "PayPayマネーを使い続けるには実名情報の更新が必要です。", "PayPay <no-reply@example.com>"),
-             ("c3", "【メルカリ】商品が売れました", "ファミリーマートで発送してください。", "Mercari <no-reply@example.com>"),
-             ("c4", "中間発表の資料について", "来週の水曜に中間発表です。資料を火曜までにお送りください。", "示例实验室 <seminar@example.ac.jp>")]
+             ("c2", "【PayPay】本人確認のお願い", "PayPayマネーを使い続けるには実名情報の更新が必要です。", "PayPay <user@example.com>"),
+             ("c3", "【メルカリ】商品が売れました", "ファミリーマートで発送してください。", "Mercari <user@example.com>"),
+             ("c4", "中間発表の資料について", "来週の水曜に中間発表です。資料を火曜までにお送りください。", "及川 <oikawa@example.ac.jp>")]
     async with pool.acquire() as c:
         await c.execute("INSERT INTO mail_accounts(email, refresh_token, scope, connected_by) VALUES ('a@example.com', $1, 'x', 'o')", sealer.seal("rt"))
         for i, (mid, subj, body, sender) in enumerate(mails):
@@ -267,7 +267,7 @@ async def test_extract_marks_repayment_kyc_and_shipping_human_only_even_if_model
     # 模型明确判定的 action_kind 不再被硬编码覆盖，只有煤炉等用户明令静音规则仍生效
     llm = FakeLLM([
         json.dumps({"items": [
-            {"i": 0, "kind": "school", "summary": "导师：资料周二前发", "action": "把资料发给先生", "action_kind": "draft_reply", "important": True, "charges": []},
+            {"i": 0, "kind": "school", "summary": "及川先生：资料周二前发", "action": "把资料发给先生", "action_kind": "draft_reply", "important": True, "charges": []},
             {"i": 1, "kind": "shipping", "summary": "メルカリ商品已售出", "action": "去便利店发货", "action_kind": "draft_reply", "important": True, "charges": []},
             {"i": 2, "kind": "account", "summary": "PayPay 要更新实名信息", "action": "更新实名信息", "action_kind": "human_only", "important": True, "charges": []},
         ]}),
@@ -334,9 +334,9 @@ def test_fanear_note_parsing_recognises_snapshots_summaries_todos_and_period_not
                            "data": {"name": "memory", "title": "饭耳眼中的你", "part": 1, "content": {"me.md": "最近在准备中间发表", "work.md": ["先做图表", "再写摘要"]}}})
     assert snap["kind"] == "snapshot" and snap["note_key"] == "snapshot:memory#1" and snap["title"] == "饭耳眼中的你"
     assert "me.md：最近在准备中间发表" in snap["body"] and "- 先做图表" in snap["body"] and "schema_version" not in snap["body"]
-    todo = fanear.as_note({"event": "todo.created", "id": "t-1", "day": "2026-11-11", "data": {"title": "回复导师", "items": [{"text": "周二前发资料", "done": False}]}})
+    todo = fanear.as_note({"event": "todo.created", "id": "t-1", "day": "2026-11-11", "data": {"title": "回复及川先生", "items": [{"text": "周二前发资料", "done": False}]}})
     assert todo["kind"] == "todo" and todo["on_date"] == date(2026, 11, 11) and "周二前发资料" in todo["body"]
-    summary = fanear.as_note({"event": "conversation.summary", "id": "s-1", "data": {"summary": "和示例联系人聊了合同", "keyPoints": ["下周发合同"]}})
+    summary = fanear.as_note({"event": "conversation.summary", "id": "s-1", "data": {"summary": "和华哥聊了合同", "keyPoints": ["下周发合同"]}})
     assert summary["kind"] == "summary" and "下周发合同" in summary["body"]
     period = fanear.as_note({"event": "period.note", "id": "p-1", "data": {"title": "下午", "note": "在图书馆"}})
     assert period["kind"] == "period_note"

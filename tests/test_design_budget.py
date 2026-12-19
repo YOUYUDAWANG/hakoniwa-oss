@@ -18,17 +18,13 @@ STATIC = Path(server.__file__).parent / "static"
 TOKENS = STATIC / "ui" / "tokens.css"
 COMPONENTS = STATIC / "ui" / "components.css"
 APP_CSS = STATIC / "app.css"
-OS_MARKER = "★ NIJIKA OS × SPOTLIGHT DYNAMIC ISLAND"
-
-# 第 3 批之后的数字（2026-11-19 裁剪 6403 行旧经典/桌面死样式后同步收紧）。只许改小。
+# 2026-11-27 彻底清除退役 #/os 窗口桌面 2871 行死样式后同步收紧硬上限。只许改小。
 BUDGET = {"important": 36, "font_sizes": 2, "hex": 99, "backdrop": 4, "radius": 8}
-APP_CSS_MAX_LINES = 7850
+APP_CSS_MAX_LINES = 5000
 
 
 def _classic_css() -> str:
-    css = APP_CSS.read_text(encoding="utf-8")
-    assert OS_MARKER in css, "找不到桌面形态段的起始注释；改了它的话同步改这里的 OS_MARKER"
-    return css[: css.index(OS_MARKER)]
+    return APP_CSS.read_text(encoding="utf-8")
 
 
 def _block(css: str, selector: str) -> str:
@@ -116,10 +112,10 @@ def test_components_use_only_tokens():
 
 
 def test_no_native_browser_dialogs():
-    """第 2 批：确认用 lib.js 的 confirmDialog，邀请码用弹层，不再用 window.confirm / prompt / alert。"""
-    files = [*STATIC.glob("*.js"), *(STATIC / "views").glob("*.js")]
+    """第 2 批：确认用 lib.js 的 confirmDialog，邀请码用弹层，不再用 window.confirm / prompt / alert（含 space 新空间）。"""
+    files = [*STATIC.glob("*.js"), *(STATIC / "views").glob("*.js"), *(STATIC / "space").glob("*.js")]
     hits = [f"{f.name}:{n}" for f in files for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1)
-            if re.search(r"window\.(confirm|prompt|alert)\(|(?<![\w.])(confirm|prompt|alert)\(", line)]
+            if re.search(r"window\.(confirm|prompt|alert)\(|(?<![\w.])(confirm|prompt|alert)\((?!\s*\))", line)]
     assert not hits, f"还在用浏览器原生弹窗：{hits}"
     lib = (STATIC / "lib.js").read_text(encoding="utf-8")
     for name in ("export function confirmDialog", "export function sheet", "export const showInviteCode"):
@@ -189,26 +185,10 @@ def test_phone_rows_put_actions_below_content():
     assert ".ledger-row:has(> .q-acts) > .q-titles { flex: 1 1 100%; min-inline-size: 0; }" in css
 
 
-def test_reviews_generate_buttons_live_outside_banner():
-    """回顾页「写今日早报 / 做晚间整理…」五个按钮原来塞在横幅里，手机上把横幅撑到 340px；现在在横幅下面一行。"""
-    js = (STATIC / "views" / "reviews.js").read_text(encoding="utf-8")
-    banner = js[js.index("const reviewsBanner"): js.index("render(host,")]
-    assert "genBar" not in banner
-    assert "reviewsBanner,\n    genBar,\n    runOut," in js
-
-
 def test_app_css_lines_only_shrink():
-    """2026-11-19 裁剪 6403 行退役旧样式后的硬行数上限，防止 app.css 再次膨胀。"""
+    """2026-11-27 彻底清理已下线的 #/os 窗口桌面样式后的硬行数上限，防止 app.css 再次膨胀。"""
     lines = APP_CSS.read_text(encoding="utf-8").count("\n")
     assert lines <= APP_CSS_MAX_LINES, f"app.css 行数反弹：{lines} > {APP_CSS_MAX_LINES}"
-
-
-def test_composer_mode_pills_use_svg_icons_and_aria_pressed():
-    """对话输入框「✦ 深想」「✎ 随手记」原来用字符当图标、开启时在文字后面拼「×」。
-    现在用 lib.js 的 SVG 图标，开关状态用 aria-pressed 表达；没人调用的 createChatQuickPills 删掉。"""
-    core = (STATIC / "views" / "chat-core.js").read_text(encoding="utf-8")
-    assert "'✦ 深想" not in core and "'✎ 随手记" not in core and "createChatQuickPills" not in core
-    assert "icon('sparkles'), el('span', {}, '深想')" in core and "setAttribute('aria-pressed', String(isDeep))" in core
 
 
 def test_no_rules_for_removed_decorations():
@@ -240,23 +220,14 @@ def test_legacy_settings_shell_is_removed():
         assert gone not in APP_CSS.read_text(encoding="utf-8"), gone
 
 
-def test_stopped_turn_says_what_took_effect():
-    """vision「用户取消或停止」：要清楚停了什么、已生效什么、原话还能接着做。原来只写「已停下这一轮」。"""
-    js = (STATIC / "views" / "chat-core.js").read_text(encoding="utf-8")
-    assert "const stopSummary = (r, originalText) =>" in js
-    assert "'没有改动任何记录。'" in js and "'接着做完'" in js
-    assert "stopSummary(t, userText)" in js and "stopSummary(r, displayUserText)" in js
-    assert "'已停下这一轮。'" not in js
-
-
-def test_only_two_page_forms_remain():
-    """docs/design-system.md「两种形态的定位」（2026-11-09 用户决定）：桌面形态日常用、经典网页当后台。
-    早期的「箱庭漫游 / 画报跨页 / 手账拼贴桌」仍能切进去，CSS 里还有 36 条专门规则（带 8 个 !important）；撤掉，存过的旧值按经典网页打开。"""
-    spatial = (STATIC / "spatial.js").read_text(encoding="utf-8")
-    assert "export const FORM_ORDER = ['os', 'classic'];" in spatial
-    assert "if (RETIRED_FORMS.includes(saved)) return 'classic';" in spatial
+def test_legacy_os_desktop_is_fully_removed():
+    """2026-11-27 用户拍板彻底清理已下线的 #/os 窗口桌面残留包袱（spatial.js、死 views/*.js、NIJIKA OS 窗口样式）。"""
+    assert not (STATIC / "spatial.js").exists()
+    for dead in ("butler.js", "quotas.js", "mail.js", "reviews.js", "os-preview-win.js", "curtain-words.js",
+                 "os-brain.js", "os-motion.js", "os-audio.js", "os-app-shared.js", "settings.js"):
+        assert not (STATIC / "views" / dead).exists(), dead
     css = APP_CSS.read_text(encoding="utf-8")
-    assert not re.search(r'\[data-form="(room|magazine|desk)"\]', css)
+    assert "NIJIKA OS" not in css and ".nijika-os-root" not in css and ".os-window" not in css
 
 
 def test_classic_rules_use_semantic_colors_not_hardcoded():
@@ -312,27 +283,6 @@ def test_appearance_settings_speak_plainly_with_real_switches():
         for bad in ("(light dark)", "(light)", "(dark)", "sprite-gen", "2.5D", "Canvas", "Bento", "'已开启'", "明暗外观模式"):
             assert bad not in js, (rel, bad)
         assert "role: 'switch'" in js and "class: 'ui-switch'" in js, rel
-
-
-def test_nijika_os_css_budget_and_material_discipline():
-    """ACT-504（docs/archive/optimization_plan.md §2.4 D5.4 & docs/design-system.md）：
-    从 app.css 第一个 'NIJIKA OS' 标记起到文件末尾：
-    1. !important 数量 <= 15（验收线 <= 20），且仅用于 [hidden] 与 prefers-reduced-* 无障碍覆盖；
-    2. 裸 hex 色值（#[0-9a-fA-F]{3,8}\\b）<= 5（验收线 <= 10），统一消费语义 CSS 变量；
-    3. 内容层（长文阅读台、窗口内卡片、聊天气泡）用纯色不糊毛玻璃；音乐组件保留通透特色（不强盖纯色底）。"""
-    raw = APP_CSS.read_text(encoding="utf-8")
-    m = re.search(r"NIJIKA OS", raw)
-    assert m is not None, "app.css 缺少 NIJIKA OS 区段标记"
-    nijika_css = raw[m.start():]
-
-    imp_cnt = nijika_css.count("!important")
-    hex_matches = re.findall(r"#[0-9a-fA-F]{3,8}\b", nijika_css)
-    assert imp_cnt <= 15, f"NIJIKA OS 区段 !important 超标：{imp_cnt} > 15"
-    assert len(hex_matches) <= 5, f"NIJIKA OS 区段裸 hex 超标：{len(hex_matches)} > 5 ({hex_matches})"
-
-    # 校验长文阅读台与助手气泡均为 backdrop-filter: none，且未在 NIJIKA OS 区段强盖音乐组件 .omw-* / .om-*
-    assert ".os-making-reader" in nijika_css and "backdrop-filter: none;" in _block(nijika_css, ".os-making-reader {")
-    assert ".omw-" not in nijika_css, "保留音乐界面用户认可的透明特色（docs/vision.md:107）"
 
 
 # 新空间主战场（hakoniwa/static/space/*.css）只减不增硬预算（2026-11-19 纳入真门禁，结束 2 万行脱管）

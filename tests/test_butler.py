@@ -1,4 +1,4 @@
-"""模型网关（brain/llm.py）、确认卡与可逆动作（confirm_cards / card_actions）、极简 agent_host_15 桥接运行时（chat_bridge_runtime）核心测试。"""
+"""模型网关（brain/llm.py）、确认卡与可逆动作（confirm_cards / card_actions）、极简 WSL 桥接运行时（chat_bridge_runtime）核心测试。"""
 
 from __future__ import annotations
 
@@ -124,10 +124,10 @@ async def test_llm_config_roundtrip_and_prefs(pool, clean, settings):
         pub = public_config(cfg)
         assert cfg.ready and pub["has_key"] and "sk-secret" not in json.dumps(pub)
         prefs = await get_prefs(c)
-        assert prefs["schedule"] is True
-        await set_prefs(c, {"schedule": False, "daily_tokens": 50000}, "owner:test")
+        assert prefs["schedule"] is True and "daily_tokens" not in prefs
+        await set_prefs(c, {"schedule": False, "tell_morning": False}, "owner:test")
         prefs2 = await get_prefs(c)
-        assert prefs2["schedule"] is False and prefs2["daily_tokens"] == 50000
+        assert prefs2["schedule"] is False and prefs2["tell_morning"] is False
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -135,21 +135,21 @@ async def test_confirm_cards_decide_execute_and_undo(pool, clean, settings):
     brain, _ = await make_brain(pool, settings, FakeLLM())
     env = brain.env()
     async with pool.acquire() as c:
-        action = actions.parse({"type": "add", "collection": "people", "data": {"name": "示例成员B", "relation": "朋友", "note": "贝斯手"}})
+        action = actions.parse({"type": "add", "collection": "people", "data": {"name": "山田凉", "relation": "朋友", "note": "贝斯手"}})
         iid = await items.create(
             c, env.sealer, run_id=None, key="add:ryo", mode="suggested", kind="记录",
-            title="记下示例成员B", why="乐队贝斯手", action=action, status="open",
+            title="记下山田凉", why="乐队贝斯手", action=action, status="open",
         )
         pend = await items.pending(c, env.sealer, TODAY)
         assert any(p["id"] == iid for p in pend)
 
         accepted = await items.decide(c, env, iid, "accept", OWNER)
         assert accepted["status"] == "accepted" and accepted["can_undo"] is True
-        assert await c.fetchval("SELECT count(*) FROM people WHERE name='示例成员B'") == 1
+        assert await c.fetchval("SELECT count(*) FROM people WHERE name='山田凉'") == 1
 
         undone = await items.undo(c, env, iid, OWNER)
         assert undone["status"] == "undone"
-        assert await c.fetchval("SELECT count(*) FROM people WHERE name='示例成员B'") == 0
+        assert await c.fetchval("SELECT count(*) FROM people WHERE name='山田凉'") == 0
 
 
 @pytest.mark.asyncio(loop_scope="session")

@@ -1,0 +1,40 @@
+.spm-menu.spm-art-popover.spm-idea-popover {
+  box-sizing: border-box; justify-content: flex-start; gap: 10px; padding: 14px;
+  background: rgb(22 19 20 / 0.87); border-radius: 14px; pointer-events: auto;
+  overflow: auto; text-shadow: none;
+}
+.spm-idea-reveal { display: grid; gap: 7px; min-height: 82px; color: var(--sp-ink-2); }
+.spm-idea-reveal strong { color: var(--sp-ink-1); }
+.spm-idea-readback { color: rgb(var(--art-fg) / 0.76); font-size: 12px; padding-inline: 5px; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.spm-idea-subrow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+/* The generic song menu makes buttons full-width; these are compact scope choices. */
+.spm-menu.spm-art-popover .spm-idea-scope > button {
+  width: auto; min-block-size: 40px; padding-inline: 9px; border-radius: 999px;
+  background: rgb(var(--art-fg) / 0.09);
+}
+.spm-menu.spm-art-popover .spm-idea-scope > button[aria-pressed="true"] {
+  color: rgb(var(--art-fg)); background: rgb(var(--art-fg) / 0.20);
+}
+.spm-menu.spm-art-popover .spm-idea-scope > button:focus-visible {
+  outline: 1px solid currentColor; outline-offset: 1px;
+}
+.spm-idea-sub-label { font-size: 12px; color: var(--sp-ink-3, rgba(255, 248, 235, 0.56)); }
+.spm-idea-slot-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.spm-idea-lock-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 9px; border: 0; border-radius: 999px;
+  background: rgba(255, 255, 255, 0.09); color: var(--sp-ink-1);
+  font: inherit; font-size: 12.5px; cursor: pointer;
+  transition: background var(--dur-1) var(--ease-out), color var(--dur-1) var(--ease-out);
+}
+.spm-idea-lock-chip:hover { background: rgba(255, 255, 255, 0.15); }
+.spm-idea-lock-chip[aria-pressed="true"] { background: rgba(232, 164, 90, 0.22); color: #ffd09a; }
+.spm-idea-title-btn {
+  display: inline-flex; align-items: center; gap: 6px; padding: 0; border: 0; background: none;
+  text-align: left; font: inherit; cursor: pointer; color: var(--sp-ink-1);
+}
+.spm-idea-pin { font-size: 10.5px; padding: 1px 5px; border-radius: 999px; background: rgba(232, 164, 90, 0.25); color: #ffd09a; }
+.spm-idea-note { font-size: 12.5px; line-height: 1.5; color: var(--sp-ink-2); }
+.spm-idea-foot-left,
+.spm-idea-foot-right { display: inline-flex; align-items: center; gap: 10px; }
+.spm-idea-story-btn { font-size: 12px; color: var(--sp-accent, #d99b52); }

@@ -35,8 +35,8 @@ async def _seed(pool, sealer: Sealer) -> None:
     P = domains.COLLECTIONS
     today = date.today()
     async with pool.acquire() as c:
-        hua = await domains.create(c, P["people"], {"name": "示例联系人", "relation": "伙伴", "every_days": 14}, sealer, "t", "web")
-        await domains.create(c, P["promises"], {"person_id": hua["id"], "direction": "我答应的", "what": "把报价单发给示例联系人",
+        hua = await domains.create(c, P["people"], {"name": "华维", "relation": "伙伴", "every_days": 14}, sealer, "t", "web")
+        await domains.create(c, P["promises"], {"person_id": hua["id"], "direction": "我答应的", "what": "把报价单发给华维",
                                                  "due": (today + timedelta(days=2)).isoformat()}, sealer, "t", "web")
         await domains.create(c, P["interactions"], {"person_id": hua["id"], "on_date": today.isoformat(), "summary": "吃饭聊了新店"}, sealer, "t", "web")
         g = await domains.create(c, P["goals"], {"title": "N1 一次过", "area": "学习", "progress": 40,

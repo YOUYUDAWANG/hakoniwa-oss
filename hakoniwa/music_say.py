@@ -1,7 +1,7 @@
-"""助手听歌时开口（2026-11-10，方案「助手音乐与选项」第 3 步）。
+"""虹夏听歌时开口（2026-11-10，方案「虹夏音乐与选项」第 3 步）。
 
 五种时机：连切三首、这首这周听了很多次、前前后后听了很多次、第一次放某首、用户点了「说说这首」。
-程序管的只有「值不值得去问她」和把关；说什么、给什么选项由模型定（年轮 ：她的判断和话都要出自模型）。
+程序管的只有「值不值得去问她」和把关；说什么、给什么选项由模型定（年轮 ref：她的判断和话都要出自模型）。
 - 值不值得：时机成不成立（choose）、这一类该不该闭嘴（offers.quiet）。不成立就不调模型，所以不是每首歌都花一次调用。
 - 把关：话有长度上限；选项只能是这一类允许的、登记过的动作；模型回「不说」就不说。
 - 依据：给她的材料是听歌记录、歌的资料、歌词开头，以及这首歌的全貌（music_talk：他以前说过的原话、她以前说过的话、
@@ -57,7 +57,7 @@ KINDS: dict[str, dict[str, Any]] = {
 }
 
 FORMAT = """要求：
-- 写给他看，像助手站在播放器旁边随口搭话那样轻快又有温度（一两句，最多三句，不超过 {line_max} 个字，讲不完的他会点「接着聊」在对话里听你展开）。不要写成算法推歌说明或冷淡乐评，不要客套，不要每次都用同一种开头。
+- 写给他看，像虹夏站在播放器旁边随口搭话那样轻快又有温度（一两句，最多三句，不超过 {line_max} 个字，讲不完的他会点「接着聊」在对话里听你展开）。不要写成算法推歌说明或冷淡乐评，不要客套，不要每次都用同一种开头。
 - 涉及他的事只能依据下面的材料，材料里没有的不要说成事实。「查到的背景资料」里带出处的，可以当事实讲，并说出出处的名字；歌曲、歌手的背景如果是你自己记得的，要说明是你的印象（比如「我印象里…」），不要说得像查证过。{options_rule}
 - 如果你判断这会儿没有值得说的，把 line 留空，就不会打扰他。
 
@@ -95,7 +95,9 @@ async def _many(conn: Any, library_song: dict[str, Any] | None, plays: int) -> d
 
 async def _recently_said(conn: Any, owner: str, kind: str, song_id: str, days: int) -> bool:
     return bool(await conn.fetchval(
-        "SELECT 1 FROM nijika_offers WHERE owner=$1 AND kind=$2 AND song_id=$3 AND shown_at > now() - $4 * interval '1 day' LIMIT 1",
+        """SELECT 1 FROM nijika_offers
+           WHERE (owner=$1 OR ($1='owner' AND owner LIKE 'owner:%'))
+             AND kind=$2 AND song_id=$3 AND shown_at > now() - $4 * interval '1 day' LIMIT 1""",
         owner, kind, song_id, days,
     ))
 

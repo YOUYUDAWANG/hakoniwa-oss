@@ -24,11 +24,11 @@ def test_t3_scripts_no_fake_pass_and_apply_takes_two_args():
     assert '"review_verdict": "approved"' not in run_src
     assert '"test_passed": 1 if files else 0' not in run_src
     assert 't3_pool.py' in run_src
-    assert 'antigravity_hifumi' in pool_src
+    assert 'antigravity_blue' in pool_src
     assert 'gemini-4-neon' in pool_src
     assert 'thought_level=high' in pool_src
     assert '"diff": diff_text' in run_src
-    assert 'bash "$RELEASE_DIR/deploy/apply.sh" "$short_sha" "$RELEASE_DIR"' in rel_src
+    assert 'gate apply hakoniwa "$short_sha" "$skip_db"' in rel_src
     assert '_pending_github_main' in rel_src
     assert 'pending-reports' in run_src and 'pending-reports' in rel_src
 
@@ -75,7 +75,7 @@ async def test_t3_dispatch_terminal_guards_and_connector_write_scope(pool, clean
             actor="key:ci",
             sealer=sealer,
         )
-        assert d["is_sensitive"] is True and d["state"] == "ready"
+        assert d["is_sensitive"] is True and d["state"] in t3_dispatch.AWAITING_STATES
         dep = await t3_dispatch.handle_dev_report_payload(
             c, {"kind": "release_result", "deliverable_id": d["id"], "outcome": "deployed", "deployed_sha": "deadbeef12"},
             actor="key:ci",
@@ -121,8 +121,8 @@ async def test_t3_dispatch_terminal_guards_and_connector_write_scope(pool, clean
         await c.execute("UPDATE dev_deliverables SET updated_at = now() - interval '90 minutes' WHERE id=$1", d2["id"])
         await t3_dispatch.save_t3_active_threads(
             c,
-            host="agent_host_15",
-            threads=[{"thread_id": "other-thr", "title": "助手派活 · 别的单", "project": "箱庭", "branch": "nijika/other-branch", "is_dispatch": True}],
+            host="wsl",
+            threads=[{"thread_id": "other-thr", "title": "虹夏派活 · 别的单", "project": "箱庭", "branch": "nijika/other-branch", "is_dispatch": True}],
             actor="probe",
         )
         res = await t3_dispatch.sweep_stalled_dispatches(c)
@@ -222,7 +222,7 @@ async def test_ledger_converts_foreign_currencies_to_jpy_except_cny_ledger(pool,
             assert by_m["Google One"][:2] == (Decimal("1253"), "JPY") and "原 399 TRY" in by_m["Google One"][2]
             assert by_m["京东"][:2] == (Decimal("2375"), "JPY") and "原 100 CNY" in by_m["京东"][2]
 
-            # 手记 / 助手写入普通账本（含里拉/美元/人民币）自动转日元
+            # 手记 / 虹夏写入普通账本（含里拉/美元/人民币）自动转日元
             t_try = await domains.create(
                 c, domains.COLLECTIONS["transactions"],
                 {"on_date": "2026-11-21", "direction": "支出", "amount": 399, "currency": "TRY", "category": "通讯订阅", "merchant": "Google One", "note": "月付"},

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 助手主动消息就地挂拍板卡与跳转入口（桌面 1280×800 与手机 390×844）：
+ * 虹夏主动消息就地挂拍板卡与跳转入口（桌面 1280×800 与手机 390×844）：
  * 1. 纯文本主动消息补出的 page==='decide' 渲染「打开「等你定」›」并调用 host.openDecide()（不走 openPage）；
  *    page==='mail' 渲染「去「邮箱」看看 ›」并调用 host.openPage({page:'mail', ...})；
  * 2. 带未结建议卡的主动消息原地渲染内联 ApprovalStrip，不重复刷「打开「等你定」›」；
@@ -18,8 +18,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const MAIN_THREAD = {
   id: 101,
-  title: '助手',
-  model: '助手',
+  title: '虹夏',
+  model: '虹夏',
   archived: false,
   updated_at: '2026-11-25T09:16:00+09:00',
   preview: '卡片在『等你定』里，点一下我就把这条待办结掉',
@@ -68,7 +68,7 @@ const INITIAL_MESSAGES = [
 ];
 
 const ITEM_525_DETAIL = {
-  id: 525,
+  id: 525, revision: '2'.repeat(64),
   kind: '待办',
   title: '把 30TB 网盘续费待办结掉',
   did: '已核对 App Store 账单与主邮箱续费回执',
@@ -166,6 +166,7 @@ try {
   for (const [width, height] of [[1280, 800], [390, 844]]) {
     const page = await browser.newPage({ viewport: { width, height } });
     const decideCalls = [];
+    let item = ITEM_525_DETAIL, outcome = 'accepted', replies = 0;
     const json = (data) => ({ status: 200, contentType: 'application/json', body: JSON.stringify(data) });
     await page.route('**/api/**', async (route) => {
       const req = route.request();
@@ -180,12 +181,18 @@ try {
         }));
       }
       if (reqPath === '/api/chat/current') return route.fulfill(json({ thread: MAIN_THREAD, spoken_at: null, fresh: true }));
-      if (reqPath === '/api/chat/models') return route.fulfill(json({ models: ['助手'], default: '助手' }));
+      if (reqPath === '/api/chat/models') return route.fulfill(json({ models: ['虹夏'], default: '虹夏' }));
       if (reqPath === '/api/chat/her') return route.fulfill(json({ online: true, ever: true, last_seen_at: null, line: '' }));
-      if (reqPath === '/api/butler/items/525') return route.fulfill(json({ item: ITEM_525_DETAIL }));
+      if (reqPath === '/api/butler/items/525') return route.fulfill(json({ item }));
+      if (reqPath === '/api/butler/items/525/reply') {
+        replies++;
+        assert.deepEqual(JSON.parse(req.postData() || '{}'), {answer: '纸月', expected_revision: ITEM_525_DETAIL.revision});
+        item = {...item, status:'accepted', action:{...item.action, answer:'纸月'}};
+        return route.fulfill(json({item, run:null, thread:null, processing:'not_started'}));
+      }
       if (reqPath === '/api/butler/items/525/decide' && req.method() === 'POST') {
         decideCalls.push(JSON.parse(req.postData() || '{}'));
-        return route.fulfill(json({ ok: true, status: 'accepted' }));
+        return route.fulfill(json({ item: {...item, status: outcome} }));
       }
       if (reqPath.startsWith('/api/nijika/screen')) return route.fulfill(json({ configured: false, reachable: false, sampled_at: new Date().toISOString() }));
       return route.fulfill(json({}));
@@ -256,6 +263,49 @@ try {
 
     const evFinal = await page.evaluate(() => window.__events);
     assert.ok(evFinal.runFinished >= 1, `${width}×${height} 拍板后未通知外部刷新「等你定」`);
+    // 同一条消息的旧窗口：延后不是回答，已在另一端定下的卡不再提供选项。
+    item = {...ITEM_525_DETAIL, action:{type:'inquire'}, options:[{label:'纸月', does:'answer'}]};
+    outcome = 'later';
+    await page.reload();
+    await card.getByText('查看并拍板').click();
+    await modal.getByText('纸月').waitFor();
+    await modal.getByText('以后再说').click();
+    await chip.getByText(/^以后再说：/).waitFor();
+    assert.deepEqual(decideCalls.at(-1), {decision:'later'});
+    assert.equal(replies, 0);
+    item = {...item, status:'accepted'};
+    await page.reload();
+    await card.getByText('查看并拍板').click();
+    await modal.getByText(/^已回答：/).waitFor();
+    assert.equal(await modal.getByText('纸月').count(), 0);
+    await modal.getByRole('button', {name:'关闭'}).first().click();
+    await chip.getByText(/^已回答：/).waitFor();
+    item = ITEM_525_DETAIL;
+    outcome = 'failed';
+    await page.reload();
+    await card.getByText('查看并拍板').click();
+    await modal.getByText('处理了').click();
+    await chip.getByText(/^没办成：/).waitFor();
+    assert.doesNotMatch(await chip.innerText(), /已拍板|处理了/);
+    // 对外操作的回执丢失也可能记为 failed，不等于操作没发生。
+    item = {...ITEM_525_DETAIL, exec:{effect_state:'unknown'}};
+    await page.reload();
+    await card.getByText('查看并拍板').click();
+    await modal.getByText('处理了').click();
+    await chip.getByText(/^结果待核对：/).waitFor();
+    assert.doesNotMatch(await chip.innerText(), /没办成|处理了|重试/);
+    // 选择已存但没有启动原聊续答；重开可以读回所选，不应让本人再点一次。
+    item = {...ITEM_525_DETAIL, action:{type:'inquire'}, options:[{label:'纸月', does:'answer'}]};
+    await page.reload();
+    await card.getByText('查看并拍板').click();
+    await modal.getByRole('button', {name:'纸月'}).click();
+    await chip.getByText(/已回答.*纸月/).waitFor();
+    assert.match((await page.evaluate(() => window.__events.toasts)).at(-1), /已回答.*纸月.*未开始/);
+    await page.reload();
+    await card.getByText('查看并拍板').click();
+    await modal.getByText(/^已回答：纸月$/).waitFor();
+    assert.equal(await modal.getByRole('button', {name:'纸月'}).count(), 0);
+    assert.equal(replies, 1);
     await page.close();
 
     // 4. 全壳联调（#/space/ask）：点击「打开「等你定」›」真实唤起 .sp-decide-dialog，点击「去「邮箱」看看 ›」真实切到 mail 姿态
@@ -273,7 +323,7 @@ try {
         }));
       }
       if (reqPath === '/api/chat/current') return route.fulfill(json({ thread: MAIN_THREAD, spoken_at: null, fresh: true }));
-      if (reqPath === '/api/chat/models') return route.fulfill(json({ models: ['助手'], default: '助手' }));
+      if (reqPath === '/api/chat/models') return route.fulfill(json({ models: ['虹夏'], default: '虹夏' }));
       if (reqPath === '/api/chat/her') return route.fulfill(json({ online: true, ever: true, last_seen_at: null, line: '' }));
       if (reqPath === '/api/butler/items') return route.fulfill(json({ items: [ITEM_525_DETAIL] }));
       if (reqPath === '/api/butler/items/525') return route.fulfill(json({ item: ITEM_525_DETAIL }));

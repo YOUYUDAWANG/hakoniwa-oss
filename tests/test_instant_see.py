@@ -162,7 +162,7 @@ async def test_music_push_control_disabled_or_missing(pool, clean):
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_music_push_picks_miss_opens_page(pool, clean, monkeypatch):
-    """排歌没命中：不装成功，但打开听歌并广播 miss；成功时广播 music_picks（）。"""
+    """排歌没命中：不装成功，但打开听歌并广播 miss；成功时广播 music_picks（ref）。"""
     from hakoniwa import control_park
     control_park.clear_all()
     events = []
@@ -199,9 +199,8 @@ async def test_music_push_picks_miss_opens_page(pool, clean, monkeypatch):
                WHERE id='44444444-4444-4444-8444-444444444444'"""
         )
         idle = await music_control.push_picks(conn, songs, owner="owner:dev")
-        assert idle["queued"] is False and idle.get("opened") is True
-        assert any(et == "space_control_miss" and p.get("reason") == "no_playback" for et, p in events)
-        assert any(et == "space_action" and p.get("posture") == "music" for et, p in events)
+        assert idle["queued"] is True and idle["command"]
+        assert any(et == "music_picks" and p.get("count") == 2 for et, p in events)
 
         events.clear()
         await conn.execute(
@@ -217,7 +216,7 @@ async def test_music_push_picks_miss_opens_page(pool, clean, monkeypatch):
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_music_parked_control_delivers_on_heartbeat(pool, clean, monkeypatch):
-    """听歌 miss 寄存后：心跳一到自动送出（）。"""
+    """听歌 miss 寄存后：心跳一到自动送出（ref）。"""
     import uuid
     from hakoniwa import control_park
     control_park.clear_all()

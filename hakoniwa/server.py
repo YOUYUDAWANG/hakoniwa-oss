@@ -29,14 +29,20 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Redire
 from starlette.middleware import Middleware
 from starlette.routing import Mount, Route
 
-from . import app_insights, attachments, attention, connectors, daylog, daytalk, domain_hooks, domains, events, fanear, fanear_dav, finance, follow, gcal, github_hook, goal_sync, hands, inventory, live, loop, mail, mailbox, mcp_tools, music, music_control, music_history, music_media, music_picks, music_recs, music_say, nexts, offers, notify, overview, photos, pm, portrait, pulse, quotas, say, space_control, t3_dispatch, trajectory, views
+from . import apns, app_insights, attachments, attention, connectors, daylog, daytalk, domain_hooks, domains, events, fanear, fanear_dav, finance, follow, gcal, github_hook, goal_sync, hands, inventory, live, loop, mail, mail_projection, mcp_tools, music, music_bring, music_control, music_history, music_media, music_picks, music_recs, music_say, nexts, offers, notify, overview, photos, pm, portrait, pulse, quota_unified, quotas, say, space_control, t3_dispatch, trajectory, views
 from .seal import Sealer, SealError
-from .passkeys import COOKIE, PasskeyError, Passkeys
-from . import gdrive, gdrive_ops, gphotos, heart, nijika_bridge, oauth, viewer
-from . import atelier, caldav, calendar_hub, cellar, cinema, day_page, event_coalescer, living_desk, nijika_drawings, observatory, presence, review_actions, review_hub, sanctuary, together, space_wallpaper
-from . import butler_http, connectors_http, mail_http, records_http
+from .passkeys import COOKIE, PasskeyError, Passkeys, create_invite
+from . import gallery_runtime_adapter, gallery_sources, gdrive, gdrive_ops, google_oauth, gphotos, heart, nijika_bridge, oauth, oidc as oidc_mod, viewer
+from . import atelier, caldav, calendar_hub, cellar, cinema, cinema_runtime_adapter, core_profile, day_page, day_techo, ephemeral_instruments, event_coalescer, living_desk, mail_runtime_adapter, matter_hub, memory_film, music_runtime_adapter, nijika_drawings, observatory, presence, proactivity_metrics, proactivity_policy, review_actions, review_hub, sanctuary, together, space_wallpaper
+from . import bg_task_api, butler_http, collab_letters, connectors_http, excerpts_bridge, external_collab, finance_http, mail_http, mail_threads, maintain_card_bridge, map_tiles, records_http, books_http, relayed_consent, resources as personal_resources, space_routes, streams, workshop_artifacts
 from .records_http import search_snippet
-from .mail_http import _google_http, _mail_now
+
+
+def _google_http() -> Any:
+    return google_oauth.google_http_for_state(state)
+
+
+_mail_now = mail_http._mail_now  # noqa: SLF001 — 保留 server._mail_now 测试 monkeypatch 兼容入口
 from .butler_http import (
     NIJIKA_OFFLINE_MSG,
     NIJIKA_WAKE_WAIT_SECONDS,
@@ -47,7 +53,7 @@ from .butler_http import (
     nijika_inbox_op,
     nijika_making_op,
 )
-from . import music_artist, music_feedback, music_foryou, music_http, music_lore, music_lyrics_check, music_mv, music_online, music_remux, music_song_art, music_talk
+from . import music_artist, music_feedback, music_foryou, music_http, music_lore, music_lyrics_check, music_mv, music_online, music_remux, music_song_art, music_song_art_v2, music_talk
 from .music_http import (
     _music_client,
     _music_conf,
@@ -57,9 +63,8 @@ from .music_http import (
     _online_client,
     settle_playlist_waits_soon,
 )
-from . import growth, panorama, plain_chat
-from . import nijika_screen
-from . import jobs_registry, ops_health
+from . import growth, life_state, panorama, persona_cards, plain_chat, cognition_retrieval, archive_export, receipt_parse, t3_workspace
+from . import jobs_registry, ops_health, cluster_epoch
 from . import probe as probing
 from . import auth as auth_gate
 from .auth import SCOPES, AuthError, Authenticator, Principal, ScopeError, create_key
@@ -72,38 +77,19 @@ from .card_actions import ActionError
 from .chat_bridge_runtime import Brain, ButlerOff, JOBS as _BUTLER_JOBS, clean_chat_input, extract_tool_log, get_prefs, set_prefs
 from . import http_core
 from .http_core import (
-    BUILD,
-    NO_CACHE,
-    _BUILTIN_ERRORS,
-    _JS_IMPORT_RE,
-    _MODULE_ERRORS,
-    _REQUEST_AUDIT,
-    Handler,
-    STOP_POLL,
-    State,
-    Static,
-    WRITE_METHODS,
-    _body,
-    _error_response,
-    _json,
-    api,
-    audit,
-    now,
-    register_error,
-    run_until_stopping,
-    same_origin,
-    server_stopping,
-    state,
-    stop_aware_receive,
-    today,
+    BUILD, NO_CACHE, _BUILTIN_ERRORS, _JS_IMPORT_RE, _MODULE_ERRORS, _REQUEST_AUDIT,
+    Handler, STOP_POLL, State, Static, WRITE_METHODS, _body, _error_response, _json,
+    api, audit, now, register_error, run_until_stopping, same_origin, server_stopping,
+    state, stop_aware_receive, today,
 )
-from . import data_sources
-from . import compute_outputs
-from . import routines
-from . import wechat_archive
-from .passkeys import create_invite
-from . import fx as _fx
-from . import sense_sync as _sense_sync
+from . import chat_tasks, compute_outputs, data_sources, fx as _fx, mail_realtime, routines, sense_sync as _sense_sync, space_bootstrap, task_artifacts, task_events, task_reliability, voice_call, wechat_archive
+events.set_jimoty_deliver_hooks(
+    chat_poster=plain_chat.post_from_her,
+    reach_logger=growth.log_reach,
+    resource_emitter=lambda c: streams.publish_space_event("resource_changed", {"collection": c}),
+    thread_syncer=mail_runtime_adapter.sync_threads,
+    mail_cache_invalidator=mail_runtime_adapter.invalidate_sync_cache,
+)
 
 log = logging.getLogger("hakoniwa")
 STATIC = resources.files("hakoniwa").joinpath("static")
@@ -122,14 +108,15 @@ def _set_session(resp: Response, token: str) -> Response:
 # ---------- 只读旁观（viewer.py） ----------
 
 async def auth_view_page(request: Request) -> Response:
-    """助手的浏览器打开 /auth/view#<令牌>：页面把 # 后面的令牌 POST 过来换 cookie，令牌不进服务器和 CDN 日志。"""
+    """虹夏的浏览器打开 /auth/view#<令牌>：页面把 # 后面的令牌 POST 过来换 cookie，令牌不进服务器和 CDN 日志。"""
     return HTMLResponse(viewer.LOGIN_PAGE, headers={"cache-control": "no-store", "referrer-policy": "no-referrer"})
 
 
 async def auth_view_exchange(request: Request) -> Response:
-    if not same_origin(request):
-        return _json(403, {"error": "forbidden", "detail": "跨站提交，不处理"})
-    token = str((await _body(request)).get("token") or "")
+    b, err = await http_core._origin_body(request)
+    if err is not None:
+        return err
+    token = str(b.get("token") or "")
     async with state.pool.acquire() as conn:
         seat = await viewer.lookup(conn, token)
     if not seat:
@@ -154,15 +141,16 @@ async def auth_state(request: Request) -> Response:
     owner = who is not None and who.kind == "owner"
     async with state.pool.acquire() as conn:
         n = await conn.fetchval("SELECT count(*) FROM passkeys")
-    return _json(200, {"logged_in": owner, "device": who.name.removeprefix("passkey:") if owner else None, "has_passkeys": n > 0})
+    return _json(200, {"logged_in": owner, "device": who.name.removeprefix("passkey:").removeprefix("oidc:") if owner else None, "has_passkeys": n > 0, "oidc_enabled": bool(state.settings.oidc_enabled)})
 
 
 async def auth_register_options(request: Request) -> Response:
-    if not same_origin(request):
-        return _json(403, {"error": "forbidden", "detail": "跨站提交，不处理"})
+    b, err = await http_core._origin_body(request)
+    if err is not None:
+        return err
     owner = await state.passkeys.session_owner(request.cookies.get(COOKIE))
     try:
-        out = await state.passkeys.register_options(logged_in=owner is not None, invite=(await _body(request)).get("invite"), source=_source(request))
+        out = await state.passkeys.register_options(logged_in=owner is not None, invite=b.get("invite"), source=_source(request))
     except PasskeyError as exc:
         await audit(None, "passkey_register_options", {"source": _source(request)}, {"error": str(exc)}, ok=False)
         return _json(400, {"error": "passkey", "detail": str(exc)})
@@ -170,9 +158,9 @@ async def auth_register_options(request: Request) -> Response:
 
 
 async def auth_register_verify(request: Request) -> Response:
-    if not same_origin(request):
-        return _json(403, {"error": "forbidden", "detail": "跨站提交，不处理"})
-    b = await _body(request)
+    b, err = await http_core._origin_body(request)
+    if err is not None:
+        return err
     try:
         token = await state.passkeys.register_verify(challenge_id=str(b.get("challenge_id") or ""), credential=b.get("credential") or {},
                                                      name=str(b.get("name") or ""), user_agent=request.headers.get("user-agent", ""))
@@ -193,9 +181,9 @@ async def auth_login_options(request: Request) -> Response:
 
 
 async def auth_login_verify(request: Request) -> Response:
-    if not same_origin(request):
-        return _json(403, {"error": "forbidden", "detail": "跨站提交，不处理"})
-    b = await _body(request)
+    b, err = await http_core._origin_body(request)
+    if err is not None:
+        return err
     try:
         token = await state.passkeys.login_verify(challenge_id=str(b.get("challenge_id") or ""), credential=b.get("credential") or {},
                                                   user_agent=request.headers.get("user-agent", ""))
@@ -211,7 +199,8 @@ async def auth_logout(request: Request) -> Response:
         return _json(403, {"error": "forbidden", "detail": "跨站提交，不处理"})
     await state.passkeys.logout(request.cookies.get(COOKIE))
     resp = _json(200, {"ok": True})
-    resp.delete_cookie(COOKIE, path="/")
+    for name in (COOKIE, oidc_mod.SESSION_COOKIE):
+        resp.delete_cookie(name, path="/")
     return resp
 
 
@@ -242,13 +231,8 @@ async def auth_passkey_delete(request: Request, who: Principal) -> Response:
 
 # ---------- 页面 ----------
 
-
 async def index(request: Request) -> HTMLResponse:
-    page = STATIC.joinpath("index.html").read_text(encoding="utf-8")
-    page = page.replace('/static/app.css"', f'/static/app.css?v={BUILD}"').replace('/static/app.js"', f'/static/app.js?v={BUILD}"')
-    for css in ('ui/tokens.css', 'ui/components.css'):
-        page = page.replace(f'/static/{css}"', f'/static/{css}?v={BUILD}"')
-    return HTMLResponse(page, headers=NO_CACHE)
+    return HTMLResponse(http_core.render_index_html(STATIC), headers=NO_CACHE)
 
 
 async def manifest(request: Request) -> Response:
@@ -260,23 +244,21 @@ async def service_worker(request: Request) -> Response:
 
 
 async def health(request: Request) -> JSONResponse:
+    ro = cluster_epoch.is_read_only_config(getattr(state, "settings", None))
     try:
         async with state.pool.acquire() as conn:
             await conn.fetchval("SELECT 1")
-        return JSONResponse({"ok": True, "service": "alife", "alias": "hakoniwa", "loop": state.loop is not None})
+        return JSONResponse({"ok": True, "service": "alife", "alias": "hakoniwa", "loop": state.loop is not None, "read_only": ro})
     except Exception as exc:  # noqa: BLE001
-        return JSONResponse({"ok": False, "error": type(exc).__name__}, status_code=503)
+        return JSONResponse({"ok": False, "error": type(exc).__name__, "read_only": ro}, status_code=503)
 
 
 async def health_deep(request: Request) -> JSONResponse:
     """不只看进程活着：登记表（jobs_registry.py）里的每个周期任务最近有没有跑。年轮探这个。
     2026-11-08 审查：/health 只测 SELECT 1，后台循环死了探不出来。2026-11-15：要求哪些、多久算停了都从登记表来，这里不另写一份。"""
-    on = {"loop": state.loop is not None,
-          "watch": state.loop is not None and bool(state.settings.loop_source_key.get_secret_value()),
-          "nenrin": bool(state.settings.nenrin_key.get_secret_value())}
     try:
         async with state.pool.acquire() as conn:
-            out = await jobs_registry.health(conn, on)
+            out = await jobs_registry.health(conn, http_core.jobs_on())
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"ok": False, "error": type(exc).__name__}, status_code=503)
     return JSONResponse(out, status_code=200 if out["ok"] else 503)
@@ -295,7 +277,7 @@ async def api_today(request: Request, who: Principal) -> Response:
     out = await overview.build(state.pool, state.nenrin, state.sealer, today(), who.can("sealed"))
     if who.can("mail"):  # 等你点「发送」的信、要重连的邮箱
         async with state.pool.acquire() as conn:
-            out["mail"] = await mailbox.today(conn, state.sealer) | await mail.info_today(conn, state.sealer, today())
+            out["mail"] = await mail_projection.today_summary(conn, state.sealer, today())
     if who.can("sealed"):  # 事件收件箱：落不进规则、要人看一眼的；今天的日程
         async with state.pool.acquire() as conn:
             out["events"] = await events.inbox(conn, state.sealer)
@@ -327,10 +309,10 @@ async def api_ingest(request: Request, who: Principal) -> Response:
     out = []
     making_syncs: list[dict[str, Any]] = []
     can_making = _can_nijika_inbox(who, write=True)
-    async with state.pool.acquire() as conn:
+    if not all(isinstance(item, dict) for item in batch):
+        return _json(400, {"error": "invalid", "detail": "每条事件要是一个对象"})
+    async with state.pool.acquire() as conn, conn.transaction():
         for item in batch:
-            if not isinstance(item, dict):
-                return _json(400, {"error": "invalid", "detail": "每条事件要是一个对象"})
             src = str(item.get("source") or "")
             knd = str(item.get("kind") or "")
             payload = (
@@ -466,10 +448,10 @@ async def api_push_unsubscribe(request: Request, who: Principal) -> Response:
 
 @api("sealed", owner_only=True)
 async def api_push_test(request: Request, who: Principal) -> Response:
-    out = await notify.push(state.pool, state.settings, title="箱庭", body="推送通了。", tag="test")
+    out = await notify.push(state.pool, state.settings, template="test", tag="test")
     async with state.pool.acquire() as conn:
         out["subscriptions"] = await notify.subscriptions(conn)
-    return _json(200, out)
+    return _json(200, out | {"apns": await apns.send_test_push(state.pool, state.sealer, state.settings, await _body(request))})
 
 
 async def push_page(request: Request) -> Response:
@@ -481,11 +463,11 @@ async def push_worker(request: Request) -> Response:
 
 
 async def apple_app_site_association(request: Request) -> Response:
-    """让 iPhone 上的箱庭和 Mac 外壳能用和网页同一把通行密钥。没有登录也能取，Apple 会直接来拉。"""
-    team = state.settings.ios_team_id
-    apps = [f"{team}.{b}" for b in (state.settings.ios_bundle_id, state.settings.mac_bundle_id) if b]
-    if not team or not apps:
-        return _json(404, {"error": "not_found", "detail": "没有配置 iOS / Mac 客户端（ios_team_id、ios_bundle_id）"})
+    """让箱庭 iPhone / Mac、原生音栖、独立阅读 App 书箱、独立放映厅、独立看图与独立信箱使用网页的通行密钥。Apple 会直接来拉。"""
+    s = state.settings
+    apps = list(dict.fromkeys(f"{s.ios_team_id}.{b}" for b in (s.ios_bundle_id, s.mac_bundle_id, s.ios_music_bundle_id, s.ios_books_bundle_id, s.mac_books_bundle_id, s.mac_cinema_bundle_id, s.mac_gallery_bundle_id, s.mac_mail_bundle_id) if b))
+    if not s.ios_team_id or not apps:
+        return _json(404, {"error": "not_found", "detail": "没有配置 Apple 团队或客户端包名"})
     return JSONResponse({"webcredentials": {"apps": apps}}, headers={"Cache-Control": "public, max-age=3600"})
 
 
@@ -530,14 +512,14 @@ async def api_probe(request: Request, who: Principal) -> Response:
     graph = await state.nenrin.graph(views.GRAPH_TYPES, ["service.endpoint"])
     values = sorted({v["value"] for s in graph for v in s["cur"].get("service.endpoint", [])})
     results = await probing.probe(values)
-    await probing.record(state.pool, results)
+    await (probing.record(state.pool, results) if viewer.writes_allowed() else asyncio.sleep(0))
     await audit(who, "probe", {}, {"targets": len(values), "down": sorted(v for v, r in results.items() if r["state"] == "down")})
     return _json(200, {"results": {k: {x: y for x, y in v.items() if x != "cached"} for k, v in results.items()}})
 
 
 # 各领域通用增删改查、全局搜索与密钥审计路由已拆至 hakoniwa/records_http.py（阶段 5.2）。
 
-# 管家、助手信箱、简报、笔记与心跳路由已拆至 hakoniwa/butler_http.py（阶段 5.2）。
+# 管家、虹夏信箱、简报、笔记与心跳路由已拆至 hakoniwa/butler_http.py（阶段 5.2）。
 
 # ---------- 实际在跑什么（采集器写的清单） ----------
 
@@ -563,7 +545,7 @@ async def _quota_view(conn: Any, with_sources: bool) -> dict[str, Any]:
 
 @api("read")
 async def api_hands(request: Request, who: Principal) -> Response:
-    """能力表：助手能调动的每一只手，每种方式要不要批准；今天直接派了几件。"""
+    """能力表：虹夏能调动的每一只手，每种方式要不要批准；今天直接派了几件。"""
     async with state.pool.acquire() as conn:
         out = {"hands": await hands.all_hands(conn), "direct_today": await hands.direct_today(conn), "direct_limit": hands.DIRECT_PER_DAY,
                "paused": await hands.paused(conn)}
@@ -573,7 +555,7 @@ async def api_hands(request: Request, who: Principal) -> Response:
 
 @api("write", owner_only=True)
 async def api_hands_pause(request: Request, who: Principal) -> Response:
-    """一键全停 / 恢复：停了以后助手不再直接派活、定时调度不跑；已经在跑的活不打断。"""
+    """一键全停 / 恢复：停了以后虹夏不再直接派活、定时调度不跑；已经在跑的活不打断。"""
     b = await _body(request)
     if not isinstance(b.get("paused"), bool):
         return _json(400, {"error": "invalid", "detail": "paused 要是 true 或 false"})
@@ -632,104 +614,119 @@ async def api_quota_keys(request: Request, who: Principal) -> Response:
 
 @api("read")
 async def api_live(request: Request, who: Principal) -> Response:
-    return _json(200, await state.live.snapshot(force=request.query_params.get("force") == "1"))
+    return _json(200, await state.live.snapshot(force=(request.query_params.get("force") == "1" and viewer.writes_allowed())))
 
 
 # 邮箱、年轮待办与财务导入路由已拆至 hakoniwa/mail_http.py（阶段 5.2）。
 
 # 连接器与回填路由已拆至 hakoniwa/connectors_http.py（阶段 5.2）。
 
-class LegacyHost:
-    """改名前的域名（legacy_hosts）：网页一律 301 跳到新域名（hash 里的页面浏览器会带过去）；
-    /api、/mcp、/health 不跳，用 key 的 agent、中台、采集器和老配置照常能用。通行密钥绑在新域名上，旧域名上的网页本来也登不进去。"""
-
-    KEEP = ("/api/", "/mcp", "/health")
-
-    def __init__(self, app: Any, origin: str, hosts: str):
-        self.app, self.origin = app, origin.rstrip("/")
-        self.hosts = {h.strip().lower() for h in hosts.split(",") if h.strip()}
-
-    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if scope["type"] == "http" and self.hosts:
-            host = next((v.decode() for k, v in scope.get("headers", []) if k == b"host"), "").split(":")[0].lower()
-            path = scope.get("path", "/")
-            if host in self.hosts and not path.startswith(self.KEEP):
-                qs = scope.get("query_string", b"").decode()
-                await RedirectResponse(self.origin + path + (f"?{qs}" if qs else ""), status_code=301)(scope, receive, send)
-                return
-        await self.app(scope, receive, send)
+LegacyHost = http_core.LegacyHost
 
 
 def build_app(settings: Settings | None = None) -> Starlette:
     domain_hooks.install_domain_hooks()
+    # 无论 mount_mail_in_core / mount_gallery_in_core 开关如何，Core 均承接统一 /api/connect/gmail/callback 回调分发
+    gdrive.register_oauth_callback()
+    gphotos.register_oauth_callback()
+    mail_http.register_oauth_callback()
     s = settings or get_settings()
     state.settings = s
+    cognition_retrieval.set_runtime_settings(s)
+    cinema_runtime_adapter.set_runtime_state(state)
+    music_runtime_adapter.set_runtime_state(state)
+    gallery_runtime_adapter.set_runtime_state(state)
+    mail_runtime_adapter.set_runtime_state(state)
+    mail.set_post_sync_hook(mail_threads.sync_threads if s.mount_mail_in_core else mail_runtime_adapter.sync_threads)
+    if s.mail_internal_url:
+        mail_runtime_adapter.install_remote_projection_providers()
 
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette):
-        applied = await migrate(s.dsn)
-        if applied:
-            log.info("migrations applied: %s", applied)
+        ro_mode = cluster_epoch.is_read_only_config(s)
+        if not ro_mode:
+            applied = await migrate(s.dsn)
+            if applied:
+                log.info("migrations applied: %s", applied)
+        else:
+            log.info("read_only/standby 模式: 跳过数据库迁移与全部后台写入循环")
         state.pool = await create_pool(s.dsn, s.db_pool_min, s.db_pool_max, s.timezone)
         _fx.bind_pool(state.pool)
         ops_health.bind_pool(state.pool)   # 模型网关、邮件的成功失败记进故障表（调用方手里没有连接时用这个池）
-        state.passkeys = Passkeys(state.pool, s)
+        state.passkeys, state.oidc = Passkeys(state.pool, s), oidc_mod.OIDCAuth(s)
         state.sealer = Sealer(s.seal_key.get_secret_value())
         if not state.sealer.ready:
             log.warning("HAKONIWA_SEAL_KEY 没配：封存领域只能读不能写")
-        state.auth = Authenticator(state.pool, s, state.passkeys)
+        state.auth = Authenticator(state.pool, s, state.passkeys, state.oidc)
         state.nenrin = NenrinClient(s)
-        state.loop = loop.LoopClient(s) if s.loop_url and s.loop_channel_key.get_secret_value() else None
+        state.loop = None if ro_mode else (loop.LoopClient(s) if s.loop_url and s.loop_channel_key.get_secret_value() else None)
         state.live = live.Live(s)
-        state.brain = Brain(state.pool, state.sealer, state.nenrin, state.loop, s, today, now, transport=getattr(state, "llm_transport", None))
-        state.brain.live = state.live
-        state.brain.google_transport = getattr(state, "google_transport", None)
-        await state.brain.recover()
-        await plain_chat.startup(state.pool)   # 新对话页：上次没收尾的消息收尾（2026-11-15）
-        await atelier.startup(state)   # 画桌：上次没画完的接着画（2026-11-16）
-        await gdrive_ops.startup(state)   # 云盘转存：服务重启后按 Postgres 清单自动续传
-        try:   # 曲绘：以前画的还没并进画桌的并进去（2026-11-16 需求说明：「画的曲绘没有进画桌里面」）
-            async with state.pool.acquire() as conn:
-                await music_song_art.backfill_atelier(conn, state.sealer)
-        except Exception:  # noqa: BLE001 — 并不进来不挡启动
-            log.exception("song_art: 回填画桌出错")
-        try:   # 曲绘：上次重启时停在写分镜这一步的接着做，不让页面一直显示构思
-            await music_song_art.resume_pending(state)
-        except Exception:  # noqa: BLE001 — 接不上不挡启动
-            log.exception("song_art: 重启后接着画出错")
-        mcp_tools.bind(state)
-        t3_dispatch.bind(state, bridge=nijika_bridge)
-        sanctuary.bind(state)
-        state.events_env = events.Env(state.pool, state.sealer, s, state.nenrin if s.nenrin_key.get_secret_value() else None, state.brain, state.loop, today)
-        async with mcp_tools.mcp.session_manager.run(), anyio.create_task_group() as tg:
-            state.brain.spawn = tg.start_soon
-            tg.start_soon(butler_schedule.run_schedule, state.brain)
-            tg.start_soon(events.run_router, state.events_env)          # 事件调度器：常驻，NOTIFY 醒
-            # Step 1C 心智单轨化：后台不再自动启动已废除的 heart v1 循环与 reach/evening 定时任务
-            # 确定性 life/mail→concerns 同步：独立于 Heart v1，不调 LLM
-            tg.start_soon(_sense_sync.run_sense_sync, state.pool, state.sealer, today, now)
-            if s.nenrin_key.get_secret_value():
-                tg.start_soon(events.run_nenrin_feed, state.events_env)  # 年轮变更流 → 事件
-            if s.background_loops:   # 否则收信和盯梢由 systemd timer 调命令行跑（2026-11-08）
-                tg.start_soon(mail.run_mail, state.pool, state.sealer, state.brain)
+        state.pinned_epoch = None
+        try:
+            if not ro_mode:
+                async with state.pool.acquire() as conn:
+                    state.pinned_epoch = await cluster_epoch.claim_startup_epoch(conn, node_role=s.node_role, expected_epoch=s.expected_epoch, read_only_mode=s.read_only_mode, node_id=s.node_id)
+            state.brain = Brain(state.pool, state.sealer, state.nenrin, state.loop, s, today, now, transport=getattr(state, "llm_transport", None))
+            state.brain.pinned_epoch = state.pinned_epoch
+            state.brain.live = state.live
+            state.brain.google_transport = getattr(state, "google_transport", None)
+            if not ro_mode:
+                await atelier.startup(state)   # 画桌：上次没画完的接着画（2026-11-16）
+                await gdrive_ops.startup(state)   # 云盘转存：服务重启后按 Postgres 清单自动续传
+                if s.mount_music_in_core:
+                    try:   # 曲绘：以前画的还没并进画桌的并进去（2026-11-16 需求：「画的曲绘没有进画桌里面」）
+                        async with state.pool.acquire() as conn:
+                            await music_song_art.backfill_atelier(conn, state.sealer)
+                    except Exception:  # noqa: BLE001 — 并不进来不挡启动
+                        log.exception("song_art: 回填画桌出错")
+                    try:   # 曲绘：上次重启时停在写分镜这一步的接着做，不让页面一直显示构思
+                        await music_song_art.resume_pending(state)
+                    except Exception:  # noqa: BLE001 — 接不上不挡启动
+                        log.exception("song_art: 重启后接着画出错")
+            mcp_tools.bind(state)
+            t3_dispatch.bind(state, bridge=nijika_bridge)
+            t3_workspace.bind_native_hooks(state)
+            sanctuary.bind(state)
+            state.events_env = events.Env(state.pool, state.sealer, s, state.nenrin if s.nenrin_key.get_secret_value() else None, state.brain, state.loop, today, pinned_epoch=state.pinned_epoch)
+            async with mcp_tools.mcp.session_manager.run(), anyio.create_task_group() as tg:
+                if not ro_mode:
+                    state.brain.spawn = tg.start_soon
+                    await state.brain.recover()
+                    await plain_chat.startup(state.pool)   # 先恢复对话任务，再按恢复后的状态收尾消息
+                    async with state.pool.acquire() as res_conn:
+                        await personal_resources.sync_local_index_file(res_conn)
+                    tg.start_soon(butler_schedule.run_schedule, state.brain)
+                    tg.start_soon(events.run_router, state.events_env)          # 事件调度器：常驻，NOTIFY 醒
+                    if s.mount_mail_in_core:
+                        tg.start_soon(mail_realtime.run_mail_realtime, state.pool, state.sealer)  # 实时收信：IMAP IDLE + Gmail 增量脉搏
+                    tg.start_soon(_sense_sync.run_sense_sync, state.pool, state.sealer, today, now)  # life/mail→concerns 与 T3 同步（不调 LLM）
+                    tg.start_soon(t3_workspace.run_workshop_sync, state)
+                    if s.nenrin_key.get_secret_value():
+                        tg.start_soon(events.run_nenrin_feed, state.events_env)  # 年轮变更流 → 事件
+                    if s.background_loops and s.mount_mail_in_core:   # 否则收信和盯梢由 systemd timer 调命令行跑（2026-11-08）
+                        tg.start_soon(mail.run_mail, state.pool, state.sealer, state.brain)
+                    if state.loop is not None:
+                        tg.start_soon(loop.run_channel, state.pool, state.loop, state.sealer)
+                        if s.loop_source_key.get_secret_value() and s.background_loops:
+                            tg.start_soon(loop.run_watch, state.pool, state.loop, state.nenrin, s, today, state.sealer)
+                        log.info("agent-autoloop: channel%s on %s", " + watch" if s.loop_source_key.get_secret_value() else "", s.loop_url)
+                try:
+                    yield
+                finally:
+                    if not ro_mode:
+                        await gdrive_ops.shutdown()   # 云盘转存：优雅停下协程，保留数据库断点
+                        await plain_chat.shutdown()   # 新对话页：停下盯着的任务（要在连接池关掉之前）
+                        await t3_workspace.shutdown() # 工坊：取消远端设备后台刷新任务并回收长连接池
+                    state.heart_scope = None
+                    tg.cancel_scope.cancel()
+        finally:
+            state.pinned_epoch = None
+            _fx.bind_pool(None)
+            ops_health.bind_pool(None)
             if state.loop is not None:
-                tg.start_soon(loop.run_channel, state.pool, state.loop, state.sealer)
-                if s.loop_source_key.get_secret_value() and s.background_loops:
-                    tg.start_soon(loop.run_watch, state.pool, state.loop, state.nenrin, s, today, state.sealer)
-                log.info("agent-autoloop: channel%s on %s", " + watch" if s.loop_source_key.get_secret_value() else "", s.loop_url)
-            try:
-                yield
-            finally:
-                await gdrive_ops.shutdown()   # 云盘转存：优雅停下协程，保留数据库断点
-                await plain_chat.shutdown()   # 新对话页：停下盯着的任务（要在连接池关掉之前）
-                state.heart_scope = None
-                tg.cancel_scope.cancel()
-        _fx.bind_pool(None)
-        ops_health.bind_pool(None)
-        if state.loop is not None:
-            await state.loop.aclose()
-        await state.nenrin.aclose()
-        await state.pool.close()
+                await state.loop.aclose()
+            await state.nenrin.aclose()
+            await state.pool.close()
 
     mcp_app = mcp_tools.http_app([h.strip() for h in s.allowed_hosts.split(",") if h.strip()])
     api_routes: list[Any] = [
@@ -762,14 +759,15 @@ def build_app(settings: Settings | None = None) -> Starlette:
         *butler_http.routes(),
         Route("/api/inventory", api_inventory),
         Route("/api/quotas", api_quotas),
-        *music_http.routes(),
+        *quota_unified.routes(),
+        *space_routes.routes(),
         Route("/api/hands", api_hands),
         Route("/api/hands/pause", api_hands_pause, methods=["POST"]),
         Route("/api/butler/items/{item_id:int}/reports", api_item_reports),
         Route("/api/quotas/refresh", api_quotas_refresh, methods=["POST"]),
         Route("/api/quotas/keys", api_quota_keys, methods=["GET", "POST"]),
         Route("/api/live", api_live),
-        *mail_http.routes(),
+        *finance_http.routes(),
         *connectors_http.routes(),
         Route("/api/ingest", api_ingest, methods=["POST"]),
         Route("/api/events", api_events),
@@ -786,85 +784,55 @@ def build_app(settings: Settings | None = None) -> Starlette:
         *connectors_http.tail_routes(),
         *records_http.tail_routes(),
         *t3_dispatch.routes(http_core),
-        *cinema.routes(),          # 放映厅（2026-11-16）：接同机的 Emby
-        *music_online.routes(),    # 云音乐多源聚合与入库工作台（2026-11-17）
-        *music_artist.routes(),    # 音乐人页：曲库加四家去重后的全集（2026-11-18）
         *sanctuary.routes(),       # 自留地、工坊挂在 api() 上（规范 7，2026-11-15 阶段 4 并掉各自的 _auth_guard）
-        *together.routes(),        # 助手和外部代理两个人的对话（2026-11-22）
+        *together.routes(),        # 虹夏和爱丽丝两个人的对话（2026-11-22）
     ]
-    api_routes.extend(
-        living_desk.build_routes(
-            api_wrap=api, state=state, body_fn=_body, json_fn=_json, today_fn=today,
-        )
-    )
-    api_routes.extend(
-        space_wallpaper.build_routes(
-            api_wrap=api, state=state, json_fn=_json,
-        )
-    )
-    api_routes.extend(
-        nijika_drawings.build_routes(
-            api_wrap=api, state=state, json_fn=_json,
-        )
-    )
-    api_routes.extend(
-        music_song_art.build_routes(
-            api_wrap=api, state=state, json_fn=_json, body_fn=_body,
-        )
-    )
-    api_routes.extend(
-        atelier.build_routes(
-            api_wrap=api, state=state, json_fn=_json, body_fn=_body,
-        )
-    )
-    api_routes.extend(
-        gphotos.build_routes(
-            api_wrap=api, state=state, json_fn=_json, google_http=_google_http,
-        )
-    )
-    api_routes.extend(
-        observatory.build_routes(
-            api_wrap=api, state=state, json_fn=_json, today_fn=today, now_fn=now,
-        )
-    )
-    api_routes.extend(
-        cellar.build_routes(
-            api_wrap=api, state=state, json_fn=_json,
-        )
-    )
-    api_routes.extend(
-        presence.build_routes(
-            api_wrap=api, state=state, body_fn=_body, json_fn=_json,
-        )
-    )
-    api_routes.extend(
-        calendar_hub.build_routes(
-            api_wrap=api, state=state, body_fn=_body, json_fn=_json, today_fn=today, http_factory=_google_http,
-        )
-    )
-    api_routes.extend(
-        review_actions.build_routes(
-            api_wrap=api, state=state, body_fn=_body, json_fn=_json, today_fn=today, now_fn=now,
-        )
-    )
-    api_routes.extend(day_page.build_routes(api_wrap=api, state=state, json_fn=_json, now_fn=now))
-    api_routes.extend(
-        app_insights.build_routes(
-            api_wrap=api, state=state, body_fn=_body, json_fn=_json, today_fn=today, now_fn=now,
-        )
-    )
-    api_routes.extend([*plain_chat.routes(), *growth.routes()])   # 新对话页 /api/chat/*（2026-11-15）；成长回路 /growth、给她某句话点反馈（2026-11-22）
+    api_routes.extend(living_desk.build_routes(api_wrap=api, state=state, body_fn=_body, json_fn=_json, today_fn=today))
+    api_routes.extend(space_wallpaper.build_routes(api_wrap=api, state=state, json_fn=_json))
+    api_routes.extend(nijika_drawings.build_routes(api_wrap=api, state=state, json_fn=_json))
+    api_routes.extend(atelier.build_routes(api_wrap=api, state=state, json_fn=_json, body_fn=_body))
+    api_routes.extend(observatory.build_routes(api_wrap=api, state=state, json_fn=_json, today_fn=today, now_fn=now))
+    api_routes.extend(cellar.build_routes(api_wrap=api, state=state, json_fn=_json))
+    api_routes.extend(presence.build_routes(api_wrap=api, state=state, body_fn=_body, json_fn=_json))
+    api_routes.extend(calendar_hub.build_routes(api_wrap=api, state=state, body_fn=_body, json_fn=_json, today_fn=today, http_factory=_google_http))
+    api_routes.extend(review_actions.build_routes(api_wrap=api, state=state, body_fn=_body, json_fn=_json, today_fn=today, now_fn=now))
+    api_routes.extend([*day_page.build_routes(api_wrap=api, state=state, json_fn=_json, now_fn=now), *day_techo.routes()])
+    api_routes.extend(archive_export.routes())
+    api_routes.extend(receipt_parse.routes())
+    api_routes.extend(app_insights.build_routes(api_wrap=api, state=state, body_fn=_body, json_fn=_json, today_fn=today, now_fn=now))
+    api_routes.extend([*plain_chat.routes(), *chat_tasks.build_routes(api_wrap=api, state=state, body_fn=_body, json_fn=_json), *task_reliability.build_routes(api_wrap=api, state=state, json_fn=_json), *task_artifacts.build_routes(api_wrap=api, state=state, json_fn=_json), *task_events.build_routes(api_wrap=api, state=state, json_fn=_json), *bg_task_api.routes(), *growth.routes(), *persona_cards.routes()])   # 新对话页 /api/chat/*；任务次对话、可靠性、成品详情与事件触发；成长回路
+    api_routes.extend([*proactivity_metrics.build_routes(api_wrap=api, state=state, json_fn=_json), *proactivity_policy.build_routes(api_wrap=api, state=state, body_fn=_body, json_fn=_json, now_fn=now, audit_fn=audit), *voice_call.build_routes(api_wrap=api, state=state, body_fn=_body, json_fn=_json, today_fn=today, now_fn=now)])
+    api_routes.extend(core_profile.build_routes(api_wrap=api, state=state, body_fn=_body, json_fn=_json))
+    api_routes.extend(life_state.build_routes(api_wrap=api, state=state, body_fn=_body, json_fn=_json, today_fn=today, now_fn=now))
     api_routes.extend([*data_sources.routes(), *panorama.routes()])   # 数据源登记表 /api/sources（计划阶段 3.1）；全景图 /panorama（2026-11-22）
     api_routes.extend(compute_outputs.routes())   # 算力手跑出来的结果文件 /api/compute/outputs/*（2026-11-18）
     api_routes.extend(routines.routes())       # 她定期做的事 /api/routines（计划阶段 4.3）
-    api_routes.extend(wechat_archive.routes())  # 微信历史聊天归档与每日同步 /api/wechat/*（2026-11-20）
-    api_routes.extend(nijika_screen.routes())   # 助手的屏幕 /api/nijika/screen*（2026-11-15）
-    api_routes.extend(oauth.OAuthServer(state, audit).routes())   # 只认 OAuth 的 MCP 客户端（Gemini 自定义连接器）
+    api_routes.extend(wechat_archive.routes())  # 微信历史聊天归档
+    if s.mount_books_in_core:
+        api_routes.extend(books_http.routes())  # 电子书 Z-Library / 微信读书（2026-11-29）；关闭后由独立 books_app 承接
+    if s.mount_cinema_in_core:
+        api_routes.extend(cinema.routes())      # 放映厅（2026-11-16）：接同机的 Emby；关闭后由独立 cinema_app 承接
+    if s.mount_music_in_core:
+        api_routes.extend([
+            *music_http.routes(),
+            *music_online.routes(music_http),   # 云音乐多源聚合与入库工作台（2026-11-17）
+            *music_artist.routes(music_http),   # 音乐人页：曲库加四家去重后的全集（2026-11-18）
+            *music_song_art_v2.build_routes(api_wrap=api, state=state, json_fn=_json, body_fn=_body),
+        ])  # 音乐「音栖」；关闭后由独立 music_app 承接
+    if s.mount_gallery_in_core:
+        api_routes.extend(gphotos.build_routes(api_wrap=api, state=state, json_fn=_json, google_http=_google_http))
+        api_routes.extend(gallery_sources.routes(state))   # 看图（PinPix + GPhotos）；关闭后由独立 gallery_app 承接
+    if s.mount_mail_in_core:
+        api_routes.extend(mail_http.routes())   # 邮箱（Gmail / IMAP / 收件箱 / 线索 / 发件箱）；关闭后由独立 mail_app 承接
+    api_routes.extend(t3_workspace.routes())   # T3 工作台内嵌/轻量卡（仅本人）
+    api_routes.extend(workshop_artifacts.routes())   # 工坊产物页：agent 交原件、本人按版本看（2026-12-13）
+    api_routes.extend([*oidc_mod.routes(), *space_bootstrap.routes(), *matter_hub.routes(), *memory_film.routes(), *ephemeral_instruments.routes(), *external_collab.routes(), *collab_letters.routes(), *relayed_consent.routes(), *map_tiles.routes(), *personal_resources.routes(), *oauth.OAuthServer(state, audit).routes()])
     api_routes.extend([
         Mount("/static", app=Static(directory=str(STATIC), follow_symlink=True), name="static"),
         Mount("/", app=mcp_tools.KeyAuthMiddleware(mcp_app)),  # MCP 在 /mcp，认 hk_ key 和 OAuth 令牌
     ])
-    return Starlette(routes=api_routes, lifespan=lifespan, middleware=[Middleware(viewer.ViewerGuard), Middleware(LegacyHost, origin=s.origin, hosts=s.legacy_hosts)])
+    mw = http_core.standard_middlewares(s)
+    return Starlette(routes=api_routes, lifespan=lifespan, middleware=mw)
 
 
 # 停服务时最多等还开着的长连接（网页的实时流、MCP 的流）这么多秒，之后强制断开、照常收尾。
@@ -903,8 +871,8 @@ class _ServerModule(type(sys)):
         "_music_online": (music_http,),
         "_music_rec_inputs": (music_http,),
         "_online_client": (music_http,),
-        "today": (http_core, butler_http, connectors_http, mail_http, music_http, records_http),
-        "now": (http_core, butler_http, connectors_http, music_http),
+        "today": (http_core, butler_http, connectors_http, finance_http, mail_http, music_http, records_http, space_routes),
+        "now": (http_core, butler_http, connectors_http, music_http, space_routes),
         "STOP_POLL": (http_core,),
         "_SERVER": (http_core,),
     }

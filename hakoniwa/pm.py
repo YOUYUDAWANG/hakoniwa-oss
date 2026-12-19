@@ -33,7 +33,7 @@ VERIFIED_DAYS = 14              # 看最近几天已验证的事实
 FRESH_DAYS = 3                  # 材料没变化时，状态几天内不用重做
 HELD = ("paused", "archived")
 WORKTREE_MODE = "worktree_dev"  # 第 1 块在能力表里登记的「分支开发」方式；能力表里没有就只记在案
-PENDING_COPY = "还没整理出这个项目的进展，助手下一次巡检时会补上。"
+PENDING_COPY = "还没整理出这个项目的进展，虹夏下一次巡检时会补上。"
 PRIVATE_COPY = "这是私有项目，要本人登录才能看进展。"
 _HAKONIWA_ALIASES = frozenset({"箱庭", "人生", "hakoniwa", "alife", "a life"})
 
@@ -265,7 +265,10 @@ async def pack(conn: asyncpg.Connection, env: Any, now: datetime, project: str |
             dev_note = (f"能力表里「{dev['hand']}」有 {WORKTREE_MODE}（等级 {dev['level']}，今日已派 {wt_used} 件，无每日件数上限）："
                         "等级 auto，可以 record 直接派（type=dispatch，带 to、mode、task、next、done_when）")
     else:
-        dev_note = f"能力表里现在没有接好的 {WORKTREE_MODE}：纯工程待办不要派，只在这个项目的状态证据里记一笔"
+        dev_note = (
+            f"能力表里现在没有接好的 {WORKTREE_MODE}：不要派到已退役的 WSL。"
+            "开发、巡检和排障用 hakoniwa_nijika_t3（environment=kettu-studio）；纯工程待办只在状态证据里记一笔"
+        )
     if resolved_proj is not None:
         nexts, verified = await project_material(env.nenrin, resolved_proj, today)
         decisions = await project_decisions(env.nenrin, resolved_proj, today)
@@ -433,14 +436,14 @@ async def _project(request: Request, who: Any) -> Response:
 
 
 async def _advance(request: Request, who: Any) -> Response:
-    """让助手推进这一个项目：开一轮 pm 巡检，只管它。"""
+    """让虹夏推进这一个项目：开一轮 pm 巡检，只管它。"""
     from . import http_core
     st = http_core.state
     name = request.path_params["name"]
     try:
         known = {p["name"] for p in real_projects(await st.nenrin.projects())}
     except NenrinError:
-        return http_core._json(502, {"error": "nenrin", "detail": "年轮暂时连不上，稍后再让助手推进"})  # noqa: SLF001
+        return http_core._json(502, {"error": "nenrin", "detail": "年轮暂时连不上，稍后再让虹夏推进"})  # noqa: SLF001
     canon = resolve_known_project(known, name)
     if canon is None:
         return http_core._json(404, {"error": "not_found", "detail": "没有这个没归档的项目"})  # noqa: SLF001
@@ -451,7 +454,7 @@ async def _advance(request: Request, who: Any) -> Response:
 
 
 def advance_text(name: str) -> str:
-    return (f"这一轮只管一个项目：「{name}」（用户点了「让助手推进下一步」）。pm_pack 带 project 查它的全部材料；不管材料有没有变化，"
+    return (f"这一轮只管一个项目：「{name}」（用户点了「让虹夏推进下一步」）。pm_pack 带 project 查它的全部材料；不管材料有没有变化，"
             "都要把它的状态重新写一遍（write_project_digest），并把能做的做了：做完的旧待办结案、纯工程待办转开发。")
 
 

@@ -1,0 +1,94 @@
+name: Hakoniwa
+options:
+  bundleIdPrefix: org.hakoniwa
+  deploymentTarget:
+    macOS: "14.0"
+  developmentLanguage: zh-Hans
+settings:
+  base:
+    DEVELOPMENT_TEAM: ""# 和 iPhone 版（日々工程）同一个 Team，关联域名文件里按「Team.包名」认 app
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "2.0.0"
+    CURRENT_PROJECT_VERSION: "2"
+targets:
+  Hakoniwa:
+    type: application
+    platform: macOS
+    dependencies:
+      - target: HakoniwaWidgets
+        embed: true
+    sources:
+      - path: ../mac-shared/HakoniwaSharedSession.swift
+      - Sources
+      - Shared
+      - path: Resources/Assets.xcassets
+      - path: Resources/shim.js
+        buildPhase: resources
+    entitlements:
+      path: Resources/Hakoniwa.entitlements
+      properties:
+        # 网页窗口里用通行密钥登录：系统只在 app 声明了这个域、且服务器的关联域名文件列了这个 app 时才放行
+        com.apple.developer.associated-domains:
+          - webcredentials:hakoniwa.example.com
+        # Hardened Runtime 必须显式声明麦克风/摄像头权限，否则 CoreAudio 会静默静音拒绝录音
+        com.apple.security.device.audio-input: true
+        com.apple.security.device.camera: true
+        # 和桌面小组件 / 控制中心扩展共享音乐状态与封面缓存（macOS 原生 TeamID 前缀组名）
+        com.apple.security.application-groups:
+          - $(TeamIdentifierPrefix)org.hakoniwa.hakoniwa
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)
+          - $(AppIdentifierPrefix)org.hakoniwa.shared-session
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.hakoniwa.hakoniwa
+        PRODUCT_NAME: 箱庭
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: Resources/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_HARDENED_RUNTIME: YES
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/Hakoniwa-Bridging-Header.h
+    info:
+      path: Resources/Info.plist
+      properties:
+        CFBundleDisplayName: 箱庭
+        CFBundleName: 箱庭
+        LSApplicationCategoryType: public.app-category.lifestyle
+        NSHumanReadableCopyright: 箱庭 · Hakoniwa
+        NSMicrophoneUsageDescription: 在箱庭中使用实时语音通话与语音输入时访问麦克风。
+        NSCameraUsageDescription: 箱庭网页里用到摄像头时才会打开。
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Viewer
+            CFBundleURLName: org.hakoniwa.hakoniwa
+            CFBundleURLSchemes:
+              - hakoniwa
+  HakoniwaWidgets:
+    type: app-extension
+    platform: macOS
+    sources:
+      - WidgetExtension
+      - Shared
+    entitlements:
+      path: WidgetExtension/HakoniwaWidgets.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.application-groups:
+          - $(TeamIdentifierPrefix)org.hakoniwa.hakoniwa
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.hakoniwa.hakoniwa.widgets
+        PRODUCT_NAME: HakoniwaWidgets
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: WidgetExtension/Info.plist
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        ENABLE_HARDENED_RUNTIME: YES
+    info:
+      path: WidgetExtension/Info.plist
+      properties:
+        CFBundleDisplayName: 箱庭
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension

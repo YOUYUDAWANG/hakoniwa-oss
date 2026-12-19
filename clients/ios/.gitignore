@@ -1,0 +1,8 @@
+Config/Secrets.xcconfig
+*.xcodeproj/
+build/
+DerivedData/
+.DS_Store
+xcuserdata/
+build-test.log
+build-device.log

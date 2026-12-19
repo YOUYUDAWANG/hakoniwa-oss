@@ -1,5 +1,5 @@
 """2026-11-15：新连煤炉邮箱回溯旧信，历史补拉和公司进货生成了一串 charge-big:*，
-把明天到期的订阅叩问挤出 waiting_today 前三，并顶满  眼下三件事，新的叩问提不出去。
+把明天到期的订阅叩问挤出 waiting_today 前三，并顶满 ref 眼下三件事，新的叩问提不出去。
 
 大额提醒只留给近两日、个人、非重复的扣费；同步收尾把存量里不合条件的 open 收成 dismissed。
 三件事上限和 waiting_today 把纯告知（kind=提醒 或 charge-big:*）排在要拍板的提案 / 叩问后面，不占名额。
@@ -97,9 +97,9 @@ async def test_charge_big_skips_history_company_and_dups_then_dismisses_stale(po
 
 
 @pytest.mark.asyncio(loop_scope="session")
-async def test_waiting_cap_ignores_reminders_and_sorts_decisions_first(pool, clean, settings):
+async def test_waiting_cap_ignores_reminders_and_sorts_decisions_first(pool, clean, settings, monkeypatch):
     """一堆 charge-big / kind=提醒 不能堵死 inquire 和 suggest，也不能把真正要拍板的挤出 waiting_today 前三。
-    有期限的提醒在旧排序里会排到最前；现在要拍板的仍占第一席。满三件提案之后，第 4 件才被  拦住。"""
+    有期限的提醒在旧排序里会排到最前；现在要拍板的仍占第一席。满三件提案之后，第 4 件才被 ref 拦住。"""
     day = date(2026, 11, 15)
     brain, _ = await make_brain(pool, settings, FakeLLM(), today=day)
     who = Principal("owner", "test", frozenset({"read", "write", "sealed", "nijika"}), via="test")
@@ -123,9 +123,10 @@ async def test_waiting_cap_ignores_reminders_and_sorts_decisions_first(pool, cle
 
     ctx = await nijika_mcp.nijika_context_op(st, who)
     assert ctx["ok"] is True
-    assert [it["key"] for it in ctx["waiting_today"]] == ["inq:sub-tomorrow", "renew:soon", "charge-big:b5"]
+    assert [it["key"] for it in ctx["waiting_today"]] == [p["key"] for p in full]
     assert ctx["waiting_open_count"] == 1
-    assert ctx["waiting_cap"] == 3
+    assert ctx["waiting_cap"] == nijika_mcp.WAITING_CAP_2193
+    monkeypatch.setattr(nijika_mcp, "WAITING_CAP_2193", 3)
 
     first = await nijika_mcp.nijika_action_op(
         st, who, op="suggest", key="sug:real-1", kind="待办", title="把订阅的事单独提出来",

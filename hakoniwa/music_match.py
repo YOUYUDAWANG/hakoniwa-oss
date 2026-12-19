@@ -1,10 +1,14 @@
 """同一首歌的判定与推荐过滤单一真源（2026-11-18，2026-11-23 重构）。
 
-一首网上的歌曲库里有没有、曲库里几份是不是同一首、音乐人页合并、推荐与助手带歌查重和非歌曲过滤，全部用这里。
+一首网上的歌曲库里有没有、曲库里几份是不是同一首、音乐人页合并、推荐与虹夏带歌查重和非歌曲过滤，全部用这里。
 
 判法：
 - 歌名去掉 (Cover)、feat.、【MV】这类尾巴后要相同；视频标题先拆成歌名和演唱者。
-- 歌手对得上（拆开合唱后任一位重合，或一边的名字出现在另一边），或者两边时长差不到 8 秒（同一个录音/跨母带，歌手名写法不同：罗马字、假名、中文）。
+- 歌手必须对得上：拆开合唱后任一位重合，或一位的名字包含另一位（「ryo (supercell)」「supercell」）。只比歌手栏，不看歌名：
+  翻唱标题里常写着原唱名（「創聖のアクエリオン（AKINO） - 鹿乃 cover」）。
+- 歌手写法不同（罗马字 Hatsuboshi Gakuen / 初星学園）只在「同一张专辑、时长差不到 8 秒」时算同一个录音；专辑名就是歌名的单曲不算，
+  翻唱单曲常这样叫（《水星記 (Cover)》）。2026-12-06 起不再「时长接近就不管歌手」：真实曲库里这条认出的 68 对几乎全是
+  不同人唱的同名歌（鹿乃/花譜《イヤホンと蝉時雨》、東雪蓮/鹿乃《水星記》），翻唱和原唱长度本来就接近。
 - Live、伴奏、Remix、Acoustic、TV size 这类版本两边不一样的，不算同一首。歌名里写明的版本必须一样（伴奏和原唱时长一样，不能靠时长认）；
   只从专辑名看出来的（曲库里现场专辑的歌常常歌名不写 Live），时长几乎一样时算标注不统一，仍是同一首。
 - 一边是伴奏、卡拉 OK、歌枠、MC 等「不是一首歌」的音轨，另一边不是：不算同一首。
@@ -36,17 +40,21 @@ _ARTIST_SPLIT = re.compile(r"\s*(?:,|、|，|&|＆|/|／|×|;|\bfeat\.?|\bft\.?|
 
 _STRONG = {
     "live": re.compile(r"\blive\b|ライブ|现场|現場|演唱会|演唱會", re.I),
-    "inst": re.compile(r"(?<![a-z0-9])inst\.?(?![a-z0-9])|\binstrumental\b|off[\s-]?vocal|オフボーカル|伴奏|\bkaraoke\b|カラオケ|minus\s*one|ガイドなし", re.I),
+    "inst": re.compile(
+        r"(?<![a-z0-9])inst\.?(?![a-z0-9])|\binstrumental\b"
+        r"|off[\s._-]*vocal|less[\s._-]*vocal|without[\s._-]*vocal|no[\s._-]*vocal|w/o[\s._-]*vocal"
+        r"|vocal[\s._-]*(?:less|off|out|cut)|オフボ(?:ーカル)?|インスト(?:ゥルメンタル)?"
+        r"|(?<!無)(?<!无)伴奏(?!者)|\bkaraoke\b|カラオケ|\bktv\b"
+        r"|backing\s*track|minus\s*one|ガイドなし|歌なし|ボーカル(?:なし|抜き)|无人声|無人声|消音版?|[（(\[]\s*(?:纯音乐|純音楽)\s*[）)\]]|纯音乐版|純音楽版?",
+        re.I,
+    ),
     "remix": re.compile(r"remix|リミックス", re.I),
     "acoustic": re.compile(r"acoustic|アコースティック|弾き語り", re.I),
     "short": re.compile(r"tv\s*(?:size|ver)|short\s*ver|game\s*size|movie\s*size", re.I),
 }
 
-# 自动推荐非歌曲过滤：只挡纯伴奏、一小时直播/超长合集、MC/谈话音轨；绝不挡 TV Size 与正规长曲
-_NON_SONG_INST = re.compile(
-    r"(?<![a-z0-9])inst\.?(?![a-z0-9])|\binstrumental\b|off[\s-]?vocal|オフボーカル|\bkaraoke\b|カラオケ|伴奏|backing\s*track|minus\s*one|ガイドなし|无人声|無人声",
-    re.I,
-)
+# 自动推荐非歌曲过滤：只挡纯伴奏/卡拉OK/无人声、一小时直播/超长合集、MC/谈话/广播剧/过场音轨；绝不挡 TV Size 与正规长曲
+_NON_SONG_INST = _STRONG["inst"]
 _NON_SONG_STREAM_TITLE = re.compile(
     r"歌枠|うたわく|直播|(?<!先行)(?<!デジタル)配信(?!限定|シングル|版|曲|楽曲|リリース)|作業用|作业用|\bmedley\b|メドレー|全曲集|歌单合集|ノンストップ|non[\s-]?stop\s*mix|\bplaylist\b|\bfull\s*album\b|アルバム全曲|\b\d+\s*(?:hours?|hrs?)\b|\d+\s*(?:時間|小时)",
     re.I,
@@ -57,18 +65,26 @@ _NON_SONG_STREAM_ALBUM = re.compile(
 )
 _NON_SONG_TALK_TITLE = re.compile(
     r"^\s*m\.?c\.?(?:\s*[\d①-⑩]+)?(?:\s*[-–—:：].*)?$"
+    r"|^\s*m\.?c\.?\s*[\d①-⑩]+"
     r"|[(\[（【]\s*mc(?:\s*\d+)?\s*[)\]）】]"
     r"|\bmc(?:\s*\d+)?\s*(?:トーク|タイム|コーナー)"
     r"|(?:^|\s)mc\s*\d+\b"
     r"|(?:op|ed|mc|オープニング|エンディング|フリー|アフター|ボーナス|スペシャル|キャスト|メンバー|ラジオ|ライブ|interlude)\s*(?:トーク|talk)"
     r"|トーク(?:パート|コーナー|トラック|タイム)"
-    r"|^\s*(?:トーク|talk)(?:\s*\d+)?\s*$"
+    r"|チャレンジのコーナー"
+    r"|^\s*(?:トーク|talk|おしゃべり|おまけ|閑話休題)(?:\s*\d+)?\s*$"
     r"|[(\[（【]\s*(?:トーク|talk)(?:\s*\d+)?\s*[)\]）】]"
     r"|\btalk\s*(?:track|part|session|corner|time)\b"
-    r"|ボイスドラマ|ミニドラマ|オーディオドラマ|ドラマパート|ドラマトラック|ドラマ\s*cd"
+    r"|(?:ボイス|ミニ|オーディオ|ボーナスス?|スペシャル|特典)ドラマ|ドラマパート|ドラマトラック|ドラマ\s*cd"
     r"|(?<![ァ-ヶー])ドラマ(?![ァ-ヶー])"
-    r"|\b(?:audio|voice|mini)\s*drama\b|\bdrama\s*(?:track|part|cd)\b|[(\[（【]\s*drama\s*[)\]）】]"
-    r"|广播剧|廣播劇|voice\s*message|ボイスメッセージ|(?<![ァ-ヶー])ラジオ(?![ァ-ヶー])|雑談|杂谈|朗読|朗读|コメント(?:動画|トラック|ボイス)?|\bskit\b|语音|語音",
+    r"|\b(?:audio|voice|mini|bonus)\s*drama\b|\bdrama\s*(?:track|part|cd)\b|[(\[（【]\s*drama\s*[)\]）】]"
+    r"|广播剧|廣播劇|voice\s*message|ボイスメッセージ|(?<![ァ-ヶー])ラジオ(?![ァ-ヶー])|雑談|杂谈|朗読|朗读|コメント(?:動画|トラック|ボイス)?|\bskit\b|语音|語音|座談会|オーディオコメンタリー|audio\s*commentary"
+    r"|^\s*(?:opening|ending|overture|interlude|encore|アンコール[!!！]*)(?:\s*[\d①-⑩]+)?(?:\s*[（(\[][^）)\]]*live[^）)\]]*[）)\]])?\s*$"
+    r"|[（(\[]\s*(?:\d+\s*秒)?片段\s*[）)\]]",
+    re.I,
+)
+_NON_SONG_QA = re.compile(
+    r"(?:^|\b)(?:cloudmusic-qa|queue\s+verification|fixture\s*\d+|pipeline-qa|system-qa|nd\s+workflow\s+qa)(?:\b|$)",
     re.I,
 )
 _NON_SONG_TALK_ALBUM = re.compile(
@@ -121,17 +137,28 @@ def song_key(title: str, artist: str) -> tuple[str, str]:
     return loose_title(t), (ak[0] if ak else "")
 
 
-def is_non_song(title: Any, artist: Any = "", album: Any = "", duration: Any = 0) -> bool:
-    """自动推荐非歌曲过滤单一真源：只挡纯伴奏、一小时直播/超长合集、MC/谈话音轨；放行 TV Size 与正规长曲。"""
-    del artist
+def is_karaoke_or_inst(title: Any, artist: Any = "", album: Any = "") -> bool:
+    """卡拉OK / 纯伴奏 / 无人声版本判定（同时看歌名、歌手与专辑，拦住标题伪装成原唱的卡拉OK翻录如 karaoke SESH）。"""
     t = music_title_clean._nfkc(title)  # noqa: SLF001
+    ar = music_title_clean._nfkc(artist)  # noqa: SLF001
+    al = music_title_clean._nfkc(album)  # noqa: SLF001
+    all_text = f"{t} {ar} {al}".strip()
+    return bool(all_text and _NON_SONG_INST.search(all_text))
+
+
+def is_non_song(title: Any, artist: Any = "", album: Any = "", duration: Any = 0) -> bool:
+    """自动推荐与随机播放非歌曲过滤单一真源：只挡纯伴奏/卡拉OK/无人声、一小时直播/超长合集、MC/广播剧/谈话/过场/试听片段/QA 夹具；放行 TV Size 与正规长曲。"""
+    t = music_title_clean._nfkc(title)  # noqa: SLF001
+    ar = music_title_clean._nfkc(artist)  # noqa: SLF001
     al = music_title_clean._nfkc(album)  # noqa: SLF001
     both = f"{t} {al}".strip()
-    if both and _NON_SONG_INST.search(both):
+    if is_karaoke_or_inst(t, ar, al):
         return True
     if (t and _NON_SONG_STREAM_TITLE.search(t)) or (al and _NON_SONG_STREAM_ALBUM.search(al)):
         return True
     if (t and _NON_SONG_TALK_TITLE.search(t)) or (al and _NON_SONG_TALK_ALBUM.search(al)):
+        return True
+    if _NON_SONG_QA.search(f"{t} {ar} {al}"):
         return True
     dur = _dur(duration)
     if dur is not None:
@@ -142,10 +169,11 @@ def is_non_song(title: Any, artist: Any = "", album: Any = "", duration: Any = 0
     return False
 
 
-def version_tags(title: str, album: str = "") -> frozenset[str]:
-    """歌名和专辑名里写着的版本：live、inst、remix、acoustic、short。Cover 不算（曲库里常常不写）。"""
+def version_tags(title: str, album: str = "", artist: str = "") -> frozenset[str]:
+    """歌名和专辑名里写着的版本：live、inst、remix、acoustic、short。inst 同时检查歌手栏（如 karaoke SESH）。Cover 不算。"""
     text = f"{title or ''} {album or ''}"
-    return frozenset(k for k, rx in _STRONG.items() if rx.search(text))
+    inst_text = f"{text} {artist or ''}"
+    return frozenset(k for k, rx in _STRONG.items() if rx.search(inst_text if k == "inst" else text))
 
 
 def _dur(value: Any) -> float | None:
@@ -182,13 +210,19 @@ class Item:
         return cls(title=t, artist=a, duration=d, album=al,
                    title_key=loose_title(t), exact_key=key(t),
                    artists=tuple(artist_keys(a)), hay=key(a) + "|" + key(t),
-                   tags=version_tags(t, al), title_tags=version_tags(t), junk=is_non_song(t, a, al, d or 0), row=row or {})
+                   tags=version_tags(t, al, a), title_tags=version_tags(t), junk=is_non_song(t, a, al, d or 0), row=row or {})
 
 
 def _artists_meet(a: Item, b: Item) -> bool:
+    """两首的歌手栏里有没有同一个人：拆开合唱后任一位重合，或一位的名字包含另一位。"""
     if set(a.artists) & set(b.artists):
         return True
-    return any(len(k) >= 2 and k in b.hay for k in a.artists) or any(len(k) >= 2 and k in a.hay for k in b.artists)
+    return any(len(x) >= 2 and len(y) >= 2 and (x in y or y in x) for x in a.artists for y in b.artists)
+
+
+def same_singer(a: Any, b: Any) -> bool:
+    """两个歌手栏里有没有同一个人。"""
+    return _artists_meet(Item.of("", a), Item.of("", b))
 
 
 def same(a: Item, b: Item) -> bool:
@@ -199,11 +233,17 @@ def same(a: Item, b: Item) -> bool:
     if gap is not None and gap > DIFFERENT_CUT_SEC:
         return False
     close = gap is not None and gap <= SAME_RECORDING_SEC
-    if a.junk != b.junk or a.title_tags != b.title_tags:
+    if a.junk != b.junk or a.title_tags != b.title_tags or ("inst" in a.tags) != ("inst" in b.tags):
         return False
     if a.tags != b.tags and not close:
         return False
-    return close or _artists_meet(a, b)
+    return _artists_meet(a, b) or (close and _same_release(a, b))
+
+
+def _same_release(a: Item, b: Item) -> bool:
+    """同一张专辑（不是拿歌名当专辑名的单曲）里的这首：歌手写法不同也是同一个录音。"""
+    al = loose_title(a.album)
+    return bool(al) and al == loose_title(b.album) and al != a.title_key
 
 
 def _rank(want: Item, cand: Item) -> tuple:
@@ -303,8 +343,16 @@ def prefer_library(tracks: list[dict[str, Any]], index: Index | None) -> list[di
     for tr in tracks or []:
         row = index.find_track(tr) if isinstance(tr, dict) and str(tr.get("id") or "").startswith("online:") else None
         if row:
-            out.append(public(row) | {"onlineId": tr["id"], "onlineProvider": str(tr.get("provider") or ""),
-                                      "releaseDate": str(tr.get("releaseDate") or "")})
+            extra: dict[str, Any] = {
+                "onlineId": tr["id"],
+                "onlineProvider": str(tr.get("provider") or ""),
+                "releaseDate": str(tr.get("releaseDate") or ""),
+            }
+            if tr.get("coverArt"):
+                extra["onlineCover"] = str(tr["coverArt"])
+            if tr.get("onlineAlbumId"):
+                extra["onlineAlbumId"] = str(tr["onlineAlbumId"])
+            out.append(public(row) | extra)
         else:
             out.append(tr)
     return out

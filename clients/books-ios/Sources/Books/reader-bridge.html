@@ -1,0 +1,1109 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>书箱</title>
+<!--
+  箱庭 iOS 离线阅读器桥接层 v3（Apple Books 原生质感版）。
+  - 排版内核：与 Web 端逐字节同一份上游 foliate-js；
+  - 认知与真 <ruby> 核心：与 Web 端共用 `./books-core.js`，通过 CFI NodeFilter 保证真 <ruby> 注入 0 漂移；
+  - 翻页动效：彻底关闭 foliate-js 竖排垂直滚动动画，所有平推 / 3D 卷页 / 淡入由原生 120Hz UIKit 接管；
+  - 固定安全区：顶部/底部由原生锁死物理安全区，切换工具栏/状态栏时正文 0px 跳动。
+-->
+<style>
+  :root {
+    --bg: #F7F4EE;
+    --top: env(safe-area-inset-top, 44px);
+    --bottom: env(safe-area-inset-bottom, 24px);
+    --chrome-top: 10px;
+    --chrome-bottom: 22px;
+  }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg);
+    -webkit-text-size-adjust: 100%;
+    touch-action: manipulation;
+  }
+  foliate-view {
+    position: fixed;
+    left: 0;
+    right: 0;
+    /* 贴近 Apple Books 的舒展版心：工具栏真正浮在内容上，释放约 50pt 垂直阅读面积。 */
+    top: calc(var(--top) + var(--chrome-top));
+    bottom: calc(var(--bottom) + var(--chrome-bottom));
+    display: block;
+  }
+</style>
+</head>
+<body>
+<script type="module">
+import './foliate-js/view.js'
+import { EPUB } from './foliate-js/epub.js'
+import { Overlayer } from './foliate-js/overlayer.js'
+import * as CFI from './foliate-js/epubcfi.js'
+import {
+  THEMES,
+  HL_COLORS,
+  FACES,
+  FURIGANA_STYLES,
+  PAGE_TRANSITIONS,
+  LETTER_SPACINGS,
+  PARA_SPACINGS,
+  normalizeChapterTitle,
+  turnAction,
+  buildBookCSS,
+  installRubySafeCFI, preparePagination, textAtPoint,
+  buildParagraphIndex,
+  locateRange,
+  drawCueDotted,
+  mountFuriganaLayer,
+  clearFuriganaLayer,
+  stripFuriganaForWord,
+  extractBaseTextFromRange,
+  resolveRubyTap,
+  resolveOriginalRubyTap,
+  resolveWordAtPoint,
+  collectChapterSentences,
+  rangeForSentence,
+  trackSpeech,
+} from './books-core.js'
+
+const post = (type, payload = {}) => {
+  try { window.webkit.messageHandlers.readerBridge.postMessage({ type, ...payload }) } catch { /* 调试环境 */ }
+}
+window.addEventListener('error', (e) => post('error', { message: String(e?.message || e) }))
+window.addEventListener('unhandledrejection', (e) => post('error', { message: String(e?.reason?.message || e?.reason || '未知错误') }))
+
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v))
+const darkScheme = matchMedia('(prefers-color-scheme: dark)')
+const MARGINS = { narrow: [10, 3], medium: [16, 6], wide: [26, 9] }
+const MARGIN_MAX_INLINE = { narrow: '960px', medium: '760px', wide: '620px' }
+const HORIZONTAL_CSS = `
+    html, body { writing-mode: horizontal-tb !important; -webkit-writing-mode: horizontal-tb !important; direction: ltr !important; }
+    body * { writing-mode: inherit !important; -webkit-writing-mode: inherit !important; }
+    img, svg { max-width: 100% !important; height: auto !important; }
+`
+
+let view = null
+let bookFile = null
+let streamBookId = null
+let bookLang = 'ja'
+let maxColumnCount = 1
+let prefs = normPrefs()
+let lastAnnotationAt = 0
+let tapTimer
+let lastWordTapCandidate = { at: 0, x: 0, y: 0 }
+let bookDir = 'ltr'
+let vertical = false
+let backVisible = false
+let turning = false
+let bookmarks = []
+let searchVersion = 0
+let searchWork = Promise.resolve()
+let searchHit = null
+let layoutWork = Promise.resolve()
+let layoutPending = false
+let lastSelectionActive = false
+let ttsState = { index: -1, sentences: [] }
+const hlByCfi = new Map()
+const hlIndex = new Map()
+const cueMap = new Map()
+const cogKeys = new Map()
+const sectionEnh = new Map()
+const pIndexByDoc = new WeakMap()
+
+function getPIndex(doc, forceRebuild = false) {
+  if (!doc) return null
+  if (!forceRebuild && pIndexByDoc.has(doc)) return pIndexByDoc.get(doc)
+  const idx = buildParagraphIndex(doc)
+  pIndexByDoc.set(doc, idx)
+  return idx
+}
+
+function paintCognition(index) {
+  const content = view?.renderer?.getContents?.()?.find((x) => x.index === index)
+  if (!content?.doc || !content?.overlayer) return
+  const { doc, overlayer } = content
+  const prev = cogKeys.get(index)
+  if (prev) for (const k of prev) overlayer.remove(k)
+  clearFuriganaLayer(content)
+  const keys = new Set()
+  if (prefs.aidMode === 'off') {
+    pIndexByDoc.delete(doc)
+    cogKeys.set(index, keys)
+    return
+  }
+  const enh = sectionEnh.get(index)
+  if (!enh) {
+    cogKeys.set(index, keys)
+    return
+  }
+
+  // 1) 先注入真原生 <ruby data-hk-furi>（送り仮名拆分 + OpenType ruby 字形）
+  const furiCues = enh.furiganaCues || enh.furigana_cues || []
+  if (prefs.furiganaMode !== 'off' && furiCues.length) {
+    mountFuriganaLayer(content, furiCues)
+  }
+
+  // 2) 在最新真 <ruby> DOM 上建段落索引并绘制左侧极细误读微点线
+  const pIndex = getPIndex(doc, true)
+  let wm = 'horizontal-tb'
+  try { wm = getComputedStyle(doc.body).writingMode || 'horizontal-tb' } catch { wm = 'horizontal-tb' }
+  const isDark = themeID() === 'night'
+  const cueColor = isDark ? 'rgb(232 178 88 / 0.48)' : 'rgb(186 124 38 / 0.50)'
+
+  for (const cue of enh.inlineCues || enh.inline_cues || []) {
+    const pIdx = Number.isInteger(cue.pIdx) ? cue.pIdx : (Number.isInteger(cue.p_idx) ? cue.p_idx : null)
+    const offset = Number(cue.offset || 0)
+    const range = locateRange(pIndex, { surface: cue.surface, pIdx, offset, sentence: cue.sentence || '' })
+      || (cue.sentence ? locateRange(pIndex, { surface: cue.sentence, pIdx }) : null)
+    if (!range) continue
+    const k = `hk-cue:${index}:${cue.id}`
+    cueMap.set(k, cue)
+    overlayer.add(k, range, () => drawCueDotted(range, { writingMode: wm, color: cueColor }), {})
+    keys.add(k)
+  }
+  cogKeys.set(index, keys)
+}
+
+function normPrefs(p = {}) {
+  return {
+    theme: Object.hasOwn(THEMES, p.theme) ? p.theme : 'auto',
+    font: clamp(Number(p.font) || 100, 75, 180),
+    flow: p.flow === 'scrolled' ? 'scrolled' : 'paginated',
+    face: Object.hasOwn(FACES, p.face) ? p.face : 'book',
+    lineHeight: [1.5, 1.75, 2].includes(p.lineHeight) ? p.lineHeight : 1.75,
+    margin: Object.hasOwn(MARGINS, p.margin) ? p.margin : 'medium',
+    letterSpacing: Object.hasOwn(LETTER_SPACINGS, p.letterSpacing) ? p.letterSpacing : 'normal',
+    paraSpacing: Object.hasOwn(PARA_SPACINGS, p.paraSpacing) ? p.paraSpacing : 'normal',
+    customFont: typeof p.customFont === 'string' ? p.customFont.trim() : '',
+    writingMode: p.writingMode === 'horizontal' ? 'horizontal' : 'auto',
+    turnMode: p.turnMode === 'ltr' ? 'ltr' : 'book',
+    aidMode: p.aidMode === 'off' ? 'off' : 'adaptive',
+    furiganaMode: ['smart', 'all', 'off'].includes(p.furiganaMode) ? p.furiganaMode : 'smart',
+    furiganaStyle: Object.hasOwn(FURIGANA_STYLES, p.furiganaStyle) ? p.furiganaStyle : 'blend',
+    pageTransition: Object.hasOwn(PAGE_TRANSITIONS, p.pageTransition) ? p.pageTransition : 'slide',
+    tapLookup: p.tapLookup === 'doubleTap' ? 'doubleTap' : 'single',
+  }
+}
+
+function themeID() {
+  return prefs.theme === 'auto' ? (darkScheme.matches ? 'night' : 'paper') : prefs.theme
+}
+
+function customFontURL() {
+  if (!prefs.customFont) return ''
+  return `hakoniwa-book://app/font/${encodeURIComponent(prefs.customFont)}`
+}
+
+function applyPrefs() {
+  document.documentElement.style.setProperty('--bg', THEMES[themeID()].bg)
+  const renderer = view?.renderer
+  if (!renderer) return
+  renderer.setStyles?.(buildBookCSS({
+    themeId: themeID(),
+    font: prefs.font,
+    face: prefs.face,
+    lineHeight: prefs.lineHeight,
+    letterSpacing: prefs.letterSpacing,
+    paraSpacing: prefs.paraSpacing,
+    customFontURL: customFontURL(),
+    customFontName: prefs.customFont ? 'HakoniwaUserFont' : '',
+    horizontal: false,
+    iosTouchCallout: true,
+    furiganaStyle: prefs.furiganaStyle,
+  }))
+  const [margin, gap] = MARGINS[prefs.margin]
+  const maxInline = MARGIN_MAX_INLINE[prefs.margin] || '760px'
+  const effectiveCols = (prefs.flow === 'paginated' && !vertical && maxColumnCount > 1 && window.innerWidth >= 960) ? String(maxColumnCount) : '1'
+  for (const [key, value] of Object.entries({ flow: prefs.flow, margin: `${margin}px`, gap: `${gap}%`, 'max-inline-size': maxInline, 'max-column-count': effectiveCols })) {
+    if (renderer.getAttribute(key) !== value) renderer.setAttribute(key, value)
+  }
+  // 关键：iOS 分页模式的全部动画由 120Hz 原生 UIKit 接管，永久关闭 paginator.js 的垂直/水平 JS 滚动动画
+  renderer.toggleAttribute('animated', false)
+}
+
+darkScheme.addEventListener('change', applyPrefs)
+
+const nextFrames = (n = 2) => new Promise((resolve) => {
+  let done = false
+  const finish = () => { if (!done) { done = true; resolve() } }
+  // macOS 窗口被遮挡或无显示环境时 rAF 可能被节流暂停，超时兜底确保 stepPage 永不死等。
+  const timer = setTimeout(finish, Math.max(45, n * 35))
+  const step = (k) => {
+    if (done) return
+    if (k <= 0) { clearTimeout(timer); finish() }
+    else requestAnimationFrame(() => step(k - 1))
+  }
+  step(n)
+})
+
+function flattenToc(items, depth = 0, out = []) {
+  for (const it of items || []) {
+    out.push({ label: normalizeChapterTitle(it.label) || '（无题）', href: String(it.href || ''), depth })
+    if (it.subitems?.length) flattenToc(it.subitems, depth + 1, out)
+  }
+  return out
+}
+
+function hasLiveSelection() {
+  try {
+    return (view?.renderer?.getContents?.() || []).some(({ doc }) => {
+      const s = doc?.getSelection?.()
+      return Boolean(s && !s.isCollapsed && s.rangeCount)
+    })
+  } catch { return false }
+}
+
+function syncSelectionState() {
+  const active = hasLiveSelection()
+  if (active !== lastSelectionActive) {
+    lastSelectionActive = active
+    post('selectionState', { active })
+  }
+}
+
+function frameRect(doc) {
+  try { return doc?.defaultView?.frameElement?.getBoundingClientRect() || { left: 0, top: 0 } } catch { return { left: 0, top: 0 } }
+}
+
+function rectOf(range) {
+  try {
+    const r = range.getBoundingClientRect()
+    const f = frameRect(range.startContainer?.ownerDocument)
+    return { x: f.left + r.left, y: f.top + r.top, width: r.width, height: r.height }
+  } catch { return null }
+}
+
+function indexOfCfi(cfi) {
+  if (hlIndex.has(cfi)) return hlIndex.get(cfi)
+  let idx = null
+  try { idx = view.resolveNavigation(cfi)?.index ?? null } catch { idx = null }
+  hlIndex.set(cfi, idx)
+  return idx
+}
+
+function drawHighlight(h) {
+  hlByCfi.set(h.cfi, h)
+  return view?.addAnnotation({ value: h.cfi }).catch(() => {})
+}
+
+/**
+ * 分页模式下拦截传入 foliate-js paginator 的触摸拖动（不 preventDefault touchstart 以保留原生选字和点击），
+ * 彻底杜绝 paginator.js 在竖排书上把横向滑动误滚成上下翻页！所有水平滑动交给原生 120Hz UIKit。
+ */
+function guardPaginatorTouch(doc) {
+  const scaled = () => (window.visualViewport?.scale || 1) > 1.02
+  const stopPaginator = (e) => {
+    if (prefs.flow !== 'paginated' || scaled() || e.touches.length > 1 || hasLiveSelection()) return
+    e.stopImmediatePropagation()
+  }
+  doc.addEventListener('touchstart', stopPaginator, { capture: true, passive: true })
+  doc.addEventListener('touchmove', stopPaginator, { capture: true, passive: true })
+  doc.addEventListener('touchend', stopPaginator, { capture: true, passive: true })
+}
+
+async function imageElementToDataURL(img) {
+  try {
+    const src = img?.currentSrc || img?.getAttribute?.('src') || ''
+    if (!src) return ''
+    if (src.startsWith('data:image/')) return src
+    const resp = await fetch(src)
+    if (resp.ok) {
+      const blob = await resp.blob()
+      return await new Promise((resolve) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(String(reader.result || ''))
+        reader.onerror = () => resolve('')
+        reader.readAsDataURL(blob)
+      })
+    }
+  } catch { /* fallback canvas */ }
+  try {
+    const w = img.naturalWidth || img.width || 0
+    const h = img.naturalHeight || img.height || 0
+    if (w < 16 || h < 16) return ''
+    const c = document.createElement('canvas')
+    c.width = w
+    c.height = h
+    c.getContext('2d')?.drawImage(img, 0, 0)
+    return c.toDataURL('image/png')
+  } catch { return '' }
+}
+
+function onSectionLoad({ doc, index }) {
+  if (prefs.writingMode === 'horizontal' && doc.head) {
+    const style = doc.createElement('style')
+    style.textContent = HORIZONTAL_CSS
+    doc.head.append(style)
+  }
+  // 排版前先注入已缓存的真 <ruby> 注音，彻底避免翻页后二次重排闪烁
+  const cachedEnh = sectionEnh.get(index)
+  if (cachedEnh && prefs.aidMode !== 'off' && prefs.furiganaMode !== 'off') {
+    const furiCues = cachedEnh.furiganaCues || cachedEnh.furigana_cues || []
+    if (furiCues.length) {
+      try {
+        mountFuriganaLayer({ doc }, furiCues)
+      } catch { /* ignore */ }
+    }
+  }
+  guardPaginatorTouch(doc)
+  try { vertical = /^vertical/.test(getComputedStyle(doc.body).writingMode) } catch { /* ignore */ }
+  applyPrefs()
+  post('section', { vertical })
+
+  let selTimer = 0
+  let hadSelection = false
+  let lastSelectionClearedAt = 0
+  let pointerDownPos = null
+  doc.addEventListener('pointerdown', (e) => {
+    pointerDownPos = { x: e.clientX, y: e.clientY }
+  }, { passive: true })
+  const checkSelection = () => {
+    syncSelectionState()
+    const sel = doc.getSelection?.()
+    if (!sel || sel.isCollapsed || !sel.rangeCount) {
+      if (hadSelection) {
+        hadSelection = false
+        lastSelectionClearedAt = Date.now()
+        post('selectionCleared')
+      }
+      return
+    }
+    const range = sel.getRangeAt(0)
+    const quote = extractBaseTextFromRange(range) || sel.toString().replace(/\s+\n/g, '\n').trim()
+    if (!quote) return
+    let cfi = ''
+    try { cfi = view.getCFI(index, range) } catch { cfi = '' }
+    if (!cfi) return
+    const chapter = normalizeChapterTitle(view.getProgressOf?.(index, range)?.tocItem?.label || view.lastLocation?.tocItem?.label || '')
+    let pIdx = null
+    let paragraph = ''
+    try {
+      const pIndex = getPIndex(doc)
+      const sn = range.startContainer?.nodeType === 3 ? range.startContainer : null
+      const found = sn ? pIndex?.paragraphs?.find((p) => p.segs.some((s) => s.node === sn)) : null
+      if (found) { pIdx = found.pIdx; paragraph = found.text.slice(0, 800) }
+    } catch { /* ignore */ }
+    hadSelection = true
+    post('selection', {
+      cfi,
+      quote: quote.slice(0, 4000),
+      chapterTitle: chapter,
+      rect: rectOf(range),
+      vertical,
+      pIdx,
+      paragraph,
+    })
+  }
+  doc.addEventListener('selectionchange', () => {
+    syncSelectionState()
+    clearTimeout(selTimer)
+    selTimer = setTimeout(checkSelection, 220)
+  })
+
+  // 正文点词优先，空白处与注脚仍立即响应；拖选文字与取消选区不误触发翻页或查词。
+  doc.addEventListener('click', (e) => {
+    clearTimeout(tapTimer)
+    if (turning || layoutPending) return
+    if (pointerDownPos && Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y) > 6) {
+      pointerDownPos = null
+      return
+    }
+    pointerDownPos = null
+    if (Date.now() - lastSelectionClearedAt < 260) return
+    const a = e.target?.closest?.('a[href]')
+    if (a) {
+      const href = a.getAttribute('href') || ''
+      const isNote = a.getAttribute('epub:type')?.includes('noteref') || a.getAttribute('role') === 'doc-noteref'
+      if (href.startsWith('#') && href.slice(1)) {
+        const tgt = doc.getElementById(href.slice(1))
+        const epType = tgt?.getAttribute('epub:type') || ''
+        if (tgt && (isNote || /note|footnote|endnote|rearnote/.test(epType))) {
+          e.preventDefault(); e.stopPropagation()
+          const noteText = String(tgt.textContent || '').replace(/\s+/g, ' ').trim()
+          if (noteText) { post('footnote', { text: noteText }); return }
+        }
+      }
+      return
+    }
+    const sel = doc.getSelection?.()
+    if (sel && !sel.isCollapsed) return
+
+    // 0) 点正文插图 -> 原生全屏灯箱（支持双指缩放）
+    const tappedImg = e.target?.closest?.('img')
+    if (tappedImg && (tappedImg.naturalWidth || tappedImg.width || 0) >= 48) {
+      e.preventDefault(); e.stopPropagation()
+      lastAnnotationAt = Date.now()
+      void imageElementToDataURL(tappedImg).then((dataURL) => {
+        if (dataURL) post('imageTap', { dataURL })
+      })
+      return
+    }
+
+    const f = frameRect(doc)
+    const offsetRect = (r) => r ? { x: f.left + r.left, y: f.top + r.top, width: r.width, height: r.height } : null
+    const x = f.left + e.clientX
+    const y = f.top + e.clientY
+    const w = window.innerWidth
+    // 桌面宽屏限制边缘热区上限（≤ 96px），避免 1400px 宽屏上左右各 336px 无法点词查词。
+    const edgeW = Math.min(w * 0.24, 96)
+    const inLeftEdge = prefs.flow === 'paginated' && x < edgeW
+    const inRightEdge = prefs.flow === 'paginated' && x > w - edgeW
+
+    // 1) 分页模式下左右 24% 边缘区永远 0ms 瞬时翻页，绝不被查词/注音劫持或拖慢 330ms
+    if (inLeftEdge) {
+      post('edgeTap', { zone: 'left' })
+      return
+    }
+    if (inRightEdge) {
+      post('edgeTap', { zone: 'right' })
+      return
+    }
+
+    // 2) 中央阅读区直接点到智能 <ruby data-hk-furi> 或原书自带 <ruby>：0ms 弹出轻查词浮卡
+    const hkRuby = prefs.aidMode !== 'off' ? e.target?.closest?.('ruby[data-hk-furi]') : null
+    if (hkRuby) {
+      const hit = resolveRubyTap(doc, hkRuby, getPIndex(doc))
+      if (hit && hit.surface) {
+        lastAnnotationAt = Date.now()
+        post('wordTap', {
+          surface: hit.surface,
+          sentence: hit.sentence || '',
+          paragraph: hit.paragraph || '',
+          pIdx: Number.isInteger(hit.pIdx) ? hit.pIdx : null,
+          chapterIndex: index,
+          rect: offsetRect(hit.rect),
+        })
+        return
+      }
+    }
+    const origRuby = e.target?.closest?.('ruby:not([data-hk-furi])')
+    if (origRuby) {
+      const hit = resolveOriginalRubyTap(doc, origRuby, getPIndex(doc))
+      if (hit && hit.surface) {
+        lastAnnotationAt = Date.now()
+        post('wordTap', {
+          surface: hit.surface,
+          sentence: hit.sentence || '',
+          paragraph: hit.paragraph || '',
+          pIdx: Number.isInteger(hit.pIdx) ? hit.pIdx : null,
+          chapterIndex: index,
+          rect: offsetRect(hit.rect),
+        })
+        return
+      }
+    }
+
+    const now = Date.now()
+    const isDoubleTap = (now - lastWordTapCandidate.at) < 280
+      && Math.hypot(x - lastWordTapCandidate.x, y - lastWordTapCandidate.y) < 30
+    lastWordTapCandidate = isDoubleTap ? { at: 0, x: 0, y: 0 } : { at: now, x, y }
+
+    // 3) 中央阅读区全词查词（single 模式单点文字即查、点空白切工具栏；doubleTap 模式双击文字查词）
+    if (isDoubleTap || prefs.tapLookup === 'single') {
+      const hit = resolveWordAtPoint(doc, e.clientX, e.clientY, bookLang, getPIndex(doc))
+      if (hit && hit.surface) {
+        lastAnnotationAt = Date.now()
+        post('wordTap', {
+          surface: hit.surface,
+          sentence: hit.sentence || '',
+          paragraph: hit.paragraph || '',
+          pIdx: Number.isInteger(hit.pIdx) ? hit.pIdx : null,
+          chapterIndex: index,
+          rect: offsetRect(hit.rect),
+        })
+        return
+      }
+    }
+
+    const delay = prefs.tapLookup !== 'single' && !isDoubleTap && textAtPoint(doc, e.clientX, e.clientY) ? 220 : 0
+    tapTimer = setTimeout(() => {
+      if (now - lastAnnotationAt < 150 || !doc.defaultView || !doc.getSelection()?.isCollapsed) return
+      post('tap', { zone: 'center' })
+    }, delay)
+  })
+}
+
+function setBack(visible) {
+  if (backVisible === visible) return
+  backVisible = visible
+  post('history', { canGoBack: visible })
+}
+
+function bookmarkLocation() {
+  const location = view?.lastLocation
+  if (!location?.cfi) return { cfi: '', ids: [], excerpt: '' }
+  const { cfi, range } = location
+  let start = cfi
+  let end = cfi
+  try {
+    start = CFI.collapse(cfi) || cfi
+    end = CFI.collapse(cfi, true) || cfi
+  } catch { start = cfi; end = cfi }
+  const ids = bookmarks.filter((mark) => {
+    try { return CFI.compare(mark.cfi, start) >= 0 && CFI.compare(mark.cfi, end) <= 0 }
+    catch { return mark.cfi === start }
+  }).map((mark) => mark.id)
+  return { cfi: start, ids, excerpt: extractBaseTextFromRange(range).slice(0, 160) }
+}
+
+function updateBookmarkLocation() { post('bookmarkLocation', bookmarkLocation()) }
+
+function removeSearchHit() {
+  if (!searchHit) return
+  const value = searchHit
+  searchHit = null
+  const highlight = hlByCfi.get(value)
+  if (highlight) void drawHighlight(highlight)
+  else void view?.deleteAnnotation({ value }).catch(() => {})
+}
+
+function stopSearch() {
+  const version = ++searchVersion
+  removeSearchHit()
+  view?.clearSearch()
+  return version
+}
+
+async function jump(target, hit = false) {
+  const v = view
+  if (!v?.lastLocation || turning || layoutPending) return
+  const before = v.lastLocation.cfi
+  v.history.replaceState(before)
+  const version = stopSearch()
+  await searchWork
+  if (version !== searchVersion || v !== view) return
+  if (hit) {
+    searchHit = target
+    await v.addAnnotation({ value: target })
+  }
+  const resolved = await v.goTo(target)
+  if (resolved && v.lastLocation?.cfi !== before) setBack(v.history.canGoBack)
+}
+
+async function buildStreamEpubBook(bookId) {
+  const manifestRes = await fetch(`hakoniwa-book://app/epub/${bookId}/manifest.json`)
+  if (!manifestRes.ok) return null
+  const manifest = await manifestRes.json()
+  const sizes = manifest?.sizes || {}
+  const keys = Object.keys(sizes)
+  if (!keys.length) return null
+  const keyMap = new Map(keys.map((k) => [k, Number(sizes[k]) || 0]))
+  const resolveEntryKey = (name) => {
+    const clean = String(name || '').replace(/^\/+/, '')
+    if (keyMap.has(clean)) return clean
+    try {
+      const decoded = decodeURIComponent(clean)
+      if (keyMap.has(decoded)) return decoded
+    } catch { /* ignore */ }
+    return null
+  }
+  const entryURL = (key) => `hakoniwa-book://app/epub/${bookId}/entry/${key.split('/').map(encodeURIComponent).join('/')}`
+  const loader = {
+    loadText: async (name) => {
+      const key = resolveEntryKey(name)
+      if (!key) return null
+      const r = await fetch(entryURL(key))
+      return r.ok ? r.text() : null
+    },
+    loadBlob: async (name) => {
+      const key = resolveEntryKey(name)
+      if (!key) return null
+      const r = await fetch(entryURL(key))
+      return r.ok ? r.blob() : null
+    },
+    getSize: (name) => {
+      const key = resolveEntryKey(name)
+      return key ? (keyMap.get(key) ?? 0) : 0
+    },
+  }
+  return new EPUB(loader).init()
+}
+
+async function mountView(cfi, { chapterIndex = null, fraction = 0 } = {}) {
+  const old = view
+  const v = document.createElement('foliate-view')
+  view = v
+  old?.close()
+  old?.remove()
+  hlIndex.clear()
+  document.body.append(v)
+  v.addEventListener('load', (e) => { if (v !== view) return; onSectionLoad(e.detail) })
+  v.addEventListener('relocate', ({ detail }) => {
+    if (v !== view) return
+    const loc = detail?.location
+    const pageLabel = detail?.pageItem?.label || (loc?.total > 0 ? `${loc.current + 1}/${loc.total}` : '')
+    post('relocate', {
+      cfi: detail?.cfi || '',
+      fraction: Number(detail?.fraction) || 0,
+      chapterTitle: normalizeChapterTitle(detail?.tocItem?.label || ''),
+      pageLabel: String(pageLabel),
+      tocHref: String(detail?.tocItem?.href || ''),
+      selecting: hasLiveSelection(),
+    })
+    const chIdx = detail?.section?.current ?? detail?.index ?? indexOfCfi(detail?.cfi) ?? 0
+    post('chapterContext', { index: Math.max(0, chIdx), excerpt: extractBaseTextFromRange(detail?.range).slice(0, 400) })
+    updateBookmarkLocation()
+  })
+  v.addEventListener('create-overlay', ({ detail: { index } }) => {
+    for (const h of hlByCfi.values()) if (indexOfCfi(h.cfi) === index) void drawHighlight(h)
+    if (searchHit && !hlByCfi.has(searchHit) && indexOfCfi(searchHit) === index)
+      void v.addAnnotation({ value: searchHit }).catch(() => {})
+    paintCognition(index)
+  })
+  v.addEventListener('draw-annotation', ({ detail: { draw, annotation } }) => {
+    const h = hlByCfi.get(annotation.value)
+    if (annotation.value === searchHit) draw(Overlayer.highlight, { color: 'rgb(241 201 78)' })
+    else if (h) draw(Overlayer.highlight, { color: HL_COLORS[h.color] || HL_COLORS.amber })
+  })
+  v.addEventListener('show-annotation', ({ detail }) => {
+    const val = String(detail?.value || '')
+    if (val.startsWith('hk-cue:')) {
+      const cue = cueMap.get(val)
+      if (cue) { lastAnnotationAt = Date.now(); post('cueTap', { cue }) }
+      return
+    }
+    if (!hlByCfi.has(val)) return
+    lastAnnotationAt = Date.now()
+    post('highlightTap', { cfi: val })
+  })
+  v.addEventListener('external-link', (e) => {
+    e.preventDefault()
+    post('externalLink', { href: String(e.detail?.href_ || e.detail?.a?.href || '') })
+  })
+  let source = null
+  if (streamBookId) {
+    try { source = await buildStreamEpubBook(streamBookId) } catch { source = null }
+  }
+  await v.open(source || bookFile)
+  installRubySafeCFI(v, CFI)
+  preparePagination(v)
+  v.renderer.setAttribute('max-inline-size', '900px')
+  v.renderer.setAttribute('max-column-count', String(maxColumnCount))
+  applyPrefs()
+  bookDir = prefs.writingMode === 'horizontal' ? 'ltr' : (v.book.dir || 'ltr')
+  const numSections = v.book?.sections?.length || 0
+  const safeCh = Number.isInteger(chapterIndex) && chapterIndex >= 0 && chapterIndex < numSections ? chapterIndex : null
+  // Foliate 会把无法解析的 CFI 静默当作初次打开。先校验，再按章节、全书进度回退。
+  const ratio = clamp(Number(fraction) || 0, 0, 1)
+  const byProgress = ratio > 0 ? { fraction: ratio } : null
+  const resolved = cfi && CFI.isCFI.test(cfi) ? await v.resolveNavigation(cfi) : null
+  const valid = Number.isInteger(resolved?.index) && resolved.index >= 0 && resolved.index < numSections
+  let target = valid ? cfi : null
+  // 早期听书记录只有章号。部分版本的同一书目在该位置是卷首插图。
+  // 有页内锚点时永远尊重它，包括用户主动读到的插图页。
+  if (valid && !cfi.includes('!/') && byProgress) {
+    const approximate = await v.resolveNavigation(byProgress)
+    if (approximate?.index > resolved.index) {
+      try {
+        const doc = await v.book.sections[resolved.index].createDocument()
+        if (!doc.body?.textContent?.trim() && doc.querySelector('svg, img')) target = byProgress
+      } catch { /* 无法预读时仍用章节锚点 */ }
+    }
+  }
+  const fallback = safeCh !== null && (safeCh > 0 || !byProgress) ? safeCh : byProgress
+  async function restore(location) {
+    if (location === 0) await v.goTo(0)
+    else await v.init({ lastLocation: location, showTextStart: true })
+  }
+  try {
+    await restore(target ?? fallback)
+  } catch (err) {
+    if (!target || target === fallback) throw err
+    await restore(fallback)
+  }
+  const title = v.book.metadata?.title
+  return { dir: bookDir, title: typeof title === 'string' ? title : Object.values(title || {})[0] || '',
+    toc: flattenToc(v.book.toc), vertical }
+}
+
+// 顶层触摸兜底拦截（防止空边距触摸落入 paginator）与外层空白点击兜底（上下边距不再是死区）
+guardPaginatorTouch(document)
+document.addEventListener('click', (e) => {
+  if (turning || layoutPending || hasLiveSelection()) return
+  if (e.target && e.target.closest?.('foliate-view')) return
+  const x = e.clientX
+  const w = window.innerWidth
+  if (prefs.flow === 'paginated' && x < w * 0.24) {
+    post('edgeTap', { zone: 'left' })
+  } else if (prefs.flow === 'paginated' && x > w * 0.76) {
+    post('edgeTap', { zone: 'right' })
+  } else {
+    post('tap', { zone: 'center' })
+  }
+})
+window.addEventListener('resize', () => {
+  if (view?.renderer && maxColumnCount > 1) applyPrefs()
+})
+
+window.reader = {
+  setInsets({ top = 44, bottom = 24, chromeTop = null, chromeBottom = null } = {}) {
+    document.documentElement.style.setProperty('--top', `${Math.max(0, Number(top) || 0)}px`)
+    document.documentElement.style.setProperty('--bottom', `${Math.max(0, Number(bottom) || 0)}px`)
+    if (chromeTop !== null) {
+      document.documentElement.style.setProperty('--chrome-top', `${Math.max(0, Number(chromeTop) || 0)}px`)
+    }
+    if (chromeBottom !== null) {
+      document.documentElement.style.setProperty('--chrome-bottom', `${Math.max(0, Number(chromeBottom) || 0)}px`)
+    }
+  },
+  setMaxColumns(count = 1) {
+    const next = Math.max(1, Math.min(2, Number(count) || 1))
+    if (next === maxColumnCount) return
+    maxColumnCount = next
+    applyPrefs()
+  },
+  async open({ url, cfi = '', chapterIndex = null, fraction = 0, prefs: p = {}, highlights = [], marks = [], language = '', bookId = 0 }) {
+    prefs = normPrefs(p)
+    bookmarks = marks
+    hlByCfi.clear()
+    cueMap.clear()
+    cogKeys.clear()
+    sectionEnh.clear()
+    ttsState = { index: -1, sentences: [] }
+    if (language) bookLang = String(language).slice(0, 2).toLowerCase()
+    applyPrefs()
+    for (const h of highlights) hlByCfi.set(h.cfi, h)
+    const isEpub = /\.epub$/i.test(new URL(url).pathname)
+    streamBookId = (isEpub && Number.isSafeInteger(bookId) && bookId !== 0) ? Number(bookId) : null
+    if (!streamBookId) {
+      const response = await fetch(url)
+      if (!response.ok) throw Error('本机书文件无法读取')
+      const blob = await response.blob()
+      bookFile = new File([blob], new URL(url).pathname.split('/').at(-1), { type: blob.type })
+    } else {
+      // 若流式 EPUB 初始化失败，再懒回退到整文件
+      try {
+        return await mountView(cfi, { chapterIndex, fraction })
+      } catch {
+        streamBookId = null
+        const response = await fetch(url)
+        if (!response.ok) throw Error('本机书文件无法读取')
+        const blob = await response.blob()
+        bookFile = new File([blob], new URL(url).pathname.split('/').at(-1), { type: blob.type })
+        return mountView(cfi, { chapterIndex, fraction })
+      }
+    }
+    return mountView(cfi, { chapterIndex, fraction })
+  },
+  /** 原生 120Hz 翻页容器调用的底层瞬切：direction 为 'next' | 'prev'，等 2 帧确保新页已完成绘制。 */
+  async stepPage(direction) {
+    clearTimeout(tapTimer)
+    if (!view?.lastLocation || turning || layoutPending) {
+      return { moved: false, cfi: view?.lastLocation?.cfi || '' }
+    }
+    const at = view.lastLocation.cfi
+    turning = true
+    try {
+      if (direction === 'next') await view.next()
+      else await view.prev()
+      await nextFrames(2)
+      const now = view.lastLocation?.cfi || ''
+      const moved = Boolean(now && now !== at)
+      if (moved) {
+        setBack(false)
+        removeSearchHit()
+      }
+      return { moved, cfi: now }
+    } finally {
+      turning = false
+    }
+  },
+  lookupAtPoint(clientX, clientY) {
+    const content = view?.renderer?.getContents?.()?.[0]
+    if (!content?.doc) return null
+    const f = frameRect(content.doc)
+    const hit = resolveWordAtPoint(content.doc, clientX - f.left, clientY - f.top, bookLang, getPIndex(content.doc))
+    if (!hit) return null
+    return {
+      surface: hit.surface,
+      sentence: hit.sentence || '',
+      paragraph: hit.paragraph || '',
+      pIdx: Number.isInteger(hit.pIdx) ? hit.pIdx : null,
+      chapterIndex: content.index,
+      rect: hit.rect ? { x: hit.rect.left, y: hit.rect.top, width: hit.rect.width, height: hit.rect.height } : null,
+    }
+  },
+  goTo: jump,
+  goToFraction(f) { return jump({ fraction: clamp(Number(f) || 0, 0, 1) }) },
+  back() {
+    if (!backVisible || !view?.history.canGoBack || turning || layoutPending) return
+    stopSearch()
+    setBack(false)
+    view.history.back()
+  },
+  setBookmarks(marks) { bookmarks = marks; updateBookmarkLocation() },
+  search(query, requestID) {
+    const version = stopSearch()
+    const v = view
+    searchWork = searchWork.then(async () => {
+      if (version !== searchVersion || !v) return
+      try {
+        const hits = []
+        for await (const result of v.search({ query, drawOptions: { color: HL_COLORS.amber } })) {
+          if (version !== searchVersion) return
+          if (result === 'done') break
+          for (const item of result.subitems || []) {
+            hits.push({ cfi: item.cfi, excerpt: item.excerpt, chapterTitle: normalizeChapterTitle(result.label || '') })
+            if (hits.length >= 400) break
+          }
+          if (result.subitems?.length) post('searchResults', { requestID, hits, done: false })
+          if (hits.length >= 400) break
+        }
+        post('searchResults', { requestID, hits, done: true })
+      } catch {
+        post('searchResults', { requestID, hits: [], done: true, failed: true })
+      } finally {
+        if (version !== searchVersion) v.clearSearch()
+      }
+    })
+  },
+  clearSearch() { stopSearch() },
+  setPrefs(p) {
+    const updated = normPrefs(p)
+    const reflow = prefs.writingMode !== updated.writingMode
+    const cognitionChanged = prefs.aidMode !== updated.aidMode || prefs.furiganaMode !== updated.furiganaMode
+    const typographyChanged = prefs.font !== updated.font || prefs.margin !== updated.margin || prefs.lineHeight !== updated.lineHeight || prefs.face !== updated.face || prefs.letterSpacing !== updated.letterSpacing || prefs.paraSpacing !== updated.paraSpacing
+    const anchorCfi = view?.lastLocation?.cfi || ''
+    prefs = updated
+    if ((!bookFile && !streamBookId) || !reflow) {
+      applyPrefs()
+      if (cognitionChanged) {
+        for (const { index } of view?.renderer?.getContents?.() || []) paintCognition(index)
+      }
+      if (typographyChanged && anchorCfi && view && !layoutPending) {
+        const expectedSection = indexOfCfi(anchorCfi)
+        void nextFrames(2).then(() => {
+          if (!view || layoutPending) return
+          const curCfi = view.lastLocation?.cfi || ''
+          if (!curCfi || (expectedSection !== null && indexOfCfi(curCfi) !== expectedSection)) {
+            void view.goTo(anchorCfi).catch(() => {})
+          }
+        })
+      }
+      return
+    }
+    layoutPending = true
+    stopSearch()
+    setBack(false)
+    layoutWork = layoutWork.catch(() => {}).then(async () => {
+      try { if (bookFile || streamBookId) await mountView(view?.lastLocation?.cfi) }
+      catch (err) { post('layoutError', { message: String(err) }) }
+      finally { layoutPending = false }
+    })
+  },
+  setEnhancement(enh) {
+    if (enh && Number.isFinite(enh.chapterIndex)) {
+      if (enh.language) bookLang = String(enh.language).slice(0, 2).toLowerCase()
+      sectionEnh.set(Number(enh.chapterIndex), enh)
+      paintCognition(Number(enh.chapterIndex))
+    }
+  },
+  stripFurigana(word) {
+    let removed = 0
+    for (const content of view?.renderer?.getContents?.() || []) {
+      removed += stripFuriganaForWord(content, word)
+      if (content?.doc) pIndexByDoc.delete(content.doc)
+    }
+    return removed
+  },
+  getChapterSentences() {
+    const content = view?.renderer?.getContents?.()?.[0]
+    if (!content?.doc) return []
+    const pIndex = getPIndex(content.doc)
+    const list = collectChapterSentences(content.doc, pIndex)
+    const f = frameRect(content.doc)
+    const vw = window.innerWidth
+    const vh = window.innerHeight
+    const padX = 12
+    const padY = 12
+    ttsState = { index: content.index, sentences: list }
+    return list.map((s) => {
+      let visible = false
+      const r = rangeForSentence(pIndex, s)
+      if (r) {
+        // 用首个字符盒子的中心点判定可见性，彻底根治上一页末尾半句露边误起播
+        const rects = Array.from(r.getClientRects?.() || []).filter((x) => x.width > 0.5 && x.height > 0.5)
+        const probe = rects[0] || r.getBoundingClientRect()
+        const cx = f.left + probe.left + probe.width * 0.5
+        const cy = f.top + probe.top + probe.height * 0.5
+        visible = probe.width > 0 && probe.height > 0
+          && cx >= padX && cx <= vw - padX
+          && cy >= padY && cy <= vh - padY
+      }
+      return {
+        id: s.id,
+        pIdx: s.pIdx,
+        start: s.start,
+        end: s.end,
+        text: s.text,
+        spokenText: s.spokenText || s.text,
+        isDialogue: Boolean(s.isDialogue),
+        visible,
+      }
+    })
+  },
+  getVisibleSentenceIndex() {
+    const content = view?.renderer?.getContents?.()?.find((c) => c.index === ttsState.index)
+      || view?.renderer?.getContents?.()?.[0]
+    if (!content?.doc || !ttsState.sentences.length) return -1
+    const pIndex = getPIndex(content.doc)
+    const f = frameRect(content.doc)
+    const vw = window.innerWidth
+    const vh = window.innerHeight
+    for (let i = 0; i < ttsState.sentences.length; i++) {
+      const r = rangeForSentence(pIndex, ttsState.sentences[i])
+      if (!r) continue
+      const rects = Array.from(r.getClientRects?.() || []).filter((x) => x.width > 0.5 && x.height > 0.5)
+      const probe = rects[0] || r.getBoundingClientRect()
+      const cx = f.left + probe.left + probe.width * 0.5
+      const cy = f.top + probe.top + probe.height * 0.5
+      if (probe.width > 0 && probe.height > 0 && cx >= 12 && cx <= vw - 12 && cy >= 12 && cy <= vh - 12) {
+        return i
+      }
+    }
+    return -1
+  },
+  findSentenceForSelection({ pIdx = null, quote = '' } = {}) {
+    if (!ttsState.sentences.length) {
+      window.reader.getChapterSentences()
+    }
+    const list = ttsState.sentences || []
+    if (!list.length) return -1
+    const cleanQ = String(quote || '').replace(/\s+/g, '').trim()
+    const probe = cleanQ.slice(0, 18)
+    if (Number.isInteger(pIdx)) {
+      const samePara = list.filter((s) => s.pIdx === pIdx)
+      if (probe) {
+        const hit = samePara.find((s) => String(s.text || '').replace(/\s+/g, '').includes(probe))
+        if (hit) return hit.id
+      }
+      if (samePara.length) return samePara[0].id
+    }
+    if (probe) {
+      const hit = list.find((s) => String(s.text || '').replace(/\s+/g, '').includes(probe))
+      if (hit) return hit.id
+    }
+    return -1
+  },
+  getSentenceCfi(id) {
+    const content = view?.renderer?.getContents?.()?.find((c) => c.index === ttsState.index)
+      || view?.renderer?.getContents?.()?.[0]
+    if (!content?.doc || !view?.getCFI) return ''
+    const sent = ttsState.sentences.find((s) => s.id === Number(id))
+    if (!sent) return ''
+    const r = rangeForSentence(getPIndex(content.doc), sent)
+    if (!r) return ''
+    try { return view.getCFI(content.index, r) || '' } catch { return '' }
+  },
+  async highlightTtsSentence(id, autoTurn = true) {
+    let content = view?.renderer?.getContents?.()?.find((c) => c.index === ttsState.index)
+      || view?.renderer?.getContents?.()?.[0]
+    if (!content?.doc || !content?.overlayer) return false
+    if (!ttsState.sentences.length || ttsState.index !== content.index) {
+      window.reader.getChapterSentences()
+      content = view?.renderer?.getContents?.()?.find((c) => c.index === ttsState.index) || content
+    }
+    content.overlayer.remove('hk-tts-active')
+    const sent = ttsState.sentences.find((s) => s.id === Number(id))
+    if (!sent) return false
+    const pIndex = getPIndex(content.doc)
+    const range = rangeForSentence(pIndex, sent)
+    if (!range) return false
+    Object.assign(ttsState, { active: sent, advance: null, progress: null })
+    const f = frameRect(content.doc)
+    const rect = range.getBoundingClientRect()
+    const gx = f.left + rect.left
+    const gy = f.top + rect.top
+    const offscreen = rect.width <= 0 || gx < 0 || gx > window.innerWidth - 6 || gy < 0 || gy > window.innerHeight - 6
+    if (offscreen && autoTurn && view?.getCFI) {
+      try {
+        const cfi = view.getCFI(content.index, range)
+        if (cfi) await view.goTo(cfi)
+      } catch { /* ignore */ }
+    }
+    if (ttsState.active !== sent) return false
+    ttsState.advance = trackSpeech(content.overlayer, 'hk-tts-active', pIndex, sent, range)
+    if (ttsState.progress != null) ttsState.advance(ttsState.progress)
+    return true
+  },
+  async scrollToTtsSentence(id) {
+    return window.reader.highlightTtsSentence(id, true)
+  },
+  async goToChapterIndex(idx) {
+    if (!view?.book?.sections) return false
+    const target = Number(idx)
+    if (!Number.isInteger(target) || target < 0 || target >= view.book.sections.length) return false
+    try {
+      await view.goTo(target)
+      await nextFrames(3)
+      return true
+    } catch { return false }
+  },
+  advanceSpeech(id, progress) {
+    if (ttsState.active?.id !== id) return
+    ttsState.progress = progress
+    ttsState.advance?.(progress)
+  },
+  clearTtsHighlight() {
+    Object.assign(ttsState, { active: null, advance: null, progress: null })
+    for (const content of view?.renderer?.getContents?.() || []) {
+      try { content.overlayer?.remove?.('hk-tts-active') } catch { /* ignore */ }
+    }
+  },
+  async nextChapter() {
+    if (!view?.book?.sections) return false
+    const cur = view.renderer?.getContents?.()?.[0]?.index ?? -1
+    const nextIdx = cur + 1
+    if (nextIdx >= view.book.sections.length) return false
+    try {
+      await view.goTo(nextIdx)
+      await nextFrames(3)
+      return true
+    } catch { return false }
+  },
+  async prevChapter() {
+    if (!view?.book?.sections) return false
+    const cur = view.renderer?.getContents?.()?.[0]?.index ?? 0
+    if (cur <= 0) return false
+    try {
+      await view.goTo(cur - 1)
+      await nextFrames(3)
+      return true
+    } catch { return false }
+  },
+  addHighlight(h) { return drawHighlight(h) },
+  removeHighlight(cfi) {
+    hlByCfi.delete(cfi)
+    return view?.deleteAnnotation({ value: cfi }).catch(() => {})
+  },
+  deselect() {
+    view?.deselect()
+    syncSelectionState()
+  },
+  close() {
+    clearTimeout(tapTimer)
+    stopSearch()
+    bookFile = null
+    streamBookId = null
+    hlByCfi.clear()
+    cueMap.clear()
+    cogKeys.clear()
+    sectionEnh.clear()
+    ttsState = { index: -1, sentences: [] }
+    const v = view
+    view = null
+    if (!v) return
+    try { v.close() } finally { v.remove() }
+  },
+}
+
+post('bridgeReady')
+</script>
+</body>
+</html>

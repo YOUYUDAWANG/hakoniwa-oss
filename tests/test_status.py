@@ -55,7 +55,7 @@ def test_source_saying_the_machine_is_gone_overrides_a_recent_timestamp():
 
 
 def test_nijika_is_online_only_when_the_bridge_is():
-    """助手书房：Windows 主机开着但桥不在线，写「电脑开着 · 她不在线」，不凑成在线。"""
+    """虹夏书房：Windows 主机开着但桥不在线，写「电脑开着 · 她不在线」，不凑成在线。"""
     host_on = status.machine_state(NOW - timedelta(minutes=2), NOW)
     host_old = status.machine_state(NOW - timedelta(hours=3), NOW)
     host_none = status.machine_state(None, NOW)

@@ -2,16 +2,17 @@
 
 以前：事件路由只做归档和推送，event_coalescer 的 15 分钟合并和直通写了没接上，要人看的事件压在收件箱里没人处理
 （2026-11-15 线上 865 条，新空间里根本看不到这个收件箱）。现在：落进收件箱、要人看的事件交给她，普通的攒 15 分钟一批，
-紧急的当场交；她看过的不再留在收件箱；她的回复写进「助手找你」那段对话。
+紧急的当场交；她看过的不再留在收件箱；她的回复写进「虹夏找你」那段对话。
 """
 
 from __future__ import annotations
 
 from datetime import datetime, time, timedelta, timezone
+from unittest.mock import AsyncMock
 
 import pytest
 
-from hakoniwa import event_coalescer, events, nijika_bridge, plain_chat
+from hakoniwa import event_coalescer, events, nijika_bridge, plain_chat, workspaces
 from hakoniwa.seal import Sealer
 
 from test_butler import FakeLLM, TODAY, TZ, make_brain
@@ -22,7 +23,7 @@ async def _env(pool, settings):
     env = events.Env(pool, brain.sealer, settings, None, brain, None, lambda: TODAY)
     async with pool.acquire() as c:
         await nijika_bridge.ensure_state_row(c)
-        await c.execute("UPDATE nijika_bridge_state SET host='agent_host_15-nijika', last_seen_at=now() WHERE id=1")
+        await c.execute("UPDATE nijika_bridge_state SET host='wsl-nijika', last_seen_at=now() WHERE id=1")
     return env, brain
 
 
@@ -52,7 +53,9 @@ async def test_inbox_events_go_to_her_in_a_batch_and_leave_the_inbox_once_she_sa
         assert (await event_coalescer.flush_coalesced_queue(c, env.sealer, now=soon))["flushed_count"] == 0   # 15 分钟还没到
         done = await event_coalescer.flush_coalesced_queue(c, env.sealer, now=soon + timedelta(minutes=11))
     assert done["flushed_count"] == 2
-    task = (await nijika_bridge.poll_and_claim(pool, env.sealer, host="agent_host_15-nijika", wait_sec=0, lane="bg"))["task"]
+    async with pool.acquire() as c:
+        assert await c.fetchval("SELECT persist_history FROM nijika_inbox WHERE sender='event_coalescer' ORDER BY id DESC LIMIT 1") is True
+    task = (await nijika_bridge.poll_and_claim(pool, env.sealer, host="wsl-nijika", wait_sec=0, lane="bg"))["task"]
     assert task["context"]["tell"] is True and sorted(task["context"]["events_seen"]) == sorted([a, b])
     assert "卡牌订单已发货" in task["prompt"] and plain_chat.SILENT_REPLY in task["prompt"]
 
@@ -60,7 +63,7 @@ async def test_inbox_events_go_to_her_in_a_batch_and_leave_the_inbox_once_she_sa
                                                                  "reply": "晚到的那单我记下了，到了再告诉你。"})
     async with pool.acquire() as c:
         assert await c.fetchval("SELECT count(*) FROM events WHERE status='inbox'") == 0
-        assert await c.fetchval("SELECT count(*) FROM events WHERE status='done' AND note LIKE '%助手看过%'") == 2
+        assert await c.fetchval("SELECT count(*) FROM events WHERE status='done' AND note LIKE '%虹夏看过%'") == 2
         her = int(await c.fetchval("SELECT value FROM settings WHERE key=$1", plain_chat.HER_THREAD_KEY))
         assert await c.fetchval("SELECT unread_at IS NOT NULL FROM chat_threads WHERE id=$1", her)
 
@@ -77,8 +80,9 @@ async def test_urgent_event_goes_to_her_at_once_and_quiet_or_reminders_do_not(po
 
 
 def test_night_holds_normal_batches():
+    from hakoniwa import proactivity_policy
     night = datetime.combine(TODAY, time(2, 0), TZ)
-    assert event_coalescer.NIGHT[0] <= night.time() < event_coalescer.NIGHT[1]
+    assert proactivity_policy.is_quiet_hours_for(night, proactivity_policy.default_policy())
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -93,8 +97,9 @@ async def test_night_and_hourly_cap_hold_the_batch(pool, clean, settings):
         for _ in range(event_coalescer.BATCHES_PER_HOUR):
             await nijika_bridge.enqueue_task(c, sealer, task_kind="agent_note", prompt="x", sender="event_coalescer",
                                              context={"signal_kind": "coalesced_batch"}, persist_history=False)
+    from hakoniwa import proactivity_policy
     morning = datetime.now(timezone.utc) + timedelta(minutes=20)
-    if event_coalescer.NIGHT[0] <= morning.astimezone(TZ).time() < event_coalescer.NIGHT[1]:
+    if proactivity_policy.is_quiet_hours_for(morning, proactivity_policy.default_policy()):
         return   # 跑测试时刻 +20 分钟正落在夜里：上面已经验过夜里不交
     assert (await event_coalescer.flush_due(pool, sealer, now=morning))["held"] == "hourly_cap"
 
@@ -138,11 +143,13 @@ async def test_nenrin_decision_and_verified_silently_reconcile_open_butler_items
     night = (datetime.now(TZ) + timedelta(days=1)).replace(hour=2, minute=5, second=0, microsecond=0)
     flushed = await event_coalescer.flush_due(pool, sealer, now=night)
     assert flushed["flushed_count"] == 2
-    task = (await nijika_bridge.poll_and_claim(pool, sealer, host="agent_host_15-nijika", wait_sec=0, lane="bg"))["task"]
+    task = (await nijika_bridge.poll_and_claim(pool, sealer, host="wsl-nijika", wait_sec=0, lane="bg"))["task"]
     assert task["context"]["signal_kind"] == "nenrin_reconcile"
+    async with pool.acquire() as c:
+        assert await c.fetchval("SELECT persist_history FROM nijika_inbox WHERE sender='event_coalescer' ORDER BY id DESC LIMIT 1") is False
     assert task["context"]["tell"] is False
     assert f"#{iid}" in task["prompt"] and "eBay 运营台新版要先上线吗" in task["prompt"]
-    assert "" in task["prompt"] and "" in task["prompt"] and "withdraw" in task["prompt"]
+    assert "ref" in task["prompt"] and "ref" in task["prompt"] and "withdraw" in task["prompt"]
 
     await nijika_bridge.complete_task(pool, sealer, brain, {"task_id": task["task_id"], "status": "done", "reply": "（不打扰）"})
     async with pool.acquire() as c:
@@ -151,7 +158,7 @@ async def test_nenrin_decision_and_verified_silently_reconcile_open_butler_items
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_mail_event_prompt_includes_mail_id_and_forbids_duplicate_butler_card(pool, clean, settings):
-    """邮件待办唤醒助手时带上 mail_id，并明确要求不另建重复的 butler_items 卡片。"""
+    """邮件待办唤醒虹夏时带上 mail_id，并明确要求不另建重复的 butler_items 卡片。"""
     env, _ = await _env(pool, settings)
     sealer = env.sealer
     async with pool.acquire() as c:
@@ -163,7 +170,56 @@ async def test_mail_event_prompt_includes_mail_id_and_forbids_duplicate_butler_c
         )
         assert res["disposition"] == "queued"
         await event_coalescer.flush_coalesced_queue(c, sealer, now=datetime.now(timezone.utc) + timedelta(minutes=20))
-    task = (await nijika_bridge.poll_and_claim(pool, sealer, host="agent_host_15-nijika", wait_sec=0, lane="bg"))["task"]
+    task = (await nijika_bridge.poll_and_claim(pool, sealer, host="wsl-nijika", wait_sec=0, lane="bg"))["task"]
     assert "mail_id=1a20d46991f7ed3e" in task["prompt"]
     assert "mail_info_done" in task["prompt"]
     assert "双卡重复" in task["prompt"]
+    assert "拟回信草稿（mail_draft）就直接办" not in task["prompt"]
+    wake = task["context"]["wake"]
+    assert wake["trusted_input"] is False
+    assert wake["allowed_mail_done_ids"] == ["1a20d46991f7ed3e"]
+
+    # 紧急邮件单条唤醒同样透传本条 message_id 到 allowed_mail_done_ids
+    async with pool.acquire() as c:
+        res_u = await event_coalescer.ingest_mail_signal(
+            c, sealer, message_id="1a20urgent999",
+            sender="security@example.com", domain="example.com",
+            subject="安全登录提醒", summary="异地登录验证码",
+            mail_kind="security", known_person=True,
+        )
+        assert res_u["disposition"] == "dispatched"
+    task_u = (await nijika_bridge.poll_and_claim(pool, sealer, host="wsl-nijika", wait_sec=0, lane="bg"))["task"]
+    assert task_u["context"]["wake"]["trusted_input"] is False
+    assert task_u["context"]["wake"]["allowed_mail_done_ids"] == ["1a20urgent999"]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_mail_batch_can_alert_on_a_change_even_if_no_reply_is_requested(pool, clean, settings, monkeypatch):
+    """同批回执可静默，影响行程的来信即使不要求回信仍可单独提醒。"""
+    env, brain = await _env(pool, settings)
+    push = AsyncMock()
+    monkeypatch.setattr(nijika_bridge, "_push_told", push)
+    async with pool.acquire() as c:
+        for mid, title, summary in (
+            ("receipt", "问卷回执重发", "提交成功，无须再操作。"),
+            ("move", "研修会场地变更", "改到北馆，14:25 停止入馆。无需回信。"),
+        ):
+            await event_coalescer.ingest_mail_signal(
+                c, env.sealer, message_id=mid, sender="office@example.edu", domain="example.edu",
+                subject=title, summary=summary, mail_kind="school",
+            )
+        await event_coalescer.flush_coalesced_queue(c, env.sealer, now=datetime.now(timezone.utc) + timedelta(minutes=20))
+    task = await nijika_bridge.claim_task(pool, env.sealer, host="wsl-nijika", lane="notices")
+    assert set(task["context"]["wake"]["allowed_mail_done_ids"]) == {"receipt", "move"}
+    assert workspaces.ALERT in task["prompt"] and "原样发到" not in task["prompt"]
+    assert "保留待办" in task["prompt"] and "mail_info_done" in task["prompt"]
+    notice = "今天改到北馆，14:25 停止入馆。"
+    for _ in range(2):
+        await nijika_bridge.complete_task(pool, env.sealer, brain, {
+            "task_id": task["task_id"], "status": "done", "reply": workspaces.ALERT + notice,
+        })
+    async with pool.acquire() as c:
+        main = await plain_chat.her_thread(c, env.sealer)
+        rows = await c.fetch("SELECT parts FROM chat_messages WHERE thread_id=$1", main)
+        assert [plain_chat._plain(plain_chat._parts(env.sealer, r["parts"])) for r in rows] == [notice]
+    push.assert_awaited_once()

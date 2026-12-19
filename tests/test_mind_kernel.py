@@ -1,4 +1,4 @@
-"""助手主体心智内核：感知蒸馏、concern 种子、召回、暂停与写回。"""
+"""虹夏主体心智内核：感知蒸馏、concern 种子、召回、暂停与写回。"""
 
 from __future__ import annotations
 
@@ -217,7 +217,7 @@ def test_summarize_bg_turn_includes_concern_ref():
     import importlib.util
     from pathlib import Path
 
-    path = Path(__file__).resolve().parents[1] / "deploy" / "agent_host_15" / "nijika_hermes_daemon.py"
+    path = Path(__file__).resolve().parents[1] / "deploy" / "runtime" / "nijika_hermes_daemon.py"
     spec = importlib.util.spec_from_file_location("nijika_hermes_daemon", path)
     mod = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
@@ -237,7 +237,7 @@ def _daemon_mod():
     import importlib.util
     from pathlib import Path
 
-    path = Path(__file__).resolve().parents[1] / "deploy" / "agent_host_15" / "nijika_hermes_daemon.py"
+    path = Path(__file__).resolve().parents[1] / "deploy" / "runtime" / "nijika_hermes_daemon.py"
     spec = importlib.util.spec_from_file_location("nijika_hermes_daemon_handoff", path)
     mod = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
@@ -267,9 +267,8 @@ def test_bg_handoff_says_where_the_result_is_so_chat_reads_it_instead_of_guessin
     assert len(short) < len(line) and "写下" not in short
 
 
-def test_chat_rule_tells_her_to_read_bg_results_open_the_given_page_and_look_at_the_ui():
+def test_chat_rule_preserves_workshop_and_background_handoffs_only_for_chat():
     mod = _daemon_mod()
     prompt = mod.format_turn_prompt(kind="user_chat", job="ask", prompt="清单是不是错的", context={})
-    # Wave A 已将 1050 字微操墙精简为短实操备忘，仍保留工具查清、next_look、mail_draft 与安全底线
-    assert "【会话实操备忘】" in prompt and "hakoniwa_nijika_concern" in prompt and "mail_draft" in prompt
-    assert "【会话实操备忘】" not in mod.format_turn_prompt(kind="free_time", job="free_time", prompt="x", context={})
+    assert "hakoniwa_nijika_t3" in prompt and "hakoniwa_subconscious" in prompt
+    assert mod._tb.USER_CHAT_AUTONOMY_RULE not in mod.format_turn_prompt(kind="free_time", job="free_time", prompt="x", context={})

@@ -1,11 +1,11 @@
 """Google 日历与统一日程底座（2026-11-08 接入，2026-11-14 升级双向同步）：
 复用 Gmail 账号 OAuth（新授权请求 calendar.events 读写，兼容旧 calendar.readonly 只读），并与本地日程、Apple CalDAV 共用 calendar_events。
 
-- 每个有日历权限的 Gmail 账号：先冲刷本地待推送的新增/修改/删除（具备 calendar.events 写权限时），再按 syncToken 增量拉取；
+- 每个有日历权限的 Gmail 账号：先冲刷还没上 Google 的本地/CalDAV 待推送，再按 syncToken 增量拉取（待推送的 Google 行也回填重复身份），最后冲刷已经在 Google 上的待推送；
   410 说明 token 过期，清掉重来。事件进 calendar_events（标题、地点、描述、参加者、原始 ICS 封存），取消的标 cancelled。
 - 新出现的、别人组织的、还没开始的事件 → 进事件进料口（gcal/invite，normal）让人看见；自己建的只存不扰。
 - 开始前 30 分钟（非全天）→ gcal/starting（urgent），推手机和中台；每个事件只提醒一次。
-- 助手通过 schedule_add 写进他日程的记在本表（account=local, source_kind=local, sync_state=pending_push）：只增不改，管家可撤销；有 Google 写权限时后台冲刷推到外部日历（2026-11-14 用户要求）。
+- 虹夏通过 schedule_add 写进他日程的记在本表（account=local, source_kind=local, sync_state=pending_push）：只增不改，管家可撤销；有 Google 写权限时后台冲刷推到外部日历（2026-11-14 用户要求）。
   创建请求不带资源编号：2026-11-16 早上线上实测，客户端自填的 32 位编号会被 400 退回，能写的账号整轮同步跟着失败。编号由对方生成，同一条靠日程自己的 uid 认回。
   创建请求已经发出、响应还没回来就撤销的，留下取消痕迹；响应丢失后，远端那条要么删掉，要么再拉回来时也不显示。
   按 uid 删完并标成已同步后，痕迹可能仍停在原来的本地主键上；同一创建身份的旧拉取结果也不能再显示出来。
@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import asyncpg
 import httpx
 
-from . import events, mail
+from . import domain_registry, events, gcal_shadow, google_oauth, ics_recurrence
 from .seal import Sealer
 
 log = logging.getLogger("hakoniwa.gcal")
@@ -39,10 +39,13 @@ API = "https://www.googleapis.com/calendar/v3"
 PAST_DAYS, FUTURE_DAYS = 30, 180
 REMIND_MINUTES = 30
 DESC_MAX = 2000
-LOCAL_ACCOUNT = "local"          # 助手或本地创建的日程
+LOCAL_ACCOUNT = "local"          # 虹夏或本地创建的日程
 LOCAL_CALENDAR = "hakoniwa"
 CALDAV_ACCOUNT = "caldav"
 CALDAV_CALENDAR = "default"
+MAIL_INVITE_CALENDAR = "mail_ics"  # 邮件邀请落库，不是 Google 日历
+# 这些日历 id 绝不是 Google 上的日历。邮箱账号加上其中任何一个，仍是本地 / Apple / 邮件邀请。
+_NOT_GOOGLE_CALENDARS = frozenset({"", LOCAL_CALENDAR, CALDAV_CALENDAR, MAIL_INVITE_CALENDAR})
 
 
 class ScheduleWriteError(Exception):
@@ -70,16 +73,31 @@ _CAL_SCOPE_OFF = "Google 没给日历权限：到设置页重新连接 Gmail，�
 _CAL_NOT_USER = "该账号未开通 Google 日历"
 
 
-def calendar_api_error(status_code: int, body: str, *, what: str = "日历") -> mail.MailError:
+def calendar_api_error(status_code: int, body: str, *, what: str = "日历") -> google_oauth.GoogleOAuthError:
     """403 要看响应体：项目没启用 Calendar API、未开通日历服务和没勾日历权限不是同一件事。"""
     text = body or ""
     if status_code == 403 and ("accessNotConfigured" in text or "Calendar API has not been used" in text):
-        return mail.MailError(_CAL_API_OFF)
+        return google_oauth.GoogleOAuthError(_CAL_API_OFF)
     if status_code == 403 and ("notACalendarUser" in text or "must be signed up for Google Calendar" in text):
-        return mail.MailError(_CAL_NOT_USER)
+        return google_oauth.GoogleOAuthError(_CAL_NOT_USER)
     if status_code == 403:
-        return mail.MailError(_CAL_SCOPE_OFF)
-    return mail.MailError(f"{what}返回 {status_code}：{text[:200]}")
+        return google_oauth.GoogleOAuthError(_CAL_SCOPE_OFF)
+    detail = ""
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                detail = str(err.get("message") or "").strip()
+            elif isinstance(err, str):
+                detail = err.strip()
+    except Exception:
+        detail = ""
+    if not detail:
+        detail = " ".join(text.split())[:120]
+    if status_code == 404 and detail.lower() in ("not found", ""):
+        return google_oauth.GoogleOAuthError(f"{what}返回 404（远端不存在或已取消订阅）")
+    return google_oauth.GoogleOAuthError(f"{what}返回 {status_code}：{detail[:120]}")
 
 
 def _when(v: dict[str, Any] | None) -> tuple[datetime | None, bool]:
@@ -97,6 +115,101 @@ def _when(v: dict[str, Any] | None) -> tuple[datetime | None, bool]:
 # 创建时写进 Google 私有扩展属性。响应丢失后，增量同步仍能靠它认出「这就是刚撤掉的那条」。
 _CLIENT_UID_KEY = "hakoniwaUid"
 _PUSHING = "pushing"
+
+
+def _gcal_original_start(e: dict[str, Any]) -> str:
+    raw = e.get("originalStartTime")
+    if not isinstance(raw, dict):
+        return ""
+    return str(raw.get("dateTime") or raw.get("date") or "")[:200]
+
+
+def _col(row: Any, key: str, default: Any = "") -> Any:
+    try:
+        if key in row:
+            val = row[key]
+            return default if val is None else val
+    except (KeyError, IndexError, TypeError):
+        return default
+    return default
+
+
+def _is_google_backed(row: Any) -> bool:
+    """这一行对应 Google 上的事件。
+
+    来源标成 gcal 的算。箱庭或 Apple 里新建、推上去之后来源仍是 local，但账号已是邮箱、
+    日历 id 已是 Google 的日历，也算。本地日历、Apple 日历、邮件邀请不算。
+    """
+    if str(_col(row, "source_kind", "") or "") == "gcal":
+        return True
+    account = str(_col(row, "account", "") or "")
+    calendar_id = str(_col(row, "calendar_id", "") or "")
+    return "@" in account and calendar_id not in _NOT_GOOGLE_CALENDARS
+
+
+_READONLY_INVITE = "他人组织的谷歌日历邀请不能在这里改或删"
+_READONLY_RECURRING = "从 Google 日历同步来的重复日程目前设为只读（暂不支持安全写回重复规则），请在 Google 日历中修改或删除"
+_READONLY_CORRUPT = "这条日程的重复数据读不出来，暂不能在这里改删"
+
+
+def recurrence_plaintext(row: Any, sealer: Sealer | None) -> tuple[str, str]:
+    """raw_ics 的规范明文。返回 (明文, 失败码)。
+
+    失败码 '' 表示正常；'corrupt_ics' 表示密文解不开；'invalid_ics' 表示解得开但不是合法 VCALENDAR。
+    失败绝不返回 ('', '')——「读不出来」与「本来就没有」必须分开，禁止把损坏周期资源静默退成单次。
+    """
+    sealed = str(_col(row, "raw_ics", "") or "")
+    if not sealed:
+        return "", ""
+    if sealer is None:
+        plain = sealed
+    else:
+        try:
+            plain = str(sealer.open(sealed) or "")
+        except Exception:  # noqa: BLE001
+            return "", "corrupt_ics"
+        if not plain:
+            return "", "corrupt_ics"
+    try:
+        ics_recurrence.parse_ics_resource(plain)
+    except (ValueError, ics_recurrence.RecurrenceSafetyError):
+        return "", "invalid_ics"
+    return plain, ""
+
+
+def is_gcal_recurring(row: Any, sealer: Sealer | None = None) -> bool:
+    """这条是不是 Google 重复日程。只认 API 带回的权威身份，或解密后 raw_ics 里的 RRULE/RDATE。
+
+    不看标题像不像、日期间隔、event id 是否带 `_YYYYMMDD`。本人的普通单次 Google 日程必须是 False。
+    本地新建再推到 Google 的行，来源仍是 local，只要人在 Google 上把它改成了重复，这里也认。
+    raw_ics 损坏或解析失败时按不可写（True）失败关闭，绝不退成单次。
+    """
+    if not _is_google_backed(row):
+        return False
+    if str(_col(row, "gcal_recurring_event_id", "") or ""):
+        return True
+    if bool(_col(row, "gcal_has_recurrence", False)):
+        return True
+    raw, err = recurrence_plaintext(row, sealer)
+    if err:
+        return True
+    return bool(raw) and ics_recurrence.ics_has_recurrence(raw)
+
+
+def readonly_reason(row: Any, sealer: Sealer | None = None) -> str:
+    """非空即整条只读。他人组织的邀请优先于重复规则。"""
+    if not _is_google_backed(row):
+        return ""
+    if not bool(_col(row, "organizer_self", False)):
+        return _READONLY_INVITE
+    if str(_col(row, "gcal_recurring_event_id", "") or "") or bool(_col(row, "gcal_has_recurrence", False)):
+        return _READONLY_RECURRING
+    raw, err = recurrence_plaintext(row, sealer)
+    if err:
+        return _READONLY_CORRUPT
+    if raw and ics_recurrence.ics_has_recurrence(raw):
+        return _READONLY_RECURRING
+    return ""
 
 
 def parse_event(e: dict[str, Any]) -> dict[str, Any]:
@@ -123,6 +236,9 @@ def parse_event(e: dict[str, Any]) -> dict[str, Any]:
         "all_day": all_day,
         "html_link": e.get("htmlLink") or "",
         "remote_updated": datetime.fromisoformat(e["updated"].replace("Z", "+00:00")) if e.get("updated") else None,
+        "recurring_event_id": str(e.get("recurringEventId") or "")[:1024],
+        "original_start": _gcal_original_start(e),
+        "has_recurrence": bool(e.get("recurrence")),
     }
 
 
@@ -161,14 +277,14 @@ async def _get(http: httpx.AsyncClient, url: str, params: dict[str, Any], h: dic
     try:
         return await http.get(url, params=params, headers=h, timeout=30)
     except httpx.HTTPError as exc:
-        raise mail.MailError(f"连不上 Google 日历：{type(exc).__name__}") from exc
+        raise google_oauth.GoogleOAuthError(f"连不上 Google 日历：{type(exc).__name__}") from exc
 
 
 async def _req(http: httpx.AsyncClient, method: str, url: str, h: dict[str, str], json_body: dict[str, Any] | None = None) -> httpx.Response:
     try:
         return await http.request(method, url, headers=h, json=json_body, timeout=30)
     except httpx.HTTPError as exc:
-        raise mail.MailError(f"连不上 Google 日历：{type(exc).__name__}") from exc
+        raise google_oauth.GoogleOAuthError(f"连不上 Google 日历：{type(exc).__name__}") from exc
 
 
 async def _calendars(http: httpx.AsyncClient, h: dict[str, str]) -> list[dict[str, Any]]:
@@ -294,11 +410,42 @@ async def _absorb_inflight_cancel(
         return await _absorb_inflight_cancel_locked(conn, account, cal_id, ev)
 
 
+async def _fill_gcal_identity(conn: asyncpg.Connection, rid: str, ev: dict[str, Any]) -> None:
+    """只回填 Google 给出的重复身份。标题、时间和待推送状态都不动。"""
+    recurring_id = str(ev.get("recurring_event_id") or "")
+    original = str(ev.get("original_start") or "")
+    has_rule = bool(ev.get("has_recurrence"))
+    state = await conn.fetchval(
+        """UPDATE calendar_events
+           SET gcal_recurring_event_id=$2,
+               gcal_original_start=$3,
+               gcal_has_recurrence=$4,
+               updated_at=now()
+           WHERE id=$1
+             AND (
+               gcal_recurring_event_id IS DISTINCT FROM $2
+               OR gcal_original_start IS DISTINCT FROM $3
+               OR gcal_has_recurrence IS DISTINCT FROM $4
+             )
+           RETURNING sync_state""",
+        rid, recurring_id, original, has_rule,
+    )
+    if state in ("pending_push", "pending_delete") and (recurring_id or has_rule):
+        log.warning(
+            "待回推的日程在 Google 上已是重复日程，身份已回填，回推会被拦住 id=%s state=%s",
+            rid, state,
+        )
+
+
 async def _upsert(conn: asyncpg.Connection, sealer: Sealer, account: str, cal_id: str, ev: dict[str, Any]) -> tuple[bool, bool]:
-    """写一条；返回 (新建的, 之前没见过且别人组织且还没开始)。若本地有尚未冲刷的修改/删除则保留本地版本。"""
+    """写一条；返回 (新建的, 之前没见过且别人组织且还没开始)。若本地有尚未冲刷的修改/删除则保留本地版本。
+
+    待推送、待删除的行不盖标题和时间，但 Google 这次带回的重复身份照写。身份说的是远端这条是什么，和本地有没有还没推的修改无关。
+    """
     rid = f"{account}/{cal_id}/{ev['event_id']}"
     pending = await conn.fetchval("SELECT sync_state FROM calendar_events WHERE id=$1", rid)
     if pending in ("pending_push", "pending_delete"):
+        await _fill_gcal_identity(conn, rid, ev)
         return False, False
     if await _absorb_inflight_cancel(conn, account, cal_id, ev):
         return False, False
@@ -315,17 +462,19 @@ async def _upsert(conn: asyncpg.Connection, sealer: Sealer, account: str, cal_id
             return False, False
         pending_now = await conn.fetchval("SELECT sync_state FROM calendar_events WHERE id=$1", rid)
         if pending_now in ("pending_push", "pending_delete"):
+            await _fill_gcal_identity(conn, rid, ev)
             return False, False
         seq = await _next_seq(conn)
         etag = make_etag(rid, ev["status"], seq)
         row = await conn.fetchrow(
             """INSERT INTO calendar_events(
                  id, account, calendar_id, event_id, status, summary, location, description, attendees, organizer_self,
-                 start_at, end_at, all_day, html_link, remote_updated, uid, etag, sync_state, source_kind, seq
+                 start_at, end_at, all_day, html_link, remote_updated, uid, etag, sync_state, source_kind, seq,
+                 gcal_recurring_event_id, gcal_original_start, gcal_has_recurrence
                )
                SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                       $11::timestamptz, $12::timestamptz, $13, $14, $15::timestamptz,
-                      $16, $17, 'synced', 'gcal', $18
+                      $16, $17, 'synced', 'gcal', $18, $20, $21, $22
                WHERE NOT EXISTS (
                  SELECT 1 FROM calendar_events c
                  WHERE (c.id = $1 AND c.sync_state IN ('pending_push', 'pending_delete'))
@@ -344,7 +493,10 @@ async def _upsert(conn: asyncpg.Connection, sealer: Sealer, account: str, cal_id
                  attendees=EXCLUDED.attendees, organizer_self=EXCLUDED.organizer_self, start_at=EXCLUDED.start_at, end_at=EXCLUDED.end_at,
                  all_day=EXCLUDED.all_day, html_link=EXCLUDED.html_link, remote_updated=EXCLUDED.remote_updated,
                  uid=COALESCE(NULLIF(calendar_events.uid, ''), EXCLUDED.uid),
-                 etag=EXCLUDED.etag, sync_state='synced', seq=EXCLUDED.seq, updated_at=now()
+                 etag=EXCLUDED.etag, sync_state='synced', seq=EXCLUDED.seq, updated_at=now(),
+                 gcal_recurring_event_id=EXCLUDED.gcal_recurring_event_id,
+                 gcal_original_start=EXCLUDED.gcal_original_start,
+                 gcal_has_recurrence=EXCLUDED.gcal_has_recurrence
                WHERE calendar_events.sync_state NOT IN ('pending_push', 'pending_delete')
                  AND NOT (calendar_events.source_kind = 'local' AND calendar_events.status = 'cancelled')
                RETURNING (xmax = 0) AS fresh""",
@@ -352,8 +504,12 @@ async def _upsert(conn: asyncpg.Connection, sealer: Sealer, account: str, cal_id
             sealed_summary, sealed_location, sealed_description, sealed_attendees,
             ev["organizer_self"], ev["start_at"], ev["end_at"], ev["all_day"], ev["html_link"], ev["remote_updated"],
             uid, etag, seq, keys,
+            str(ev.get("recurring_event_id") or ""),
+            str(ev.get("original_start") or ""),
+            bool(ev.get("has_recurrence")),
         )
         if row is None:
+            await _fill_gcal_identity(conn, rid, ev)
             return False, False
     fresh = bool(row["fresh"])
     invite = fresh and not ev["organizer_self"] and ev["status"] != "cancelled" and ev["start_at"] is not None and ev["start_at"] > datetime.now(timezone.utc)
@@ -407,7 +563,7 @@ async def _remote_events_for_schedule(
     try:
         r = await _get(http, f"{API}/calendars/{calendar_id}/events",
                        {"privateExtendedProperty": f"{_CLIENT_UID_KEY}={uid}", "showDeleted": "false"}, h)
-    except mail.MailError:
+    except google_oauth.GoogleOAuthError:
         return None
     if r.status_code >= 400:
         return None
@@ -497,7 +653,7 @@ async def _delete_unmapped_create(http: httpx.AsyncClient, h: dict[str, str], ro
     try:
         for eid in found:
             await _delete_google_event(http, h, "primary", eid)
-    except mail.MailError:
+    except google_oauth.GoogleOAuthError:
         return False
     return True
 
@@ -528,7 +684,7 @@ async def _apply_create_response(
     """创建响应回来了。若这时本地已经撤销，不能把行改回确认，并删掉刚建出来的远端事件。"""
     ge_id = str(ge.get("id") or "")
     if not ge_id:
-        raise mail.MailError("新建 Google 日程没有返回事件 id")
+        raise google_oauth.GoogleOAuthError("新建 Google 日程没有返回事件 id")
     new_rid = f"{target_account}/primary/{ge_id}"
     remote_up = datetime.fromisoformat(ge["updated"].replace("Z", "+00:00")) if ge.get("updated") else datetime.now(timezone.utc)
     link = ge.get("htmlLink") or ""
@@ -580,7 +736,7 @@ async def _apply_create_response(
         return True
     try:
         await _delete_google_event(http, h, "primary", ge_id)
-    except mail.MailError:
+    except google_oauth.GoogleOAuthError:
         return False
     await _mark_cancelled_synced(conn, new_rid)
     return True
@@ -599,7 +755,7 @@ async def _adopt_existing_schedule(
     """
     found = await _remote_events_for_schedule(http, h, "primary", _schedule_uid(row))
     if found is None:
-        raise mail.MailError("查询 Google 远端日程失败，暂不新建以免重复")
+        raise google_oauth.GoogleOAuthError("查询 Google 远端日程失败，暂不新建以免重复")
     if not found:
         return None
     return await _apply_create_response(conn, http, h, target_account, row, found[0])
@@ -616,6 +772,11 @@ async def _push_row_to_google(
 ) -> bool:
     """将单行 pending_push 或 pending_delete 推送到 Google Calendar API。"""
     rid = row["id"]
+    reason = readonly_reason(row, sealer)
+    if reason:
+        # 守卫拦下不是远端确认：保留挂起态等待用户处置或后续周期写回执行器接手，绝不伪标 synced。
+        log.warning("只读日程跳过回推，挂起保留 id=%s state=%s reason=%s", rid, row["sync_state"], reason)
+        return False
     state = row["sync_state"]
     is_remote_gcal = row["account"] == target_account and row["calendar_id"] not in ("", LOCAL_CALENDAR, CALDAV_CALENDAR)
 
@@ -635,6 +796,17 @@ async def _push_row_to_google(
         return True
 
     if state == "pending_push" and row["status"] != "cancelled" and row["start_at"] is not None:
+        # 发给 Google 的只有单次的起止时间，带不上 RRULE / EXDATE / 例外块。带重复规则或 raw_ics 损坏的行绝不作为单次外发。
+        plain_ics, ics_err = recurrence_plaintext(row, sealer)
+        if ics_err or (plain_ics and ics_recurrence.ics_has_recurrence(plain_ics)):
+            if is_remote_gcal:
+                log.warning("带重复规则或损坏 raw_ics 的远端日程跳过推送 id=%s err=%s", rid, ics_err)
+                return False
+            await conn.execute(
+                "UPDATE calendar_events SET sync_state='local_only', updated_at=now() WHERE id=$1 AND sync_state='pending_push'", rid,
+            )
+            return False
+
         summary = sealer.open(row["summary"]) if row["summary"] else ""
         location = sealer.open(row["location"]) if row["location"] else ""
         description = sealer.open(row["description"]) if row["description"] else ""
@@ -677,21 +849,21 @@ async def _push_row_to_google(
         # 上次创建其实成功了、只是响应丢了：对方编号不是我们自填的那个，按日程 uid 认回，不再建第二条。
         try:
             adopted = await _adopt_existing_schedule(conn, http, h, target_account, row)
-        except mail.MailError:
+        except google_oauth.GoogleOAuthError:
             await _restore_push_queue(conn, rid)
             raise
         if adopted is not None:
             return adopted
         try:
             r = await _req(http, "POST", f"{API}/calendars/primary/events", h, payload)
-        except mail.MailError:
+        except google_oauth.GoogleOAuthError:
             if await _settle_lost_create(conn, http, h, row):
                 return False
             raise
         if r.status_code == 409:
             try:
                 adopted = await _adopt_existing_schedule(conn, http, h, target_account, row)
-            except mail.MailError:
+            except google_oauth.GoogleOAuthError:
                 await _restore_push_queue(conn, rid)
                 raise
             if adopted is not None:
@@ -714,10 +886,22 @@ async def flush_outbound(
     account: str,
     *,
     accept_unassigned: bool = False,
+    only_unassigned: bool = False,
 ) -> dict[str, int]:
-    """冲刷该账号下待写回 Google 日历的事件。主写账号顺带接管新建的本地/CalDAV 待同步事件。"""
+    """冲刷该账号下待写回 Google 日历的事件。主写账号顺带接管新建的本地/CalDAV 待同步事件。
+
+    only_unassigned 只推还没上 Google 的本地/CalDAV 行。已经在 Google 上的行要等这一轮拉取把重复身份写上再推。
+    """
     tz = (await _session_tz(conn)).key
-    if accept_unassigned:
+    if only_unassigned:
+        rows = await conn.fetch(
+            """SELECT * FROM calendar_events
+               WHERE sync_state IN ('pending_push', 'pending_delete')
+                 AND account IN ($1, $2)
+               ORDER BY seq""",
+            LOCAL_ACCOUNT, CALDAV_ACCOUNT,
+        )
+    elif accept_unassigned:
         rows = await conn.fetch(
             """SELECT * FROM calendar_events
                WHERE sync_state IN ('pending_push', 'pending_delete')
@@ -812,8 +996,7 @@ async def sync_calendar(conn: asyncpg.Connection, sealer: Sealer, http: httpx.As
 
 
 async def _pick_primary_writable_email(conn: asyncpg.Connection) -> str:
-    primary = await mail.primary_setting(conn)
-    rows = await conn.fetch("SELECT email, scope FROM mail_accounts WHERE kind='gmail' AND NOT needs_reauth ORDER BY (email = $1) DESC, email", primary)
+    rows = await google_oauth.list_calendar_credentials(conn, active_only=True, primary_first=True)
     for r in rows:
         if has_write_scope(r["scope"]):
             return r["email"]
@@ -821,12 +1004,16 @@ async def _pick_primary_writable_email(conn: asyncpg.Connection) -> str:
 
 
 async def sync(pool: asyncpg.Pool, sealer: Sealer, http: httpx.AsyncClient) -> dict[str, Any]:
-    """所有有日历权限的 Gmail 账号双向同步一轮（先推本地待同步改动，再增量拉取），再发开始前的提醒。"""
+    """所有有日历权限的 Gmail 账号双向同步一轮，再发开始前的提醒。
+
+    还没上 Google 的本地/CalDAV 先推。已经在 Google 上的待推送要等这次拉取把重复身份写上再推，
+    否则迁移窗口里改过的重复日程会在身份落库前被一次不带重复规则的修改盖掉。
+    """
     out: dict[str, Any] = {}
     async with pool.acquire() as conn:
-        client = await mail.load_client(conn, sealer)
+        client = await google_oauth.load_client(conn, sealer)
         primary_writable = await _pick_primary_writable_email(conn)
-        accounts = await conn.fetch("SELECT * FROM mail_accounts WHERE kind='gmail' AND NOT needs_reauth ORDER BY email")
+        accounts = await google_oauth.list_calendar_credentials(conn, active_only=True)
         for a in accounts:
             if not has_scope(a["scope"]):
                 out[a["email"]] = "没有日历权限（重新连接 Gmail 时勾上日历权限）"
@@ -835,13 +1022,12 @@ async def sync(pool: asyncpg.Pool, sealer: Sealer, http: httpx.AsyncClient) -> d
                 out[a["email"]] = "失败：Gmail 客户端没配"
                 continue
             try:
-                token = await mail.access_token(http, client, sealer.open(a["refresh_token"]))
+                token = await google_oauth.access_token(http, client, sealer.open(a["refresh_token"]))
                 h = {"Authorization": f"Bearer {token}"}
                 totals: dict[str, int] = {"calendars": 0, "new": 0, "updated": 0, "invites": 0, "pushed": 0, "deleted": 0}
-                if has_write_scope(a["scope"]):
+                if has_write_scope(a["scope"]) and a["email"] == primary_writable:
                     flushed = await flush_outbound(
-                        conn, sealer, http, h, a["email"],
-                        accept_unassigned=(a["email"] == primary_writable),
+                        conn, sealer, http, h, a["email"], only_unassigned=True,
                     )
                     totals["pushed"] += flushed["pushed"]
                     totals["deleted"] += flushed["deleted"]
@@ -850,7 +1036,7 @@ async def sync(pool: asyncpg.Pool, sealer: Sealer, http: httpx.AsyncClient) -> d
                 if has_list_scope(a["scope"]):
                     try:
                         cals = await _calendars(http, h)
-                    except mail.MailError as exc:
+                    except google_oauth.GoogleOAuthError as exc:
                         if str(exc) == _CAL_SCOPE_OFF and has_write_scope(a["scope"]):
                             cals = [{"id": "primary", "summary": a["email"], "primary": True}]
                         else:
@@ -863,7 +1049,7 @@ async def sync(pool: asyncpg.Pool, sealer: Sealer, http: httpx.AsyncClient) -> d
                     # 跳过它接着同步这个账号的其他日历。以前整个账号算失败，排在它后面的日历都没同步。
                     try:
                         res = await sync_calendar(conn, sealer, http, h, a["email"], cal, bootstrap=first)
-                    except mail.MailError as exc:
+                    except google_oauth.GoogleOAuthError as exc:
                         if "返回 404" not in str(exc):
                             raise
                         await conn.execute(
@@ -876,6 +1062,12 @@ async def sync(pool: asyncpg.Pool, sealer: Sealer, http: httpx.AsyncClient) -> d
                     for k in ("new", "updated", "invites"):
                         totals[k] += res[k]
                     await conn.execute("UPDATE calendar_sync SET last_error='' WHERE account=$1 AND calendar_id=$2", a["email"], cal["id"])
+                    # 只读主事件/例外影子同步与对账：独立表与游标，异常严格隔离，绝不阻断实例流
+                    try:
+                        await gcal_shadow.sync_master_shadow(conn, sealer, http, h, a["email"], cal)
+                        await gcal_shadow.reconcile_calendar_shadow(conn, sealer, a["email"], cal["id"])
+                    except Exception as shadow_exc:  # noqa: BLE001
+                        log.warning("gcal shadow sync skipped for %s/%s: %s", a["email"], cal["id"], shadow_exc)
                 # 拉取可能刚把「创建响应丢失」的远端 id 记到取消痕迹上，同一轮里把它删掉。
                 if has_write_scope(a["scope"]):
                     again = await flush_outbound(
@@ -887,7 +1079,7 @@ async def sync(pool: asyncpg.Pool, sealer: Sealer, http: httpx.AsyncClient) -> d
                 out[a["email"]] = totals | ({"skipped": skipped} if skipped else {})
                 # 恢复成功后清理该账号历史错误占位与标记，零报错自动续接
                 await conn.execute("DELETE FROM calendar_sync WHERE account=$1 AND calendar_id='_'", a["email"])
-            except (mail.MailError, httpx.HTTPError) as exc:
+            except (google_oauth.GoogleOAuthError, httpx.HTTPError) as exc:
                 await conn.execute(
                     """INSERT INTO calendar_sync(account, calendar_id, last_error) VALUES ($1, '_', $2)
                        ON CONFLICT (account, calendar_id) DO UPDATE SET last_error=EXCLUDED.last_error""",
@@ -905,64 +1097,94 @@ async def try_flush_single(conn: asyncpg.Connection, sealer: Sealer, http: httpx
     row = await conn.fetchrow("SELECT * FROM calendar_events WHERE id=$1", rid)
     if row is None or row["sync_state"] not in ("pending_push", "pending_delete"):
         return "local"
-    client = await mail.load_client(conn, sealer)
+    client = await google_oauth.load_client(conn, sealer)
     if client is None:
         return "queued"
     target_email = row["account"] if "@" in (row["account"] or "") else await _pick_primary_writable_email(conn)
     if not target_email:
         return "queued"
-    acct = await conn.fetchrow(
-        "SELECT * FROM mail_accounts WHERE email=$1 AND kind='gmail' AND NOT needs_reauth",
-        target_email,
-    )
+    acct = await google_oauth.get_calendar_credential(conn, target_email, active_only=True)
     if acct is None or not has_write_scope(acct["scope"]):
         return "needs_write_scope"
     try:
-        token = await mail.access_token(http, client, sealer.open(acct["refresh_token"]))
+        token = await google_oauth.access_token(http, client, sealer.open(acct["refresh_token"]))
         tz = (await _session_tz(conn)).key
         await _push_row_to_google(conn, sealer, http, {"Authorization": f"Bearer {token}"}, target_email, row, tz)
         return "synced"
-    except (mail.MailError, httpx.HTTPError):
+    except (google_oauth.GoogleOAuthError, httpx.HTTPError):
         log.warning("instant gcal push deferred to background sync for %s", rid)
         return "queued"
 
 
 async def remind(conn: asyncpg.Connection, sealer: Sealer, now: datetime | None = None) -> int:
-    """开始前 REMIND_MINUTES 分钟内、还没提醒过的非全天事件：进事件进料口（urgent）。"""
+    """开始前 REMIND_MINUTES 分钟内、还没提醒过的非全天事件（含 raw_ics 周期展开实例）：进事件进料口（urgent）。"""
     now = now or datetime.now(timezone.utc)
-    # 本地/助手写上的与外部同步来的非全天日程都照常在开始前提醒一次
+    win_lo = now - timedelta(minutes=5)
+    win_hi = now + timedelta(minutes=REMIND_MINUTES)
+    # `reminded_at` 只在单次事件提醒后写入，周期实例靠实例级 external_id 去重、从不写它。所以「还没提醒过」和「不是全天」
+    # 直接放在外层 WHERE：一次就在 SQL 里排除全部全天单次事件和全部提醒过的单次事件（包括带 raw_ics 的邮件邀请和 CalDAV 单次日程），
+    # 不再把它们逐行取出来解密。定时周期事件不受影响，2018 年起的周会照样按周提醒。
     rows = await conn.fetch(
-        """SELECT * FROM calendar_events WHERE status <> 'cancelled' AND NOT all_day AND reminded_at IS NULL
-             AND start_at > $1 AND start_at <= $2 ORDER BY start_at""",
-        now - timedelta(minutes=5), now + timedelta(minutes=REMIND_MINUTES),
+        """SELECT * FROM calendar_events
+           WHERE status <> 'cancelled'
+             AND NOT all_day
+             AND reminded_at IS NULL
+             AND (
+               (start_at > $1 AND start_at <= $2)
+               OR (raw_ics <> '' AND start_at <= $2 AND series_id = '' AND source_kind <> 'gcal')
+             )
+           ORDER BY start_at""",
+        win_lo, win_hi,
+    )
+    tz = await _session_tz(conn)
+    expanded = ics_recurrence.expand_calendar_rows_in_window(
+        rows, sealer, win_lo, win_hi, tz_name=tz.key,
+        exclude_all_day=True, start_gt=win_lo, start_lte=win_hi,
     )
     n = 0
-    for r in rows:
-        summary = sealer.open(r["summary"]) if r["summary"] else "（无标题）"
-        local = r["start_at"].astimezone(ZoneInfo("Asia/Tokyo"))
-        await events.ingest(
+    for r in expanded:
+        is_rec = bool(r.get("is_recurring_raw"))
+        summary = r.get("_plain_summary") or (sealer.open(r["summary"]) if r["summary"] else "（无标题）")
+        location = r.get("_plain_location") if "_plain_location" in r else (sealer.open(r["location"]) if r["location"] else "")
+        local = r["start_at"].astimezone(tz)
+        if is_rec:
+            occ_iso = r["start_at"].astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            raw_ext = f"starting:{r['id']}:{occ_iso}"
+            if len(raw_ext) > 200:
+                rid_h = hashlib.sha256(str(r["id"]).encode("utf-8")).hexdigest()[:24]
+                ext_id = f"starting:{rid_h}:{occ_iso}"
+            else:
+                ext_id = raw_ext
+        else:
+            ext_id = f"starting:{r['id']}"
+        ing = await events.ingest(
             conn, sealer, source="gcal", kind="starting", actor="calendar_sync",
-            external_id=f"starting:{r['id']}", occurred_at=now,
+            external_id=ext_id, occurred_at=now,
             title=f"{local:%H:%M} {summary}", urgency="urgent",
             payload={
+                "calendar_event_id": r["id"],
                 "summary": summary,
                 "start_at": r["start_at"].isoformat(),
-                "location": sealer.open(r["location"]) if r["location"] else "",
+                "location": location,
                 "link": r["html_link"],
+                **({"occurrence_start": r["occurrence_start"], "recurrence_id": r["recurrence_id"]} if is_rec else {}),
             },
         )
-        await conn.execute("UPDATE calendar_events SET reminded_at=now() WHERE id=$1", r["id"])
-        n += 1
+        if not is_rec:
+            await conn.execute("UPDATE calendar_events SET reminded_at=now() WHERE id=$1", r["id"])
+        if ing.get("created", True):
+            n += 1
     return n
 
 
-def _row(r: asyncpg.Record, sealer: Sealer, tz: ZoneInfo) -> dict[str, Any]:
-    return {
+def _row(r: asyncpg.Record | dict[str, Any], sealer: Sealer, tz: ZoneInfo) -> dict[str, Any]:
+    is_rec = bool(r["is_recurring_raw"]) if "is_recurring_raw" in r else False
+    out = {
         "id": r["id"],
         "uid": r["uid"] if "uid" in r else r["event_id"],
-        "summary": sealer.open(r["summary"]) if r["summary"] else "",
-        "location": sealer.open(r["location"]) if r["location"] else "",
-        "description": sealer.open(r["description"]) if r["description"] else "",
+        "summary": r["_plain_summary"] if "_plain_summary" in r else (sealer.open(r["summary"]) if r["summary"] else ""),
+        "location": r["_plain_location"] if "_plain_location" in r else (sealer.open(r["location"]) if r["location"] else ""),
+        "description": r["_plain_description"] if "_plain_description" in r else (sealer.open(r["description"]) if r["description"] else ""),
         "start_at": r["start_at"].astimezone(tz).isoformat() if r["start_at"] else None,
         "end_at": r["end_at"].astimezone(tz).isoformat() if r["end_at"] else None,
         "all_day": r["all_day"],
@@ -975,6 +1197,13 @@ def _row(r: asyncpg.Record, sealer: Sealer, tz: ZoneInfo) -> dict[str, Any]:
         "sync_state": r["sync_state"] if "sync_state" in r else "synced",
         "attendees": json.loads(sealer.open(r["attendees"])) if r["attendees"] else [],
     }
+    if is_rec:
+        out["is_recurring_raw"] = True
+        if "occurrence_start" in r and r["occurrence_start"]:
+            out["occurrence_start"] = r["occurrence_start"]
+        if "recurrence_id" in r and r["recurrence_id"]:
+            out["recurrence_id"] = r["recurrence_id"]
+    return out
 
 
 async def _session_tz(conn: asyncpg.Connection) -> ZoneInfo:
@@ -998,7 +1227,7 @@ def _same_ts(cur: datetime | None, old: str | None) -> bool:
 
 
 async def write_local(conn: asyncpg.Connection, sealer: Sealer, spec: dict[str, Any]) -> tuple[str, dict[str, Any], dict[str, Any]]:
-    """新增一件日程（供助手 schedule_add 使用）。只增不改；先落本地并标 pending_push，有 Google 写权限时由同步冲刷推到外部。调用方负责事务。"""
+    """新增一件日程（供虹夏 schedule_add 使用）。只增不改；先落本地并标 pending_push，有 Google 写权限时由同步冲刷推到外部。调用方负责事务。"""
     if spec.get("id") or spec.get("event_id"):
         raise ScheduleWriteError("日程只能新增，不能改已经在日程里的事")
     title = str(spec.get("title") or "").strip()
@@ -1077,6 +1306,9 @@ async def undo_local(conn: asyncpg.Connection, sealer: Sealer, u: dict[str, Any]
             raise ScheduleWriteError("那件事已经不在日程里了")
         if (row["source_kind"] or "") != "local" and row["account"] != LOCAL_ACCOUNT:
             raise ScheduleWriteError("这不是写进他日程的那一件，没撤")
+        reason = readonly_reason(row, sealer)
+        if reason:
+            raise ScheduleWriteError(reason)
         summary = sealer.open(row["summary"]) if row["summary"] else ""
         location = sealer.open(row["location"]) if row["location"] else ""
         description = sealer.open(row["description"]) if row["description"] else ""
@@ -1106,8 +1338,9 @@ async def undo_local(conn: asyncpg.Connection, sealer: Sealer, u: dict[str, Any]
 
 
 # ---- 她改、删他日程里的事（计划阶段 4.2，2026-11-16）----------------------------------------------------------
-# 只碰箱庭里建的（本地、Apple 日历；推到 Google 以后照样能改能删，后台同步把改动带过去）。从 Google 拉下来的
-# 和日历页一样只读（calendar_hub._google_synced）。都能撤：改的撤回改前的样子，删的撤销是恢复原样。
+# 只碰箱庭里建的，以及本人组织的普通单次 Google 日程（推到 Google 以后照样能改能删）。
+# 他人组织的谷歌邀请、以及 Google 重复日程，和日历页一样只读（readonly_reason）。
+# 都能撤：改的撤回改前的样子，删的撤销是恢复原样。
 # 动作里只改本地行、排队推送，不在事务里调 Google；推送由 gcal.sync 的冲刷做（和 schedule_add 同一条路）。
 
 
@@ -1134,7 +1367,7 @@ def _same_snap(row: asyncpg.Record, sealer: Sealer, want: dict[str, Any]) -> boo
             and _same_ts(row["start_at"], want.get("start_at")) and _same_ts(row["end_at"], want.get("end_at")))
 
 
-async def _owned_event(conn: asyncpg.Connection, ref: str) -> asyncpg.Record:
+async def _owned_event(conn: asyncpg.Connection, ref: str, sealer: Sealer | None = None) -> asyncpg.Record:
     """她要改或删的那一件：按行号或 uid 找（推到 Google 以后行号会变，uid 不变）。"""
     ref = str(ref or "").strip()
     row = await conn.fetchrow("SELECT * FROM calendar_events WHERE id = $1 AND status <> 'cancelled' FOR UPDATE", ref)
@@ -1144,8 +1377,9 @@ async def _owned_event(conn: asyncpg.Connection, ref: str) -> asyncpg.Record:
                ORDER BY seq DESC LIMIT 1 FOR UPDATE""", ref)
     if row is None:
         raise ScheduleWriteError("日程里找不到这一件（id 用查日程时给的那个）")
-    if (row["source_kind"] or "") == "gcal" and not bool(row["organizer_self"]):
-        raise ScheduleWriteError("这件是他人发来的 Google 日历邀请，箱庭里改不了；要改请在 Google 日历里处理")
+    reason = readonly_reason(row, sealer)
+    if reason:
+        raise ScheduleWriteError(reason)
     return row
 
 
@@ -1161,7 +1395,7 @@ async def edit_event(conn: asyncpg.Connection, sealer: Sealer, spec: dict[str, A
     """改一件日程（schedule_update）。只写了的字段才改；只改日期时保留原来的钟点和时长。返回（结果，撤销办法，执行情况）。"""
     from . import caldav
     z = await _session_tz(conn)
-    row = await _owned_event(conn, spec["id"])
+    row = await _owned_event(conn, spec["id"], sealer)
     before = _snap(row, sealer)
     cur_s = row["start_at"].astimezone(z)
     cur_e = row["end_at"].astimezone(z) if row["end_at"] else None
@@ -1207,7 +1441,7 @@ async def edit_event(conn: asyncpg.Connection, sealer: Sealer, spec: dict[str, A
 
 async def remove_event(conn: asyncpg.Connection, sealer: Sealer, spec: dict[str, Any]) -> tuple[str, dict[str, Any], dict[str, Any]]:
     """删一件日程（schedule_delete）：标取消；推到过 Google 的（或创建请求正在飞的）排队远端删除。撤销是恢复原样。"""
-    row = await _owned_event(conn, spec["id"])
+    row = await _owned_event(conn, spec["id"], sealer)
     before = _snap(row, sealer)
     remote = _is_remote(row)
     state = "pending_delete" if (remote or row["sync_state"] in ("synced", _PUSHING)) else "local_only"
@@ -1232,6 +1466,9 @@ async def restore_event(conn: asyncpg.Connection, sealer: Sealer, u: dict[str, A
         row = await conn.fetchrow("SELECT * FROM calendar_events WHERE uid = $1 ORDER BY seq DESC LIMIT 1 FOR UPDATE", uid)
     if row is None:
         raise ScheduleWriteError("那件日程已经不在了")
+    reason = readonly_reason(row, sealer)
+    if reason:
+        raise ScheduleWriteError(reason)
     start = datetime.fromisoformat(b["start_at"])
     end = datetime.fromisoformat(b["end_at"]) if b.get("end_at") else None
     target = "local" if b.get("local_only") else "auto"
@@ -1240,43 +1477,73 @@ async def restore_event(conn: asyncpg.Connection, sealer: Sealer, u: dict[str, A
     if u.get("after") is not None:   # 撤「改」
         if row["status"] == "cancelled" or not _same_snap(row, sealer, u["after"]):
             raise ScheduleWriteError("这件日程后来又被改过或删了，没撤")
-        await caldav.save_owner_event(conn, sealer, rid=row["id"], **kw)
+        try:
+            await caldav.save_owner_event(conn, sealer, rid=row["id"], **kw)
+        except (caldav.CalDAVForbiddenError, caldav.InvalidICSError, caldav.CalDAVConflictError) as exc:
+            raise ScheduleWriteError(str(exc)) from exc
         return f"日程里「{b.get('summary')}」改回原样了"
     if row["status"] != "cancelled":   # 撤「删」
         raise ScheduleWriteError("这件日程已经又在日程里了")
-    if row["sync_state"] == "pending_delete" and _is_remote(row) or row["sync_state"] == "local_only":
-        await caldav.save_owner_event(conn, sealer, rid=row["id"], **kw)      # 远端还没删 / 从没推过：原地恢复
-    else:
-        await caldav.save_owner_event(conn, sealer, source_kind="local", **kw)   # 远端已经删了：照原样新建一条
+    try:
+        if row["sync_state"] in ("pending_delete", "local_only"):
+            await caldav.save_owner_event(conn, sealer, rid=row["id"], **kw)      # 远端还没删 / 从没推过：原地恢复
+        elif row["sync_state"] == "synced":
+            await caldav.save_owner_event(conn, sealer, source_kind="local", **kw)   # 远端已经删了：照原样新建一条
+        else:
+            raise ScheduleWriteError("这件日程的删除还没同步完，稍后再撤")
+    except (caldav.CalDAVForbiddenError, caldav.InvalidICSError, caldav.CalDAVConflictError) as exc:
+        raise ScheduleWriteError(str(exc)) from exc
     return f"日程里「{b.get('summary')}」恢复了"
 
 
 async def agenda(conn: asyncpg.Connection, sealer: Sealer, on: date, days: int = 1, tz: str = "Asia/Tokyo") -> list[dict[str, Any]]:
-    """某天起 days 天的日程（本地时区），按开始时间。"""
+    """某天起 days 天的日程（本地时区，含 RFC 5545 raw_ics 周期展开），按开始时间。"""
     z = ZoneInfo(tz)
     lo = datetime.combine(on, datetime.min.time(), z)
     hi = lo + timedelta(days=max(1, min(days, 60)))
     rows = await conn.fetch(
         """SELECT * FROM calendar_events WHERE status <> 'cancelled' AND start_at < $2
-             AND (end_at > $1 OR (end_at IS NULL AND start_at >= $1))
+             AND (end_at > $1 OR (end_at IS NULL AND start_at >= $1) OR raw_ics <> '')
              ORDER BY all_day DESC, start_at""",
         lo, hi,
     )
-    return [_row(r, sealer, z) for r in rows]
+    expanded = ics_recurrence.expand_calendar_rows_in_window(rows, sealer, lo, hi, tz_name=tz, all_day_first=True)
+    return [_row(r, sealer, z) for r in expanded]
 
 
 async def window_coverage(conn: asyncpg.Connection, lo: datetime, hi: datetime) -> str:
-    rows = await conn.fetch("""SELECT a.scope, a.needs_reauth,
-        (s.last_error='' AND s.covered_from <= $1 AND s.covered_until >= $2 AND s.last_sync >= $2) AS covered
-        FROM mail_accounts a LEFT JOIN calendar_sync s ON s.account=a.email WHERE a.kind='gmail'""", lo, hi)
-    if not rows or not any(has_scope(r["scope"]) for r in rows):
+    accounts = await google_oauth.list_calendar_credentials(conn)
+    if not accounts or not any(has_scope(a["scope"]) for a in accounts):
         return "unconfigured"
-    return "covered" if all(has_scope(r["scope"]) and not r["needs_reauth"] and r["covered"] for r in rows) else "unknown"
+    sync_rows = await conn.fetch(
+        """SELECT account,
+                  (last_error='' AND covered_from <= $1 AND covered_until >= $2 AND last_sync >= $2) AS covered
+           FROM calendar_sync WHERE account = ANY($3::text[])""",
+        lo, hi, [a["email"] for a in accounts],
+    )
+    by_acct: dict[str, list[bool]] = {}
+    for s in sync_rows:
+        by_acct.setdefault(str(s["account"]), []).append(bool(s["covered"]))
+    for a in accounts:
+        if not has_scope(a["scope"]) or a["needs_reauth"]:
+            return "unknown"
+        covs = by_acct.get(a["email"])
+        if not covs or not all(covs):
+            return "unknown"
+    return "covered"
 
 
-async def coverage(conn: asyncpg.Connection, stale_hours: int = 6) -> dict[str, Any]:
+async def pulse_source(conn: asyncpg.Connection, now_dt: datetime | None = None) -> str:
+    """只传新鲜度，不把账号、授权信息或错误原文带到台面/对话。"""
+    cover = await coverage(conn, now_dt=now_dt)
+    if not cover["connected"]:
+        return "unknown" if cover["accounts_with_calendar"] or cover["last_sync"] or cover["missing_accounts"] else "unconfigured"
+    return "stale" if cover["stale"] or cover["missing_accounts"] else "current"
+
+
+async def coverage(conn: asyncpg.Connection, stale_hours: int = 6, *, now_dt: datetime | None = None) -> dict[str, Any]:
     """日历数据靠不靠得住：有没有哪个账号授权了日历、同步过没有、最后一次同步多久前。空日程要靠这个分清「没安排」和「不知道」。"""
-    accounts = await conn.fetch("SELECT email, scope, needs_reauth FROM mail_accounts WHERE kind='gmail' ORDER BY email")
+    accounts = await google_oauth.list_calendar_credentials(conn)
     scoped = sum(1 for a in accounts if has_scope(a["scope"]) and not a["needs_reauth"])
     writable = sum(1 for a in accounts if has_write_scope(a["scope"]) and not a["needs_reauth"])
     missing_accounts = [a["email"] for a in accounts if not has_scope(a["scope"]) or a["needs_reauth"]]
@@ -1284,9 +1551,16 @@ async def coverage(conn: asyncpg.Connection, stale_hours: int = 6) -> dict[str, 
         a["email"] for a in accounts
         if has_scope(a["scope"]) and not has_write_scope(a["scope"]) and not a["needs_reauth"]
     ]
-    last = await conn.fetchval("SELECT max(last_sync) FROM calendar_sync WHERE calendar_id <> '_'")
+    # 一个账号的新记录不能覆盖另一个日历的断连、首次同步或旧快照。
+    last, incomplete = await conn.fetchrow(
+        """SELECT max(last_sync) FILTER (WHERE calendar_id <> '_'),
+                  bool_or(calendar_id IS NULL OR last_error <> '' OR
+                          (calendar_id <> '_' AND (last_sync IS NULL OR last_sync < $1)))
+           FROM unnest($2::text[]) AS active(email) LEFT JOIN calendar_sync ON account=active.email""",
+        (now_dt or datetime.now(timezone.utc)) - timedelta(hours=stale_hours),
+        [a["email"] for a in accounts if a["email"] not in missing_accounts])
     connected = bool(scoped and last)
-    stale = bool(connected and last < datetime.now(last.tzinfo) - timedelta(hours=stale_hours))
+    stale = bool(connected and incomplete)
     return {
         "connected": connected,
         "writable": bool(writable),
@@ -1306,7 +1580,7 @@ async def coverage(conn: asyncpg.Connection, stale_hours: int = 6) -> dict[str, 
 
 
 async def status(conn: asyncpg.Connection, sealer: Sealer) -> dict[str, Any]:
-    accounts = await conn.fetch("SELECT email, scope, needs_reauth FROM mail_accounts WHERE kind='gmail' ORDER BY email")
+    accounts = await google_oauth.list_calendar_credentials(conn)
     cals = await conn.fetch("SELECT * FROM calendar_sync WHERE calendar_id <> '_' ORDER BY account, calendar_id")
     errors = {r["account"]: r["last_error"] for r in await conn.fetch("SELECT account, last_error FROM calendar_sync WHERE last_error <> ''")}
     return {
@@ -1332,3 +1606,125 @@ async def status(conn: asyncpg.Connection, sealer: Sealer) -> dict[str, Any]:
         ],
         "upcoming": await conn.fetchval("SELECT count(*) FROM calendar_events WHERE status <> 'cancelled' AND start_at > now()"),
     }
+
+
+async def check_ics_conflicts(
+    conn: asyncpg.Connection,
+    sealer: Sealer,
+    invite: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """对照箱庭 calendar_events（按 uid/event_id 排除自身）检查邮件 .ics 邀请的时间冲突。"""
+    st = datetime.fromisoformat(invite["start_at"].replace("Z", "+00:00"))
+    ed = datetime.fromisoformat(invite["end_at"].replace("Z", "+00:00"))
+    ev_uid = (invite.get("uid") or "").strip()
+    rows = await conn.fetch(
+        """SELECT id, uid, event_id, summary, start_at, end_at, all_day, source_kind, series_id, raw_ics, status
+           FROM calendar_events
+           WHERE status <> 'cancelled'
+             AND start_at < $2
+             AND ((NOT all_day AND end_at > $1) OR raw_ics <> '')
+           ORDER BY start_at ASC""",
+        st, ed,
+    )
+    expanded = ics_recurrence.expand_calendar_rows_in_window(
+        rows, sealer, st, ed, tz_name="Asia/Tokyo", exclude_all_day=True,
+    )
+    conflicts: list[dict[str, Any]] = []
+    for r in expanded:
+        if ev_uid and (
+            str(r["uid"] or "").strip() == ev_uid
+            or str(r["event_id"] or "").strip() == ev_uid
+            or str(r["id"]).endswith("/" + ev_uid)
+        ):
+            continue
+        conflicts.append({
+            "id": r["id"],
+            "summary": r.get("_plain_summary") or (sealer.open(r["summary"]) if r["summary"] else "已有日程"),
+            "start_at": r["start_at"].isoformat() if r["start_at"] else "",
+            "end_at": r["end_at"].isoformat() if r["end_at"] else "",
+        })
+    return conflicts[:5]
+
+
+async def upsert_mail_ics_invite(
+    conn: asyncpg.Connection,
+    sealer: Sealer,
+    acct_email: str,
+    msg_id: str,
+    invite: dict[str, Any],
+    raw_ics_plain: str,
+    status: str,
+) -> dict[str, Any]:
+    """按 uid 去重将邮件 .ics 会议邀请写入/更新到箱庭 calendar_events（Google 重复日程只读则跳过写回）。"""
+    sealed_raw_ics = sealer.seal(raw_ics_plain) if raw_ics_plain else ""
+    ev_uid = (invite.get("uid") or f"mail-{msg_id}")[:120]
+    ev_id = f"{acct_email}/{MAIL_INVITE_CALENDAR}/{ev_uid}"
+    cal_status = {"accept": "confirmed", "tentative": "tentative", "decline": "cancelled"}[status]
+    st = datetime.fromisoformat(invite["start_at"].replace("Z", "+00:00"))
+    ed = datetime.fromisoformat(invite["end_at"].replace("Z", "+00:00"))
+    calendar_updated = True
+    calendar_note = ""
+    async with conn.transaction():
+        existing = await conn.fetchrow(
+            """SELECT * FROM calendar_events
+               WHERE uid=$1 OR event_id=$1 OR id=$2
+               ORDER BY (id=$2) DESC
+               LIMIT 1
+               FOR UPDATE""",
+            ev_uid, ev_id,
+        )
+        if existing is not None:
+            ev_id = existing["id"]
+            reason = readonly_reason(existing, sealer)
+            if reason:
+                calendar_updated = False
+                calendar_note = reason
+            else:
+                await conn.execute(
+                    """UPDATE calendar_events
+                       SET status=$2, summary=$3, location=$4, description=$5, attendees=$6,
+                           start_at=$7, end_at=$8, all_day=$9, html_link=$10,
+                           uid=CASE WHEN uid='' THEN $11 ELSE uid END,
+                           raw_ics=CASE WHEN $12 <> '' THEN $12 ELSE raw_ics END,
+                           seq=nextval('calendar_events_seq'),
+                           etag=md5($1 || ':' || $2 || ':' || extract(epoch from now())::text),
+                           updated_at=now()
+                       WHERE id=$1""",
+                    ev_id, cal_status,
+                    sealer.seal(invite["title"]), sealer.seal(invite["location"]), sealer.seal(invite["description"]),
+                    sealer.seal(json.dumps(invite.get("attendees") or [], ensure_ascii=False)),
+                    st, ed, bool(invite.get("all_day")), invite.get("meeting_link") or "", ev_uid, sealed_raw_ics,
+                )
+        else:
+            await conn.execute(
+                """INSERT INTO calendar_events(id, account, calendar_id, event_id, uid, source_kind, sync_state, etag,
+                                               status, summary, location, description, attendees, organizer_self,
+                                               start_at, end_at, all_day, html_link, raw_ics, updated_at)
+                   VALUES ($1, $2, $3, $4, $4, 'local', 'local_only', md5($1 || ':' || $5 || ':' || extract(epoch from now())::text),
+                           $5, $6, $7, $8, $9, false, $10, $11, $12, $13, $14, now())""",
+                ev_id, acct_email, MAIL_INVITE_CALENDAR, ev_uid, cal_status,
+                sealer.seal(invite["title"]), sealer.seal(invite["location"]), sealer.seal(invite["description"]),
+                sealer.seal(json.dumps(invite.get("attendees") or [], ensure_ascii=False)),
+                st, ed, bool(invite.get("all_day")), invite.get("meeting_link") or "", sealed_raw_ics,
+            )
+    return {
+        "calendar_event_id": ev_id,
+        "calendar_updated": calendar_updated,
+        "calendar_note": calendar_note,
+    }
+
+
+def register_mail_calendar_hooks() -> None:
+    domain_registry.register_mail_calendar_hooks(
+        domain_registry.MailCalendarHooks(
+            check_ics_conflicts_fn=check_ics_conflicts,
+            upsert_mail_ics_invite_fn=upsert_mail_ics_invite,
+        )
+    )
+
+
+def unregister_mail_calendar_hooks() -> None:
+    domain_registry.unregister_mail_calendar_hooks()
+
+
+register_mail_calendar_hooks()

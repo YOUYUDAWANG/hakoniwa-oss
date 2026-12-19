@@ -1,4 +1,4 @@
-"""卡片与文本基础整理工具（2026-11-23 阶段 2 重构，年轮 ）。
+"""卡片与文本基础整理工具（2026-11-23 阶段 2 重构，年轮 ref）。
 
 彻底废除正则文案警察（problems / card_problems / reply_problems / VAGUE_OPTIONS / 退回重写循环），
 只保留 URL 校验、依据/选项结构整理、段落拆分与无阻塞文本辅助。语气和表达交还给强模型本身。
@@ -23,11 +23,11 @@ EVIDENCE_MAX, EVIDENCE_LABEL_MAX, EVIDENCE_TEXT_MAX = 8, 12, 400
 URL_MAX = 300
 
 REPLY_SEP_RE = re.compile(r"(?m)^\s*---+\s*依据\s*---+\s*$|---依据---")
-_URL_RE = re.compile(r"https://[^\s<>\"'`]{4,%d}" % URL_MAX)
+_URL_RE = re.compile(r"(?:https://[^\s<>\"'`]{4,%d}|/?#/[^\s<>\"'`]{2,%d}|/api/connect/[^\s<>\"'`]{2,%d})" % (URL_MAX, URL_MAX, URL_MAX))
 
 
 def clean_url(u: Any) -> str:
-    """只收 https 完整网址。"""
+    """只收 https 完整网址或站内安全跳转路径（#/… 与 /api/connect/…）。"""
     s = str(u or "").strip()
     return s if _URL_RE.fullmatch(s) else ""
 

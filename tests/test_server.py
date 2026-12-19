@@ -37,7 +37,8 @@ async def test_pages_need_login_and_cards_need_owner(pool, clean, settings, wire
     with TestClient(server.build_app(s)) as tc:
         assert tc.get("/").status_code == 200 and "箱庭" in tc.get("/").text
         assert tc.get("/static/space/space-shell.js").headers["cache-control"] == "no-cache"  # 回归：部署后浏览器还在用缓存的旧模块
-        assert "/static/app.css?v=" in tc.get("/").text  # 回归：加 no-cache 之前缓存下来的旧样式表还会被用
+        html = tc.get("/").text
+        assert ("/static/app.css?v=" in html) or ("/static/dist/boot-" in html)  # 回归：部署后必须带版本号或内容哈希破除旧样式缓存
         assert tc.get("/health").json()["ok"]
         assert tc.get("/api/today").status_code == 401
         r = tc.get("/api/today", headers={"Authorization": f"Bearer {reader}"})
@@ -48,9 +49,9 @@ async def test_pages_need_login_and_cards_need_owner(pool, clean, settings, wire
         assert tc.get("/api/today", headers={"Authorization": f"Bearer {sealer}"}).json()["cards"][0]["id"] == 5
         assert tc.get("/api/projects", headers={"Authorization": f"Bearer {reader}"}).json()["archived"] == 1
         res = tc.get("/api/resources", headers={"Authorization": f"Bearer {reader}"}).json()
-        assert res["machines"][0]["name"] == "cloud_server"
+        assert res["machines"][0]["name"] == "OCI"
         p = tc.get("/api/probe?url=https://evil.example", headers={"Authorization": f"Bearer {reader}"}).json()
-        assert set(p["results"]) == {"nenrin.example.com", "host_8.example.com", "cpa.example.com"}  # 只探登记过的，类型记错的也算
+        assert set(p["results"]) == {"nenrin.example.com", "comfy.example.com", "cpa.example.com"}  # 只探登记过的，类型记错的也算
         # 回答卡片：key 再大也不行，只有本人
         assert tc.post("/api/cards/5/answer", json={"choice": 0}, headers={"Authorization": f"Bearer {sealer}"}).status_code == 403
     async with pool.acquire() as c:
@@ -81,7 +82,10 @@ async def test_nenrin_down_is_a_502_not_a_crash(pool, clean, settings, monkeypat
     monkeypatch.setattr(server, "NenrinClient", lambda s: real(s, transport=httpx.MockTransport(down)))
     with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True})), client=("127.0.0.1", 5000)) as tc:
         r = tc.get("/api/today")
-    assert r.status_code == 502 and "年轮连不上" in r.json()["detail"]
+    assert r.status_code == 200
+    body = r.json()
+    assert body["nenrin_unavailable"] is True and "年轮连不上" in body.get("nenrin_error", "")
+    assert isinstance(body["cards"], list) and isinstance(body["events"], list)
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -102,20 +106,39 @@ async def test_old_domain_pages_redirect_but_api_and_mcp_keep_working(pool, clea
         assert tc.get("/", headers={"Host": "alife.example.org"}, follow_redirects=False).status_code == 200
 
 
-def test_apple_app_site_association_names_the_phone_and_mac_apps():
-    """iPhone 上的箱庭和 Mac 外壳都要用和网页同一把通行密钥。这个文件不用登录，也不该把整站拉起来才测得到。"""
+def test_apple_app_site_association_names_the_phone_mac_and_music_apps(monkeypatch):
+    """手机箱庭、Mac 外壳、音栖、书箱与影厅使用同一域名的通行密钥。"""
     from starlette.applications import Starlette
     from starlette.routing import Route
 
     app = Starlette(routes=[Route("/.well-known/apple-app-site-association", server.apple_app_site_association)])
-    server.state.settings = server.Settings(ios_team_id="TEAM123456", ios_bundle_id="org.example.phone", mac_bundle_id="org.example.mac")
+    monkeypatch.setattr(server.state, "settings", server.Settings(
+        _env_file=None, ios_team_id="TEAM123456", ios_bundle_id="org.example.phone",
+        mac_bundle_id="org.example.mac", ios_music_bundle_id="org.example.music",
+        ios_books_bundle_id="org.example.books", mac_books_bundle_id="org.example.booksmac",
+        mac_cinema_bundle_id="org.example.cinema",
+        mac_gallery_bundle_id="org.example.gallery",
+        mac_mail_bundle_id="org.example.mail",
+    ), raising=False)
     with TestClient(app) as tc:
         r = tc.get("/.well-known/apple-app-site-association")
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("application/json")
-    assert r.json() == {"webcredentials": {"apps": ["TEAM123456.org.example.phone", "TEAM123456.org.example.mac"]}}
-    # 没配客户端（默认）就不发这个文件
-    server.state.settings = server.Settings()
+    assert r.json() == {"webcredentials": {"apps": [
+        "TEAM123456.org.example.phone", "TEAM123456.org.example.mac",
+        "TEAM123456.org.example.music", "TEAM123456.org.example.books",
+        "TEAM123456.org.example.booksmac",
+        "TEAM123456.org.example.cinema", "TEAM123456.org.example.gallery",
+        "TEAM123456.org.example.mail",
+    ]}}
+    monkeypatch.setattr(server.state, "settings", server.Settings(
+        _env_file=None, ios_team_id="TEAM123456", ios_music_bundle_id="org.example.music",
+        ios_books_bundle_id="", mac_books_bundle_id="", mac_cinema_bundle_id="", mac_gallery_bundle_id="", mac_mail_bundle_id="",
+    ))
+    with TestClient(app) as tc:
+        assert tc.get("/.well-known/apple-app-site-association").json() == {"webcredentials": {"apps": ["TEAM123456.org.example.music"]}}
+    # 没配团队（默认）就不发这个文件
+    monkeypatch.setattr(server.state, "settings", server.Settings(_env_file=None))
     with TestClient(app) as tc:
         assert tc.get("/.well-known/apple-app-site-association").status_code == 404
 
@@ -137,7 +160,7 @@ def test_static_relative_imports_all_exist():
 
 @pytest.mark.asyncio
 async def test_static_fuse_io_error_returns_503_instead_of_500(tmp_path, monkeypatch):
-    """回归（2026-11-19）：static/nijika 指向 /var/lib/hakoniwa 挂载，FUSE 偶发 I/O 错误时应返回可恢复的不缓存 503，
+    """回归（2026-11-19）：static/nijika 指向 /mnt/s10 挂载，FUSE 偶发 I/O 错误时应返回可恢复的不缓存 503，
     而不是把 OSError 直接冒泡成未捕获的 ASGI 500 堆栈；普通缺失文件仍保持 404。"""
     import json
     from starlette.exceptions import HTTPException as StarletteHTTPException

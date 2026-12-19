@@ -2,7 +2,7 @@
 
 云端 115 挂载曲库里的音频本身不嵌歌词标签（Navidrome 本地歌词命中为 0），另有部分新入库或 Apple Music 元数据专辑
 在网关本地目录没有 sidecar 封面。这里对齐音栖 Android 的做法：
-1. 歌词：助手手写的日文（source=nijika，各行正文经 NFKC 后有假名或汉字，含半角假名和扩展 A，而且还有内容）一直优先，不参与自动择优，
+1. 歌词：虹夏手写的日文（source=nijika，各行正文经 NFKC 后有假名或汉字，含半角假名和扩展 A，而且还有内容）一直优先，不参与自动择优，
    也不因过期、刷新或逐字时间更密的自动来源被换掉。没有逐句时间就按纯文本返回，不补时间轴、不逐字。
    手写的若是罗马音，不在这里短路：自动来源有同一首歌的日文逐字词时仍按原来的择优，罗马音不压过日文。
    没有手写词的歌，择优规则不变。
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
 import os
 import secrets
 import time
@@ -35,10 +36,96 @@ import httpx
 
 from . import music, viewer
 from . import music_lyrics_check as lyrics_check
+from . import music_lyrics_extra as lyrics_extra
 from . import music_title_clean as title_clean
+from .music_lyrics_match import (
+    ARTIST_ALIASES,
+    COVER_ORIGIN_RE,
+    COVERISH_RE,
+    EXPLICIT_COVER_RE,
+    FEATURED_RE,
+    KATAKANA_ICHI_RE,
+    LOOSE_ARTIST_DURATION,
+    LOOSE_COVER_DURATION,
+    LOOSE_MIN_LINES,
+    LOOSE_SAME_LYRICS,
+    LOOSE_TITLE_DURATION,
+    LOOSE_TITLE_MIN,
+    SUFFIX_TAG_RE,
+    _artist_match_keys,
+    _artist_set,
+    _clean_title,
+    _explicit_cover,
+    _has_distinctive_title,
+    _is_self_performance,
+    _live_event_matches,
+    _recording_profile,
+    _recording_profile_for_track,
+    _track_title_matches,
+    _track_version_conflict,
+    artist_aliases_for,
+    artists_match,
+    canonical_artist,
+    compatible_lyric_candidate,
+    extract_title_info,
+    fix_title,
+    loose_lyric_candidate,
+    lyric_queries,
+    manual_lyric_candidate,
+    norm,
+    split_artists,
+    title_has_performance_suffix,
+    title_matches,
+    version_conflict,
+)
+from .music_lyrics_timeline import (
+    LOCAL_JUNK_LINES,
+    MAX_WORDS_PER_LINE,
+    PURE_MUSIC_TEXTS,
+    SAME_TEXT,
+    YRC_LINE_RE,
+    YRC_WORD_RE,
+    _CREDIT_LINE,
+    _PURE_MUSIC_LINE,
+    _align_to_local,
+    _aligned_line_deltas,
+    _aligned_line_pairs,
+    _borrow_subs,
+    _coverage,
+    _doc_anchor,
+    _dur_fit,
+    _handwritten_doc,
+    _has_words,
+    _is_meaningful_lyrics,
+    _is_pure_music_line,
+    _line_deltas,
+    _line_words,
+    _local_is_translation,
+    _lyric_quality,
+    _meaningful_timed_lines,
+    _merge_translations,
+    _nd_line,
+    _pair_translation,
+    _reconcile_netease_yrc_with_lrc,
+    _same_lyrics,
+    _script_mix,
+    _shift_lines,
+    _subs_by_text,
+    _text_overlap,
+    _tight_time_agree,
+    _time_relation,
+    _time_shift,
+    _verified_word_shift,
+    combine_words_and_subs,
+    parse_netease_lyrics,
+    parse_yrc_text,
+    upgrade_local_lyrics,
+)
 from .config import get_settings
+from .streams import publish_space_event
 
-USER_AGENT = f"Hakoniwa-Yinqi/1.0 ({get_settings().origin})"
+def _user_agent() -> str:
+    return f"Hakoniwa-Yinqi/1.0 ({get_settings().origin})"
 NETEASE_HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://music.163.com/"}
 MAX_IMAGE_BYTES = 6 * 1024 * 1024
 
@@ -49,50 +136,28 @@ MISS_TTL = timedelta(hours=6)
 LOCAL_MISS_TTL = timedelta(days=7)
 ERROR_TTL = timedelta(minutes=2)
 MANUAL_TTL = timedelta(days=365)
-MANUAL_SOURCES = ("nijika", "user")   # 手写的词：助手写的、用户自己从候选里选的
-LYRICS_FMT = 5          # 2 = 行里可能带逐字时间（d、w）；3 = 2026-11-12 接上了自家的逐字歌词网关；4 = 2026-11-13 几个来源聚合择优（多了 LDDC）；
-                        # 5 = 同日按线上 60 首实测调过择优和「自带词换不换」的规则。每升一次，之前查过的重查一次。
-                        # 缓存里格式更旧的会重查一次，好把逐字时间补上；重查没拿到更好的就原样留着
+MANUAL_SOURCES = ("nijika", "user")   # 手写的词：虹夏写的、用户自己从候选里选的
+LYRICS_FMT = 8          # 2 = 行里可能带逐字时间（d、w）；3 = 2026-11-12 接上了自家的逐字歌词网关；4 = 2026-11-13 几个来源聚合择优（多了 LDDC）；
+                        # 5 = 同日按线上 60 首实测调过择优和「自带词换不换」的规则；6 = 2026-11-28 修复 QQ 音乐逐字/中译，并接入 AMLL 逐字库与 PetitLyrics；
+                        # 7 = 2026-11-28 AMLL TTML 保留双人对唱（duet）与背景和声逐字（bg）；
+                        # 8 = 2026-12-13 网易云 YRC/LRC 同源对账纠偏与多源逐字轴严格同版对齐校验。
+                        # 缓存里格式更旧的会重查一次，好把逐字时间、对唱与和声补上；重查没拿到更好的就原样留着
 _CHECK_RETRY_AT: dict[str, datetime] = {}         # 模型核对没成（没接上、额度用完）：过一会儿再试，不每次放都去问
 CHECK_RETRY = timedelta(minutes=30)
 CHECK_NONE_NOTE = "AI 核对：找到的几份词都不像这首歌的，可以点「歌词选项 → 换一份歌词」自己挑"
+PURE_INSTRUMENTAL_NOTE = "纯音乐，无歌词"
+OLD_UNSYNCED_COVER_NOTE = "这一版是翻唱或现场，不跟唱"
+_INST_NOTE_RE = re.compile(r"(?i)纯音乐|純音樂|伴奏|器乐|器樂|\binstrumental\b|off[\s-]?vocal")
+INSTRUMENTAL_TITLE_RE = re.compile(
+    r"(?i)(?:[（(【\[]\s*|\b|[-–—]\s*)(?:instrumental(?:\s+ver(?:sion)?\.?)?|off[\s-]?vocal(?:\s+ver(?:sion)?\.?)?"
+    r"|original\s+karaoke|karaoke|オリジナル[・･\s]*カラオケ|カラオケ|伴奏)(?:\s*[)）】\]]|\b|$)"
+)
 _UPGRADE_RETRY_AT: dict[str, datetime] = {}      # 重查时外面的服务出错：过两分钟再试，不每次打开都去撞
 
-PURE_MUSIC_TEXTS = {"纯音乐请欣赏", "純音樂請欣賞", "instrumental", "纯音乐", "純音樂"}
-
-# 与音栖 Android RecordingMatch.kt 一致的已核实歌手别名组
-ARTIST_ALIASES: tuple[tuple[str, ...], ...] = (
-    ("藤井風", "Fujii Kaze"),
-    ("山本彩", "Sayaka Yamamoto"),
-    ("初音ミク", "Hatsune Miku", "初音未来"),
-    ("しぐれうい", "Ui Shigure"),
-    ("ナナヲアカリ", "NANAOAKARI"),
-    ("ヰ世界情緒", "Isekaijoucho"),
-    ("花鋏キョウ", "Kyo Hanabasami"),
-    ("東雪蓮", "Seren Azuma"),
-    ("高橋李依", "Rie Takahashi", "Takahashi Rie"),
-)
-
-FEATURED_RE = re.compile(r"(?i)\s*[（(]?\b(?:feat\.?|ft\.?|featuring)\s+([^)）]+)[)）]?\s*$")
-COVER_ORIGIN_RE = re.compile(r"[（(【\[]\s*(?:原唱|original(?:\s+by)?)\s*[：:]\s*([^)）】\]]+)[)）】\]]", re.I)
-# 括号里的 Cover / Cover Live / Live 等是翻唱或现场标记，不是歌名的一部分。
-# 「Cover Live」以前对不上：旧表达式只认 live cover，不认 cover live。
-_PERF_TAG = (
-    r"live\s+cover|cover\s+live|covered(?:\s+by\s+[^)）】\]]+)?|cover|live"
-    r"|歌ってみた|翻唱|ライブカバー|カバーライブ|カバー|ライブ"
-    r"|主题歌|主題歌|片尾曲|片头曲|挿入歌|插入曲"
-)
-SUFFIX_TAG_RE = re.compile(
-    rf"\s*(?:[（(【\[]\s*(?:{_PERF_TAG})(?:\s+ver(?:sion)?)?\.?\s*[)）】\]]\s*)+$",
-    re.I,
-)
-YRC_LINE_RE = re.compile(r"^\[(\d+),(\d+)\](.*)$")
-YRC_WORD_RE = re.compile(r"\((\d+),(\d+),\d+\)")
 COVER_REF_RE = re.compile(r"^(?:(mf|al|dc|ar|pl)-)?([A-Za-z0-9.\-]+?)(?::(\d+))?(?:_[0-9a-fA-F]+)?$")
 
 IMAGE_HOST_SUFFIXES = (".mzstatic.com", ".music.126.net", ".archive.org", ".kuwo.cn", ".ytimg.com", ".gtimg.cn")
 IMAGE_HOSTS = {"y.gtimg.cn", "coverartarchive.org", "archive.org", "i.scdn.co", "i.ytimg.com"}
-MAX_WORDS_PER_LINE = 240
 
 _LYRIC_FLIGHTS: dict[str, asyncio.Future[dict[str, Any]]] = {}
 _COVER_FLIGHTS: dict[str, asyncio.Future[tuple[bytes, str]]] = {}
@@ -100,584 +165,8 @@ LYRIC_RACE_GRACE = 1.2          # 任一高优源快速返回带时间轴的严�
 _LYRIC_BG_TASKS: set[asyncio.Task[Any]] = set()
 
 
-def norm(text: Any) -> str:
-    s = unicodedata.normalize("NFKC", str(text or "")).casefold()
-    return "".join(ch for ch in s if ch.isalnum())
 
-
-def split_artists(raw: str) -> list[str]:
-    protected = re.sub(r"(?i)Wake Up,\s*Girls!", "Wake Up\u0001Girls!", str(raw or ""))
-    parts = re.split(r"\s+/\s+|[;；、，]|,\s+|\s+[&＆×]\s+|\s+(?i:feat\.?|ft\.?|featuring)\s+", protected)
-    out: list[str] = []
-    seen: set[str] = set()
-    for p in parts:
-        cleaned = p.strip().strip("()（）").replace("\u0001", ",")
-        k = norm(cleaned)
-        if cleaned and k and k not in seen:
-            seen.add(k)
-            out.append(cleaned)
-    return out
-
-
-def canonical_artist(name: str) -> str:
-    k = norm(name)
-    for group in ARTIST_ALIASES:
-        if any(norm(x) == k for x in group):
-            return norm(group[0])
-    return k
-
-
-def artist_aliases_for(name: str) -> list[str]:
-    k = norm(name)
-    for group in ARTIST_ALIASES:
-        if any(norm(x) == k for x in group):
-            return [x for x in group if norm(x) != k]
-    return []
-
-
-def _clean_title(title: str) -> str:
-    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", str(title or "")).replace("\u3000", " ")).strip()
-
-
-def extract_title_info(title: str) -> tuple[str, list[str], list[str]]:
-    """返回 (剥去翻唱/feat/现场后缀的核心歌名, feat歌手列表, 原唱歌手列表)。"""
-    s = _clean_title(title)
-    origins = [a for m in COVER_ORIGIN_RE.finditer(s) for a in split_artists(m.group(1))]
-    s_no_origin = COVER_ORIGIN_RE.sub("", s).strip()
-    feats: list[str] = []
-    m_feat = FEATURED_RE.search(s_no_origin)
-    if m_feat:
-        feats = split_artists(m_feat.group(1))
-        s_no_origin = s_no_origin[: m_feat.start()].strip()
-    base = SUFFIX_TAG_RE.sub("", s_no_origin).strip()
-    return (base or s.strip()), feats, origins
-
-
-def title_has_performance_suffix(title: str) -> bool:
-    """歌名末尾是标明的翻唱或现场（(Cover)、(Cover Live)、(Live) 等），剥掉才是纯歌名。"""
-    s = _clean_title(title)
-    s = COVER_ORIGIN_RE.sub("", s).strip()
-    m_feat = FEATURED_RE.search(s)
-    if m_feat:
-        s = s[: m_feat.start()].strip()
-    stripped = SUFFIX_TAG_RE.sub("", s).strip()
-    return bool(stripped) and norm(stripped) != norm(s)
-
-
-# 只有写明翻唱才让开演唱者自己的条目、去优先原曲。纯 (Live) / ライブ不算：
-# 那是本人的现场版，录音室版仍走严格命中。
-EXPLICIT_COVER_RE = re.compile(r"(?i)\bcover(?:ed|s)?\b|カバー|歌ってみた|翻唱")
-
-
-def _explicit_cover(track: dict[str, Any]) -> bool:
-    """歌名或专辑里写了 cover / カバー / 翻唱 / 歌ってみた。括号里的纯 (Live) 不算。"""
-    blob = unicodedata.normalize("NFKC", f"{track.get('title') or ''} {track.get('album') or ''}")
-    return bool(EXPLICIT_COVER_RE.search(blob))
-
-
-def artists_match(track_artist: str, track_title: str, cand_artist: str, cand_title: str = "", include_origin: bool = False) -> bool:
-    _, t_feats, t_origins = extract_title_info(track_title)
-    _, c_feats, _ = extract_title_info(cand_title)
-    left = {canonical_artist(a) for a in split_artists(track_artist) + t_feats + (t_origins if include_origin else []) if norm(a)}
-    right = {canonical_artist(a) for a in split_artists(cand_artist) + c_feats if norm(a)}
-    return bool(left and right and (left & right))
-
-
-def title_matches(track_title: str, cand_title: str) -> tuple[bool, bool]:
-    """返回 (是否同歌名, 是否连完整原始歌名都一致)。"""
-    raw_t = norm(FEATURED_RE.sub("", str(track_title or "")))
-    raw_c = norm(FEATURED_RE.sub("", str(cand_title or "")))
-    if not raw_c:
-        return False, False
-    if raw_t and raw_t == raw_c:
-        return True, True
-    base_t, _, _ = extract_title_info(track_title)
-    base_c, _, _ = extract_title_info(cand_title)
-    if norm(base_t) and norm(base_t) == norm(base_c):
-        return True, False
-    return False, False
-
-
-def _is_self_performance(track: dict[str, Any], cand_title: str, cand_artist: str) -> bool:
-    """候选就是这首翻唱自己（同一位演唱者的同名条目），不是要去对的原曲。
-    纯 (Live) 不让开：演唱者自己的现场版仍优先对上本人录音室版。"""
-    if not _explicit_cover(track):
-        return False
-    if not artists_match(track.get("artist") or "", track.get("title") or "", cand_artist, cand_title, include_origin=False):
-        return False
-    return title_matches(track.get("title") or "", cand_title)[0]
-
-
-def version_conflict(track_title: str, cand_title: str) -> bool:
-    """原曲不能误配成伴奏、TV Size 或 Remix（原曲标题自己就带该词的除外）。"""
-    t = unicodedata.normalize("NFKC", str(track_title or "")).casefold()
-    c = unicodedata.normalize("NFKC", str(cand_title or "")).casefold()
-    for pat in (
-        r"\b(?:instrumental|karaoke|off[ -]?vocal)\b|カラオケ|伴奏",
-        r"\b(?:tv[ -]?(?:size|ver|edit)|short\s*ver|radio[ -]?edit)\b|ショート",
-        r"\bremix\b|リミックス",
-    ):
-        if re.search(pat, c) and not re.search(pat, t):
-            return True
-    return False
-
-
-def compatible_lyric_candidate(track: dict[str, Any], cand_title: str, cand_artist: str, cand_duration_s: float, synced: bool = True) -> tuple[bool, tuple[int, int, int, float]]:
-    """核对候选是否可用于当前歌曲，并返回排序权重（越大越优）。"""
-    same_title, exact_title = title_matches(track.get("title") or "", cand_title)
-    if not same_title or version_conflict(track.get("title") or "", cand_title):
-        return False, (0, 0, 0, -9999.0)
-    direct_artist = artists_match(track.get("artist") or "", track.get("title") or "", cand_artist, cand_title, include_origin=False)
-    origin_artist = artists_match(track.get("artist") or "", track.get("title") or "", cand_artist, cand_title, include_origin=True)
-    dur_track = float(track.get("duration") or 0)
-    dur_cand = float(cand_duration_s or 0)
-    diff = abs(dur_track - dur_cand) if (dur_track > 0 and dur_cand > 0) else 0.0
-    if dur_track > 0 and dur_cand > 0:
-        limit = 3.5 if (direct_artist or origin_artist) else 2.0
-        if not synced and (direct_artist or origin_artist):
-            limit = 8.0
-        if diff > limit:
-            return False, (0, 0, 0, -diff)
-    elif not (direct_artist or origin_artist):
-        return False, (0, 0, 0, -9999.0)
-    score = (
-        2 if direct_artist else (1 if origin_artist else 0),
-        1 if exact_title else 0,
-        1 if synced else 0,
-        -diff,
-    )
-    return True, score
-
-
-# 严格核对没过时的第二道（2026-11-12）。线上实测 19 首里 14 首没找到词，原因是三类：同一位歌手的同名歌只是版本时长差了几秒到十几秒；
-# 翻唱、现场没在歌名里写原唱；歌名里的长音符号被写成了汉字「一」。前两类歌词文字是对的，只是时间轴不能全信。
-LOOSE_TITLE_MIN = 4            # 只凭歌名认原曲时，歌名至少这么多个字（太短的歌名重名多）
-LOOSE_TITLE_DURATION = 0.12    # 只凭歌名认原曲、又看不出是标明的翻唱/现场时，时长最多差这么多
-LOOSE_COVER_DURATION = 0.50    # 歌名或专辑写明 cover / カバー / 翻唱 / 歌ってみた：现场翻唱常常比原曲长一截，仍按纯歌名认
-LOOSE_ARTIST_DURATION = 0.35   # 同一位歌手的另一个版本，时长最多差这么多（再多就是 TV Size 之类的短版）
-LOOSE_MIN_LINES = 6            # 退一档拿到的歌词至少这么多行（线上实测配到过一首只有两行词的重名歌）
-LOOSE_SAME_LYRICS = 0.4        # 两份歌词有这么大比例的行相同，才算同一首歌
-COVERISH_RE = re.compile(r"(?i)cover|カバー|歌ってみた|翻唱|原唱|\blive\b|ライブ")
-KATAKANA_ICHI_RE = re.compile(r"(?<=[ァ-ヶー])一(?=[ァ-ヶー])")
-
-
-def fix_title(title: str) -> str:
-    """片假名中间的汉字「一」多半是长音符号「ー」打错了（曲库里有「サ一カスナイト」），按「ー」去找。"""
-    return KATAKANA_ICHI_RE.sub("ー", str(title or ""))
-
-
-def loose_lyric_candidate(track: dict[str, Any], cand_title: str, cand_artist: str, cand_duration_s: float) -> tuple[str, float]:
-    """返回 (依据, 时长差)。依据：
-    'artist' = 同一位歌手（或歌名里写明的原唱）的同名歌，只是版本不同、时长对不上：歌词带时间轴用，但要告诉用户可能差几秒；
-    'title'  = 按纯歌名对上的另一位歌手。写明了翻唱时时长放宽，当原曲歌词用、不跟唱；只写了 (Live) 时仍要时长接近；
-    ''       = 不能用。"""
-    same_title, _ = title_matches(track.get("title") or "", cand_title)
-    if not same_title or version_conflict(track.get("title") or "", cand_title):
-        return "", 0.0
-    dt, dc = float(track.get("duration") or 0), float(cand_duration_s or 0)
-    diff = abs(dt - dc) if (dt > 0 and dc > 0) else 0.0
-    if artists_match(track.get("artist") or "", track.get("title") or "", cand_artist, cand_title, include_origin=True):
-        return ("artist", diff) if (dt <= 0 or dc <= 0 or diff <= max(dt, dc) * LOOSE_ARTIST_DURATION) else ("", diff)
-    base, _, _ = extract_title_info(track.get("title") or "")
-    coverish = COVERISH_RE.search(f"{track.get('title') or ''} {track.get('album') or ''}")
-    if coverish and len(norm(base)) >= LOOSE_TITLE_MIN and dt > 0 and dc > 0:
-        # 写明翻唱的才放宽时长（Cover Live 经常比录音室版长一截）。纯 (Live) 仍用较紧的阈值。
-        if _explicit_cover(track):
-            if diff <= max(dt, dc) * LOOSE_COVER_DURATION:
-                return "title", diff
-        elif diff <= dt * LOOSE_TITLE_DURATION:
-            return "title", diff
-    return "", diff
-
-
-def _text_overlap(a: list[dict[str, Any]], b: list[dict[str, Any]]) -> float:
-    """两份歌词的文字有多像，不管怎么断行：把每份的字连成一串，看较短那份的三字组有多大比例也在另一份里。
-    线上实测（2026-11-13，60 首）：同一份词只是断行不同的在 0.79 以上，不相干的两份在 0.1 以下。"""
-    def grams(lines: list[dict[str, Any]]) -> set[str]:
-        s = "".join(norm(ln.get("text")) for ln in lines)
-        return {s[i:i + 3] for i in range(len(s) - 2)}
-    ga, gb = grams(a), grams(b)
-    return len(ga & gb) / min(len(ga), len(gb)) if min(len(ga), len(gb)) >= 30 else 0.0
-
-
-SAME_TEXT = 0.6                # 三字组有这么大比例相同，就算同一份词（不管断行）
-
-
-def _same_lyrics(a: list[dict[str, Any]], b: list[dict[str, Any]], ratio: float | None = None) -> bool:
-    """两份歌词是不是同一首歌的（翻唱和原曲的词基本一样；重名的不同歌不一样）。
-    先看一字不差的行占多少；各家断行常常不一样（一边一行、另一边拆成两行），行对不上时再看连成一串的文字像不像。"""
-    sa = {norm(ln.get("text")) for ln in a if len(norm(ln.get("text"))) >= 4}
-    sb = {norm(ln.get("text")) for ln in b if len(norm(ln.get("text"))) >= 4}
-    if sa and sb and len(sa & sb) / min(len(sa), len(sb)) >= (LOOSE_SAME_LYRICS if ratio is None else ratio):
-        return True
-    return _text_overlap(a, b) >= SAME_TEXT
-
-
-def _line_deltas(ref_lines: list[dict[str, Any]], other_lines: list[dict[str, Any]]) -> list[int]:
-    """两份带时间轴的词里一字不差的行，开始时间各差多少毫秒（ref 减 other），从小到大排好。"""
-    by_text: dict[str, list[int]] = {}
-    for ln in ref_lines:
-        if ln.get("t") is not None and len(norm(ln.get("text"))) >= 2:
-            by_text.setdefault(norm(ln.get("text")), []).append(int(ln["t"]))
-    deltas: list[int] = []
-    for ln in other_lines:
-        ts = by_text.get(norm(ln.get("text"))) if ln.get("t") is not None else None
-        if ts:
-            deltas.append(min((x - int(ln["t"]) for x in ts), key=abs))
-    deltas.sort()
-    return deltas
-
-
-def _time_shift(ref_lines: list[dict[str, Any]], other_lines: list[dict[str, Any]], *, tol: int = 300, frac: float = 0.8, need: int = 6) -> int | None:
-    """两份带时间轴的词整体差多少毫秒（other 加上它就对上 ref）。拿两边一字不差的行比开始时间：
-    至少 need 行、其中 frac 以上的差落在中位数前后 tol 毫秒内才算数；差得乱（不是同一个版本）返回 None。"""
-    deltas = _line_deltas(ref_lines, other_lines)
-    if len(deltas) < need:
-        return None
-    shift = deltas[len(deltas) // 2]
-    close = sum(1 for d in deltas if abs(d - shift) <= tol)
-    if abs(shift) > 5000 or close / len(deltas) < frac:
-        return None
-    return shift
-
-
-def _time_relation(a_lines: list[dict[str, Any]], b_lines: list[dict[str, Any]]) -> str:
-    """两份同样文字的词是不是同一个版本的时间：same（整体对得上）、differ（能比的行够多，但差得乱或整体差 5 秒以上）、
-    unknown（一字不差的行不到 4 行，没法比）。"""
-    if len(_line_deltas(a_lines, b_lines)) < 4:
-        return "unknown"
-    return "same" if _time_shift(a_lines, b_lines, tol=1500, frac=0.6, need=4) is not None else "differ"
-
-
-def _align_to_local(local_lines: list[dict[str, Any]], ext_lines: list[dict[str, Any]], *, tol: int = 300, frac: float = 0.8, need: int = 6) -> list[dict[str, Any]] | None:
-    """曲库自带的词有时间轴时，外面那份的时间要和它对得上才用：差得一致就按中位数把外面那份整体挪过去；对不上返回 None。"""
-    shift = _time_shift(local_lines, ext_lines, tol=tol, frac=frac, need=need)
-    if shift is None:
-        return None
-    return [ln | {"t": max(0, int(ln["t"]) + shift)} if ln.get("t") is not None else ln for ln in ext_lines]
-
-
-def _borrow_subs(base_lines: list[dict[str, Any]], sub_lines: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
-    """把另一份词里的译文贴到这一份（带逐字的）上。两份的断行常常不一样（一边一行，另一边拆成两行），
-    所以不要求每行都对上：先按一字不差的行算出两份整体差多少（放宽到 1.5 秒内、六成的行一致），
-    再把每句译文贴给同样文字的那一行；没有同样文字的，贴给开始时间最近（1.5 秒内）的那一行。算不出整体差多少就返回 None。"""
-    shift = _time_shift(base_lines, sub_lines, tol=1500, frac=0.6, need=4)
-    if shift is None:
-        return None
-    out = [dict(ln) for ln in base_lines]
-    timed = [(i, int(ln["t"])) for i, ln in enumerate(out) if ln.get("t") is not None]
-    for s in sub_lines:
-        sub = str(s.get("sub") or "").strip()
-        if not sub or s.get("t") is None:
-            continue
-        at = int(s["t"]) + shift
-        key = norm(s.get("text"))
-        same = [(abs(t0 - at), i) for i, t0 in timed if not out[i].get("sub") and norm(out[i].get("text")) == key and abs(t0 - at) <= 3000]
-        near = same or [(abs(t0 - at), i) for i, t0 in timed if not out[i].get("sub") and abs(t0 - at) <= 1500]
-        if near:
-            i = min(near)[1]
-            if norm(sub) != norm(out[i].get("text")):
-                out[i]["sub"] = sub
-    return out
-
-
-def _subs_by_text(base_lines: list[dict[str, Any]], sub_lines: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
-    """两份词的时间对不上（多半是另一个版本）时，只把译文借过来：文字一字不差的行才贴，时间用 base 自己的。
-    贴上的不到三成就算了，返回 None。"""
-    by: dict[str, str] = {}
-    for s in sub_lines:
-        sub, key = str(s.get("sub") or "").strip(), norm(s.get("text"))
-        if sub and key and key not in by:
-            by[key] = sub
-    out: list[dict[str, Any]] = []
-    got = 0
-    for ln in base_lines:
-        sub = by.get(norm(ln.get("text")))
-        if sub and not ln.get("sub") and norm(sub) != norm(ln.get("text")):
-            out.append(ln | {"sub": sub})
-            got += 1
-        else:
-            out.append(ln)
-    texty = sum(1 for ln in base_lines if norm(ln.get("text")))
-    return out if texty and got / texty >= 0.3 else None
-
-
-LOCAL_JUNK_LINES = 6            # 曲库自带的词不到这么多行（像样的行），又远比外面那份短：当成标签里的垃圾，不拿它把关
-
-
-def _script_mix(lines: list[dict[str, Any]], key: str = "text") -> tuple[float, float]:
-    """这份词里假名占多少、汉字占多少（只数字母和文字）。"""
-    s = "".join(norm(ln.get(key)) for ln in lines)
-    if not s:
-        return 0.0, 0.0
-    kana = sum(1 for ch in s if "\u3040" <= ch <= "\u30ff")
-    han = sum(1 for ch in s if "\u4e00" <= ch <= "\u9fff")
-    return kana / len(s), han / len(s)
-
-
-def _local_is_translation(local_lines: list[dict[str, Any]], ext_lines: list[dict[str, Any]]) -> bool:
-    """曲库自带的「歌词」其实是中文译文（线上 150 首里见到 5 首）：自带的几乎全是汉字、一个假名都没有，
-    而外面严格核对过的那份原文不是中文（日文有假名，英文几乎没有汉字）。"""
-    l_kana, l_han = _script_mix(local_lines)
-    _, e_han = _script_mix(ext_lines)
-    return l_kana < 0.02 and l_han >= 0.6 and e_han < 0.5 and sum(1 for ln in local_lines if len(norm(ln.get("text"))) >= 2) >= LOCAL_JUNK_LINES
-
-
-def _pair_translation(local_lines: list[dict[str, Any]], ext_lines: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
-    """自带的是带时间轴的译文、外面的是带时间轴的原文：把两份按行配起来，显示成「原文 + 译文」。时间以自带的为准。
-    1. 先按时间配：找一个整体时间差，让七成以上的译文行都能在原文里找到开始时间差不到半秒的行（译文的时间轴多半是照着原文打的）。
-       配上了就用原文那份（逐字时间也带着）整体挪到自带的时间上，译文用自带的。
-    2. 按时间配不上（多半是另一个版本、现场）：看自带的译文和外面那份自己带的译文是不是同一份，一字不差的行就把原文配上去，
-       时间仍用自带的，这时不带逐字。配上的不到一半就算了，返回 None。"""
-    loc = [(int(ln["t"]), ln) for ln in local_lines if ln.get("t") is not None and norm(ln.get("text"))]
-    ext = [(int(ln["t"]), ln) for ln in ext_lines if ln.get("t") is not None]
-    if len(loc) < LOCAL_JUNK_LINES or len(ext) < LOCAL_JUNK_LINES:
-        return None
-    # 所有「原文行 − 译文行」里 5 秒以内的差，按 0.1 秒分桶，最多的那一桶就是整体时间差
-    buckets: dict[int, list[int]] = {}
-    for lt, _ in loc:
-        for et, _ in ext:
-            d = et - lt
-            if abs(d) <= 5000:
-                buckets.setdefault(round(d / 100), []).append(d)
-    if buckets:
-        top = max(buckets, key=lambda k: sum(len(buckets.get(k + j, [])) for j in (-2, -1, 0, 1, 2)))
-        near = sorted(d for j in (-2, -1, 0, 1, 2) for d in buckets.get(top + j, []))
-        shift = near[len(near) // 2]                      # 原文比自带的晚这么多毫秒
-        used: set[int] = set()
-        pairs: dict[int, dict[str, Any]] = {}           # 原文第几行 → 自带的哪一行
-        for lt, lln in loc:
-            best = min(((abs(et - shift - lt), i) for i, (et, _) in enumerate(ext) if i not in used), default=None)
-            if best and best[0] <= 500:
-                used.add(best[1])
-                pairs[best[1]] = lln
-        if len(pairs) / len(loc) >= 0.7:
-            out: list[dict[str, Any]] = []
-            for i, (et, eln) in enumerate(ext):
-                item = eln | {"t": max(0, et - shift)}
-                if i in pairs:
-                    item["sub"] = str(pairs[i].get("text") or "").strip()
-                out.append(item)
-            rest = [ln for ln in ext_lines if ln.get("t") is None]
-            return out + rest
-    by_sub: dict[str, str] = {}
-    for _, eln in ext:
-        key = norm(eln.get("sub"))
-        if key and key not in by_sub and str(eln.get("text") or "").strip():
-            by_sub[key] = str(eln["text"]).strip()
-    mapped = [({"t": lt, "text": by_sub[norm(lln.get("text"))], "sub": str(lln.get("text") or "").strip()} if norm(lln.get("text")) in by_sub else lln) for lt, lln in loc]
-    hit = sum(1 for m in mapped if m.get("sub"))
-    return mapped if hit / len(loc) >= 0.5 else None
-
-
-def upgrade_local_lyrics(local: dict[str, Any], ext: dict[str, Any] | None) -> dict[str, Any] | None:
-    """曲库自带了词，外面又聚合出一份：外面那份确实更好、又确实是同一份词时才换，否则返回 None（用自带的）。
-    外面那份必须是严格核对过的（没有说明），退一档拿到的不换。分几种情况（阈值按 2026-11-13 线上 60 首实测定）：
-    - 自带的只有零星几行（见过只有 1 行的）：当垃圾，用外面的；
-    - 不是同一份词：用自带的。例外：自带的其实是中文译文、外面的是原文，就配成「原文 + 译文」（_pair_translation）；
-    - 自带的没有时间轴：用外面的；
-    - 自带的有时间轴、外面的带逐字或译文：两边同样的行开始时间差得一致，就把外面那份整体挪到自带的时间上用；
-      差得乱（多半是另一个版本、另一次录音）：时间还用自带的，只把译文按同样的文字借过来。"""
-    if not ext or not ext.get("lines") or not ext.get("synced") or ext.get("note"):
-        return None
-    l_lines, e_lines = local.get("lines") or [], ext["lines"]
-    src = ext.get("source") or "external"
-    solid = sum(1 for ln in l_lines if len(norm(ln.get("text"))) >= 4)
-    if solid < LOCAL_JUNK_LINES and len(e_lines) >= max(8, 3 * solid):
-        return {"synced": True, "lines": e_lines, "source": src}
-    if not _same_lyrics(l_lines, e_lines):
-        # 文字完全不一样，但自带的其实是中文译文：换成「原文 + 译文」（用户 2026-11-13：「换成原文加译文」）
-        if _local_is_translation(l_lines, e_lines):
-            if not local.get("synced") or not any(ln.get("t") is not None for ln in l_lines):
-                return {"synced": True, "lines": e_lines, "source": src}        # 自带的译文没有时间轴：直接用外面的（它自己带译文就带着）
-            paired = _pair_translation(l_lines, e_lines)
-            if paired:
-                return {"synced": True, "lines": paired, "source": src if any(ln.get("w") for ln in paired) else (local.get("source") or "navidrome")}
-        return None
-    if not local.get("synced") or not any(ln.get("t") is not None for ln in l_lines):
-        return {"synced": True, "lines": e_lines, "source": src}
-    if not any(ln.get("w") or ln.get("sub") for ln in e_lines):
-        return None
-    aligned = _align_to_local(l_lines, e_lines, tol=600, frac=0.7, need=4)      # 行时间是人手打的，本来就有几百毫秒出入
-    if aligned:
-        return {"synced": True, "lines": aligned, "source": src}
-    with_subs = _subs_by_text(l_lines, e_lines)
-    return {"synced": True, "lines": with_subs, "source": local.get("source") or "navidrome"} if with_subs else None
-
-
-def _artist_set(raw: str) -> set[str]:
-    return {canonical_artist(a) for a in split_artists(raw) if norm(a)}
-
-
-def lyric_queries(track: dict[str, Any]) -> list[str]:
-    title = re.sub(r"\s+", " ", str(track.get("title") or "").strip())
-    if not title:
-        return []
-    base, feats, origins = extract_title_info(title)
-    artists = split_artists(track.get("artist") or "") + feats
-    queries: list[str] = []
-    # 翻唱先按剥掉 Cover / Live 的纯歌名去找原曲，再回退去搜带后缀的完整标题
-    for sp in dict.fromkeys([base, title] if base else [title]):
-        if not sp:
-            continue
-        for a in artists[:2]:
-            queries.append(f"{sp} {a}")
-            for alias in artist_aliases_for(a)[:1]:
-                queries.append(f"{sp} {alias}")
-        for orig in origins[:2]:
-            queries.append(f"{sp} {orig}")
-        queries.append(sp)
-    return list(dict.fromkeys(q.strip() for q in queries if q.strip()))[:6]
-
-
-def _merge_translations(lines: list[dict[str, Any]], trans_lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    timed_trans = [x for x in trans_lines if x.get("t") is not None and (x.get("text") or "").strip()]
-    if not timed_trans:
-        return lines
-    out: list[dict[str, Any]] = []
-    for ln in lines:
-        t = ln.get("t")
-        item = {"t": t, "text": ln.get("text") or ""} | {k: ln[k] for k in ("d", "w") if k in ln}
-        if t is not None:
-            nearest = min(timed_trans, key=lambda x: abs(int(x["t"]) - int(t)))
-            if abs(int(nearest["t"]) - int(t)) <= 500:
-                sub = str(nearest["text"]).strip()
-                if sub and norm(sub) != norm(item["text"]) and sub not in ("//", "/"):
-                    item["sub"] = sub
-        out.append(item)
-    return out
-
-
-def _is_meaningful_lyrics(lines: list[dict[str, Any]]) -> bool:
-    texts = [str(ln.get("text") or "").strip() for ln in lines if str(ln.get("text") or "").strip()]
-    return bool(texts) and any(norm(t) not in PURE_MUSIC_TEXTS for t in texts)
-
-
-def parse_yrc_text(raw: str) -> dict[str, Any] | None:
-    """解析网易云 YRC 逐字时间轴（绝对毫秒）。每行除了开始时间，还留下这一行唱多久（d）和逐字时间
-    （w：[[相对这一行开头的毫秒, 这个字唱多久, 字], ...]），界面按真实的逐字时间跟唱。"""
-    if not raw or len(raw) > 200_000:
-        return None
-    lines: list[dict[str, Any]] = []
-    for row in raw.splitlines():
-        s = row.strip()
-        if not s or s.startswith("{"):
-            continue
-        m = YRC_LINE_RE.match(s)
-        if not m:
-            continue
-        start = int(m.group(1))
-        body = m.group(3)
-        markers = list(YRC_WORD_RE.finditer(body))
-        words: list[list[Any]] = []
-        if markers:
-            parts: list[str] = []
-            for idx, mk in enumerate(markers):
-                end_pos = markers[idx + 1].start() if idx + 1 < len(markers) else len(body)
-                piece = body[mk.end() : end_pos]
-                parts.append(piece)
-                if piece:
-                    words.append([max(0, int(mk.group(1)) - start), max(0, int(mk.group(2))), piece])
-            text = "".join(parts).strip()
-        else:
-            text = YRC_WORD_RE.sub("", body).strip()
-        if text and not music.LRC_META_RE.match(f"[{text}]"):
-            item: dict[str, Any] = {"t": start, "text": text}
-            # 逐字时间只在拼回去和整行一字不差时才留（否则界面上字和时间对不上）
-            if 1 < len(words) <= MAX_WORDS_PER_LINE and "".join(w[2] for w in words).strip() == text:
-                words[0][2] = words[0][2].lstrip()
-                words[-1][2] = words[-1][2].rstrip()
-                item["d"] = max(0, int(m.group(2)))
-                item["w"] = words
-            lines.append(item)
-    if len(lines) < 2:
-        return None
-    lines.sort(key=lambda x: int(x["t"]))
-    return {"synced": True, "lines": lines}
-
-
-def parse_netease_lyrics(payload: dict[str, Any]) -> dict[str, Any] | None:
-    """解析网易云 /api/song/lyric 或同机 /cloud-lyrics 返回的 JSON（支持 YRC、LRC 与对照译文）。"""
-    if not isinstance(payload, dict) or payload.get("nolyric") or payload.get("pureMusic"):
-        return None
-    raw_lyric = lambda k: str((payload.get(k) or {}).get("lyric") or "") if isinstance(payload.get(k), dict) else ""
-    parsed = parse_yrc_text(raw_lyric("yrc"))
-    used_yrc = parsed is not None
-    if parsed is None:
-        lrc_txt = raw_lyric("lrc")
-        if not lrc_txt.strip():
-            return None
-        parsed = music.parse_lrc_text([lrc_txt])
-    if not _is_meaningful_lyrics(parsed["lines"]):
-        return None
-    if parsed["synced"]:
-        for tkey in (("ytlrc", "tlyric") if used_yrc else ("tlyric", "ytlrc")):
-            tr_raw = raw_lyric(tkey)
-            if tr_raw.strip():
-                tr_parsed = music.parse_lrc_text([tr_raw])
-                if tr_parsed["synced"] and tr_parsed["lines"]:
-                    parsed = {"synced": True, "lines": _merge_translations(parsed["lines"], tr_parsed["lines"])}
-                    break
-    return parsed
-
-
-def _lyric_quality(doc: dict[str, Any] | None, artist_rank: int = 0) -> tuple[int, int, int, int, int]:
-    if not doc or not doc.get("lines"):
-        return (-1, 0, 0, 0)
-    has_sub = 1 if any(ln.get("sub") for ln in doc["lines"]) else 0
-    has_words = 1 if any(ln.get("w") for ln in doc["lines"]) else 0
-    return (1 if doc.get("synced") else 0, artist_rank, has_sub, has_words, min(len(doc["lines"]), 200))
-
-
-def _line_words(text: str, start: int, raw_words: Any) -> list[list[Any]] | None:
-    """歌词网关给的逐字时间（每个字有绝对的起止毫秒）转成行里的 w：[[相对行首的毫秒, 唱多久, 字], ...]。
-    网关的字里常常不带词与词之间的空格（「夕立 あぁ」给的是「夕立」「あぁ」）：按整行的文字把空格补到前一个字后面。
-    字和整行对不上（多了、少了、顺序不对）就不要，返回 None。"""
-    if not isinstance(raw_words, list) or len(raw_words) > 400:
-        return None
-    out: list[list[Any]] = []
-    pos = 0
-    for w in raw_words:
-        if not isinstance(w, dict):
-            return None
-        core = str(w.get("text") or "").strip()
-        if not core:
-            continue
-        i = text.find(core, pos)
-        if i < 0 or text[pos:i].strip():
-            return None
-        if i > pos and out:
-            out[-1][2] += text[pos:i]
-        try:
-            ws, we = int(w["startMilliseconds"]), int(w["endMilliseconds"])
-        except (KeyError, TypeError, ValueError):
-            return None
-        out.append([max(0, ws - start), max(0, we - ws), core])
-        pos = i + len(core)
-    if text[pos:].strip() or not 1 < len(out) <= MAX_WORDS_PER_LINE:
-        return None
-    return out
-
-
-def _nd_line(ln: dict[str, Any], timed: bool) -> dict[str, Any]:
-    text = str(ln.get("text") or "").strip()
-    if not timed or ln.get("startMilliseconds") is None:
-        return {"t": None, "text": text}
-    start = int(ln["startMilliseconds"])
-    item: dict[str, Any] = {"t": start, "text": text}
-    words = _line_words(text, start, ln.get("words")) if ln.get("words") else None
-    if words:
-        end = ln.get("endMilliseconds")
-        item["d"] = max(0, int(end) - start) if end is not None else words[-1][0] + words[-1][1]
-        item["w"] = words
-    return item
-
-
-def _has_words(doc: dict[str, Any] | None) -> bool:
-    return bool(doc) and any(ln.get("w") for ln in doc.get("lines") or [])
-
-
-# 手写（助手或用户）且至少一行 text 有正文。译文、逐字不算；删成空白的手写行不算非空。
+# 手写（虹夏或用户）且至少一行 text 有正文。译文、逐字不算；删成空白的手写行不算非空。
 # 2026-11-23 Wave G：废除百行日文码位 SQL 围墙，所有非空手写歌词（无论日文、英文、中文、罗马音）一律受保护不被自动覆盖。
 _NONEMPTY_HANDWRITTEN_SQL = """(
     music_lyrics_cache.source IN ('nijika', 'user')
@@ -696,52 +185,18 @@ _AUTO_LYRICS_MAY_REPLACE = f"NOT {_NONEMPTY_HANDWRITTEN_SQL}"
 _EMPTY_RESULT_MAY_REPLACE = f"NOT {_NONEMPTY_HANDWRITTEN_SQL}"
 
 
-def _handwritten_doc(docs: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """候选里的非空手写词（助手或用户写入，任意语言均优先保护）。"""
-    for doc in docs:
-        if not isinstance(doc, dict) or doc.get("source") not in ("nijika", "user"):
-            continue
-        lines = doc.get("lines") or []
-        if any(isinstance(ln, dict) and str(ln.get("text") or "").strip() for ln in lines):
-            return doc
-    return None
-
-
-def _coverage(doc: dict[str, Any], key: str) -> float:
-    """这份词里多大比例的行带逐字时间（key="w"）或译文（key="sub"）。"""
-    lines = [ln for ln in doc.get("lines") or [] if str(ln.get("text") or "").strip()]
-    return sum(1 for ln in lines if ln.get(key)) / len(lines) if lines else 0.0
-
-
-def combine_words_and_subs(best: dict[str, Any], docs: list[dict[str, Any]]) -> dict[str, Any]:
-    """聚合择优。手写词（source in nijika/user 且非空）一律优先保留，不被自动来源盖掉。"""
-    chosen = _handwritten_doc([best, *docs])
-    if chosen is not None:
-        return chosen
-    if not best.get("synced") or best.get("basis"):
-        return best
-    pool = [best] + [d for d in docs if d is not best and d.get("source") != "nijika" and d.get("synced") and not d.get("basis")
-                     and _same_lyrics(best["lines"], d["lines"])
-                     and _time_relation(best["lines"], d["lines"]) != "differ"]       # 时间和 best 明显对不上的是另一个版本：不拿来做底，也不借它的译文
-    base = max(pool, key=lambda d: (round(_coverage(d, "w"), 2), d is best))
-    if _coverage(base, "w") < 0.3:
-        base = best                                   # 零星几行有逐字不算数，还是用最靠得住的那份
-    lines = base["lines"]
-    if _coverage(base, "sub") < 0.3:
-        donors = sorted((d for d in pool if d is not base and _coverage(d, "sub") >= 0.3), key=lambda d: _coverage(d, "sub"), reverse=True)
-        for donor in donors:
-            borrowed = _borrow_subs(base["lines"], donor["lines"])
-            if borrowed is not None:
-                lines = borrowed
-                break
-    if base is best and lines is best["lines"]:
-        return best
-    return {"synced": True, "lines": lines, "source": base.get("source") or "external"}
-
-
-async def _fetch_nd_lyrics(http: httpx.AsyncClient, url: str, token: str, track: dict[str, Any], *, source: str = "nd-lyrics", timeout: float = 12.0) -> tuple[dict[str, Any] | None, int, bool]:
-    """自家的歌词网关（协议 bilimusic-lddc-lyrics-v1）：cloud_server 同机的 Apple Music 网关（source="nd-lyrics"）和
-    workstation_3 上的 LDDC 聚合服务（source="lddc"，一次给 QQ、酷狗、网易几家的候选）都说这个协议。
+async def _fetch_nd_lyrics(
+    http: httpx.AsyncClient,
+    url: str,
+    token: str,
+    track: dict[str, Any],
+    *,
+    source: str = "nd-lyrics",
+    timeout: float = 12.0,
+    include_manual: bool = False,
+) -> tuple[dict[str, Any] | None, int, bool]:
+    """自家的歌词网关（协议 bilimusic-lddc-lyrics-v1）：OCI 同机的 Apple Music 网关（source="nd-lyrics"）和
+    Mac mini 上的 LDDC 聚合服务（source="lddc"，一次给 QQ、酷狗、网易几家的候选）都说这个协议。
     过了门禁的候选都交出去：最好的一份是返回值，其余的挂在它的 "alts" 上，由 resolve_lyrics 放在一起择优。"""
     endpoint = url.rstrip("/") + "/v1/lyrics/resolve"
     base, feats, origins = extract_title_info(track.get("title") or "")
@@ -749,22 +204,26 @@ async def _fetch_nd_lyrics(http: httpx.AsyncClient, url: str, token: str, track:
     all_names = list(dict.fromkeys(names + [al for n in names for al in artist_aliases_for(n)] + origins))[:8]
     dur_ms = int(round(float(track.get("duration") or 0) * 1000))
     raw_title = str(track.get("title") or "")
+    orig_raw_title = str(track.get("raw_title") or "")
+    raw_no_cover = SUFFIX_TAG_RE.sub("", _clean_title(orig_raw_title or raw_title)).strip()
+    primary_title = base or raw_title
+    aliases = [x for x in dict.fromkeys((orig_raw_title, raw_no_cover, raw_title)) if x and x != primary_title]
     body: dict[str, Any] = {
         "schema": "bilimusic-lddc-lyrics-v1",
         "requestID": f"nd:{track.get('id') or ''}",
-        "title": base or raw_title,
+        "title": primary_title,
         "artists": all_names,
-        "aliases": [raw_title] if raw_title and raw_title != (base or raw_title) else [],
+        "aliases": aliases,
         "album": track.get("album") or "",
         "requireDurationMatch": False,
         "maxCandidates": 8,
-        "manualSelection": False,
+        "manualSelection": bool(include_manual),
     }
     if 1000 <= dur_ms <= 7_200_000:
         body["durationMilliseconds"] = dur_ms
-        body["requireDurationMatch"] = True         # 不知道时长还要求核对时长，网关会直接拒掉（422）
+        body["requireDurationMatch"] = not include_manual
     try:
-        r = await http.post(endpoint, json=body, headers={"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT}, timeout=timeout)
+        r = await http.post(endpoint, json=body, headers={"Authorization": f"Bearer {token}", "User-Agent": _user_agent()}, timeout=timeout)
         if r.status_code != 200:
             return None, 0, True
         env = r.json()
@@ -774,14 +233,15 @@ async def _fetch_nd_lyrics(http: httpx.AsyncClient, url: str, token: str, track:
         return None, 0, False
     scored: list[tuple[tuple[int, int, int, float], dict[str, Any]]] = []
     spares: list[dict[str, Any]] = []
-    # 标明翻唱、且就是演唱者自己的那条：严格核对通过的留在主池，和别的严格命中同一档。
-    # 严格核对没过的才标 basis=self；没有更合适的结果时才用，不压过只凭歌名对上的原曲。
     self_rows: list[tuple[tuple[int, int, int, float], dict[str, Any]]] = []
+    manual_docs: list[dict[str, Any]] = []
     for c in env.get("candidates") or []:
         if not isinstance(c, dict):
             continue
         cand_title = str(c.get("title") or "")
         cand_artist = str(c.get("artist") or "")
+        cand_album = str(c.get("album") or "")
+        cand_id = str(c.get("id") or c.get("trackId") or c.get("songId") or "")
         timed = c.get("timingKind") != "none"
         cand_dur = float(c.get("durationSeconds") or 0)
         raw_lines = c.get("lyricLines") or []
@@ -792,35 +252,49 @@ async def _fetch_nd_lyrics(http: httpx.AsyncClient, url: str, token: str, track:
         if timed:
             lines.sort(key=lambda x: int(x["t"] or 0))
             lines = _merge_translations(lines, trans_raw)
+        track_dur = float(track.get("duration") or 0)
+        cand_dur_diff = round(abs(cand_dur - track_dur), 3) if (track_dur > 0 and cand_dur > 0) else None
+        meta = {"match_title": cand_title, "match_artist": cand_artist, "match_album": cand_album, "match_id": cand_id}
         if _is_self_performance(track, cand_title, cand_artist):
-            ok_self, score_self = compatible_lyric_candidate(track, cand_title, cand_artist, cand_dur, synced=timed)
+            ok_self, score_self = compatible_lyric_candidate(
+                track, cand_title, cand_artist, cand_dur, synced=timed, cand_album=cand_album, cand_source_id=cand_id,
+            )
             if ok_self:
-                scored.append((score_self, {
-                    "synced": timed, "lines": lines, "source": source, "rank": score_self[0],
-                    "match_title": cand_title, "match_artist": cand_artist,
-                }))
+                item_self: dict[str, Any] = {"synced": timed, "lines": lines, "source": source, "rank": score_self[0], "version_match": "same_version"} | meta
+                if cand_dur_diff is not None:
+                    item_self["dur_diff"] = cand_dur_diff
+                scored.append((score_self, item_self))
                 continue
-            basis, diff = loose_lyric_candidate(track, cand_title, cand_artist, cand_dur)
+            basis, diff = loose_lyric_candidate(track, cand_title, cand_artist, cand_dur, cand_album=cand_album)
             if basis and len(lines) >= LOOSE_MIN_LINES:
-                self_rows.append(((-1, 0, 0, -abs(diff)), {
-                    "synced": timed, "lines": lines, "source": source, "rank": 0,
-                    "basis": "self", "match_title": cand_title, "match_artist": cand_artist,
-                }))
+                self_rows.append(((-1, 0, 0, -abs(diff)), {"synced": timed, "lines": lines, "source": source, "rank": 0, "basis": "self"} | meta))
+                continue
+            if include_manual and len(manual_docs) < 4 and len(lines) >= LOOSE_MIN_LINES:
+                vm, note, _mdiff = manual_lyric_candidate(track, cand_title, cand_artist, cand_dur, cand_album=cand_album)
+                if vm:
+                    manual_docs.append({"synced": timed, "lines": lines, "source": source, "rank": 0, "manual_only": True, "version_match": vm, "note": note} | meta)
             continue
-        ok, score = compatible_lyric_candidate(track, cand_title, cand_artist, cand_dur, synced=timed)
+        ok, score = compatible_lyric_candidate(
+            track, cand_title, cand_artist, cand_dur, synced=timed, cand_album=cand_album, cand_source_id=cand_id,
+        )
         if not ok:
+            if include_manual and len(manual_docs) < 4 and len(lines) >= LOOSE_MIN_LINES:
+                vm, note, _mdiff = manual_lyric_candidate(track, cand_title, cand_artist, cand_dur, cand_album=cand_album)
+                if vm:
+                    manual_docs.append({"synced": timed, "lines": lines, "source": source, "rank": 0, "manual_only": True, "version_match": vm, "note": note} | meta)
+                    continue
             # 歌名、歌手没对上（Apple Music 常给罗马字歌名：「満ちてゆく」写成 Michi Teyu Ku），但时长一致、带逐字时间：
             # 先留着（标成待核对），回头拿它的歌词和别的来源严格核对过的那份比，是同一份词才用（resolve_lyrics 里）
-            track_dur = float(track.get("duration") or 0)
             if len(spares) < 3 and c.get("timingKind") == "word" and track_dur > 0 and abs(cand_dur - track_dur) <= 2.5 and any(ln.get("w") for ln in lines):
-                spares.append({"synced": True, "lines": lines, "source": source, "unverified": True, "rank": 0})
+                spare_item: dict[str, Any] = {"synced": True, "lines": lines, "source": source, "unverified": True, "rank": 0}
+                if cand_dur_diff is not None:
+                    spare_item["dur_diff"] = cand_dur_diff
+                spares.append(spare_item)
             continue
-        scored.append((score, {
-            "synced": timed, "lines": lines, "source": source, "rank": score[0],
-            "match_title": cand_title, "match_artist": cand_artist,
-        }))
-    # 聚合服务后面是三家，常有一家出错（2026-11-13 实测 tencent 每次都报错）：三家都坏了才算这次出错。
-    # 不然「没找到」会被当成「出错」，每两分钟就重查一次
+        item_ok: dict[str, Any] = {"synced": timed, "lines": lines, "source": source, "rank": score[0], "version_match": "same_version"} | meta
+        if cand_dur_diff is not None:
+            item_ok["dur_diff"] = cand_dur_diff
+        scored.append((score, item_ok))
     src_errors = env.get("sourceErrors") or []
     had_err = len(src_errors) >= 3
     scored.sort(key=lambda x: x[0], reverse=True)
@@ -831,6 +305,8 @@ async def _fetch_nd_lyrics(http: httpx.AsyncClient, url: str, token: str, track:
         docs = self_docs
     elif self_docs:
         docs = docs + self_docs
+    if manual_docs:
+        docs = docs + manual_docs
     if not docs:
         return None, 0, had_err
     head, rest = docs[0], docs[1:]
@@ -859,15 +335,32 @@ async def _netease_payload(http: httpx.AsyncClient, sid: str, online: Any = None
         return None, True
 
 
-def _loose_result(parsed: dict[str, Any], basis: str, artist: str, name: str, source: str) -> dict[str, Any]:
-    """退一档的歌词。artist：同一位歌手的另一个版本，保留时间轴。title：按纯歌名找到的原曲，不跟唱。"""
+def _loose_result(
+    parsed: dict[str, Any],
+    basis: str,
+    artist: str,
+    name: str,
+    source: str,
+    *,
+    album: str = "",
+    match_id: str = "",
+) -> dict[str, Any]:
+    """退一档的歌词。artist：同一位歌手的另一个版本，保留时间轴。
+    title：非现场翻唱按纯歌名找到的原曲，原曲带时间轴时保留跟唱（2026-11-16 用户决议 ref：时间差由用户点「校准」手动微调）。"""
+    extra = {"match_title": name, "match_artist": artist, "match_album": album, "match_id": match_id}
     if basis == "artist":
-        return parsed | {
+        return parsed | extra | {
             "source": source,
             "basis": "artist",
-            "match_title": name,
-            "match_artist": artist,
+            "version_match": "other_version",
             "note": "这是同一首歌另一个版本的歌词，时间可能差几秒，可以用提前、延后对一下",
+        }
+    if parsed.get("synced"):
+        return parsed | extra | {
+            "source": source,
+            "basis": "title",
+            "version_match": "original",
+            "note": f"按歌名找到的原曲歌词（来自 {artist}《{name}》），时间可能差几秒，点「校准」可提前或延后",
         }
     lines = [{"t": None, "text": ln.get("text") or ""} | ({"sub": ln["sub"]} if ln.get("sub") else {}) for ln in parsed["lines"]]
     return {
@@ -875,17 +368,16 @@ def _loose_result(parsed: dict[str, Any], basis: str, artist: str, name: str, so
         "lines": lines,
         "source": source,
         "basis": "title",
-        "match_title": name,
-        "match_artist": artist,
-        "note": f"按歌名找到的歌词（来自 {artist}《{name}》），这一版是翻唱或现场，不跟唱",
-    }
+        "version_match": "original",
+        "note": f"按歌名找到的原曲歌词（来自 {artist}《{name}》），这一份没有时间轴，不跟唱",
+    } | extra
 
 
 def _rank_key(_track: dict[str, Any], doc: dict[str, Any] | None, rank: int) -> tuple[int, ...]:
     """主干（origin/main）：没有 basis 的严格命中永远排在退一档前面。
     翻唱也不把只凭歌名的结果抬到严格命中同一档。演唱者自己的兜底（basis=self）再低一档，
-    只有没有更合适的结果时才用。纯 (Live) 不在这里特殊处理。"""
-    if not doc or not doc.get("lines"):
+    只有没有更合适的结果时才用。"""
+    if not doc or not doc.get("lines") or doc.get("manual_only"):
         return (-1, -1, 0, 0, 0)
     basis = str(doc.get("basis") or "")
     if basis == "self":
@@ -914,11 +406,18 @@ async def _online_song_meta(sid: str, online: Any) -> dict[str, Any]:
     }
 
 
-async def _fetch_netease_lyrics(http: httpx.AsyncClient, track: dict[str, Any], online: Any = None) -> tuple[dict[str, Any] | None, int, bool]:
+async def _fetch_netease_lyrics(
+    http: httpx.AsyncClient,
+    track: dict[str, Any],
+    online: Any = None,
+    *,
+    include_manual: bool = False,
+) -> tuple[dict[str, Any] | None, int, bool]:
     failed = False
     tried_ids: set[str] = set()
     best_doc: dict[str, Any] | None = None
     best_rank = 0
+    extra_alts: list[dict[str, Any]] = []
     raw_tid = str(track.get("id") or "")
     if raw_tid.startswith("online:netease:"):
         ne_direct = raw_tid.split(":", 2)[-1]
@@ -928,13 +427,23 @@ async def _fetch_netease_lyrics(http: httpx.AsyncClient, track: dict[str, Any], 
             failed = failed or err
             parsed = parse_netease_lyrics(payload) if payload else None
             if parsed:
-                doc = parsed | {"source": "netease", "match_title": str(track.get("title") or ""), "match_artist": str(track.get("artist") or "")}
-                if doc.get("synced"):
+                doc = parsed | {
+                    "source": "netease",
+                    "same_provider": True,
+                    "dur_diff": 0.0,
+                    "version_match": "same_version",
+                    "match_title": str(track.get("title") or ""),
+                    "match_artist": str(track.get("artist") or ""),
+                    "match_album": str(track.get("album") or ""),
+                    "match_id": f"netease:{ne_direct}",
+                }
+                if doc.get("synced") and not include_manual:
                     return doc, 2, failed
                 best_doc, best_rank = doc, 2
-    loose: dict[str, tuple[int, int, str, str]] = {}        # 歌曲编号 → (依据的优先级, 搜索结果里的名次, 歌名, 歌手)
-    titled: dict[str, str] = {}                             # 歌名对得上的全部候选 → 歌手（判断是不是重名的不同歌用）
-    self_loose: dict[str, tuple[int, str, str]] = {}        # 严格核对没过的翻唱自己 → (名次, 歌名, 歌手)
+    loose: dict[str, tuple[int, int, str, str, str]] = {}           # sid → (优先级, 名次, 歌名, 歌手, 专辑)
+    titled: dict[str, str] = {}                                     # 歌名对得上的全部候选 → 歌手（判重名不同歌用）
+    self_loose: dict[str, tuple[int, str, str, str]] = {}           # 严格核对没过的翻唱自己 → (名次, 歌名, 歌手, 专辑)
+    manual_pool: dict[str, tuple[int, int, str, str, str, str, str]] = {}  # sid → (优先级, 名次, vm, note, 歌名, 歌手, 专辑)
     for q in lyric_queries(track):
         try:
             r = await http.get(
@@ -950,7 +459,7 @@ async def _fetch_netease_lyrics(http: httpx.AsyncClient, track: dict[str, Any], 
         except (httpx.HTTPError, ValueError):
             failed = True
             continue
-        eligible: list[tuple[tuple[int, int, int, float], str, str, str]] = []
+        eligible: list[tuple[tuple[int, int, int, float], str, str, str, str]] = []
         for s in songs:
             if not isinstance(s, dict):
                 continue
@@ -960,29 +469,45 @@ async def _fetch_netease_lyrics(http: httpx.AsyncClient, track: dict[str, Any], 
             ar = s.get("ar") or s.get("artists") or []
             artist = " / ".join(str(a.get("name") or "") for a in ar if isinstance(a, dict) and a.get("name"))
             name = str(s.get("name") or "")
+            al_obj = s.get("al") or s.get("album") or {}
+            album = str(al_obj.get("name") or "") if isinstance(al_obj, dict) else ""
+            aliases = [str(x) for x in (s.get("alia") or s.get("alias") or []) if str(x or "").strip()]
             dur_s = float(s.get("dt") or s.get("duration") or 0) / 1000.0
-            # 标明翻唱且是演唱者自己：严格核对通过的进主池。没通过的先记下，
-            # 别的结果都没有时才当兜底，不拿来压过只凭歌名对上的原曲。
-            if _is_self_performance(track, name, artist):
-                ok_self, score_self = compatible_lyric_candidate(track, name, artist, dur_s, synced=True)
+            if _is_self_performance(track, name, artist, aliases):
+                ok_self, score_self = compatible_lyric_candidate(
+                    track, name, artist, dur_s, synced=True, cand_album=album, cand_aliases=aliases, cand_source_id=sid,
+                )
                 if ok_self:
-                    eligible.append((score_self, sid, name, artist))
-                elif sid not in self_loose:
-                    basis, _diff = loose_lyric_candidate(track, name, artist, dur_s)
+                    eligible.append((score_self, sid, name, artist, album))
+                    continue
+                if sid not in self_loose:
+                    basis, _diff = loose_lyric_candidate(track, name, artist, dur_s, cand_album=album, cand_aliases=aliases)
                     if basis:
-                        self_loose[sid] = (len(self_loose), name, artist)
+                        self_loose[sid] = (len(self_loose), name, artist, album)
+                        continue
+                if include_manual and sid not in manual_pool:
+                    vm, note, _mdiff = manual_lyric_candidate(track, name, artist, dur_s, cand_album=album, cand_aliases=aliases)
+                    if vm:
+                        manual_pool[sid] = (0 if vm == "other_version" else 1, len(manual_pool), vm, note, name, artist, album)
                 continue
-            ok, score = compatible_lyric_candidate(track, name, artist, dur_s, synced=True)
+            ok, score = compatible_lyric_candidate(
+                track, name, artist, dur_s, synced=True, cand_album=album, cand_aliases=aliases, cand_source_id=sid,
+            )
             if ok:
-                eligible.append((score, sid, name, artist))
-            elif sid not in titled:
-                if title_matches(track.get("title") or "", name)[0] and not version_conflict(track.get("title") or "", name):
-                    titled[sid] = artist
-                basis, _diff = loose_lyric_candidate(track, name, artist, dur_s)
-                if basis:
-                    loose[sid] = (0 if basis == "artist" else 1, len(loose), name, artist)   # 搜索里排前面的多半是原曲
+                eligible.append((score, sid, name, artist, album))
+                continue
+            if sid not in titled and _track_title_matches(track, name, aliases)[0] and not _track_version_conflict(track, name, album):
+                titled[sid] = artist
+            basis, _diff = loose_lyric_candidate(track, name, artist, dur_s, cand_album=album, cand_aliases=aliases)
+            if basis and sid not in loose:
+                loose[sid] = (0 if basis == "artist" else 1, len(loose), name, artist, album)
+            elif include_manual and sid not in manual_pool:
+                vm, note, _mdiff = manual_lyric_candidate(track, name, artist, dur_s, cand_album=album, cand_aliases=aliases)
+                if vm:
+                    prio = 0 if vm == "other_version" else (1 if vm == "suspected" else 2)
+                    manual_pool[sid] = (prio, len(manual_pool), vm, note, name, artist, album)
         eligible.sort(key=lambda x: x[0], reverse=True)
-        for score, sid, name, artist in eligible[:4]:
+        for score, sid, name, artist, album in eligible[:4]:
             tried_ids.add(sid)
             payload, err = await _netease_payload(http, sid, online)
             failed = failed or err
@@ -991,54 +516,152 @@ async def _fetch_netease_lyrics(http: httpx.AsyncClient, track: dict[str, Any], 
             parsed = parse_netease_lyrics(payload)
             if not parsed:
                 continue
-            doc = parsed | {"source": "netease", "match_title": name, "match_artist": artist}
-            if _lyric_quality(doc, score[0]) > _lyric_quality(best_doc, best_rank):
+            doc = parsed | {
+                "source": "netease",
+                "version_match": "same_version",
+                "match_title": name,
+                "match_artist": artist,
+                "match_album": album,
+                "match_id": f"netease:{sid}",
+            }
+            if score[3] <= 0 and float(track.get("duration") or 0) > 0:
+                doc["dur_diff"] = round(abs(score[3]), 3)
+            if best_doc and best_doc.get("same_provider") and best_doc.get("synced"):
+                if include_manual:
+                    extra_alts.append(doc | {"rank": score[0]})
+            elif _lyric_quality(doc, score[0]) > _lyric_quality(best_doc, best_rank):
+                if include_manual and best_doc is not None:
+                    extra_alts.append(best_doc | {"rank": best_rank})
                 best_doc, best_rank = doc, score[0]
-            if best_doc and best_doc.get("synced") and best_rank >= 2:
+            elif include_manual:
+                extra_alts.append(doc | {"rank": score[0]})
+            if best_doc and best_doc.get("synced") and best_rank >= 2 and not include_manual:
                 return best_doc, best_rank, failed
-    if best_doc is None:
-        # 严格核对一首都没过：退一档。同一位歌手的另一个版本优先，其次是只凭歌名认的（主干顺序）。
-        got: dict[str, dict[str, Any] | None] = {}
+        if best_doc and best_doc.get("synced") and best_rank >= 2 and not include_manual:
+            return best_doc, best_rank, failed
 
-        async def lyrics_of(sid: str) -> dict[str, Any] | None:
-            nonlocal failed
-            if sid not in got:
-                payload, err = await _netease_payload(http, sid, online)
-                failed = failed or err
-                got[sid] = parse_netease_lyrics(payload) if payload else None
-            return got[sid]
+    got: dict[str, dict[str, Any] | None] = {}
 
-        for sid, (prio, _n, name, artist) in sorted(loose.items(), key=lambda kv: kv[1][:2])[:3]:
+    async def lyrics_of(sid: str) -> dict[str, Any] | None:
+        nonlocal failed
+        if sid not in got:
+            payload, err = await _netease_payload(http, sid, online)
+            failed = failed or err
+            got[sid] = parse_netease_lyrics(payload) if payload else None
+        return got[sid]
+
+    auto_doc: dict[str, Any] | None = best_doc
+    auto_rank = best_rank
+    if auto_doc is None:
+        plain_artist: tuple[dict[str, Any], str, str, str, str] | None = None
+        plain_title: tuple[dict[str, Any], str, str, str, str] | None = None
+        for sid, (prio, _n, name, artist, album) in sorted(loose.items(), key=lambda kv: kv[1][:2])[:3]:
+            if prio > 0 and plain_artist is not None:
+                auto_doc = _loose_result(plain_artist[0], "artist", plain_artist[1], plain_artist[2], "netease", album=plain_artist[3], match_id=f"netease:{plain_artist[4]}")
+                auto_rank = 0
+                break
             parsed = await lyrics_of(sid)
             if not parsed or len(parsed["lines"]) < LOOSE_MIN_LINES:
                 continue
             if prio == 0:
-                return _loose_result(parsed, "artist", artist, name, "netease"), 0, failed
-            # 只凭歌名：别的歌手也有同名歌时，两边的词得基本一样（同一首歌的不同翻唱）；不一样就是重名的不同歌，不敢用。
+                if parsed.get("synced"):
+                    auto_doc = _loose_result(parsed, "artist", artist, name, "netease", album=album, match_id=f"netease:{sid}")
+                    auto_rank = 0
+                    break
+                if plain_artist is None:
+                    plain_artist = (parsed, artist, name, album, sid)
+                continue
             mine = _artist_set(artist)
             others = [s for s, a in titled.items() if s != sid and not (_artist_set(a) & mine)][:2]
             verdicts = [_same_lyrics(parsed["lines"], o["lines"]) for o in [await lyrics_of(s) for s in others] if o]
             if verdicts and not all(verdicts):
                 break
-            return _loose_result(parsed, "title", artist, name, "netease"), 0, failed
-        for sid, (_n, name, artist) in sorted(self_loose.items(), key=lambda kv: kv[1][0])[:2]:
+            if parsed.get("synced"):
+                auto_doc = _loose_result(parsed, "title", artist, name, "netease", album=album, match_id=f"netease:{sid}")
+                auto_rank = 0
+                break
+            if plain_title is None:
+                plain_title = (parsed, artist, name, album, sid)
+        if auto_doc is None and plain_artist is not None:
+            auto_doc = _loose_result(plain_artist[0], "artist", plain_artist[1], plain_artist[2], "netease", album=plain_artist[3], match_id=f"netease:{plain_artist[4]}")
+            auto_rank = 0
+        if auto_doc is None and plain_title is not None:
+            auto_doc = _loose_result(plain_title[0], "title", plain_title[1], plain_title[2], "netease", album=plain_title[3], match_id=f"netease:{plain_title[4]}")
+            auto_rank = 0
+        if auto_doc is None:
+            for sid, (_n, name, artist, album) in sorted(self_loose.items(), key=lambda kv: kv[1][0])[:2]:
+                parsed = await lyrics_of(sid)
+                if parsed and len(parsed["lines"]) >= LOOSE_MIN_LINES:
+                    auto_doc = parsed | {
+                        "source": "netease", "basis": "self", "version_match": "other_version",
+                        "match_title": name, "match_artist": artist, "match_album": album, "match_id": f"netease:{sid}",
+                    }
+                    auto_rank = 0
+                    break
+
+    manual_docs: list[dict[str, Any]] = []
+    if include_manual and manual_pool:
+        # 手选候选按「同歌手其他版本 / 疑似同曲 / 原唱候选」各取代表，最多拉 4 份
+        ordered_manual = sorted(manual_pool.items(), key=lambda kv: kv[1][:2])
+        picked_manual: list[tuple[str, tuple[int, int, str, str, str, str, str]]] = []
+        seen_vm: dict[str, int] = {}
+        for sid, info in ordered_manual:
+            if sid in tried_ids:
+                continue
+            vm = info[2]
+            if seen_vm.get(vm, 0) >= 2:
+                continue
+            seen_vm[vm] = seen_vm.get(vm, 0) + 1
+            picked_manual.append((sid, info))
+            if len(picked_manual) >= 4:
+                break
+        for sid, (_prio, _n, vm, note, name, artist, album) in picked_manual:
             parsed = await lyrics_of(sid)
-            if parsed and len(parsed["lines"]) >= LOOSE_MIN_LINES:
-                return parsed | {"source": "netease", "basis": "self", "match_title": name, "match_artist": artist}, 0, failed
-    return best_doc, best_rank, failed
+            if not parsed or len(parsed["lines"]) < LOOSE_MIN_LINES:
+                continue
+            manual_docs.append(parsed | {
+                "source": "netease",
+                "rank": 0,
+                "manual_only": True,
+                "version_match": vm,
+                "note": note,
+                "match_title": name,
+                "match_artist": artist,
+                "match_album": album,
+                "match_id": f"netease:{sid}",
+            })
+    all_alts = extra_alts + manual_docs
+    if auto_doc is not None:
+        if all_alts:
+            auto_doc = dict(auto_doc)
+            auto_doc["alts"] = list(auto_doc.get("alts") or []) + all_alts
+        return auto_doc, auto_rank, failed
+    if all_alts:
+        head, rest = all_alts[0], all_alts[1:]
+        if rest:
+            head["alts"] = rest
+        return head, int(head.pop("rank", 0)), failed
+    return None, 0, failed
 
 
-async def _fetch_lrclib_lyrics(http: httpx.AsyncClient, track: dict[str, Any]) -> tuple[dict[str, Any] | None, int, bool]:
+async def _fetch_lrclib_lyrics(
+    http: httpx.AsyncClient,
+    track: dict[str, Any],
+    *,
+    include_manual: bool = False,
+) -> tuple[dict[str, Any] | None, int, bool]:
     failed = False
     best_doc: dict[str, Any] | None = None
     best_rank = 0
     best_score: tuple[int, int, int, float] = (-1, 0, 0, -9999.0)
-    loose_rows: list[tuple[int, int, str, dict[str, Any], str, str]] = []
+    loose_rows: list[tuple[int, int, int, str, dict[str, Any], str, str, str, str]] = []
     titled: list[tuple[str, dict[str, Any]]] = []
-    self_rows: list[tuple[float, dict[str, Any], str, str]] = []   # 严格核对没过的翻唱自己 → (时长差, 歌词, 歌名, 歌手)
-    for q in lyric_queries(track)[:3]:
+    self_rows: list[tuple[float, dict[str, Any], str, str, str, str]] = []
+    manual_docs: list[dict[str, Any]] = []
+    seen_manual_keys: set[tuple[str, str, str]] = set()
+    for q in lyric_queries(track)[:4]:
         try:
-            r = await http.get("https://lrclib.net/api/search", params={"q": q}, headers={"User-Agent": USER_AGENT}, timeout=8.0)
+            r = await http.get("https://lrclib.net/api/search", params={"q": q}, headers={"User-Agent": _user_agent()}, timeout=8.0)
             if r.status_code != 200:
                 failed = True
                 continue
@@ -1060,50 +683,94 @@ async def _fetch_lrclib_lyrics(http: httpx.AsyncClient, track: dict[str, Any]) -
                 continue
             name = str(c.get("trackName") or "")
             artist = str(c.get("artistName") or "")
+            album = str(c.get("albumName") or "")
+            cid_str = f"lrclib:{c['id']}" if c.get("id") else ""
             dur = float(c.get("duration") or 0)
+            meta = {"match_title": name, "match_artist": artist, "match_album": album, "match_id": cid_str}
             if _is_self_performance(track, name, artist):
-                ok_self, score_self = compatible_lyric_candidate(track, name, artist, dur, synced=bool(parsed["synced"]))
+                ok_self, score_self = compatible_lyric_candidate(
+                    track, name, artist, dur, synced=bool(parsed["synced"]), cand_album=album, cand_source_id=cid_str,
+                )
                 if ok_self:
-                    doc = parsed | {"source": "lrclib", "match_title": name, "match_artist": artist}
+                    doc = parsed | {"source": "lrclib", "version_match": "same_version"} | meta
+                    if float(track.get("duration") or 0) > 0 and dur > 0:
+                        doc["dur_diff"] = round(abs(dur - float(track["duration"])), 3)
                     if _lyric_quality(doc, score_self[0]) > _lyric_quality(best_doc, best_rank) or (
                         _lyric_quality(doc, score_self[0]) == _lyric_quality(best_doc, best_rank) and score_self > best_score
                     ):
                         best_doc, best_rank, best_score = doc, score_self[0], score_self
                     continue
-                basis, diff = loose_lyric_candidate(track, name, artist, dur)
+                basis, diff = loose_lyric_candidate(track, name, artist, dur, cand_album=album)
                 if basis and len(parsed["lines"]) >= LOOSE_MIN_LINES:
-                    self_rows.append((abs(diff), parsed, name, artist))
+                    self_rows.append((abs(diff), parsed, name, artist, album, cid_str))
+                    continue
+                if include_manual and len(manual_docs) < 4 and len(parsed["lines"]) >= LOOSE_MIN_LINES:
+                    vm, note, _mdiff = manual_lyric_candidate(track, name, artist, dur, cand_album=album)
+                    mkey = (name, artist, album)
+                    if vm and mkey not in seen_manual_keys:
+                        seen_manual_keys.add(mkey)
+                        manual_docs.append(parsed | {"source": "lrclib", "rank": 0, "manual_only": True, "version_match": vm, "note": note} | meta)
                 continue
-            ok, score = compatible_lyric_candidate(track, name, artist, dur, synced=bool(parsed["synced"]))
+            ok, score = compatible_lyric_candidate(
+                track, name, artist, dur, synced=bool(parsed["synced"]), cand_album=album, cand_source_id=cid_str,
+            )
             if ok:
-                doc = parsed | {"source": "lrclib", "match_title": name, "match_artist": artist}
+                doc = parsed | {"source": "lrclib", "version_match": "same_version"} | meta
+                if float(track.get("duration") or 0) > 0 and dur > 0:
+                    doc["dur_diff"] = round(abs(dur - float(track["duration"])), 3)
                 if _lyric_quality(doc, score[0]) > _lyric_quality(best_doc, best_rank) or (
                     _lyric_quality(doc, score[0]) == _lyric_quality(best_doc, best_rank) and score > best_score
                 ):
                     best_doc, best_rank, best_score = doc, score[0], score
                 continue
-            if title_matches(track.get("title") or "", name)[0] and not version_conflict(track.get("title") or "", name):
+            if _track_title_matches(track, name)[0] and not _track_version_conflict(track, name, album):
                 titled.append((artist, parsed))
-            basis, _diff = loose_lyric_candidate(track, name, artist, dur)
+            basis, _diff = loose_lyric_candidate(track, name, artist, dur, cand_album=album)
             if basis and len(parsed["lines"]) >= LOOSE_MIN_LINES:
-                loose_rows.append((0 if basis == "artist" else 1, len(loose_rows), basis, parsed, name, artist))
-        if best_doc and best_doc.get("synced") and best_rank >= 2:
+                loose_rows.append((0 if basis == "artist" else 1, 0 if parsed.get("synced") else 1, len(loose_rows), basis, parsed, name, artist, album, cid_str))
+            elif include_manual and len(manual_docs) < 4 and len(parsed["lines"]) >= LOOSE_MIN_LINES:
+                vm, note, _mdiff = manual_lyric_candidate(track, name, artist, dur, cand_album=album)
+                mkey = (name, artist, album)
+                if vm and mkey not in seen_manual_keys:
+                    seen_manual_keys.add(mkey)
+                    manual_docs.append(parsed | {"source": "lrclib", "rank": 0, "manual_only": True, "version_match": vm, "note": note} | meta)
+        if best_doc and best_doc.get("synced") and best_rank >= 2 and not include_manual:
             break
-    if best_doc:
-        return best_doc, best_rank, failed
-    ordered = sorted(loose_rows, key=lambda row: (row[0], row[1]))
-    for _prio, _n, basis, parsed, name, artist in ordered[:3]:
-        if basis == "artist":
-            return _loose_result(parsed, "artist", artist, name, "lrclib"), 0, failed
-        mine = _artist_set(artist)
-        others = [p for a, p in titled if p is not parsed and not (_artist_set(a) & mine)][:2]
-        verdicts = [_same_lyrics(parsed["lines"], o["lines"]) for o in others]
-        if verdicts and not all(verdicts):
+
+    auto_doc: dict[str, Any] | None = best_doc
+    auto_rank = best_rank
+    if auto_doc is None:
+        ordered = sorted(loose_rows, key=lambda row: (row[0], row[1], row[2]))
+        for _prio, _sync_ord, _n, basis, parsed, name, artist, album, cid_str in ordered[:3]:
+            if basis == "artist":
+                auto_doc = _loose_result(parsed, "artist", artist, name, "lrclib", album=album, match_id=cid_str)
+                auto_rank = 0
+                break
+            mine = _artist_set(artist)
+            others = [p for a, p in titled if p is not parsed and not (_artist_set(a) & mine)][:2]
+            verdicts = [_same_lyrics(parsed["lines"], o["lines"]) for o in others]
+            if verdicts and not all(verdicts):
+                break
+            auto_doc = _loose_result(parsed, "title", artist, name, "lrclib", album=album, match_id=cid_str)
+            auto_rank = 0
             break
-        return _loose_result(parsed, "title", artist, name, "lrclib"), 0, failed
-    if self_rows:
-        _diff, parsed, name, artist = min(self_rows, key=lambda row: row[0])
-        return parsed | {"source": "lrclib", "basis": "self", "match_title": name, "match_artist": artist}, 0, failed
+    if auto_doc is None and self_rows:
+        _diff, parsed, name, artist, album, cid_str = min(self_rows, key=lambda row: row[0])
+        auto_doc = parsed | {
+            "source": "lrclib", "basis": "self", "version_match": "other_version",
+            "match_title": name, "match_artist": artist, "match_album": album, "match_id": cid_str,
+        }
+        auto_rank = 0
+    if auto_doc is not None:
+        if manual_docs:
+            auto_doc = dict(auto_doc)
+            auto_doc["alts"] = list(auto_doc.get("alts") or []) + manual_docs
+        return auto_doc, auto_rank, failed
+    if manual_docs:
+        head, rest = manual_docs[0], manual_docs[1:]
+        if rest:
+            head["alts"] = rest
+        return head, 0, failed
     return None, 0, failed
 
 
@@ -1116,22 +783,30 @@ def _cached_lyric_payload(cached: Any) -> dict[str, Any]:
 
 
 def _nijika_lines(cached: Any) -> list[dict[str, Any]] | None:
-    """手写词的行：助手写的（nijika）和用户自己从候选里选的（user）。"""
+    """手写词的行：虹夏写的（nijika）和用户自己从候选里选的（user）。"""
     if not cached or cached["source"] not in MANUAL_SOURCES:
         return None
     lines = cached["lines"] if isinstance(cached["lines"], list) else []
     return lines or None
 
 
-def _present_untimed(payload: dict[str, Any]) -> dict[str, Any]:
+def _present_untimed(payload: dict[str, Any], *, duration: float = 0) -> dict[str, Any]:
     """不到两行有开始时间：按纯文本交出去，去掉逐字和行时长，不补一条假时间轴。"""
     lines = payload.get("lines") or []
-    timed = 0
+    timed = beyond = 0
+    limit = duration * 1000 + music.LYRIC_CALIBRATION_MS
     for ln in lines:
         t = ln.get("t") if isinstance(ln, dict) else None
         if isinstance(t, (int, float)) and not isinstance(t, bool):
             timed += 1
-    if timed >= 2:
+            # 连续多句超过音频末尾，单曲校准到极限也唱不到。忽略空行和署名。
+            if duration > 0 and t > limit:
+                text = str(ln.get("text") or "").strip()
+                if text and not _CREDIT_LINE.match(text) and not _is_pure_music_line(text) and norm(text) != "end":
+                    beyond += 1
+    if beyond >= 2:
+        payload = payload | {"note": "歌词比当前音频长，暂按纯文本显示"}
+    elif timed >= 2:
         return payload
     clean: list[dict[str, Any]] = []
     for ln in lines:
@@ -1146,7 +821,7 @@ def _present_untimed(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def manual_lyric_payload(cached: Any) -> dict[str, Any] | None:
-    """助手或用户手写/选定的非空歌词（不限语言）。有内容就用，过期也不交回自动择优。"""
+    """虹夏或用户手写/选定的非空歌词（不限语言）。有内容就用，过期也不交回自动择优。"""
     lines = _nijika_lines(cached)
     if lines is None:
         return None
@@ -1160,11 +835,6 @@ async def _read_manual_lyrics(pool: asyncpg.Pool, song_id: str) -> dict[str, Any
             song_id,
         )
     return manual_lyric_payload(row)
-
-
-# 自动写回不能盖掉还有内容的日文手写词。有内容的自动结果可以换掉罗马音手写词，以及已经删空的手写行。
-# 日文与否用 _lyric_body_is_japanese 同一组码位，写进这条 UPDATE 的 WHERE，避免查完再写的空档把日文盖掉。
-# 空结果另算：非空的手写词（含罗马音）也在同一条 WHERE 里，不在写入前先读。
 
 
 async def _save_auto_lyrics(
@@ -1253,11 +923,19 @@ async def resolve_lyrics(
     checker：带上就让模型核对这一次找到的每一份词（music_lyrics_check.py）：判成别的歌、译文、罗马音的不用，曲库自带的被判错就不当底，
     模型推荐的那份优先；一份都不对时按模型给的歌名歌手再查一轮。候选和上次核对过的一样就沿用上次的判断，不再问。
     want_check：这首还没核对过（或这次找到的候选和核对过的不一样）时，在返回里带 checking=True，由调用方在后台带 checker 再查一遍。
-    用户自己挑的、助手写的词不经核对（2026-11-16 用户选「自动换」：没亲自挑过的歌，AI 判出显示的是别的歌的词就自动换掉）。"""
-    return await _resolve_lyrics_impl(
+    用户自己挑的、虹夏写的词不经核对（2026-11-16 用户选「自动换」：没亲自挑过的歌，AI 判出显示的是别的歌的词就自动换掉）。"""
+    result = await _resolve_lyrics_impl(
         pool, client, song_id, settings=settings, online=online, media_transport=media_transport,
         external_enabled=external_enabled, force=force, recheck=recheck, trace=trace, checker=checker, want_check=want_check,
     )
+
+    # 旧缓存和曲库自带歌词也用同一时长判断，不改动用户选定的版本。
+    db = getattr(settings, "navidrome_db", "")
+    if db and result.get("synced") and result.get("source") not in MANUAL_SOURCES and not music.is_online_id(song_id):
+        info = await asyncio.to_thread(music.song_file_info, db, song_id)
+        if info:
+            return _present_untimed(result, duration=info.duration)
+    return result
 
 
 async def _resolve_lyrics_impl(
@@ -1290,7 +968,7 @@ async def _resolve_lyrics_impl(
         return payload
 
     async with pool.acquire() as conn:
-        if await conn.fetchval("SELECT 1 FROM music_lyrics_hidden WHERE song_id=$1", sid):
+        if not ignore_manual and await conn.fetchval("SELECT 1 FROM music_lyrics_hidden WHERE song_id=$1", sid):
             return {"synced": False, "lines": [], "hidden": True}
         cached = await conn.fetchrow(
             "SELECT synced, lines, source, note, expires_at, fmt FROM music_lyrics_cache WHERE song_id=$1",
@@ -1314,7 +992,7 @@ async def _resolve_lyrics_impl(
         return local_doc
 
     # 模型核对的结论里，曲库自带的那份是不是被判错了、模型推荐的是不是外面的某一份（判过才有；这一次核对完会更新）
-    # 曲库那份判成译文（真是这首的中文翻译）不算错：照 「换成原文加译文」去配，配不上就用外面的原文。
+    # 曲库那份判成译文（真是这首的中文翻译）不算错：照 ref「换成原文加译文」去配，配不上就用外面的原文。
     judge = {"local_bad": False, "local_translation": False, "prefer_ext": False}
 
     def judge_local(v: dict[str, Any] | None) -> None:
@@ -1339,27 +1017,50 @@ async def _resolve_lyrics_impl(
             return ext
         return upgrade_local_lyrics(local_doc, ext) or local_doc
 
-    def check_due(res: dict[str, Any], cands_key: str | None = None) -> dict[str, Any]:
+    def check_due(res: dict[str, Any], cands_key: str | None = None, *, skip: bool = False) -> dict[str, Any]:
         """这首还没核对过（或这次的候选和核对过的不一样）：返回里标 checking，调用方在后台带模型再查一遍。"""
-        if not want_check or checker is not None or collect is not None or not viewer.writes_allowed() or _CHECK_RETRY_AT.get(sid, now_utc) > now_utc:
+        if skip or not want_check or checker is not None or collect is not None or not viewer.writes_allowed() or _CHECK_RETRY_AT.get(sid, now_utc) > now_utc:
+            return res
+        if res.get("note") == PURE_INSTRUMENTAL_NOTE and not res.get("lines"):
             return res
         if stored_check is not None and (cands_key is None or stored_check.get("cands_key") == cands_key):
             return res
         return dict(res) | {"checking": True}
 
-    upgrade_from: dict[str, Any] | None = None       # 旧格式的同步歌词：重查一次补逐字时间；查不到更好的就原样留着
+    cached_doc: dict[str, Any] | None = None
+    if cached and cached["source"] not in MANUAL_SOURCES and isinstance(cached["lines"], list) and cached["lines"]:
+        cached_doc = _cached_lyric_payload(cached)
+    upgrade_from: dict[str, Any] | None = None       # 旧格式的同步歌词或旧版被抹掉时间轴的翻唱缓存：重查一次补时间轴；查不到更好的就原样留着
+    stale_cover = False
     # 手写行即使是空的（刚删掉）也不当自动缓存用，好让下一次立刻重选，不用等过期。
     if cached and cached["source"] not in MANUAL_SOURCES and cached["expires_at"] > now_utc and not recheck:
         lines = cached["lines"] if isinstance(cached["lines"], list) else []
         hit = {"synced": bool(cached["synced"]), "lines": lines, "source": cached["source"] or "cache"} | ({"note": cached["note"]} if cached["note"] else {})
         stale_fmt = external_enabled and int(cached["fmt"] or 1) < LYRICS_FMT and _UPGRADE_RETRY_AT.get(sid, now_utc) <= now_utc
-        if stale_fmt:
+        stale_cover = (
+            external_enabled
+            and not bool(cached["synced"])
+            and OLD_UNSYNCED_COVER_NOTE in str(cached["note"] or "")
+            and _UPGRADE_RETRY_AT.get(sid, now_utc) <= now_utc
+        )
+        if stale_fmt or stale_cover:
             upgrade_from = hit
         # force（再找一次）只重查没找到的和退一档拿到的（带说明的）；严格对上的不动
         elif not force or (lines and not cached["note"]):
             if trace is not None:
                 trace["cached"] = True
             return check_due(final(hit))
+    elif (
+        cached_doc is not None
+        and cached is not None
+        and bool(cached["synced"])
+        and not cached["note"]
+        and not recheck
+        and collect is None
+        and not song_override
+    ):
+        # 已验证严格命中的同步缓存过期重查时：若上游查不到新同版，保留原已验证好词，不覆盖成空或错版
+        upgrade_from = cached_doc
 
     if not external_enabled:
         return local
@@ -1380,17 +1081,32 @@ async def _resolve_lyrics_impl(
         _LYRIC_FLIGHTS[sid] = fut
     try:
         song = (await _online_song_meta(sid, online)) if music.is_online_id(sid) else (await client.song(sid))
-        song = song | {"title": fix_title(song.get("title") or "")}
+        raw_title = fix_title(song.get("title") or "")
+        song = song | {"title": raw_title}
+        # 曲目明确标明为伴奏 / Instrumental / カラオケ，且无曲库内嵌词：直接判纯音乐，不抓人声词、不问 AI。
+        # 用户手写词已在前面优先返回；手动打开「换一份歌词」(collect) 或改搜词 (song_override) 照常允许搜索。
+        if collect is None and not song_override and local_doc is None and INSTRUMENTAL_TITLE_RE.search(raw_title):
+            out = {"synced": False, "lines": [], "note": PURE_INSTRUMENTAL_NOTE}
+            await _save_auto_lyrics(pool, sid, out, "miss", datetime.now(timezone.utc), HIT_SYNCED_TTL)
+            manual_now = await _read_manual_lyrics(pool, sid)
+            fut.set_result(out)
+            if not ignore_manual and manual_now is not None:
+                return deliver_manual(manual_now)
+            return out
         if song_override:
             song = song | {k: v for k, v in song_override.items() if v}
         else:
             # 视频标题（「【歌ってみた】… by 花譜」）先洗成干净的歌名再去找词；洗不出来就照原样（music_title_clean.py）
+            # 同时保留 raw_title，避免清洗去掉「at I SCREAM LIVE」等现场后缀后匹配不到曲库原样收录的条目。
             try:
-                cleaned = await title_clean.resolve(pool, song.get("title") or "", song.get("artist") or "", checker)
+                cleaned = await title_clean.resolve(pool, raw_title, song.get("artist") or "", checker)
             except Exception:
-                cleaned = title_clean.rule_clean(song.get("title") or "", song.get("artist") or "")
+                cleaned = title_clean.rule_clean(raw_title, song.get("artist") or "")
             if cleaned:
-                song = song | {"title": title_clean.search_title(cleaned)}
+                cleaned_title = title_clean.search_title(cleaned)
+                song = song | {"title": cleaned_title}
+                if norm(raw_title) and norm(raw_title) != norm(cleaned_title):
+                    song["raw_title"] = raw_title
                 if trace is not None:
                     trace["title_clean"] = {"title": song["title"], "by": cleaned.get("by")}
         if trace is not None:
@@ -1433,14 +1149,14 @@ async def _resolve_lyrics_impl(
 
         def _has_fast_good(rows: list[tuple[dict[str, Any], int]]) -> bool:
             for doc, rank in rows:
-                if not doc or doc.get("unverified") or doc.get("basis"):
+                if not doc or doc.get("unverified") or doc.get("basis") or doc.get("manual_only"):
                     continue
                 if doc.get("synced") and len(doc.get("lines") or []) >= 2 and rank >= 1:
                     return True
             return False
 
         async def fetch_round(
-            s: dict[str, Any], *, race: bool = False,
+            s: dict[str, Any], *, race: bool = False, include_manual: bool = False,
         ) -> tuple[list[tuple[dict[str, Any], int]], bool, list[asyncio.Task[Any]], httpx.AsyncClient | None]:
             """按这首歌（或模型建议的歌名歌手）去各来源查一轮：返回 (找到的每一份词和它的歌手对得多准, 有没有来源出错, 仍在飞的慢源任务, 未关闭的 http)。"""
             http = httpx.AsyncClient(transport=media_transport, follow_redirects=False, trust_env=False)
@@ -1449,14 +1165,38 @@ async def _resolve_lyrics_impl(
             lyr_tok_obj = getattr(settings, "music_lyrics_token", None)
             lyr_tok = lyr_tok_obj.get_secret_value().strip() if lyr_tok_obj else ""
             if lyr_url and lyr_tok:
-                tasks.append(asyncio.create_task(timed("nd-lyrics", _fetch_nd_lyrics(http, lyr_url, lyr_tok, s))))
+                tasks.append(asyncio.create_task(timed("nd-lyrics", _fetch_nd_lyrics(http, lyr_url, lyr_tok, s, include_manual=include_manual))))
             lddc_url = str(getattr(settings, "music_lddc_url", "") or "").strip()
             lddc_tok_obj = getattr(settings, "music_lddc_token", None)
             lddc_tok = lddc_tok_obj.get_secret_value().strip() if lddc_tok_obj else ""
             if lddc_url and lddc_tok:        # 它自己要去问三家，慢一些：多等一会儿
-                tasks.append(asyncio.create_task(timed("lddc", _fetch_nd_lyrics(http, lddc_url, lddc_tok, s, source="lddc", timeout=20.0))))
-            tasks.append(asyncio.create_task(timed("netease", _fetch_netease_lyrics(http, s, online=online))))
-            tasks.append(asyncio.create_task(timed("lrclib", _fetch_lrclib_lyrics(http, s))))
+                tasks.append(asyncio.create_task(timed("lddc", _fetch_nd_lyrics(http, lddc_url, lddc_tok, s, source="lddc", timeout=20.0, include_manual=include_manual))))
+            tasks.append(asyncio.create_task(timed("netease", _fetch_netease_lyrics(http, s, online=online, include_manual=include_manual))))
+            tasks.append(asyncio.create_task(timed("lrclib", _fetch_lrclib_lyrics(http, s, include_manual=include_manual))))
+            tasks.append(asyncio.create_task(timed("amll", lyrics_extra.fetch_amll_lyrics(
+                http,
+                s,
+                user_agent=_user_agent(),
+                use_cache=(media_transport is None),
+                norm_fn=norm,
+                extract_title_fn=extract_title_info,
+                title_matches_fn=_track_title_matches,
+                version_conflict_fn=_track_version_conflict,
+                artists_match_fn=artists_match,
+                compatible_fn=compatible_lyric_candidate,
+                meaningful_fn=_is_meaningful_lyrics,
+                quality_fn=_lyric_quality,
+            ))))
+            tasks.append(asyncio.create_task(timed("petitlyrics", lyrics_extra.fetch_petitlyrics(
+                http,
+                s,
+                extract_title_fn=extract_title_info,
+                split_artists_fn=split_artists,
+                artist_aliases_fn=artist_aliases_for,
+                compatible_fn=compatible_lyric_candidate,
+                meaningful_fn=_is_meaningful_lyrics,
+                quality_fn=_lyric_quality,
+            ))))
             if not race:
                 try:
                     results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -1502,37 +1242,93 @@ async def _resolve_lyrics_impl(
 
         async def search_round(queries: list[dict[str, str]]) -> list[tuple[dict[str, Any], int]]:
             """按模型给的歌名歌手（最多两组）再查一轮。找到的词照常核对歌名歌手（对的是模型给的那组），
-            和原来那批文字一样的不重复放进来。时长仍按这首歌的。"""
+            和原来那批文字一样的不重复放进来。时长仍按这首歌的。
+            现场曲目严禁借 AI 二次短名搜索把原唱/录音室/不同现场/缺证据候选绕过门禁自动挂上。"""
             out: list[tuple[dict[str, Any], int]] = []
+            song_is_live = _recording_profile_for_track(song)["is_live"]
+            base_song = dict(song) if song_is_live else {k: v for k, v in song.items() if k != "raw_title"}
             for q in queries[: lyrics_check.SEARCH_MAX]:
-                rows, _failed, _tail, _http = await fetch_round(song | {k: v for k, v in q.items() if k in ("title", "artist") and v}, race=False)
+                q_song = base_song | {k: v for k, v in q.items() if k in ("title", "artist") and v}
+                rows, _failed, _tail, _http = await fetch_round(q_song, race=False, include_manual=False)
                 for doc, rank in verified(rows, []):
+                    if song_is_live:
+                        track_dur = float(song.get("duration") or 0)
+                        cand_dur = (track_dur - float(doc["dur_diff"])) if (track_dur > 0 and isinstance(doc.get("dur_diff"), (int, float))) else 0.0
+                        ok_live, _ = compatible_lyric_candidate(
+                            song,
+                            str(doc.get("match_title") or ""),
+                            str(doc.get("match_artist") or ""),
+                            cand_dur,
+                            synced=bool(doc.get("synced")),
+                            cand_album=str(doc.get("match_album") or ""),
+                            same_provider=bool(doc.get("same_provider")),
+                        )
+                        if not ok_live:
+                            continue
                     doc["searched"] = f"{q.get('title') or ''} {q.get('artist') or ''}".strip()
                     out.append((doc, rank))
             return out
 
         def verified(rows: list[tuple[dict[str, Any], int]], strict_extra: list[dict[str, Any]]) -> list[tuple[dict[str, Any], int]]:
-            """「待核对」的（歌名没对上、只凭时长留下的网关候选）：和某一份严格核对过的词有一半以上的行相同才算数，否则丢掉。"""
-            strict = [d for d, _ in rows if not d.get("unverified") and not d.get("basis")] + strict_extra
+            """「待核对」的（歌名没对上、只凭时长留下的网关候选）：只允许被带歌手严格命中的外部候选印证，
+            不再用无来源校验的曲库自带词或无歌手匹配的候选给它盖章转正。
+            manual_only 候选只在「换一份歌词」手选列表（collect）保留，绝不进入自动挂词。"""
+            del strict_extra
+            strict = [d for d, r in rows if not d.get("unverified") and not d.get("basis") and not d.get("manual_only") and r >= 1]
             out: list[tuple[dict[str, Any], int]] = []
             for doc, rank in rows:
+                if doc.get("manual_only") and collect is None:
+                    continue
                 if doc.get("unverified"):
                     if not any(_same_lyrics(x["lines"], doc["lines"], 0.5) for x in strict):
                         continue
                     doc.pop("unverified", None)
+                if collect is None and doc.get("synced"):
+                    doc = _present_untimed(doc, duration=float(song.get("duration") or 0))
                 out.append((doc, rank))
             return out
 
         local_list = [local_doc] if local_doc is not None else []
         should_race = collect is None and checker is None and trace is None
-        ranked, any_failed, tail_tasks, tail_http = await fetch_round(song, race=should_race)
+        ranked, any_failed, tail_tasks, tail_http = await fetch_round(song, race=should_race, include_manual=(collect is not None))
         usable = verified(ranked, local_list)
+        # 后台 AI 核对重查时，若本轮抓取因上游抖动或标题清洗未再拉回当前正在展示的自动缓存词，
+        # 把它纳入候选池交给模型核对：判错照常移除；判对、拿不准或模型失败则保留，不把对的词清空。
+        if (
+            recheck
+            and checker is not None
+            and collect is None
+            and not song_override
+            and cached_doc is not None
+            and (not usable or any_failed)
+            and not any(_same_lyrics(d["lines"], cached_doc["lines"]) for d, _ in usable)
+        ):
+            usable.append((cached_doc, 0))
 
         # ---- 模型核对（music_lyrics_check.py）：判每一份是不是这首歌的原文，一份都不对时按它给的歌名歌手再查一轮 ----
         groups = lyrics_check.group_docs([d for d, _ in usable] + local_list, _same_lyrics)
         cands_key = lyrics_check.candidates_key(groups) if groups else ""
+        strict_sources = {
+            str(d.get("source") or "")
+            for d, r in usable
+            if r >= 1 and not d.get("basis") and d.get("synced") and len(d.get("lines") or []) >= 6 and d.get("source")
+        }
+        multi_consensus = local_doc is None and len(groups) == 1 and len(strict_sources) >= 2
         verdict = stored_check if (stored_check is not None and stored_check.get("cands_key") == cands_key) else None
         verdict_reused = verdict is not None
+        if multi_consensus and verdict is None and collect is None and not song_override:
+            # 两个以上独立来源均歌名+歌手+时长严格命中且歌词一致、无任何冲突组：直接采信共识，不交 AI 盲猜
+            verdict = {
+                "groups": {"A": {"verdict": "this_song", "why": "多个独立来源严格匹配且歌词一致"}},
+                "pick": "A",
+                "search": [],
+                "note": "",
+                "model": "consensus",
+                "docs": {"A": [lyrics_check.doc_key(d) for d in groups[0]]},
+            }
+            if viewer.writes_allowed():
+                async with pool.acquire() as conn:
+                    await lyrics_check.save(conn, sid, cands_key, verdict)
         # 一份都没找到也问一次：让模型说该换什么歌名歌手去搜（纯音乐它会说没有词）
         if verdict is None and collect is None and checker is not None and checker.ready and _CHECK_RETRY_AT.get(sid, now_utc) <= now_utc:
             try:
@@ -1552,7 +1348,7 @@ async def _resolve_lyrics_impl(
                         except lyrics_check.CheckError as exc:
                             if trace is not None:
                                 trace["check_error"] = str(exc)[:200]
-                if viewer.writes_allowed():
+                if viewer.writes_allowed() and not (not groups and any_failed and not verdict.get("after_search")):
                     async with pool.acquire() as conn:
                         await lyrics_check.save(conn, sid, cands_key, verdict)
         elif verdict is not None and collect is None and verdict.get("after_search") and verdict.get("search") and not song_override:
@@ -1575,22 +1371,28 @@ async def _resolve_lyrics_impl(
         backed: dict[int, int] = {}
         for i, a in enumerate(timed_strict):
             for b in timed_strict[i + 1:]:
-                if _same_lyrics(a["lines"], b["lines"]) and _time_relation(a["lines"], b["lines"]) == "same":
+                if _same_lyrics(a["lines"], b["lines"]) and _tight_time_agree(a["lines"], b["lines"]):
                     backed[id(a)] = backed.get(id(a), 0) + 1
                     backed[id(b)] = backed.get(id(b), 0) + 1
 
-        def key(d: dict[str, Any] | None, r: int) -> tuple[int, ...]:
-            # 模型推荐的那组排最前（判断出自模型）；其余照原来的：严格核对过的排在退一档（带 basis）前面，然后是时间轴、歌手、被几家印证。
-            # 翻唱自己的兜底（basis=self）再靠后，没有更合适的结果时才用。
+        def _doc_sort_key(d: dict[str, Any] | None, r: int, v: dict[str, Any] | None, b: dict[int, int]) -> tuple[int, ...]:
+            # 模型推荐的那组排最前（判断出自模型）；其余照严格命中、时间轴、歌手、同平台直中、时长贴合、被几家贴近印证、
+            # 译文与逐字排序；同等条件下 AMLL 社区手工精校逐字库优先于自动抓取源。翻唱自己的兜底（basis=self）靠后。
             q = _lyric_quality(d, r)
             tier = _rank_key(song, d, r)[0]
-            picked = 1 if (d is not None and verdict is not None and _judged(verdict, d)[1]) else 0
-            return (picked, tier) + q[:2] + (min(backed.get(id(d), 0), 3),) + q[2:]
+            picked = 1 if (d is not None and v is not None and _judged(v, d)[1]) else 0
+            same_prov = 1 if (d is not None and d.get("same_provider")) else 0
+            fit = _dur_fit(d)
+            curated = 1 if (d is not None and d.get("source") == "amll") else 0
+            return (picked, tier) + q[:2] + (same_prov, fit, min(b.get(id(d), 0), 3)) + q[2:4] + (curated,) + q[4:]
+
+        def key(d: dict[str, Any] | None, r: int) -> tuple[int, ...]:
+            return _doc_sort_key(d, r, verdict, backed)
 
         best_doc: dict[str, Any] | None = None
         best_rank = 0
         for doc, rank in usable:
-            if doc and doc.get("lines") and key(doc, rank) > key(best_doc, best_rank):
+            if doc and doc.get("lines") and not doc.get("manual_only") and key(doc, rank) > key(best_doc, best_rank):
                 best_doc, best_rank = doc, rank
 
         if trace is not None:
@@ -1659,15 +1461,12 @@ async def _resolve_lyrics_impl(
                     t_backed: dict[int, int] = {}
                     for i, a in enumerate(t_strict):
                         for b in t_strict[i + 1:]:
-                            if _same_lyrics(a["lines"], b["lines"]) and _time_relation(a["lines"], b["lines"]) == "same":
+                            if _same_lyrics(a["lines"], b["lines"]) and _tight_time_agree(a["lines"], b["lines"]):
                                 t_backed[id(a)] = t_backed.get(id(a), 0) + 1
                                 t_backed[id(b)] = t_backed.get(id(b), 0) + 1
 
                     def t_key(d: dict[str, Any] | None, r: int) -> tuple[int, ...]:
-                        q = _lyric_quality(d, r)
-                        tier = _rank_key(song, d, r)[0]
-                        picked = 1 if (d is not None and seed_verdict is not None and _judged(seed_verdict, d)[1]) else 0
-                        return (picked, tier) + q[:2] + (min(t_backed.get(id(d), 0), 3),) + q[2:]
+                        return _doc_sort_key(d, r, seed_verdict, t_backed)
 
                     fin_doc: dict[str, Any] | None = None
                     fin_rank = 0
@@ -1684,6 +1483,18 @@ async def _resolve_lyrics_impl(
                         or _coverage(fin_doc, "w") > _coverage(initial_doc, "w") + 0.05
                         or _coverage(fin_doc, "sub") > _coverage(initial_doc, "sub") + 0.05
                         or _rank_key(song, fin_doc, fin_rank) > _rank_key(song, initial_doc, initial_rank)
+                        or (
+                            fin_doc.get("source") == "amll"
+                            and initial_doc.get("source") != "amll"
+                            and _coverage(fin_doc, "w") >= _coverage(initial_doc, "w")
+                            and _coverage(fin_doc, "sub") >= _coverage(initial_doc, "sub")
+                        )
+                        or (
+                            any(ln.get("duet") or ln.get("bg") for ln in fin_doc.get("lines") or [])
+                            and not any(ln.get("duet") or ln.get("bg") for ln in initial_doc.get("lines") or [])
+                            and _coverage(fin_doc, "w") >= _coverage(initial_doc, "w")
+                            and _coverage(fin_doc, "sub") >= _coverage(initial_doc, "sub")
+                        )
                     )
                     if not better:
                         return
@@ -1694,6 +1505,9 @@ async def _resolve_lyrics_impl(
                     if fin_doc.get("note"):
                         out2["note"] = str(fin_doc["note"])[:200]
                     await _save_auto_lyrics(pool, sid, out2, out2["source"], datetime.now(timezone.utc), ttl2)
+                    new_cid = lyric_id(out2)
+                    if viewer.writes_allowed() and new_cid and new_cid != lyric_id(initial_doc) and await _read_manual_lyrics(pool, sid) is None:
+                        _notify_lyrics_changed(sid, source=out2["source"], cid=new_cid, hidden=False)
                 except Exception:  # noqa: BLE001 — 后台补优失败不影响已返回给前端的歌词
                     return
 
@@ -1701,15 +1515,19 @@ async def _resolve_lyrics_impl(
             _LYRIC_BG_TASKS.add(bg)
             bg.add_done_callback(_LYRIC_BG_TASKS.discard)
 
-        if upgrade_from is not None and not (best_doc and best_doc.get("lines") and best_doc.get("synced") and not best_doc.get("basis")):
+        upgraded_ok = bool(best_doc and best_doc.get("lines")) and (
+            (bool(best_doc.get("synced")) and (not best_doc.get("basis") or stale_cover))
+            or (stale_cover and OLD_UNSYNCED_COVER_NOTE not in str(best_doc.get("note") or ""))
+        )
+        if upgrade_from is not None and not upgraded_ok:
             # 重查没拿到同样靠得住的同步歌词：原来的不动。外面出错就过会儿再试，否则记成新格式不再查。
             # 查询期间写上的手写词不动它的 fmt，也不把旧的自动词交回去。
             manual_now = await _read_manual_lyrics(pool, sid)
             if manual_now is None and not any_failed and viewer.writes_allowed():
                 async with pool.acquire() as conn:
                     await conn.execute(
-                        "UPDATE music_lyrics_cache SET fmt=$2 WHERE song_id=$1 AND COALESCE(source, '') NOT IN ('nijika', 'user')",
-                        sid, LYRICS_FMT,
+                        "UPDATE music_lyrics_cache SET fmt=$2, expires_at=GREATEST(expires_at, $3) WHERE song_id=$1 AND COALESCE(source, '') NOT IN ('nijika', 'user')",
+                        sid, LYRICS_FMT, now_write + MISS_TTL,
                     )
             elif any_failed and manual_now is None:
                 _UPGRADE_RETRY_AT[sid] = now_write + ERROR_TTL
@@ -1727,7 +1545,16 @@ async def _resolve_lyrics_impl(
             # 曲库自带了词的歌，外面没找到就隔久一点再查（反正有词可看）
             ttl = ERROR_TTL if any_failed else (LOCAL_MISS_TTL if local_doc is not None else MISS_TTL)
             out = {"synced": False, "lines": []}
-            if removed:
+            v_eff = (verdict or {}).get("after_search") or verdict or {}
+            v_note = str(v_eff.get("note") or "")
+            has_search = bool((verdict or {}).get("search"))
+            is_inst = bool(
+                _INST_NOTE_RE.search(f"{song.get('title') or ''} {song.get('raw_title') or ''} {song.get('album') or ''}")
+                or (not has_search and _INST_NOTE_RE.search(v_note))
+            )
+            if is_inst:
+                out["note"] = PURE_INSTRUMENTAL_NOTE
+            elif removed:
                 out["note"] = CHECK_NONE_NOTE          # 找到过词，但模型判它们都不是这首歌的
             source_tag = "error" if any_failed else "miss"
             # 空结果不写掉非空手写词。先读再写的话，中间新写入的罗马音只会被日文条件放过。
@@ -1737,7 +1564,7 @@ async def _resolve_lyrics_impl(
 
         await _save_auto_lyrics(pool, sid, out, source_tag, now_write, ttl)
         _spawn_tail_finish(best_doc, best_rank)
-        return check_due(await finish(out), cands_key)
+        return check_due(await finish(out), cands_key, skip=multi_consensus)
     except BaseException as exc:
         if not locals().get("tail_handed_off"):
             if "tail_tasks" in locals() and tail_tasks:
@@ -1756,6 +1583,18 @@ async def _resolve_lyrics_impl(
             _LYRIC_FLIGHTS.pop(sid, None)
 
 
+def _notify_lyrics_changed(song_id: str, *, source: str = "", cid: str = "", hidden: bool | None = None) -> None:
+    """通知在线空间立即失效前端歌词缓存并热更新当前歌词视图。"""
+    payload: dict[str, Any] = {"collection": "music_lyrics", "song_id": song_id}
+    if source:
+        payload["source"] = source
+    if cid:
+        payload["cid"] = cid
+    if hidden is not None:
+        payload["hidden"] = hidden
+    publish_space_event("resource_changed", payload)
+
+
 async def set_lyrics_hidden(pool: asyncpg.Pool, song_id: str, hidden: bool) -> dict[str, Any]:
     """可恢复地移除这首的歌词显示；保留原词，也不让自动搜索重新填回。"""
     sid = music.check_song_id(song_id)
@@ -1764,11 +1603,26 @@ async def set_lyrics_hidden(pool: asyncpg.Pool, song_id: str, hidden: bool) -> d
             await conn.execute("INSERT INTO music_lyrics_hidden(song_id) VALUES($1) ON CONFLICT DO NOTHING", sid)
         else:
             await conn.execute("DELETE FROM music_lyrics_hidden WHERE song_id=$1", sid)
+    _notify_lyrics_changed(sid, source="user", hidden=hidden)
     return {"song_id": sid, "hidden": hidden}
 
 
+def order_timed_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Presentation order only; consumers should keep digesting the original rows."""
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return rows
+    def stamped(row: dict[str, Any]) -> bool:
+        value = row.get("t")
+        return type(value) is int or (type(value) is float and float("-inf") < value < float("inf"))
+    timed = [row for row in rows if stamped(row)]
+    if not any(a["t"] > b["t"] for a, b in zip(timed, timed[1:])):
+        return rows
+    ordered = iter(sorted(timed, key=lambda row: row["t"]))
+    return [next(ordered) if stamped(row) else row for row in rows]
+
+
 def parse_supplied_lyrics(lyrics: Any) -> dict[str, Any] | None:
-    """把助手交来的歌词收成缓存用的行。纯文本、LRC，或 [{t, text, sub}] 都可以。"""
+    """把虹夏交来的歌词收成缓存用的行。纯文本、LRC，或 [{t, text, sub}] 都可以。"""
     if isinstance(lyrics, str):
         if len(lyrics) > 200_000:
             raise ValueError("歌词太长")
@@ -1788,6 +1642,8 @@ def parse_supplied_lyrics(lyrics: Any) -> dict[str, Any] | None:
                 if isinstance(t, bool) or t is None or not isinstance(t, (int, float)):
                     item["t"] = None
                 else:
+                    if not math.isfinite(float(t)) or float(t) < 0:
+                        raise ValueError("歌词时间戳非法")
                     item["t"] = int(t)
                     timed += 1
                 sub = str(row.get("sub") or "").strip()
@@ -1810,38 +1666,88 @@ def parse_supplied_lyrics(lyrics: Any) -> dict[str, Any] | None:
     return parsed
 
 
-async def set_cached_lyrics(pool: asyncpg.Pool, song_id: str, lyrics: Any, note: str = "") -> dict[str, Any]:
-    """把指定歌曲的歌词直接写入 music_lyrics_cache，盖掉以前缓存的自动词或旧的手写词。
-    下一次取词立刻读到这份；正在进行的自动查询写回时也不会再盖回来。"""
-    sid = music.check_song_id(str(song_id or "").strip())
-    parsed = parse_supplied_lyrics(lyrics)
-    if not parsed:
-        raise ValueError("歌词是空的")
+async def _write_manual_lyrics(
+    pool: asyncpg.Pool,
+    sid: str,
+    *,
+    synced: bool,
+    lines: list[dict[str, Any]],
+    source: str,
+    note: str = "",
+    keep_empty_note: bool = True,
+) -> dict[str, Any]:
+    """写入人工/虹夏/用户选定歌词到 music_lyrics_cache，自动解除隐藏并广播 SSE 热更新。"""
     note_s = str(note or "").replace("\x00", "").strip()[:200]
+    synced_ok = bool(synced) and sum(
+        1 for ln in lines if isinstance(ln, dict) and isinstance(ln.get("t"), (int, float)) and not isinstance(ln.get("t"), bool)
+    ) >= 2
     now = datetime.now(timezone.utc)
+    payload: dict[str, Any] = {"song_id": sid, "synced": synced_ok, "lines": lines, "source": source}
+    if keep_empty_note or note_s:
+        payload["note"] = note_s
+    out = _present_untimed(payload)
+    new_cid = lyric_id(out)
     async with pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute(
                 """INSERT INTO music_lyrics_cache(song_id, synced, lines, source, note, checked_at, expires_at, fmt)
-                   VALUES ($1, $2, $3, 'nijika', $4, $5, $6, $7)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                    ON CONFLICT (song_id) DO UPDATE
                    SET synced=EXCLUDED.synced, lines=EXCLUDED.lines, source=EXCLUDED.source, note=EXCLUDED.note,
                        checked_at=EXCLUDED.checked_at, expires_at=EXCLUDED.expires_at, fmt=EXCLUDED.fmt""",
-                sid,
-                parsed["synced"],
-                parsed["lines"],
-                note_s,
-                now,
-                now + MANUAL_TTL,
-                LYRICS_FMT,
+                sid, synced_ok, lines, source, note_s, now, now + MANUAL_TTL, LYRICS_FMT,
             )
-    return {"song_id": sid, "synced": parsed["synced"], "lines": parsed["lines"], "source": "nijika", "note": note_s}
+            await conn.execute("DELETE FROM music_lyrics_hidden WHERE song_id=$1", sid)
+            await conn.execute("DELETE FROM music_lyrics_offset WHERE song_id=$1 AND lyrics_cid <> $2", sid, new_cid)
+            await conn.execute("DELETE FROM music_lyrics_playback WHERE song_id=$1 AND lyrics_cid <> $2", sid, new_cid)
+    _notify_lyrics_changed(sid, source=source, cid=new_cid, hidden=False)
+    return out
+
+
+async def set_cached_lyrics(pool: asyncpg.Pool, song_id: str, lyrics: Any, note: str = "") -> dict[str, Any]:
+    """把指定歌曲的歌词直接写入 music_lyrics_cache，盖掉以前缓存的自动词或旧的手写词。
+    这首原来被隐藏的话一并恢复显示；落库后通过 SSE 通知前端立即失效缓存并刷新歌词。"""
+    sid = music.check_song_id(str(song_id or "").strip())
+    parsed = parse_supplied_lyrics(lyrics)
+    if not parsed:
+        raise ValueError("歌词是空的")
+    return await _write_manual_lyrics(pool, sid, synced=parsed["synced"], lines=parsed["lines"], source="nijika", note=note)
+
+
+async def search_and_set_lyrics(
+    pool: asyncpg.Pool,
+    client: music.Client | None,
+    song_id: str,
+    *,
+    title: str = "",
+    artist: str = "",
+    note: str = "",
+    settings: Any = None,
+    online: Any = None,
+    media_transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any] | None:
+    """按指定的歌名/歌手（如翻唱的原曲名与原唱）向各歌词源查找最佳歌词并直接写入缓存（source=nijika）。
+    优先带时间轴与译文的同步词，保留逐字时间与译文，自动解除隐藏并广播 SSE 热更新。找不到返回 None。"""
+    sid = music.check_song_id(str(song_id or "").strip())
+    override = {k: v for k, v in (("title", str(title or "").strip()[:200]), ("artist", str(artist or "").strip()[:200])) if v}
+    if not override:
+        return None
+    found: list[dict[str, Any]] = []
+    best = await _resolve_lyrics_impl(
+        pool, client, sid, settings=settings, online=online, media_transport=media_transport,
+        recheck=True, ignore_manual=True, collect=found, song_override=override,
+    )
+    if not best or not best.get("lines"):
+        return None
+    lines = [ln for ln in best["lines"] if isinstance(ln, dict)]
+    if not _is_meaningful_lyrics(lines):
+        return None
+    final_note = str(note or "").strip() or str(best.get("note") or "").strip()
+    saved = await _write_manual_lyrics(pool, sid, synced=bool(best.get("synced")), lines=lines, source="nijika", note=final_note)
+    return saved | {"from": str(best.get("source") or "external")}
 
 
 SYNCED_COVERS_MANUAL = 0.8   # 手写纯文本里八成以上的句子在带时间轴的那份里都找得到，才算同一份词（数值是 agent 定的）
-_CREDIT_LINE = re.compile(
-    r"^\s*(作?词|作?曲|编曲|作詞|編曲|唄|歌|演唱|原唱|制作人?|監製|监制|出品|混音|母带|录音|和声|吉他|贝斯|鼓|键盘|弦乐|"
-    r"vocals?|lyrics?|music|arrange[a-z]*|produc[a-z]*|mix[a-z]*|master[a-z]*|op|sp)\s*[:：]", re.I)
 
 
 def _manual_line_key(text: Any) -> str:
@@ -1852,7 +1758,7 @@ def _manual_line_key(text: Any) -> str:
 def synced_covers_manual(manual_lines: list[dict[str, Any]], doc: dict[str, Any] | None) -> bool:
     """带时间轴的这份词是不是把手写纯文本的句子都包含了（各家断行不同，按连成一串的文字找）。没有时间轴的不算。
     退一档拿到的（basis，比如翻唱按原曲找到的词）也算：文字和她写的对得上就是同一首，时间差几秒用户在网页上微调。
-    2026-11-16 设计说明：「翻唱有原唱的歌词的话也是让我 可以让它来自动滚动 然后我来给它手动调整一下时间轴就可以」。"""
+    2026-11-16 设计约定：「翻唱有原唱的歌词的话也是让我 可以让它来自动滚动 然后我来给它手动调整一下时间轴就可以」。"""
     if not doc or not doc.get("synced"):
         return False
     lines = doc.get("lines") or []
@@ -1867,24 +1773,32 @@ def synced_covers_manual(manual_lines: list[dict[str, Any]], doc: dict[str, Any]
 
 async def upgrade_manual_to_synced(
     pool: asyncpg.Pool,
-    client: music.Client,
+    client: music.Client | None,
     song_id: str,
     manual_lines: list[dict[str, Any]],
     *,
     settings: Any = None,
     online: Any = None,
     media_transport: httpx.AsyncBaseTransport | None = None,
+    song_override: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
-    """助手写上的是没有时间轴的纯文本时，再全部查一遍各个来源：有一份带时间轴、又把她这份的句子都包含了，
+    """虹夏写上的是没有时间轴的纯文本时，再全部查一遍各个来源：有一份带时间轴、又把她这份的句子都包含了，
     就换成那一份（网页才能跟着唱滚动）。她写的文字是对的，那份和她的对得上，说明是同一份词。
     换上的仍记成她写的（source=nijika）：她动手多半是因为曲库自带的词是错的，记成自动来源就压不过曲库那份了。
     只在库里还是她刚写的那一份时才换；查询期间她又改了就不动。找不到就留着她的纯文本，返回 None。
     2026-11-16：鹿乃《DAYBREAK FRONTLINE》她补全的纯文本盖住了 LDDC 带时间轴和译文的完整版，网页歌词不滚动。"""
     sid = music.check_song_id(song_id)
-    auto = await _resolve_lyrics_impl(
-        pool, client, sid, settings=settings, online=online, media_transport=media_transport,
-        recheck=True, ignore_manual=True,
-    )
+    auto: dict[str, Any] | None = None
+    if song_override and any(song_override.values()):
+        auto = await _resolve_lyrics_impl(
+            pool, client, sid, settings=settings, online=online, media_transport=media_transport,
+            recheck=True, ignore_manual=True, collect=[], song_override=song_override,
+        )
+    if not synced_covers_manual(manual_lines, auto):
+        auto = await _resolve_lyrics_impl(
+            pool, client, sid, settings=settings, online=online, media_transport=media_transport,
+            recheck=True, ignore_manual=True,
+        )
     if not synced_covers_manual(manual_lines, auto):
         return None
     now = datetime.now(timezone.utc)
@@ -1898,17 +1812,20 @@ async def upgrade_manual_to_synced(
                WHERE song_id=$1 AND source='nijika' AND synced=false AND lines=$6::jsonb RETURNING 1""",
             sid, out["lines"], now, now + MANUAL_TTL, LYRICS_FMT, manual_lines, note,
         )
-    return out if done else None
+    if not done:
+        return None
+    _notify_lyrics_changed(sid, source="nijika", cid=lyric_id(out), hidden=False)
+    return out
 
 
 # ---------- 用户自己挑歌词 ----------
-# 「换一份歌词」：把各来源这次找到的每一份都列出来让用户挑，挑中的记成 source=user，和助手的日文手写词一样压过曲库和自动择优。
+# 「换一份歌词」：把各来源这次找到的每一份都列出来让用户挑，挑中的记成 source=user，和虹夏的日文手写词一样压过曲库和自动择优。
 # 候选只在内存里留一会儿：挑的时候按编号取回服务端自己查到的那一份，不收网页传来的歌词。
 CANDIDATE_TTL = 1800.0
 _CANDIDATES: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 _LISTINGS: dict[str, tuple[float, list[str]]] = {}      # 每首歌最近一次列出来的候选编号（按列出的先后），给 AI 核对用
-SOURCE_NAMES = {"navidrome": "曲库自带", "lddc": "LDDC", "nd-lyrics": "歌词网关", "netease": "网易云", "lrclib": "LRCLIB",
-                "nijika": "助手写的", "user": "你选的"}
+SOURCE_NAMES = {"navidrome": "曲库自带", "amll": "AMLL 逐字库", "lddc": "LDDC", "nd-lyrics": "歌词网关", "netease": "网易云", "petitlyrics": "PetitLyrics", "lrclib": "LRCLIB",
+                "nijika": "虹夏写的", "user": "你选的"}
 
 
 def _candidate_id(doc: dict[str, Any]) -> str:
@@ -1947,6 +1864,14 @@ def _candidate_view(doc: dict[str, Any], cid: str, current_id: str) -> dict[str,
     sung = [ln for ln in lines if str(ln.get("text") or "").strip()]
     last = max((int(ln["t"]) for ln in sung if isinstance(ln.get("t"), (int, float))), default=None)
     src = str(doc.get("source") or "")
+    vm = str(doc.get("version_match") or "")
+    if not vm:
+        if doc.get("basis") == "title":
+            vm = "original"
+        elif doc.get("basis"):
+            vm = "other_version"
+        else:
+            vm = "same_version"
     return {
         "id": cid,
         "source": src,
@@ -1958,6 +1883,10 @@ def _candidate_view(doc: dict[str, Any], cid: str, current_id: str) -> dict[str,
         "last_ms": last,
         "title": str(doc.get("match_title") or ""),
         "artist": str(doc.get("match_artist") or ""),
+        "album": str(doc.get("match_album") or ""),
+        "source_id": str(doc.get("match_id") or ""),
+        "version_match": vm,
+        "manual_only": bool(doc.get("manual_only")),
         "note": str(doc.get("note") or "")[:200],
         "preview": _preview_lines(sung),
         "current": cid == current_id,
@@ -2008,8 +1937,8 @@ async def lyric_candidates(
         seen.add(cid)
         _CANDIDATES[(sid, cid)] = (now + CANDIDATE_TTL, doc)
         out.append(_candidate_view(doc, cid, current_id))
-    # 现在用的在最前；其余带时间轴的在前，再是带逐字的（同档里保持自动择优给的先后）
-    out.sort(key=lambda c: (not c["current"], not c["synced"], not c["words"]))
+    # 现在用的在最前；可信同版排在仅手选的原唱/疑似/其他版本之前；同档里带时间轴、带逐字优先
+    out.sort(key=lambda c: (not c["current"], bool(c.get("manual_only")), not c["synced"], not c["words"]))
     _LISTINGS[sid] = (now + CANDIDATE_TTL, [c["id"] for c in out])
     return {"song_id": sid, "candidates": out}
 
@@ -2069,23 +1998,11 @@ async def choose_lyrics(pool: asyncpg.Pool, song_id: str, candidate_id: str) -> 
         raise ValueError("这份候选已经过期了，再找一次")
     doc = hit[1]
     lines = [ln for ln in (doc.get("lines") or []) if isinstance(ln, dict)]
-    synced = bool(doc.get("synced")) and sum(1 for ln in lines if isinstance(ln.get("t"), (int, float))) >= 2
-    note = str(doc.get("note") or "")[:200]
-    now = datetime.now(timezone.utc)
-    async with pool.acquire() as conn:
-        async with conn.transaction():
-            await conn.execute(
-                """INSERT INTO music_lyrics_cache(song_id, synced, lines, source, note, checked_at, expires_at, fmt)
-                   VALUES ($1, $2, $3, 'user', $4, $5, $6, $7)
-                   ON CONFLICT (song_id) DO UPDATE
-                   SET synced=EXCLUDED.synced, lines=EXCLUDED.lines, source=EXCLUDED.source, note=EXCLUDED.note,
-                       checked_at=EXCLUDED.checked_at, expires_at=EXCLUDED.expires_at, fmt=EXCLUDED.fmt""",
-                sid, synced, lines, note, now, now + MANUAL_TTL, LYRICS_FMT,
-            )
-            await conn.execute("DELETE FROM music_lyrics_hidden WHERE song_id=$1", sid)
-    # 交回去的和歌词接口之后交的是同一份（不到两行有时间的按纯文本），网页不用再取一次
-    out = _present_untimed({"synced": synced, "lines": lines, "source": "user"} | ({"note": note} if note else {}))
-    return out | {"song_id": sid, "from": doc.get("source") or ""}
+    out = await _write_manual_lyrics(
+        pool, sid, synced=bool(doc.get("synced")), lines=lines, source="user",
+        note=str(doc.get("note") or ""), keep_empty_note=False,
+    )
+    return out | {"from": doc.get("source") or ""}
 
 
 # ---------- 封面多源补齐 ----------
@@ -2117,7 +2034,7 @@ async def fetch_safe_image(http: httpx.AsyncClient, url: str) -> tuple[bytes, st
         if not allowed_image_url(current):
             return None
         host = (U.urlsplit(current).hostname or "").lower()
-        headers = {"User-Agent": USER_AGENT}
+        headers = {"User-Agent": _user_agent()}
         if host.endswith(".music.126.net"):
             headers = dict(NETEASE_HEADERS)
         elif host == "y.gtimg.cn":
@@ -2249,7 +2166,7 @@ async def _search_itunes_cover_url(http: httpx.AsyncClient, album: str, artist: 
         r = await http.get(
             "https://itunes.apple.com/search",
             params={"term": term, "media": "music", "entity": entity, "country": "JP", "limit": "15"},
-            headers={"User-Agent": USER_AGENT},
+            headers={"User-Agent": _user_agent()},
             timeout=8.0,
         )
         if r.status_code != 200:
@@ -2451,6 +2368,9 @@ async def resolve_cover(
     """优先命中本地磁盘封面缓存；缺失时调网关/专辑回退/同机 Navidrome 元数据图片 URL 与网易云/iTunes 官方封面并落盘缓存。"""
     cid = music.check_cover_id(cover_id)
     cache_key, is_online, online_target = cover_cache_key(cid, size)
+    existing = _COVER_FLIGHTS.get(cache_key)
+    if existing is not None:
+        return await asyncio.shield(existing)
     kind, ident = ("online", cid.removeprefix("online:")) if is_online else _parse_cover_ref(cid)
 
     hot = await asyncio.to_thread(_read_cover_hot_sync, cache_key, is_online, online_target, settings)

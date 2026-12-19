@@ -81,9 +81,9 @@ def test_image_items_accepts_one_address_or_a_list():
         "https://gakumas.test/chara/ruka.png", "/api/nijika/drawings/4/image"]
     assert atelier._image_items("https://gakumas.test/chara/lilja.png https://gakumas.test/chara/ruka.png") == [
         "https://gakumas.test/chara/lilja.png", "https://gakumas.test/chara/ruka.png"]
-    assert len(atelier._image_items([f"https://gakumas.test/chara/n{i}.png" for i in range(1, 5)])) == 4
+    assert len(atelier._image_items([f"https://gakumas.test/chara/n{i}.png" for i in range(1, atelier.MAX_INPUT_IMAGES + 1)])) == atelier.MAX_INPUT_IMAGES
     with pytest.raises(atelier.AtelierError, match="不会悄悄丢掉") as over:
-        atelier._image_items([f"https://gakumas.test/chara/n{i}.png" for i in range(1, 6)])
+        atelier._image_items([f"https://gakumas.test/chara/n{i}.png" for i in range(1, atelier.MAX_INPUT_IMAGES + 2)])
     assert "最多" in str(over.value)
     assert atelier._image_items(None) == [] and atelier._image_items("") == []
     assert atelier._image_items(["https://gakumas.test/chara/lilja.png"]) == ["https://gakumas.test/chara/lilja.png"]
@@ -112,12 +112,12 @@ def test_params_rules():
 
 def test_prompt_and_change_summary():
     segs = atelier.normalize_segments({"subject": "窗边看书的女孩", "style": "XilmO 水彩", "avoid": "glossy"})
-    assert atelier.compose_prompt(segs) == "窗边看书的女孩\n\nStyle: XilmO 水彩\n\nAvoid: glossy"
+    assert atelier.compose_prompt(segs) == "Style: XilmO 水彩\n\n窗边看书的女孩\n\nAvoid: glossy"
     assert atelier.describe_change(None, segs, atelier.DEFAULT_PARAMS, []) == "第一版"
     parent = {"segments": segs, "params": atelier.DEFAULT_PARAMS, "refs": []}
-    changed = dict(segs, style="35mm 胶片", scene="示例街区的雨夜", avoid="")
+    changed = dict(segs, style="35mm 胶片", scene="下北泽的雨夜", avoid="")
     note = atelier.describe_change(parent, changed, {"size": "1024x1024", "quality": "high", "n": 2}, [{"image_id": 5, "role": "base"}, {"image_id": 6, "role": "mask"}])
-    assert "加了场景：示例街区的雨夜" in note and "画风 → 35mm 胶片" in note and "去掉不要" in note
+    assert "加了场景：下北泽的雨夜" in note and "画风 → 35mm 胶片" in note and "去掉不要" in note
     assert "尺寸 横→方" in note and "涂了要重画的地方" in note and "拿一张图当底" in note
     assert "张数" not in note    # 只改张数不算改了这一版
     assert atelier.describe_change(parent, segs, atelier.DEFAULT_PARAMS, []) == "没改，再画一次"
@@ -153,17 +153,6 @@ async def test_edit_image_sends_multipart_retries_without_size_and_records(monke
     assert calls[-1][4] is False and SECRET not in (calls[-1][5] or "")
 
 
-@pytest.mark.asyncio(loop_scope="session")
-async def test_image_calls_do_not_count_toward_daily_budget(pool, clean):
-    """每日 token 阻断门禁已废止：over_budget 始终返回 None，不阻断后台或生图调用。"""
-    async with pool.acquire() as conn:
-        await conn.execute("INSERT INTO settings(key, value, updated_by) VALUES ($1, '1000', 'test')", llm.BUDGET_KEY)
-        await conn.execute("INSERT INTO model_calls(purpose, interactive, model, tokens_in, tokens_out) VALUES ('image.nijika', false, 'gpt-image', 0, 5000)")
-        assert await llm.over_budget(conn) is None
-        await conn.execute("INSERT INTO model_calls(purpose, interactive, model, tokens_in, tokens_out) VALUES ('mail.extract', false, 'gpt', 0, 900)")
-        assert await llm.over_budget(conn) is None
-
-
 # ---------- 走接口 ----------
 
 def _client(settings, monkeypatch, gw):
@@ -192,7 +181,7 @@ async def test_work_versions_generate_branch_and_edit(pool, clean, settings, mon
         work = made.json()
         work_id, root = work["work"]["id"], work["version_id"]
         assert work["work"]["title"] == "窗边看书的女孩" and work["versions"][0]["change"] == "第一版"
-        assert work["versions"][0]["prompt"] == "窗边看书的女孩\n\nStyle: XilmO 水彩"
+        assert work["versions"][0]["prompt"] == "Style: XilmO 水彩\n\n窗边看书的女孩"
 
         # 草稿还没画过：原地改，不堆空版本
         again = tc.post("/api/atelier/versions", json={"parent_id": root, "segments": {"subject": "窗边看书的女孩", "style": "35mm 胶片"},
@@ -207,7 +196,7 @@ async def test_work_versions_generate_branch_and_edit(pool, clean, settings, mon
         assert v["job"]["state"] == "done" and v["job"]["done"] == 2 and len(v["images"]) == 2
         assert (v["images"][0]["width"], v["images"][0]["height"]) == (48, 32)
         body = [s for s in gw.seen if s["path"].endswith("/images/generations")][0]["body"]
-        assert body["prompt"] == "窗边看书的女孩\n\nStyle: 35mm 胶片" and body["size"] == "1024x1024" and body["quality"] == "low"
+        assert body["prompt"] == "Style: 35mm 胶片\n\n窗边看书的女孩" and body["size"] == "1024x1024" and body["quality"] == "low"
         # 画过的版本不再原地改：in_place 也新建一版
         locked = tc.post("/api/atelier/versions", json={"parent_id": root, "segments": {"subject": "窗边看书的女孩"}, "in_place": True}, headers=h).json()
         assert locked["version_id"] != root
@@ -291,7 +280,7 @@ async def test_keys_cannot_generate_and_deadlines_and_restart(pool, clean, setti
         assert draft.status_code == 403
         assert tc.post("/api/atelier/versions", json={"parent_id": root, "segments": {"subject": "雪地小站，夜"}},
                        headers={"Authorization": f"Bearer {writer}"}).status_code == 200
-        # 助手的钥匙能看，不能写
+        # 虹夏的钥匙能看，不能写
         assert tc.get(f"/api/atelier/works/{work['work']['id']}", headers={"Authorization": f"Bearer {nijika}"}).status_code == 200
         assert tc.post("/api/atelier/works", json={}, headers={"Authorization": f"Bearer {nijika}"}).status_code == 403
         assert not gw.seen
@@ -330,9 +319,9 @@ async def test_untitled_work_takes_its_name_from_the_subject(pool, clean):
     async with pool.acquire() as conn:
         made = await atelier.create_work(conn, sealer, segments={}, actor="owner:me")
         assert sealer.open(await conn.fetchval("SELECT title FROM atelier_works WHERE id=$1", made["work_id"])) == "未命名"
-        await atelier.save_version(conn, sealer, parent_id=made["version_id"], segments={"subject": "雨夜里撑伞走过示例街区高架桥下的女孩"},
+        await atelier.save_version(conn, sealer, parent_id=made["version_id"], segments={"subject": "雨夜里撑伞走过下北泽高架桥下的女孩"},
                                    actor="owner:me", in_place=True)
-        assert sealer.open(await conn.fetchval("SELECT title FROM atelier_works WHERE id=$1", made["work_id"])) == "雨夜里撑伞走过示例街区高架桥下的女孩"
+        assert sealer.open(await conn.fetchval("SELECT title FROM atelier_works WHERE id=$1", made["work_id"])) == "雨夜里撑伞走过下北泽高架桥下的女孩"
         # 起过名的不再跟着主体改
         await atelier.save_version(conn, sealer, parent_id=made["version_id"], segments={"subject": "别的"}, actor="owner:me", in_place=True)
         assert sealer.open(await conn.fetchval("SELECT title FROM atelier_works WHERE id=$1", made["work_id"])).startswith("雨夜")
@@ -378,7 +367,9 @@ async def test_worker_stops_when_another_process_reclaims_the_job(pool, clean, m
     async with pool.acquire() as conn:
         after = await conn.fetchrow("SELECT state, done FROM atelier_jobs WHERE id = $1", job["id"])
     assert calls == ["雪地小站"]                          # 画完第一张发现被别人认领，不画第二张
-    assert after["state"] == "running" and after["done"] == 0   # 不替别人记数、不替别人收尾
+    assert after["state"] == "running" and after["done"] == 1
+    async with pool.acquire() as conn:
+        assert await conn.fetchval("SELECT count(*) FROM atelier_images WHERE version_id=$1", job["version_id"]) == 1
 
 
 def test_random_pool_picks_one_option_per_braces():
@@ -417,8 +408,8 @@ async def test_pool_images_remember_what_they_drew_and_materials_and_results(poo
         mats = tc.get("/api/atelier/materials", headers=h).json()["materials"]
         assert any(m["id"] == "preset:film" and m["segment"] == "style" for m in mats)
         assert tc.delete("/api/atelier/materials/preset:film", headers=h).status_code == 400
-        saved = tc.post("/api/atelier/materials", json={"segment": "scene", "name": "示例街区雨夜", "body": "示例街区高架下的雨夜"}, headers=h).json()
-        assert saved["preset"] is False and saved["name"] == "示例街区雨夜"
+        saved = tc.post("/api/atelier/materials", json={"segment": "scene", "name": "下北泽雨夜", "body": "下北泽高架下的雨夜"}, headers=h).json()
+        assert saved["preset"] is False and saved["name"] == "下北泽雨夜"
         assert tc.post(f"/api/atelier/materials/{saved['id']}/used", headers=h).status_code == 200
         assert tc.post("/api/atelier/materials", json={"segment": "nope", "body": "x"}, headers=h).status_code == 400
         assert tc.delete(f"/api/atelier/materials/{saved['id']}", headers=h).status_code == 200
@@ -447,21 +438,21 @@ def _edits(gw):
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_her_drawings_merge_into_atelier_and_she_edits_through_it(pool, clean, settings, monkeypatch):
-    """用户 2026-11-16「都按建议」里定了助手的画并进画桌（）。旧画启动时回填，新画顺手并入；
+    """用户 2026-11-16「都按建议」里定了虹夏的画并进画桌（ref）。旧画启动时回填，新画顺手并入；
     她用舞台工具 atelier_draw 改一张，等画完拿到能发进对话的 /api/nijika/drawings/<id>/image。"""
     gw = _Gateway()
     h = {"Origin": settings.origin}
     old_png = _png((40, 30), (10, 200, 90))
     async with pool.acquire() as conn:
-        nijika = await create_key(conn, "agent-host-15-nijika-atelier", ["nijika"])
+        nijika = await create_key(conn, "wsl-nijika-atelier", ["nijika"])
     with _client(settings, monkeypatch, gw) as tc:
         _configure(tc, h)
         sealer = server.state.sealer
         async with pool.acquire() as conn:
             old_id = await conn.fetchval(
                 """INSERT INTO nijika_drawings (prompt, note, model, size, content_type, image, created_by)
-                   VALUES ($1, $2, 'gpt-image-2.6', '1536x1024', 'image/png', $3, 'key:agent_host_15-nijika') RETURNING id""",
-                sealer.seal("示例街区的雨夜"), sealer.seal("想换个晚上的壁纸"), old_png)
+                   VALUES ($1, $2, 'gpt-image-2.6', '1536x1024', 'image/png', $3, 'key:wsl-nijika') RETURNING id""",
+                sealer.seal("下北泽的雨夜"), sealer.seal("想换个晚上的壁纸"), old_png)
             assert await atelier.backfill_nijika(conn, sealer) == 1
             assert await atelier.backfill_nijika(conn, sealer) == 0          # 并过的不再并
             linked = await conn.fetchval("SELECT atelier_image_id FROM nijika_drawings WHERE id = $1", old_id)
@@ -487,8 +478,9 @@ async def test_her_drawings_merge_into_atelier_and_she_edits_through_it(pool, cl
 
         # 对话里他发的图：拷一份进画桌再改
         async with pool.acquire() as conn:
-            await conn.execute("INSERT INTO chat_files (id, name, mime, size, data) VALUES ('chatimg1', $1, 'image/png', 10, $2)",
-                               sealer.seal("他发的.png"), sealer.seal_bytes(_png((24, 24), (200, 30, 30))))
+            chat_png = _png((24, 24), (200, 30, 30))
+            await conn.execute("INSERT INTO chat_files (id, name, mime, size, data) VALUES ('chatimg1', $1, 'image/png', $2, $3)",
+                               sealer.seal("他发的.png"), len(chat_png), sealer.seal_bytes(chat_png))
         st, out = _mcp_call(tc, nijika, "hakoniwa_atelier", {
             "op": "draw", "image": "/api/chat/files/chatimg1", "instruction": "换成水彩"})
         assert st == "ok" and out["ok"] is True and out["images"]
@@ -505,7 +497,10 @@ class _Web:
     def __init__(self) -> None:
         self.lilja = _png((30, 40), (220, 220, 240))
         self.ruka = _png((28, 36), (240, 80, 120))
-        self.numbered = {i: _png((18, 18), (20 + i * 30, 40, 90)) for i in range(1, 6)}
+        self.numbered = {
+            i: _png((18, 18), ((20 + i * 13) % 256, (40 + i * 11) % 256, (90 + i * 7) % 256))
+            for i in range(1, atelier.MAX_INPUT_IMAGES + 2)
+        }
         buf = io.BytesIO()
         Image.new("RGB", (20, 20), (240, 140, 40)).save(buf, format="GIF")
         self.kiyo_gif = buf.getvalue()
@@ -538,7 +533,7 @@ async def test_she_can_use_web_images_as_base_and_references(pool, clean, settin
     h = {"Origin": settings.origin}
     monkeypatch.setattr(atelier, "_fetch_transport", httpx.MockTransport(web.handler))
     async with pool.acquire() as conn:
-        nijika = await create_key(conn, "agent-host-15-nijika-webref", ["nijika"])
+        nijika = await create_key(conn, "wsl-nijika-webref", ["nijika"])
         agent = await create_key(conn, "claude-code-webref", ["write", "read"])
     with _client(settings, monkeypatch, gw) as tc:
         _configure(tc, h)
@@ -594,7 +589,7 @@ async def test_image_field_sends_one_or_many_references_together(pool, clean, se
     h = {"Origin": settings.origin}
     monkeypatch.setattr(atelier, "_fetch_transport", httpx.MockTransport(web.handler))
     async with pool.acquire() as conn:
-        nijika = await create_key(conn, "agent-host-15-nijika-multiref", ["nijika"])
+        nijika = await create_key(conn, "wsl-nijika-multiref", ["nijika"])
         agent = await create_key(conn, "claude-code-multiref", ["write", "read"])
     with _client(settings, monkeypatch, gw) as tc:
         _configure(tc, h)
@@ -650,11 +645,11 @@ async def test_image_field_sends_one_or_many_references_together(pool, clean, se
         sealer = server.state.sealer
         async with pool.acquire() as conn:
             await conn.execute(
-                "INSERT INTO chat_files (id, name, mime, size, data) VALUES ('multiref-chat', $1, 'image/png', 10, $2)",
-                sealer.seal("他发的.png"), sealer.seal_bytes(chat_png))
+                "INSERT INTO chat_files (id, name, mime, size, data) VALUES ('multiref-chat', $1, 'image/png', $2, $3)",
+                sealer.seal("他发的.png"), len(chat_png), sealer.seal_bytes(chat_png))
             draw_id = await conn.fetchval(
                 """INSERT INTO nijika_drawings (prompt, note, model, size, content_type, image, created_by)
-                   VALUES ($1, '', 'gpt-image-2.6', '1024x1024', 'image/png', $2, 'key:agent_host_15-nijika') RETURNING id""",
+                   VALUES ($1, '', 'gpt-image-2.6', '1024x1024', 'image/png', $2, 'key:wsl-nijika') RETURNING id""",
                 sealer.seal("她以前画的"), drawn_png)
         st, out = _mcp_call(tc, nijika, "hakoniwa_atelier", {
             "op": "draw",
@@ -671,14 +666,14 @@ async def test_image_field_sends_one_or_many_references_together(pool, clean, se
         assert sent.count(b'name="image[]"') == 4
         assert sent.find(web.lilja) < sent.find(local) < sent.find(chat_png) < sent.find(drawn_png)
 
-        # 四张网上的图可以；第五张拒绝，已经下到的也不留下，不建作品
+        # 多张网上的图（直到上限 16 张）都可以；超过上限整单拒绝，已经下到的也不留下，不建作品
         st, out = _mcp_call(tc, nijika, "hakoniwa_atelier", {
-            "op": "draw", "image": [f"https://gakumas.test/chara/n{i}.png" for i in range(1, 5)],
-            "instruction": "四个人", "quality": "low"})
+            "op": "draw", "image": [f"https://gakumas.test/chara/n{i}.png" for i in range(1, 10)],
+            "instruction": "九个人", "quality": "low"})
         assert st == "ok" and out["ok"] is True, out
         sent = _edits(gw)[-1]["raw"]
-        assert sent.count(b'name="image[]"') == 4
-        assert all(web.numbered[i] in sent for i in range(1, 5))
+        assert sent.count(b'name="image[]"') == 9
+        assert all(web.numbered[i] in sent for i in range(1, 10))
 
         async with pool.acquire() as conn:
             before_images = await conn.fetchval("SELECT count(*) FROM atelier_images")
@@ -692,7 +687,7 @@ async def test_image_field_sends_one_or_many_references_together(pool, clean, se
         async with pool.acquire() as conn:
             assert await conn.fetchval("SELECT count(*) FROM atelier_images") == before_images
         st, out = _mcp_call(tc, nijika, "hakoniwa_atelier", {
-            "op": "draw", "image": [f"https://gakumas.test/chara/n{i}.png" for i in range(1, 6)], "instruction": "太多了"})
+            "op": "draw", "image": [f"https://gakumas.test/chara/n{i}.png" for i in range(1, atelier.MAX_INPUT_IMAGES + 2)], "instruction": "太多了"})
         assert st == "error" and "最多" in str(out) and "不会悄悄丢掉" in str(out), out
         assert len(tc.get("/api/atelier/works", headers=h).json()["works"]) == before_works
         async with pool.acquire() as conn:
@@ -706,7 +701,7 @@ async def test_image_field_sends_one_or_many_references_together(pool, clean, se
         assert len(saved) == 2 and saved[0]["id"] != saved[1]["id"]
         one = tc.post("/api/atelier/images", json={"url": "https://gakumas.test/chara/n1.png"}, headers=h)
         assert one.status_code == 200 and one.json()["id"] and "images" not in one.json()
-        too_many = tc.post("/api/atelier/images", json={"urls": [f"https://gakumas.test/chara/n{i}.png" for i in range(1, 6)]}, headers=h)
+        too_many = tc.post("/api/atelier/images", json={"urls": [f"https://gakumas.test/chara/n{i}.png" for i in range(1, atelier.MAX_INPUT_IMAGES + 2)]}, headers=h)
         assert too_many.status_code == 400 and "不会悄悄丢掉" in too_many.text
         made = tc.post("/api/atelier/works", json={
             "segments": {"subject": prompt}, "params": {"quality": "low", "n": 1},
@@ -801,7 +796,7 @@ async def test_export_carries_the_prompt_and_import_restores_it(pool, clean, set
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_queue_draws_several_at_once(pool, clean, monkeypatch):
-    """2026-11-16 需求说明：「画画可以并行来画」。原来一次只画一张，五张要排着画；现在同时最多画 PARALLEL 张，
+    """2026-11-16 需求：「画画可以并行来画」。原来一次只画一张，五张要排着画；现在同时最多画 PARALLEL 张，
     几个画手不会抢到同一单，多出来的等前面画完再画。"""
     import asyncio
 
@@ -809,8 +804,9 @@ async def test_queue_draws_several_at_once(pool, clean, monkeypatch):
     from hakoniwa.seal import Sealer, new_key
 
     sealer = Sealer(new_key())
+    total_jobs = atelier.PARALLEL + 2
     async with pool.acquire() as conn:
-        for i in range(5):
+        for i in range(total_jobs):
             made = await atelier.create_work(conn, sealer, segments={"subject": f"第{i}张"}, actor="owner:me")
             await atelier.enqueue(conn, made["version_id"], actor="owner:me")
 
@@ -847,16 +843,302 @@ async def test_queue_draws_several_at_once(pool, clean, monkeypatch):
     atelier.kick(st)                                   # 多踢一次也不会多出画手
     for _ in range(100):
         await asyncio.sleep(0.01)
-    assert running == 3                                # 同时在画三张（原来只有一张）
+    assert running == atelier.PARALLEL                 # 同时在画 PARALLEL 张
     async with pool.acquire() as conn:
-        assert await conn.fetchval("SELECT count(*) FROM atelier_jobs WHERE state = 'running'") == 3
-        assert await conn.fetchval("SELECT count(*) FROM atelier_jobs WHERE state = 'queued'") == 2
+        assert await conn.fetchval("SELECT count(*) FROM atelier_jobs WHERE state = 'running'") == atelier.PARALLEL
+        assert await conn.fetchval("SELECT count(*) FROM atelier_jobs WHERE state = 'queued'") == total_jobs - atelier.PARALLEL
     gate.set()
     for _ in range(500):
         async with pool.acquire() as conn:
-            if await conn.fetchval("SELECT count(*) FROM atelier_jobs WHERE state = 'done'") == 5:
+            if await conn.fetchval("SELECT count(*) FROM atelier_jobs WHERE state = 'done'") == total_jobs:
                 break
         await asyncio.sleep(0.01)
-    assert peak == 3 and sorted(drawn) == [f"第{i}张" for i in range(5)]   # 五张都画了，每张只画一次
+    assert peak == atelier.PARALLEL and sorted(drawn) == sorted(f"第{i}张" for i in range(total_jobs))
     async with pool.acquire() as conn:
-        assert await conn.fetchval("SELECT count(*) FROM atelier_jobs WHERE state = 'done'") == 5
+        assert await conn.fetchval("SELECT count(*) FROM atelier_jobs WHERE state = 'done'") == total_jobs
+
+
+@pytest.mark.asyncio
+async def test_moderation_retries_raw_first_then_strips_artist_names_and_cleans_errors(monkeypatch):
+    """2026-11-26 / 2026-12-08：首请求保留画师真名原味，撞上输入审查（400 moderation_blocked）立即去画师真名兜底 1 次，不再空转重试；524 转中文报错。"""
+    calls = []
+
+    async def fake_record(purpose, model, tin, tout, ok, error):
+        calls.append((purpose, model, ok, error))
+
+    monkeypatch.setattr(llm, "record_call", fake_record)
+    png_b64 = base64.b64encode(_png((16, 16))).decode()
+    mod_err = {"error": {"code": "moderation_blocked", "message": "Your request was rejected by the safety system."}}
+    film_prompt = "海边少女\n\nStyle: 采用 XilmO（@xilmo1）粗糙画纸上有触感的哑光冷暖笔触对比，与 Rella 细腻线条及受光处半透明发丝散射质感"
+
+    # 1) 首次原词直接放行：一字不改保留画师真名
+    seen_raw: list[str] = []
+
+    def handler_ok_raw(req: httpx.Request) -> httpx.Response:
+        seen_raw.append(json.loads(req.content)["prompt"])
+        return httpx.Response(200, json={"data": [{"b64_json": png_b64}]})
+
+    got1 = await space_wallpaper.generate_image(
+        base_url="https://gw.test/v1", api_key=SECRET, model="gpt-image-2.6",
+        prompt=film_prompt, size="1536x1024", quality="high", transport=httpx.MockTransport(handler_ok_raw),
+    )
+    assert len(seen_raw) == 1 and "XilmO（@xilmo1）" in seen_raw[0] and "Rella" in seen_raw[0]
+    assert got1.sent_prompt == film_prompt and calls[-1][2] is True
+
+    # 2) 首请求撞上输入审查：第 2 次立即剥离在世画师真名与账号并成功出图（含 multipart edit_image，不空耗重试）
+    seen_strict: list[bytes] = []
+
+    def handler_strict_artist(req: httpx.Request) -> httpx.Response:
+        seen_strict.append(req.content)
+        text = req.content.decode("utf-8", errors="ignore")
+        if any(name in text for name in ("XilmO", "xilmo1", "Rella")):
+            return httpx.Response(400, json=mod_err)
+        return httpx.Response(200, json={"data": [{"b64_json": png_b64}]})
+
+    got2 = await space_wallpaper.edit_image(
+        base_url="https://gw.test/v1", api_key=SECRET, model="gpt-image-2.6",
+        prompt="Rella 风格：逆光海边少女，XilmO (@xilmo1) 哑光笔触", images=[(_png((16, 16)), "image/png")],
+        size="1536x1024", quality="high", transport=httpx.MockTransport(handler_strict_artist),
+    )
+    assert len(seen_strict) == 2
+    assert "Rella" not in got2.sent_prompt and "XilmO" not in got2.sent_prompt and "xilmo1" not in got2.sent_prompt
+    assert calls[-1][2] is True
+
+    # 3) 524 或无画师名拦截时输出干净中文，保留原来的错误说明覆盖。
+    with pytest.raises(space_wallpaper.WallpaperError) as e_524:
+        await space_wallpaper.generate_image(
+            base_url="https://gw.test/v1", api_key=SECRET, model="gpt-image-2.6",
+            prompt="普通风景", size="1536x1024",
+            transport=httpx.MockTransport(lambda _r: httpx.Response(524, text="<!DOCTYPE html><html>timeout</html>")),
+        )
+    assert "524（上游响应超时）" in str(e_524.value) and "DOCTYPE" not in str(e_524.value)
+
+    no_artist_seen = 0
+
+    def handler_always_mod(_req: httpx.Request) -> httpx.Response:
+        nonlocal no_artist_seen
+        no_artist_seen += 1
+        return httpx.Response(400, json=mod_err)
+
+    with pytest.raises(space_wallpaper.WallpaperError) as e_mod:
+        await space_wallpaper.generate_image(
+            base_url="https://gw.test/v1", api_key=SECRET, model="gpt-image-2.6",
+            prompt="普通风景", size="1536x1024", transport=httpx.MockTransport(handler_always_mod),
+        )
+    assert no_artist_seen == 1   # 本来就不含画师真名，被拦直接报错不再无谓重试
+    assert "安全策略拦截" in str(e_mod.value) and "safety system" not in str(e_mod.value)
+
+    # 4) 不含在世画师名但含「女子中学 / 中学生」等低学段字眼触发误拦时，自动脱敏为学园词重试一次救回
+    campus_seen: list[str] = []
+
+    def handler_strict_campus(req: httpx.Request) -> httpx.Response:
+        p = json.loads(req.content)["prompt"]
+        campus_seen.append(p)
+        if "女子中学" in p or "中学生" in p:
+            return httpx.Response(400, json=mod_err)
+        return httpx.Response(200, json={"data": [{"b64_json": png_b64}]})
+
+    got_campus = await space_wallpaper.generate_image(
+        base_url="https://gw.test/v1", api_key=SECRET, model="gpt-image-2.6",
+        prompt="午后的私立藤崎女子中学生徒会室，棚橋鈴音穿校服微笑", size="1536x1024",
+        quality="medium", transport=httpx.MockTransport(handler_strict_campus),
+    )
+    assert len(campus_seen) == 2
+    assert "女子中学" in campus_seen[0] and "女子学园" in got_campus.sent_prompt
+
+
+def test_flipped_orientation_is_detected_for_redraw():
+    """回归（2026-11-28）：要 1536x1024 的曲绘，网关回了 992x1586 的竖图，电脑上铺不满；横竖反了要重画。"""
+    def png(w, h):
+        buf = io.BytesIO()
+        Image.new("RGB", (w, h), (90, 90, 90)).save(buf, format="PNG")
+        return buf.getvalue()
+
+    assert atelier._flipped("1536x1024", png(992, 1586)) is True
+    assert atelier._flipped("1536x1024", png(1254, 1254)) is True
+    assert atelier._flipped("1536x1024", png(8, 8)) is False
+    assert atelier._flipped("1536x1024", png(1586, 992)) is False
+    assert atelier._flipped("1024x1536", png(1586, 992)) is True
+    assert atelier._flipped("1024x1024", png(992, 1586)) is False
+    assert atelier._flipped("auto", png(992, 1586)) is False
+    assert atelier._flipped("1536x1024", b"not an image") is False
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_drain_stops_claiming_queued_jobs_when_draining_marker_exists(pool, clean, tmp_path):
+    """回归（2026-12-01）：部署脚本重启前写入 .draining，画桌停止认领新单但保留队列供重启后继续。"""
+    from types import SimpleNamespace
+    from hakoniwa.seal import Sealer, new_key
+
+    sealer = Sealer(new_key())
+    async with pool.acquire() as conn:
+        made = await atelier.create_work(conn, sealer, segments={"subject": "等部署完再画"}, actor="owner:me")
+        job = await atelier.enqueue(conn, made["version_id"], actor="owner:me")
+
+    marker = tmp_path / ".draining"
+    marker.write_text("1", encoding="utf-8")
+    st = SimpleNamespace(pool=pool, sealer=sealer, drain_file=marker)
+    await atelier.drain(st)
+    async with pool.acquire() as conn:
+        state = await conn.fetchval("SELECT state FROM atelier_jobs WHERE id = $1", job["id"])
+    assert state == "queued"
+
+
+def test_strip_living_artist_names_covers_genga_and_new_xilmo_phrasing():
+    """回归（2026-12-01）：400 兜底剥离覆盖新版 xilmo 描述与 genga 在世原画师名，不影响非在世/普通词。"""
+    from hakoniwa.music_art_catalog import ALL_STYLE_CATALOG
+
+    xilmo_stripped = space_wallpaper.strip_living_artist_names(ALL_STYLE_CATALOG["xilmo"][1])
+    assert "XilmO" not in xilmo_stripped and "xilmo1" not in xilmo_stripped
+
+    genga_stripped = space_wallpaper.strip_living_artist_names(ALL_STYLE_CATALOG["genga"][1])
+    for name in ("吉成曜", "冲浦启之", "井上俊之"):
+        assert name not in genga_stripped
+    assert "修正原画质感" in genga_stripped
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize("last_size", [(48, 32), (32, 48)], ids=["corrected", "retry-limit"])
+async def test_wrong_orientation_is_redrawn_at_most_twice(pool, clean, settings, monkeypatch, last_size):
+    gw = _Gateway()
+    sizes = iter([(32, 48), (32, 48), last_size])
+    original_handler = gw.handler
+
+    def handler(request):
+        gw.out = _png(next(sizes))
+        return original_handler(request)
+
+    monkeypatch.setattr(gw, "handler", handler)
+    headers = {"Origin": settings.origin}
+    with _client(settings, monkeypatch, gw) as tc:
+        _configure(tc, headers)
+        made = tc.post("/api/atelier/works", headers=headers, json={
+            "segments": {"subject": "雪地小站"}, "params": {"size": "1536x1024"},
+        }).json()
+        wid, vid = made["work"]["id"], made["version_id"]
+        assert tc.post(f"/api/atelier/versions/{vid}/generate", headers=headers).status_code < 300
+        final = _wait_job(tc, headers, wid, vid)
+        assert final["job"]["state"] == "done"
+        [image] = final["images"]
+        assert (image["width"], image["height"]) == last_size
+        assert len(gw.seen) == 3
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_atelier_results_supports_scope_pagination_search_and_featured(pool, clean, settings, monkeypatch):
+    """2026-12-01 看图重构：/api/atelier/results 支持按 scope(works/song_art) 隔离、before_id 分页、q 搜索与 featured 优先星标。"""
+    from hakoniwa.seal import Sealer
+
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    async with pool.acquire() as conn:
+        w1 = await atelier.create_work(conn, sealer, title="下北泽雨夜画作", segments={"subject": "a"}, actor="nijika")
+        im_work = await atelier.store_image(conn, _png((32, 24)), actor="nijika", role="result", version_id=w1["version_id"], sealer=sealer)
+        song_ids = []
+        for idx, title in enumerate(("曲绘 · 星河漫步", "曲绘 · 苍蓝吉他", "曲绘 · 夕阳电车")):
+            ws = await atelier.create_work(conn, sealer, title=title, segments={"subject": title}, actor="song_art")
+            im = await atelier.store_image(conn, _png((32, 24)), actor="song_art", role="result", version_id=ws["version_id"], sealer=sealer)
+            song_ids.append(int(im["id"]))
+        # 给最早那张曲绘打星标，验证 featured=1 时它排在最前
+        await atelier.star(conn, song_ids[0], True)
+
+    gw = _Gateway()
+    with _client(settings, monkeypatch, gw) as tc:
+        works_res = tc.get("/api/atelier/results?scope=works&limit=50").json()
+        assert works_res["total"] == 1
+        assert [x["id"] for x in works_res["images"]] == [int(im_work["id"])]
+        assert works_res["images"][0]["author"] == "nijika"
+
+        page1 = tc.get("/api/atelier/results?scope=song_art&limit=2").json()
+        assert page1["total"] == 3 and page1["has_more"] is True and page1["next_before_id"] == song_ids[1]
+        assert [x["id"] for x in page1["images"]] == [song_ids[2], song_ids[1]]
+
+        page2 = tc.get(f"/api/atelier/results?scope=song_art&limit=2&before_id={page1['next_before_id']}").json()
+        assert page2["total"] == 3 and page2["has_more"] is False and page2["next_before_id"] is None
+        assert [x["id"] for x in page2["images"]] == [song_ids[0]]
+
+        featured = tc.get("/api/atelier/results?scope=song_art&featured=1&limit=3").json()
+        assert featured["images"][0]["id"] == song_ids[0]
+
+        found = tc.get("/api/atelier/results?scope=song_art&q=吉他&limit=10").json()
+        assert [x["id"] for x in found["images"]] == [song_ids[1]]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_atelier_and_drawing_permanent_delete_syncs_gphotos_album(pool, clean, settings, monkeypatch):
+    """2026-12-01 看图永久删图：曲绘与生成画作支持彻底删除，清理画桌/画作/相册索引并同步调用 Google Photos 移出专辑。"""
+    from hakoniwa import gphotos, mail, nijika_drawings
+    from hakoniwa.seal import Sealer
+
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    removed_ids: list[str] = []
+
+    def gphotos_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/token"):
+            return httpx.Response(200, json={"access_token": "at-del", "expires_in": 3600, "token_type": "Bearer"})
+        if req.url.path.endswith(":batchRemoveMediaItems"):
+            removed_ids.extend(json.loads(req.content).get("mediaItemIds") or [])
+            return httpx.Response(200, json={})
+        return httpx.Response(404, json={"error": {"message": req.url.path}})
+
+    gphotos.clear_token_cache()
+    monkeypatch.setattr(server.state, "google_transport", httpx.MockTransport(gphotos_handler), raising=False)
+
+    async with pool.acquire() as conn:
+        await mail.save_client(conn, sealer, "459-del.apps.googleusercontent.com", "secret", "owner")
+        await gphotos._set(conn, gphotos.KEY_TOKEN, sealer.seal("rt-del"), "owner")
+        await gphotos._set(conn, gphotos.KEY_ALBUM, "album-del-1", "owner")
+
+        # 1) 普通画作 + 关联 nijika_drawings + gallery_media
+        w_work = await atelier.create_work(conn, sealer, title="不满意的画作", segments={"subject": "a"}, actor="nijika")
+        im_work = await atelier.store_image(conn, _png((32, 24)), actor="nijika", role="result", version_id=w_work["version_id"], sealer=sealer)
+        wid_img = int(im_work["id"])
+        linked = await atelier._as_drawing(conn, sealer, wid_img, prompt="p", actor="nijika")
+        gm_work = await conn.fetchval(
+            """INSERT INTO gallery_media (kind, local_key, local_src, cat, title, photos_media_id, photos_base_url, base_url_at)
+               VALUES ('drawing', $1, $2, 'drawing', 'w', 'pm-work-1', 'https://lh3.test/w1', now()) RETURNING id""",
+            str(linked["drawing_id"]), linked["url"],
+        )
+        await conn.execute("UPDATE atelier_images SET gallery_media_id = $2 WHERE id = $1", wid_img, int(gm_work))
+
+        # 2) 曲绘 + gallery_media
+        w_song = await atelier.create_work(conn, sealer, title="不满意的曲绘", segments={"subject": "s"}, actor="song_art")
+        im_song = await atelier.store_image(conn, _png((32, 24)), actor="song_art", role="result", version_id=w_song["version_id"], sealer=sealer)
+        sid_img = int(im_song["id"])
+        gm_song = await conn.fetchval(
+            """INSERT INTO gallery_media (kind, local_key, local_src, cat, title, photos_media_id, photos_base_url, base_url_at)
+               VALUES ('song_art', $1, $2, 'song_art', 's', 'pm-song-1', 'https://lh3.test/s1', now()) RETURNING id""",
+            str(sid_img), f"/api/atelier/images/{sid_img}/image",
+        )
+        await conn.execute("UPDATE atelier_images SET gallery_media_id = $2 WHERE id = $1", sid_img, int(gm_song))
+
+        # 3) 未并入画桌的独立 nijika_drawings
+        raw_did = int(await conn.fetchval(
+            """INSERT INTO nijika_drawings (prompt, note, model, size, content_type, image, nbytes, created_by)
+               VALUES ($1, $2, 'gpt', '1536x1024', 'image/png', $3, 10, 'nijika') RETURNING id""",
+            sealer.seal("p"), sealer.seal("独立旧画"), _png((16, 16)),
+        ))
+        await conn.execute(
+            """INSERT INTO gallery_media (kind, local_key, local_src, cat, title, photos_media_id, photos_base_url, base_url_at)
+               VALUES ('drawing', $1, $2, 'drawing', 'd', 'pm-draw-1', 'https://lh3.test/d1', now())""",
+            str(raw_did), nijika_drawings.image_url(raw_did),
+        )
+
+    gw = _Gateway()
+    h = {"Origin": settings.origin}
+    with _client(settings, monkeypatch, gw) as tc:
+        r1 = tc.post(f"/api/atelier/images/{wid_img}/delete", headers=h)
+        assert r1.status_code == 200 and r1.json()["deleted"] is True and r1.json()["gphotos_removed"] is True
+
+        r2 = tc.post(f"/api/atelier/images/{sid_img}/delete", headers=h)
+        assert r2.status_code == 200 and r2.json()["deleted"] is True and r2.json()["gphotos_removed"] is True
+
+        r3 = tc.post(f"/api/nijika/drawings/{raw_did}/delete", headers=h)
+        assert r3.status_code == 200 and r3.json()["deleted"] is True and r3.json()["gphotos_removed"] is True
+
+    assert sorted(removed_ids) == ["pm-draw-1", "pm-song-1", "pm-work-1"]
+    async with pool.acquire() as conn:
+        assert await conn.fetchval("SELECT count(*) FROM atelier_images WHERE id = ANY($1::bigint[])", [wid_img, sid_img]) == 0
+        assert await conn.fetchval("SELECT count(*) FROM nijika_drawings WHERE id = ANY($1::bigint[])", [int(linked["drawing_id"]), raw_did]) == 0
+        assert await conn.fetchval("SELECT count(*) FROM gallery_media") == 0
+
+

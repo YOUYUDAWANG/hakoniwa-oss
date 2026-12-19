@@ -1,7 +1,7 @@
-"""能力表：助手能调动的每一只「手」（各台机器上的 agent、算力、设备），以及它们交回来的报告。
+"""能力表：虹夏能调动的每一只「手」（各台机器上的 agent、算力、设备），以及它们交回来的报告。
 
-2026-11-08 用户定的方向：助手是所有资源的统一入口，现在的和以后新加的都算，她可以主动去用，只有敏感的事要用户批准。
-- 新资源接进来只要在 hands 表登记一行（再在中台里接上对应的接单方式），不用改助手的代码。
+2026-11-08 用户定的方向：虹夏是所有资源的统一入口，现在的和以后新加的都算，她可以主动去用，只有敏感的事要用户批准。
+- 新资源接进来只要在 hands 表登记一行（再在中台里接上对应的接单方式），不用改虹夏的代码。
 - 每种方式（mode）的敏感等级由这里的表决定、由程序卡：auto 可以直接派（每天有上限），ask 只能建议等用户采纳。
 - 手做完把报告交回来（hand-report 命令），挂在那件派活上：
   - 若派活带有确定性验收契约 `verify_spec`（ACT-304），先跑白名单确定性探针，全部通过则在单事务内置 `status='done'`、
@@ -72,14 +72,22 @@ TROUBLESHOOT_MODES = frozenset({"troubleshoot"})
 AUTO_ALLOWED_MODES = READONLY_MODES | ISOLATED_DEV_MODES | TROUBLESHOOT_MODES
 MUTATING_MODES = frozenset({"edit", "deploy", "mutate", "publish", "compute", "operate"})
 
-# 已统一收口进 t3-agent_host_15 的旧 CLI 手兼容映射：保留旧 ID 原有模式边界，仅将合法历史调用透明路由至 t3-agent_host_15
-LEGACY_HAND_ALIASES: dict[str, frozenset[str] | None] = {
-    "t3": None,
-    "codex": frozenset({"worktree_dev", "worktree_revise"}),
-    "grok-build": frozenset({"research", "review"}),
-    "agy": frozenset({"answer", "review"}),
-    "cursor-cloud_server": frozenset({"check", "edit"}),
-}
+# 2026-12-19：WSL 工坊已退役。这些 id 与别名不再转发到 t3-wsl，也不能再选路进入旧机。
+# 行和历史报告保留。开发、巡检、排障改走 Mac Studio Kettu。
+WSL_RETIRED_IDS = frozenset({"t3", "t3-wsl", "codex", "grok-build", "agy", "cursor-oci"})
+KETTU_DISPATCH_TOOL = "hakoniwa_nijika_t3"
+KETTU_ENVIRONMENT = "kettu-studio"
+
+
+def wsl_retired_reason(hand_id: str) -> str | None:
+    """旧 WSL 手与别名的拒派说明。不是退役 id 时返回 None。"""
+    if (hand_id or "").strip().lower() not in WSL_RETIRED_IDS:
+        return None
+    return (
+        "WSL 工坊已退役，不能再派到这只手。"
+        f"请改用 {KETTU_DISPATCH_TOOL}（environment={KETTU_ENVIRONMENT}）。"
+        "历史报告和旧卡片仍可查。"
+    )
 DIRECT_PER_DAY = None      # 用户取消派活日上限；None 在 API 中表示不限，计数仍保留
 WORKTREE_DEV_PER_DAY = None
 REPORT_MAX = 60_000         # 一份报告最多存多少字
@@ -141,24 +149,18 @@ async def all_hands(conn: asyncpg.Connection) -> list[dict[str, Any]]:
 
 
 async def mode_of(conn: asyncpg.Connection, hand_id: str, mode: str) -> tuple[dict[str, Any] | None, dict[str, str] | None, str]:
-    """这只手的这种方式。已收口进 t3-agent_host_15 的旧 CLI 手按原模式边界透明转发至 t3-agent_host_15；找不到或没接好就返回原因。"""
-    hid = (hand_id or "").strip()
-    if hid == "t3":
-        hid = "t3-agent_host_15"
+    """这只手的这种方式。退役的 WSL 手和旧别名一律不返回可派方式，避免选进旧机。"""
+    requested = (hand_id or "").strip()
+    retired = wsl_retired_reason(requested)
+    hid = "t3-wsl" if requested == "t3" else requested
     r = await conn.fetchrow("SELECT * FROM hands WHERE id=$1", hid)
+    if retired:
+        if r is None:
+            return None, None, retired
+        return _row(r), None, retired
     if r is None:
         return None, None, f"能力表里没有「{hand_id}」，先用 hands 看有哪些手"
     h = _row(r)
-    allowed_legacy = LEGACY_HAND_ALIASES.get(hid)
-    if not h["enabled"] and hid in LEGACY_HAND_ALIASES and hid != "t3":
-        # 先按旧手自身支持的模式校验（例如 codex 不接 review、grok-build 不接 deploy），合法的透明转交 t3-agent_host_15
-        if allowed_legacy is not None and mode not in allowed_legacy:
-            legacy_m = next((x for x in h["modes"] if x["mode"] == mode), None)
-            if legacy_m is None:
-                return h, None, f"「{h['name']}」没有「{mode}」这种方式，有的是：{'、'.join(x['mode'] for x in h['modes']) or '（没有）'}"
-        t3_row = await conn.fetchrow("SELECT * FROM hands WHERE id='t3-agent_host_15'")
-        if t3_row is not None and t3_row["enabled"]:
-            h = _row(t3_row)
     if not h["enabled"]:
         return h, None, f"「{h['name']}」还没接好，不能派：{h['note'] or '没写原因'}"
     m = next((x for x in h["modes"] if x["mode"] == mode), None)
@@ -168,7 +170,7 @@ async def mode_of(conn: asyncpg.Connection, hand_id: str, mode: str) -> tuple[di
 
 
 async def direct_today(conn: asyncpg.Connection) -> int:
-    """今天（东京）助手已经直接派了几件普通活（隔离副本开发 worktree_dev/worktree_revise 单独计数）。"""
+    """今天（东京）虹夏已经直接派了几件普通活（隔离副本开发 worktree_dev/worktree_revise 单独计数）。"""
     return int(await conn.fetchval(
         """SELECT count(*) FROM butler_items WHERE mode='done' AND exec ? 'hand'
              AND coalesce(exec->>'mode', '') NOT IN ('worktree_dev', 'worktree_revise')
@@ -176,7 +178,7 @@ async def direct_today(conn: asyncpg.Connection) -> int:
 
 
 async def worktree_dev_today(conn: asyncpg.Connection) -> int:
-    """今天（东京）助手已经直接派了几件独立副本写代码活。"""
+    """今天（东京）虹夏已经直接派了几件独立副本写代码活。"""
     return int(await conn.fetchval(
         """SELECT count(*) FROM butler_items WHERE mode='done' AND exec ? 'hand'
              AND coalesce(exec->>'mode', '') IN ('worktree_dev', 'worktree_revise')
@@ -208,7 +210,7 @@ _PYTEST_TARGET_RE = re.compile(r"^tests/[A-Za-z0-9_./-]+(?:\.py)?(?:::[A-Za-z0-9
 _STATUS_KEY_RE = re.compile(r"^hands\.status\.[a-z0-9_.-]{1,60}$")
 _SENSITIVE_PATH_RE = re.compile(
     r"(?:^|/)(?:\.env(?:\..+)?|.*\.env|master\.key|.*\.(?:key|pem|p12|pfx)|.*(?:token|secret|credential)s?.*|"
-    r"\.ssh|\.cloudflared|\.private-keys|id_(?:rsa|ed25519|ecdsa))(?:$|/)",
+    r"\.ssh|\.cloudflared|\.niji-keys|hermes-alice-proto|id_(?:rsa|ed25519|ecdsa))(?:$|/)",
     re.IGNORECASE,
 )
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -971,7 +973,7 @@ VERDICTS = {"done": "做到了", "partial": "部分做到", "failed": "没做到
 
 
 async def paused(conn: asyncpg.Connection) -> bool:
-    """用户按了「全部暂停」：助手不再直接派活，定时调度也不跑；建议照常能提。"""
+    """用户按了「全部暂停」：虹夏不再直接派活，定时调度也不跑；建议照常能提。"""
     return (await conn.fetchval("SELECT value FROM settings WHERE key=$1", PAUSE_KEY)) == "true"
 
 
@@ -982,7 +984,7 @@ async def set_paused(conn: asyncpg.Connection, on: bool, who: str) -> None:
 
 
 async def precheck(conn: asyncpg.Connection, item_id: int, verdict: str, note: str) -> str | None:
-    """助手对照「怎么算做完」预审一份交回来的报告。只是预判，最后由本人核验。返回不能预审的原因，能就返回 None。"""
+    """虹夏对照「怎么算做完」预审一份交回来的报告。只是预判，最后由本人核验。返回不能预审的原因，能就返回 None。"""
     if verdict not in VERDICTS:
         return f"verdict 只能是 {'、'.join(VERDICTS)}"
     note = (note or "").strip()[:200]
@@ -999,7 +1001,7 @@ async def precheck(conn: asyncpg.Connection, item_id: int, verdict: str, note: s
 
 
 async def unchecked(conn: asyncpg.Connection) -> list[int]:
-    """交回了报告、助手还没预审、用户也还没核验的派活。"""
+    """交回了报告、虹夏还没预审、用户也还没核验的派活。"""
     return [r["id"] for r in await conn.fetch(
         """SELECT id FROM butler_items WHERE exec ? 'reported_at' AND NOT (exec ? 'precheck') AND NOT (exec ? 'verified_by')
            ORDER BY id DESC LIMIT 20""")]
@@ -1115,7 +1117,7 @@ async def launch_colab_compute(
     up_timeout: float = 300.0,
     down_timeout: float = 60.0,
 ) -> dict[str, Any]:
-    """受控拉起 cloud_server H3 Colab GPU 运行时：
+    """受控拉起 OCI H3 Colab GPU 运行时：
     1. 校验 hands 表 colab 已启用且带 compute 模式；
     2. 校验 quotas 剩余 CU >= min_cu（不满足抛 ColabBudgetError，绝不拉起实例）；
     3. 启动 `h3ctl up` 并在最长 `ttl_seconds` 看门狗下运行任务；
@@ -1447,7 +1449,7 @@ async def run_colab_dispatch(
 
 
 def colab_report(res: dict[str, Any] | None, error: str = "", spec: dict[str, Any] | None = None) -> str:
-    """交回去的报告：第一行结论，后面几行要点。给助手读，也会转给用户，不写命令和路径以外的行话。"""
+    """交回去的报告：第一行结论，后面几行要点。给虹夏读，也会转给用户，不写命令和路径以外的行话。"""
     if res is None:
         lines = [f"结论：没跑成。{error}"]
         if spec:
@@ -1649,7 +1651,7 @@ async def _fetch_hub_routing(
         "seen={d.get('name',''):bool(d.get('seen_at')) for d in rows if d.get('name')};"
         "print(json.dumps({'ok':bool(rules),'dispatch_types':tm,'workers':seen}))"
     )
-    argv = [sys.executable, "-c", one_liner] if local_only else [*_SSH_BASE, "cloud_server", f'python3 -c "{one_liner}"']
+    argv = [sys.executable, "-c", one_liner] if local_only else [*_SSH_BASE, "oci", f'python3 -c "{one_liner}"']
     rc, out, _ = await run_cmd(argv, 10.0)
     if rc == 0 and out.strip():
         try:
@@ -1714,52 +1716,35 @@ async def _probe_single_hand_auth(
     if local_only:
         return False, False, f"local-only 模式跳过远端主机探测（{hand_id}）"
 
-    if hand_id == "grok-build":
-        rc, out, err = await run_cmd(
-            [*_SSH_BASE, "home", "agent_host_15 -d nijika -- ~/.local/bin/grok --version"],
-            12.0,
-        )
-        if rc != 0:
-            return False, False, f"agent_host_15 nijika 探测失败：{scrub_diagnostic_text(err or out)[:100]}"
-        ver = out.strip().splitlines()[-1][:50] if out.strip() else "ok"
-        return True, True, f"agent_host_15 nijika grok.sh 与 grok ({ver}) 就绪"
+    if hand_id in ("t3-wsl", "grok-build"):
+        return False, False, "WSL 工坊已退役，不探测旧机"
 
-    if hand_id == "t3-agent_host_15":
-        rc, out, err = await run_cmd(
-            [*_SSH_BASE, "home", "agent_host_15 -d nijika -u nijika -- bash -lc 'test -x ~/hands/t3-hand.sh && test -x ~/.local/bin/t3 && echo t3_wsl_ready'"],
-            12.0,
-        )
-        if rc != 0:
-            return False, False, f"agent_host_15 nijika T3 探测失败：{scrub_diagnostic_text(err or out)[:100]}"
-        ok = "t3_wsl_ready" in (out or "")
-        return True, ok, "agent_host_15 nijika 常驻 T3 服务与 t3-hand.sh 就绪" if ok else f"agent_host_15 T3 未就绪：{scrub_diagnostic_text(err or out)[:80]}"
-
-    if hand_id == "cursor-cloud_server":
-        rc, out, err = await run_cmd([*_SSH_BASE, "cloud_server", "~/.local/bin/agent status"], 10.0)
+    if hand_id == "cursor-oci":
+        rc, out, err = await run_cmd([*_SSH_BASE, "oci", "~/.local/bin/agent status"], 10.0)
         if rc == 255:
-            return False, False, "SSH 连不上 cloud_server"
+            return False, False, "SSH 连不上 OCI"
         txt = scrub_diagnostic_text(out or err)
         ok = rc == 0 and "Logged in" in txt
-        return True, ok, txt.splitlines()[-1][:120] if txt else "cloud_server agent status 无输出"
+        return True, ok, txt.splitlines()[-1][:120] if txt else "OCI agent status 无输出"
 
     if hand_id == "dsh":
         cmd = (
             "test -x ~/Services/deepseek-harness/node_modules/.bin/dsh && "
             "test -d ~/Services/deepseek-harness/home && echo dsh_macmini_ready"
         )
-        rc, out, err = await run_cmd([*_SSH_BASE, "workstation_4", cmd], 10.0)
+        rc, out, err = await run_cmd([*_SSH_BASE, "macmini", cmd], 10.0)
         if rc == 255:
-            return False, False, "SSH 连不上 workstation_3"
+            return False, False, "SSH 连不上 Mac mini"
         ok = rc == 0 and "dsh_macmini_ready" in out
-        return True, ok, "workstation_3 deepseek-harness 已安装且凭据目录就绪" if ok else f"workstation_3 dsh 未就绪：{scrub_diagnostic_text(err or out)[:80]}"
+        return True, ok, "Mac mini deepseek-harness 已安装且凭据目录就绪" if ok else f"Mac mini dsh 未就绪：{scrub_diagnostic_text(err or out)[:80]}"
 
-    if hand_id == "workstation_4-shop":
+    if hand_id == "macmini-shop":
         rc, out, err = await run_cmd(
-            [*_SSH_BASE, "workstation_4", '"$HOME/Library/Application Support/MercariRestockManager/manage" dsh-executor-status'],
+            [*_SSH_BASE, "macmini", '"$HOME/Library/Application Support/MercariRestockManager/manage" dsh-executor-status'],
             10.0,
         )
         if rc == 255:
-            return False, False, "SSH 连不上 workstation_3"
+            return False, False, "SSH 连不上 Mac mini"
         txt = scrub_diagnostic_text(out or err)
         ok = rc == 0 and "operator_mode=" in txt
         line = next((ln for ln in txt.splitlines() if "operator_mode=" in ln), txt[:100])
@@ -1768,17 +1753,17 @@ async def _probe_single_hand_auth(
     if hand_id == "colab":
         budget = await check_colab_budget(conn)
         rc, out, err = await run_cmd(
-            [*_SSH_BASE, "cloud_server", "test -x ~/services/colab-h3/h3ctl && test -x ~/.local/bin/colab && ls -1 ~/.config/colab-cli/accounts/*/token.json 2>/dev/null | wc -l"],
+            [*_SSH_BASE, "oci", "test -x ~/services/colab-h3/h3ctl && test -x ~/.local/bin/colab && ls -1 ~/.config/colab-cli/accounts/*/token.json 2>/dev/null | wc -l"],
             10.0,
         )
         if rc == 255:
-            return False, False, "SSH 连不上 cloud_server"
+            return False, False, "SSH 连不上 OCI"
         try:
             acct_cnt = int(out.strip().splitlines()[-1].strip())
         except (ValueError, IndexError):
             acct_cnt = 0
         ok = rc == 0 and acct_cnt > 0 and budget["ok"]
-        return True, ok, f"cloud_server h3ctl 就绪，已登录账号 {acct_cnt} 个，可用总余额 {budget['total_cu']} CU"
+        return True, ok, f"OCI h3ctl 就绪，已登录账号 {acct_cnt} 个，可用总余额 {budget['total_cu']} CU"
 
     return False, False, f"未定义 {hand_id} 的专用探针"
 

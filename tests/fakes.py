@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date, timedelta
 import json
 import re
 
@@ -24,17 +25,17 @@ def ent(eid, name, type_, **slots):
 
 
 GRAPH = [
-    ent(1, "cloud_server", "machine", machine__role="跑服务"),
-    ent(2, "年轮", "service", service__deployed_at=("cloud_server", "cloud_server", "machine", 1), service__endpoint="nenrin.example.com"),
-    ent(3, "ComfyUI", "service", service__endpoint="host_8.example.com", service__alert="不提醒"),
+    ent(1, "OCI", "machine", machine__role="跑服务"),
+    ent(2, "年轮", "service", service__deployed_at=("OCI", "OCI", "machine", 1), service__endpoint="nenrin.example.com"),
+    ent(3, "ComfyUI", "service", service__endpoint="comfy.example.com", service__alert="不提醒"),
     ent(4, "ChatGPT Team", "account", account__renews_on="2026-11-16", account__cost="25 USD/月"),
     ent(5, "CPA", "tool", service__endpoint="cpa.example.com"),  # 判定把服务记成了工具
-    ent(6, "CPA", "service", service__deployed_at=("cloud_server", "cloud_server", "machine", 1)),  # 同名的另一个实体只记了部署位置
+    ent(6, "CPA", "service", service__deployed_at=("OCI", "OCI", "machine", 1)),  # 同名的另一个实体只记了部署位置
 ]
 PROJECTS = [
-    {"name": "年轮", "status": "active", "kind": "work", "private": False, "summary": "记忆", "facts": 10, "latest": "2026-11-05"},
-    {"name": "旧项目", "status": "active", "kind": "work", "private": False, "summary": "", "facts": 3, "latest": "2026-09-01"},
-    {"name": "用户画像与偏好", "status": "active", "kind": "person", "private": False, "summary": "", "facts": 90, "latest": "2026-10-31"},
+    {"name": "年轮", "status": "active", "kind": "work", "private": False, "summary": "记忆", "facts": 10, "latest": (date.today() - timedelta(days=3)).isoformat()},
+    {"name": "旧项目", "status": "active", "kind": "work", "private": False, "summary": "", "facts": 3, "latest": (date.today() - timedelta(days=60)).isoformat()},
+    {"name": "用户画像与偏好", "status": "active", "kind": "person", "private": False, "summary": "", "facts": 90, "latest": (date.today() - timedelta(days=5)).isoformat()},
     {"name": "归档·历史", "status": "archived", "kind": "work", "private": False, "summary": "", "facts": 0, "latest": None},
 ]
 NEXTS = [
@@ -56,7 +57,7 @@ class FakeNenrin:
         self.reads: list[tuple[str, dict]] = []
         self.changes: list[dict] = []
         self.facts_pool: list[dict] = [
-            {"id": 31, "version": 1, "project": "用户画像与偏好", "category": "background", "text": "用户和示例联系人是合伙人，2024 年在东京认识", "evidence_date": "2026-10-01",
+            {"id": 31, "version": 1, "project": "用户画像与偏好", "category": "background", "text": "用户和华维是合伙人，2024 年在东京认识", "evidence_date": "2026-10-01",
              "source_kind": "user_decision", "created_by": "claude-code-mac", "embedding": [0.1]},
         ]
         self.kinds: dict[int, str] = {}

@@ -4,18 +4,19 @@
 export const SOURCE_ORDER = ['local', 'netease', 'qq', 'kuwo', 'youtube'];
 
 const VERSION_PATTERNS = [
-  ['inst', /\b(?:off[\s-]?vocal|instrumental|inst\.?|karaoke)\b|伴奏|纯音乐|カラオケ|オフボーカル/i],
+  ['inst', /(?<![a-z0-9])inst\.?(?![a-z0-9])|\binstrumental\b|off[\s._-]*vocal|less[\s._-]*vocal|without[\s._-]*vocal|no[\s._-]*vocal|w\/o[\s._-]*vocal|vocal[\s._-]*(?:less|off|out|cut)|オフボ(?:ーカル)?|インスト(?:ゥルメンタル)?|(?<!無)(?<!无)伴奏(?!者)|\bkaraoke\b|カラオケ|\bktv\b|backing\s*track|minus\s*one|ガイドなし|歌なし|ボーカル(?:なし|抜き)|无人声|無人声|消音版?|纯音乐版?|純音楽版?/i],
   ['remix', /\b(?:remix|mix|edit|mashup|vip|bootleg)\b|リミックス|混音/i],
   ['live', /\b(?:live|acoustic|unplugged|concert|tour)\b|现场|現場|ライブ|弾き語り|アコースティック/i],
   ['cover', /\b(?:cover|covered)\b|翻唱|カバー|歌ってみた|うたってみた/i],
   ['short', /\b(?:tv[\s-]?size|short[\s-]?ver(?:sion)?|game[\s-]?size)\b/i],
 ];
 
-export function versionTag(title) {
+export function versionTag(title, album = '', artist = '') {
   const s = String(title || '').normalize('NFKC');
+  const instHay = `${s} ${String(album || '').normalize('NFKC')} ${String(artist || '').normalize('NFKC')}`.trim();
   const tags = [];
   for (const [name, re] of VERSION_PATTERNS) {
-    if (re.test(s)) tags.push(name);
+    if (re.test(name === 'inst' ? instHay : s)) tags.push(name);
   }
   return tags.join('+');
 }
@@ -31,7 +32,7 @@ export function recKey(s) {
   const base = s.library || s;
   const t = normText(base.title);
   const a = normText(String(base.artist || '').split(/[、/,&×]/)[0]);
-  const ver = versionTag(base.title);
+  const ver = versionTag(base.title, base.album, base.artist);
   if (t && a) return ver ? `${t}::${a}::${ver}` : `${t}::${a}`;
   return String(s.id || '');
 }

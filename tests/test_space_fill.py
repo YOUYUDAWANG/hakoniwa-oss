@@ -14,10 +14,9 @@ SPACE = ROOT / "hakoniwa" / "static" / "space"
 
 
 def test_space_pages_fill_the_viewport_below_the_top_bar():
-    talk = (SPACE / "space-talk.css").read_text(encoding="utf-8")
-    talk_box = talk.split(".sp-talk {", 1)[1].split("}", 1)[0]
-    assert "width: 100%" in talk_box and "max-width: none" in talk_box
-    assert "34vw" not in talk_box and "margin: 0 auto" not in talk_box
+    ask_css = (ROOT / "frontend" / "src" / "ask.css").read_text(encoding="utf-8")
+    assert ".hk-space-root .sp-stage-main > .sp-ask { flex: 1 1 0; align-self: stretch; width: 100%;" in ask_css
+    assert "34vw" not in ask_css.split(".sp-ask {", 1)[1].split("}", 1)[0]
     clear = (SPACE / "space-clear.css").read_text(encoding="utf-8")
     assert "占满顶栏以下的整页" in clear
     assert "--sp-page-pad: clamp(24px, 4vw, 56px)" in clear

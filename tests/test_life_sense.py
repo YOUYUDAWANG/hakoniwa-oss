@@ -1,6 +1,6 @@
-"""助手能读到已经采集的一整天：录音、饭耳整理、地点、足迹、手机、电脑、32 项健康。
+"""虹夏能读到已经采集的一整天：录音、饭耳整理、地点、足迹、手机、电脑、32 项健康。
 
-设计说明：「现在我的这些录音稿 你好像都完全没有用到」「我的一整天的gps 睡眠 还有手机用什么app 电脑在用来干什么你都可以看到呢」。
+设计约定：「现在我的这些录音稿 你好像都完全没有用到」「我的一整天的gps 睡眠 还有手机用什么app 电脑在用来干什么你都可以看到呢」。
 默认给最近 48 小时的摘录；day='YYYY-MM-DD' 给那天的转写原文和足迹时间线。
 """
 
@@ -25,9 +25,9 @@ KINDS = (
     "心肺适能偏低提醒", "环境噪音过大提醒", "耳机音量过大提醒", "站立时间", "站立小时", "静息能量",
     "洗手时长", "刷牙时长", "正念时长", "骑行距离", "步行速度", "步行步长", "双脚支撑时间",
     "步行不对称性", "上楼速度", "下楼速度", "六分钟步行距离", "跑步功率", "跑步速度", "体脂率",
-    "去脂体重", "身体质量指数", "饮水量", "咖啡因",
+    "去脂体重", "身体质量指数", "腰围", "饮水量", "咖啡因", "膳食能量",
 )
-LONG = "我：" + ("啊" * 500) + "\n示例联系人：那就这么定"
+LONG = "我：" + ("啊" * 500) + "\n华哥：那就这么定"
 OLD = "三个月前的闲聊不该出现在这两天"
 
 
@@ -55,19 +55,19 @@ def test_footprints_parse_json_gpx_geojson_and_leave_summaries_alone():
     pts = _pts("足迹/2026/11/12/track.json", """
         {"points": [
             {"time": "2026-11-12T09:00:00+09:00", "lat": 35.709, "lon": 139.719, "place_name": "高田马场"},
-            {"time": "2026-11-12T09:30:00+09:00", "latitude": 35.70626, "longitude": 139.72049, "name": "示例大学"}
+            {"time": "2026-11-12T09:30:00+09:00", "latitude": 35.70626, "longitude": 139.72049, "name": "早稻田大学"}
         ]}
     """.encode())
-    assert [p["place_name"] for p in pts] == ["高田马场", "示例大学"]
+    assert [p["place_name"] for p in pts] == ["高田马场", "早稻田大学"]
     assert pts[1]["lat"] == 35.70626 and pts[1]["lon"] == 139.72049
 
     gpx = "<gpx><trk><trkseg><trkpt lat=\"35.71\" lon=\"139.70\"><time>2026-11-11T09:10:00+09:00</time><name>高田马场站</name></trkpt></trkseg></trk></gpx>".encode()
     got = _pts("足迹/2026/11/11/track.gpx", gpx)
     assert got[0]["place_name"] == "高田马场站" and got[0]["lat"] == 35.71
 
-    geo = '{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[139.72,35.70]},"properties":{"time":"2026-11-12T09:00:00+09:00","name":"示例大学"}}]}'.encode()
+    geo = '{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[139.72,35.70]},"properties":{"time":"2026-11-12T09:00:00+09:00","name":"早稻田"}}]}'.encode()
     geo_pts = _pts("2026-11-12.json", geo)
-    assert geo_pts[0]["place_name"] == "示例大学" and geo_pts[0]["lon"] == 139.72 and geo_pts[0]["lat"] == 35.7
+    assert geo_pts[0]["place_name"] == "早稻田" and geo_pts[0]["lon"] == 139.72 and geo_pts[0]["lat"] == 35.7
 
     md = "09:10 高田马场站\n18:40 家\n".encode()
     stops = _pts("足迹/2026/11/11/route.md", md)
@@ -75,10 +75,10 @@ def test_footprints_parse_json_gpx_geojson_and_leave_summaries_alone():
     assert stops[0]["at"] == datetime(2026, 11, 11, 9, 10, tzinfo=UTC)      # 没写时区的按传进来的时区
 
     assert _pts("记录/2026/11/12/总结.md", '{"title":"买牛奶"}'.encode()) is None
-    speakers = life_sense.speakers_of("示例联系人：下周把合同发你\n我：好\n示例联系人：嗯")
-    assert speakers == ["示例联系人", "我"]
+    speakers = life_sense.speakers_of("华哥：下周把合同发你\n我：好\n华哥：嗯")
+    assert speakers == ["华哥", "我"]
     excerpt = life_sense._clip(LONG, life_sense.EXCERPT_CHARS)
-    assert excerpt.endswith("…") and len(excerpt) < len(LONG) and "示例联系人" not in excerpt
+    assert excerpt.endswith("…") and len(excerpt) < len(LONG) and "华哥" not in excerpt
 
 
 async def _insert_event(conn, sealer, *, occurred_at, payload, kind="activitywatch", source="mac-collector"):
@@ -111,7 +111,7 @@ async def test_context_and_pack_carry_recordings_places_phone_screen_and_health(
                VALUES ('rec-now', '饭耳', $1, $2, $3, 'zh', $4, true, 'test'),
                       ('rec-long', '手机', $5, $6, $3, 'zh', $7, false, 'test'),
                       ('rec-old', '手表', $8, $9, $10, 'zh', $11, false, 'test')""",
-            recent, recent + timedelta(minutes=5), TODAY, sealer.seal("示例联系人：下周把合同发你\n我：好"),
+            recent, recent + timedelta(minutes=5), TODAY, sealer.seal("华哥：下周把合同发你\n我：好"),
             recent + timedelta(hours=1), recent + timedelta(hours=1, minutes=5), sealer.seal(LONG),
             stale, stale + timedelta(minutes=5), date(2026, 11, 10), sealer.seal(OLD))
         await conn.execute(
@@ -124,10 +124,10 @@ async def test_context_and_pack_carry_recordings_places_phone_screen_and_health(
                ('p-today', $1, $2, $3, $4, $5, 'test'),
                ('p-yday', $6, $7, $8, $9, $10, 'test')""",
             datetime(2026, 11, 12, 1, 0, tzinfo=UTC), datetime(2026, 11, 12, 3, 0, tzinfo=UTC), TODAY,
-            sealer.seal("示例大学"), sealer.seal("新宿区"),
+            sealer.seal("早稻田大学"), sealer.seal("新宿区"),
             datetime(2026, 11, 11, 2, 0, tzinfo=UTC), datetime(2026, 11, 11, 4, 0, tzinfo=UTC), TODAY - timedelta(days=1),
             sealer.seal("高田马场"), sealer.seal("新宿区"))
-        track = '{"points":[{"time":"2026-11-12T09:00:00+09:00","lat":35.709,"lon":139.719,"place_name":"高田马场"},{"time":"2026-11-12T09:30:00+09:00","lat":35.706,"lon":139.72,"place_name":"示例大学"}]}'.encode()
+        track = '{"points":[{"time":"2026-11-12T09:00:00+09:00","lat":35.709,"lon":139.719,"place_name":"高田马场"},{"time":"2026-11-12T09:30:00+09:00","lat":35.706,"lon":139.72,"place_name":"早稻田大学"}]}'.encode()
         await fanear_dav.put(conn, sealer, "足迹/2026/11/12/track.json", track)
         await fanear_dav.put(conn, sealer, "足迹/2026/11/11/track.gpx",
                              '<gpx><trkpt lat="35.71" lon="139.70"><time>2026-11-11T09:10:00+09:00</time><name>高田马场站</name></trkpt></gpx>'.encode())
@@ -159,20 +159,20 @@ async def test_context_and_pack_carry_recordings_places_phone_screen_and_health(
         assert "下周把合同发你" in text and "上午把合同对了一遍" in text and "把幻灯片发到研究室" in text
         assert "实验章改完了" in text
         recs = {r["id"]: r for r in blob["recordings"]["items"]}
-        assert recs["rec-now"]["device"] == "饭耳" and recs["rec-now"]["speakers"] == ["示例联系人", "我"]
+        assert recs["rec-now"]["device"] == "饭耳" and recs["rec-now"]["speakers"] == ["华哥", "我"]
         assert recs["rec-now"]["flagged"] is True and "excerpt" in recs["rec-now"] and "transcript" not in recs["rec-now"]
         assert recs["rec-long"]["excerpt"].endswith("…") and len(recs["rec-long"]["excerpt"]) < len(LONG)
         kinds = {n["kind"] for n in blob["recordings"]["fanear"]}
         assert {"summary", "todo"} <= kinds
         places = blob["rhythm"]["places"]
-        assert places["today"][0]["place_name"] == "示例大学" and places["today"][0]["area"] == "新宿区"
+        assert places["today"][0]["place_name"] == "早稻田大学" and places["today"][0]["area"] == "新宿区"
         assert datetime.fromisoformat(places["today"][0]["arrived_at"]) == datetime(2026, 11, 12, 1, 0, tzinfo=UTC)
         assert datetime.fromisoformat(places["today"][0]["departed_at"]) == datetime(2026, 11, 12, 3, 0, tzinfo=UTC)
         assert places["yesterday"][0]["place_name"] == "高田马场"
         feet = blob["rhythm"]["footprints"]
-        assert [p["place_name"] for p in feet["today"]] == ["高田马场", "示例大学"]
+        assert [p["place_name"] for p in feet["today"]] == ["高田马场", "早稻田大学"]
         assert feet["today"][0]["lat"] == 35.709 and any(p["place_name"] == "高田马场站" for p in feet["yesterday"])
-        assert any(r["from_place"] == "高田马场" and r["to_place"] == "示例大学" for r in feet["routes"])
+        assert any(r["from_place"] == "高田马场" and r["to_place"] == "早稻田大学" for r in feet["routes"])
         phone = blob["rhythm"]["phone"]
         assert phone["synced_until"] == "今天 06:00"
         assert phone["today"]["top_apps"] == [{"app": "微信", "minutes": 15}, {"app": "YouTube", "minutes": 10}]
@@ -208,8 +208,8 @@ async def test_day_query_returns_full_transcript_and_footprint_timeline(pool, cl
         await conn.execute(
             """INSERT INTO place_visits(client_id, arrived_at, departed_at, on_date, name, area, created_by)
                VALUES ('p-today', $1, $2, $3, $4, '', 'test')""",
-            datetime(2026, 11, 12, 1, 0, tzinfo=UTC), None, TODAY, sealer.seal("示例大学"))
-        track = '{"points":[{"time":"2026-11-12T09:00:00+09:00","lat":35.709,"lon":139.719,"place_name":"高田马场"},{"time":"2026-11-12T09:30:00+09:00","lat":35.706,"lon":139.72,"place_name":"示例大学"}]}'.encode()
+            datetime(2026, 11, 12, 1, 0, tzinfo=UTC), None, TODAY, sealer.seal("早稻田大学"))
+        track = '{"points":[{"time":"2026-11-12T09:00:00+09:00","lat":35.709,"lon":139.719,"place_name":"高田马场"},{"time":"2026-11-12T09:30:00+09:00","lat":35.706,"lon":139.72,"place_name":"早稻田大学"}]}'.encode()
         await fanear_dav.put(conn, sealer, "足迹/2026/11/12/track.json", track)
         await conn.execute(
             "INSERT INTO fanear_notes(note_key, kind, title, on_date, body) VALUES ('summary:am', 'summary', '上午整理', $1, $2)",
@@ -224,7 +224,7 @@ async def test_day_query_returns_full_transcript_and_footprint_timeline(pool, cl
         assert full["day"] == "2026-11-12"
         assert full["recordings"][0]["transcript"] == LONG and full["recordings"][0]["truncated"] is False
         assert [e["kind"] + ":" + e["place_name"] for e in full["timeline"]] == [
-            "footprint:高田马场", "footprint:示例大学", "place:示例大学"]
+            "footprint:高田马场", "footprint:早稻田大学", "place:早稻田大学"]
         assert full["timeline"][0]["lat"] == 35.709
         assert full["notes"][0]["body"] == "上午把合同对了一遍"
         assert OLD not in str(full)

@@ -47,5 +47,63 @@ async def test_normal_short_reply_is_not_retried() -> None:
                                          "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
 
     client = llm.LLM(_cfg(), transport=httpx.MockTransport(handler))
-    assert (await client.chat("m", "s", [{"role": "user", "content": "x"}], [], max_tokens=48)).text == "好"
+    rep = await client.chat("m", "s", [{"role": "user", "content": "x"}], [], max_tokens=48)
+    assert rep.text == "好" and rep.raw_anomalies == ()
     assert seen == [1]
+
+
+@pytest.mark.asyncio
+async def test_truncated_nonempty_reply_exposes_raw_anomaly() -> None:
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "半截输出"}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 48},
+        })
+
+    client = llm.LLM(_cfg(), transport=httpx.MockTransport(handler))
+    rep = await client.chat("m", "s", [{"role": "user", "content": "x"}], [], max_tokens=48)
+    assert rep.text == "半截输出" and rep.truncated is True and "truncated_length" in rep.raw_anomalies
+
+
+@pytest.mark.asyncio
+async def test_stalled_sse_keepalive_hits_wall_clock_timeout_and_fails_over() -> None:
+    import anyio
+
+    class StalledKeepaliveStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for _ in range(50):
+                yield b": keepalive\n\n"
+                await anyio.sleep(0.02)
+
+    tried: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        model = body["model"]
+        tried.append(model)
+        if model == "m-stalled":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=StalledKeepaliveStream(),
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "fallback ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+            },
+        )
+
+    client = llm.LLM(_cfg(), transport=httpx.MockTransport(handler), timeout=0.08)
+    rep = await client.chat(
+        "m-stalled",
+        "s",
+        [{"role": "user", "content": "x"}],
+        [],
+        max_tokens=48,
+        fallback_models=["m-backup"],
+    )
+    assert rep.text == "fallback ok"
+    assert rep.served_model == "m-backup"
+    assert tried == ["m-stalled", "m-backup"]

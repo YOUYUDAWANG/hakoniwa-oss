@@ -10,9 +10,9 @@ from zoneinfo import ZoneInfo
 
 import asyncpg
 
-from . import calendar_hub, daytalk, domains, footprint, life_sense, living_desk, observatory, place_names, review_day24, screen_time
+from . import calendar_hub, daytalk, domains, footprint, life_sense, life_state_math, living_desk, observatory, place_names, review_day24, screen_time
 from .config import Settings
-from .seal import Sealer
+from .seal import Sealer, open_if_sealed as _safe_open
 
 _WEEKDAY_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 _HEALTH_CATEGORY_ORDER = (
@@ -37,15 +37,6 @@ def review_window(on_d: date, tz: ZoneInfo) -> tuple[datetime, datetime]:
 def logical_review_date(dt: datetime, tz: ZoneInfo) -> date:
     """自然日归属：按所在时区的真实日历日归属。"""
     return dt.astimezone(tz).date()
-
-
-def _safe_open(sealer: Sealer, val: str | None) -> str:
-    if not val:
-        return ""
-    try:
-        return sealer.open(val) or ""
-    except Exception:  # noqa: BLE001
-        return ""
 
 
 def _is_real_deliverable(dv: dict[str, Any]) -> bool:
@@ -345,30 +336,33 @@ async def _build_signal_ribbon(
         win_start,
         win_end,
     )
-    hm_grouped: dict[tuple[date, str], tuple[str, list[asyncpg.Record]]] = {}
+    step_rows_by_day: dict[date, list[asyncpg.Record]] = {}
+    sleep_rows_by_day: dict[date, list[asyncpg.Record]] = {}
     for hr in hm_rows:
-        metric_slug, _, _, _, combine_k = living_desk.resolve_health_metric_meta(str(hr["kind"]), str(hr["unit"] or ""))
-        if metric_slug in ("steps", "sleep_hours", "sleep"):
-            key = (hr["on_date"], metric_slug)
-            if key not in hm_grouped:
-                hm_grouped[key] = (combine_k, [])
-            hm_grouped[key][1].append(hr)
-    for (d_key, m_slug), (comb_k, r_list) in hm_grouped.items():
-        val_dec, _ = domains.combine_day(comb_k, r_list)
-        if m_slug == "steps":
-            steps_by_day[d_key] = int(round(float(val_dec)))
-        elif m_slug in ("sleep_hours", "sleep"):
-            sleep_by_day[d_key] = round(float(val_dec), 1)
-    # 存在真实分段样本时，用统一跨午夜整觉按醒来日覆盖被自然日腰斩的睡眠汇总
-    rib_segs = await domains.load_sleep_sample_segments(conn, dt_lo, dt_hi, tz, kinds=("睡眠",))
+        if hr["value"] is None:
+            continue
+        canon_k = domains.canonical_health_kind(hr["kind"])
+        if canon_k == "步数":
+            step_rows_by_day.setdefault(hr["on_date"], []).append(hr)
+        elif canon_k == "睡眠":
+            sleep_rows_by_day.setdefault(hr["on_date"], []).append(hr)
+    for d_key, r_list in step_rows_by_day.items():
+        val_dec, _ = domains.combine_day("步数", r_list)
+        steps_by_day[d_key] = int(round(float(val_dec)))
+    # 存在真实分段样本时，统一用跨午夜整觉（include_in_bed=True，尊重手记）归属醒来日
+    rib_segs = await domains.load_sleep_sample_segments(conn, dt_lo, dt_hi, tz, kinds=("睡眠", "卧床时间"))
     if rib_segs:
-        ep_by_d, ep_cov = domains.daily_sleep_from_episodes(domains.merge_sleep_episodes(rib_segs, tz, include_in_bed=False))
-        for d_cov in ep_cov:
-            if d_cov not in ep_by_d:
-                sleep_by_day.pop(d_cov, None)
-        for d_wake, hrs in ep_by_d.items():
+        ep_by_d, ep_cov = domains.daily_sleep_from_episodes(domains.merge_sleep_episodes(rib_segs, tz, include_in_bed=True))
+        merged_sleep = domains.apply_sleep_episodes_to_daily(
+            sleep_rows_by_day, ep_by_d, ep_cov, min_date=win_start, max_date=win_end,
+        )
+        for d_wake, (val_dec, _) in merged_sleep.items():
             if win_start <= d_wake <= win_end:
-                sleep_by_day[d_wake] = round(hrs, 1)
+                sleep_by_day[d_wake] = round(float(val_dec), 1)
+    else:
+        for d_key, r_list in sleep_rows_by_day.items():
+            val_dec, _ = domains.combine_day("睡眠", r_list)
+            sleep_by_day[d_key] = round(float(val_dec), 1)
 
     audio_by_day: dict[date, int] = {}
     rec_rows = await conn.fetch(
@@ -390,18 +384,8 @@ async def _build_signal_ribbon(
         if rr["flagged"] or len(_MEANINGFUL_CHAR_RE.findall(plain)) >= 18:
             audio_by_day[ld] = audio_by_day.get(ld, 0) + 1
 
+    # 2026-11-15 起饭耳整理（fanear_notes）已弃用，14 天信号条不再读该死表
     note_by_day: dict[date, int] = {}
-    n_rows = await conn.fetch(
-        """SELECT on_date, count(*)::int AS cnt
-           FROM fanear_notes
-           WHERE on_date >= $1 AND on_date <= $2
-           GROUP BY on_date""",
-        win_start,
-        win_end,
-    )
-    for nr in n_rows:
-        if nr["on_date"]:
-            note_by_day[nr["on_date"]] = int(nr["cnt"] or 0)
 
     gps_days: set[date] = set()
     gps_path_rows = await conn.fetch(
@@ -589,16 +573,23 @@ async def build_rhythm_review(
         win_end,
     )
     latest_hm_rows = await conn.fetch(
-        """SELECT DISTINCT ON (kind) kind, on_date, value, unit, source
-           FROM health_metrics
-           WHERE on_date <= $1
-           ORDER BY kind, on_date DESC, id DESC""",
+        """WITH latest_day AS (
+               SELECT kind, max(on_date) AS max_d
+               FROM health_metrics
+               WHERE on_date <= $1
+               GROUP BY kind
+           )
+           SELECT m.kind, m.on_date, m.value, m.unit, m.source
+           FROM health_metrics m
+           JOIN latest_day ld ON ld.kind = m.kind AND ld.max_d = m.on_date
+           ORDER BY m.kind, m.id ASC""",
         on_d,
     )
 
     # metric_slug -> meta + {date: [Record]}
     metric_meta: dict[str, dict[str, str]] = {}
     metric_day_records: dict[str, dict[date, list[asyncpg.Record]]] = {}
+    fallback_day_records: dict[str, dict[date, list[asyncpg.Record]]] = {}
     metric_latest_fallback: dict[str, tuple[date, float, str]] = {}
 
     for lr in latest_hm_rows:
@@ -612,10 +603,16 @@ async def build_rhythm_review(
             "unit": m_unit,
             "combine_kind": comb_k,
         })
-        prev_fb = metric_latest_fallback.get(m_slug)
-        val_f = float(lr["value"])
-        if prev_fb is None or lr["on_date"] > prev_fb[0]:
-            metric_latest_fallback[m_slug] = (lr["on_date"], val_f, m_unit)
+        fallback_day_records.setdefault(m_slug, {}).setdefault(lr["on_date"], []).append(lr)
+
+    for m_slug, d_map in fallback_day_records.items():
+        latest_d = max(d_map)
+        comb_k = metric_meta[m_slug]["combine_kind"]
+        dec_v, u_resolved = domains.combine_day(comb_k, d_map[latest_d])
+        unit_out = str(u_resolved or metric_meta[m_slug]["unit"] or "")
+        if unit_out and not metric_meta[m_slug]["unit"]:
+            metric_meta[m_slug]["unit"] = unit_out
+        metric_latest_fallback[m_slug] = (latest_d, float(dec_v), unit_out)
 
     for hr in hm_rows:
         m_slug, m_lbl, m_cat, m_unit, comb_k = living_desk.resolve_health_metric_meta(
@@ -639,6 +636,30 @@ async def build_rhythm_review(
             metric_daily_val[m_slug][d_key] = float(dec_v)
             if u_resolved and not metric_meta[m_slug]["unit"]:
                 metric_meta[m_slug]["unit"] = str(u_resolved)
+
+    # 统一加载区间跨午夜睡眠/卧床分段，预先对 sleep_hours 完成整觉归属（与顶部 14 天条和 health_digest 完全同源）
+    win_sample_segs = await _load_sleep_evidence_bundle(
+        conn, dt_lo - timedelta(hours=6), dt_hi + timedelta(hours=6), tz
+    )
+    if win_sample_segs:
+        ep_by_d, ep_cov = domains.daily_sleep_from_episodes(
+            domains.merge_sleep_episodes(win_sample_segs, tz, include_in_bed=True)
+        )
+        if ep_cov:
+            merged_slp = domains.apply_sleep_episodes_to_daily(
+                metric_day_records.get("sleep_hours", {}), ep_by_d, ep_cov, min_date=win_start, max_date=win_end,
+            )
+            if merged_slp or "sleep_hours" in metric_daily_val:
+                metric_meta.setdefault("sleep_hours", {
+                    "metric": "sleep_hours",
+                    "label": "睡眠时长",
+                    "category": "睡眠与恢复",
+                    "unit": "小时",
+                    "combine_kind": "睡眠",
+                })
+                metric_daily_val["sleep_hours"] = {
+                    d_k: float(val_dec) for d_k, (val_dec, _) in merged_slp.items()
+                }
 
     def _m_val(d_key: date, *slugs: str) -> float | None:
         for s_name in slugs:
@@ -681,9 +702,10 @@ async def build_rhythm_review(
     day_dist = _m_val(on_d, "walking_running_distance", "distance")
 
     focus_hours = round(mac_deep_min / 60.0, 1)
-    focus_pct = min(100, int(round((mac_deep_min / 240.0) * 100))) if mac_synced_day else 0
-    sleep_pct = min(100, int(round((day_sleep / 7.5) * 100))) if day_sleep is not None else 0
-    walk_pct = min(100, int(round((day_steps / 8000.0) * 100))) if day_steps is not None else 0
+    focus_target_min = domains.DAILY_DEEP_FOCUS_TARGET_HOURS * 60.0
+    focus_pct = min(100, int(round((mac_deep_min / focus_target_min) * 100))) if mac_synced_day else 0
+    sleep_pct = min(100, int(round((day_sleep / domains.DAILY_SLEEP_TARGET_HOURS) * 100))) if day_sleep is not None else 0
+    walk_pct = min(100, int(round((day_steps / float(domains.DAILY_STEPS_TARGET)) * 100))) if day_steps is not None else 0
 
     measured_pcts: list[int] = []
     if mac_synced_day:
@@ -848,7 +870,7 @@ async def build_rhythm_review(
         """SELECT on_date, note FROM health_samples
            WHERE kind = ANY($1::text[]) AND on_date >= $2 AND on_date <= $3 AND note <> ''
            ORDER BY id DESC LIMIT 160""",
-        ["睡眠", "卧床时间"],
+        domains.health_kind_aliases_for(["睡眠", "卧床时间"]),
         win_start - timedelta(days=1),
         win_end + timedelta(days=1),
     )
@@ -858,11 +880,8 @@ async def build_rhythm_review(
         if nt_txt:
             sleep_notes_by_day.setdefault(snr["on_date"], []).append(nt_txt)
 
-    win_sample_segs = await _load_sleep_evidence_bundle(
-        conn, dt_lo - timedelta(hours=6), dt_hi + timedelta(hours=6), tz
-    )
-
-    sleep_ring_target = "目标 7.5h"
+    sleep_ring_target = f"目标 {domains.DAILY_SLEEP_TARGET_HOURS:.1f}h"
+    selected_sleep_present: dict[str, Any] | None = None
     day_strips: list[dict[str, Any]] = []
     for i in range(span):
         d = win_start + timedelta(days=i)
@@ -964,10 +983,27 @@ async def build_rhythm_review(
         elif s_row["sleep_hours"] is None:
             inbed_d = _m_val(d, "in_bed")
             if inbed_d is not None and inbed_d > 0:
-                s_row["sleep_hours"] = round(inbed_d, 1)
+                s_row["sleep_completeness"] = "in_bed_only"
                 if d == on_d:
-                    day_sleep = s_row["sleep_hours"]
-                    sleep_ring_target = "按卧床记录 · 目标 7.5h"
+                    day_sleep = None
+                    selected_sleep_present = life_state_math.present_sleep({
+                        "completeness": "in_bed_only",
+                        "status": "in_bed_only",
+                        "night_effective_hours": None,
+                        "nap_hours": 0,
+                        "unstaged_in_bed_hours": round(float(inbed_d), 2),
+                        "honesty": "只有卧床，没有睡眠分期",
+                    })
+                    sleep_ring_target = selected_sleep_present["target_display"]
+        if d_segs_sub:
+            accounted = life_state_math.account_day_segments(d_segs_sub, d, tz)
+            if accounted is not None:
+                s_row["sleep_hours"] = accounted["series_hours"]
+                s_row["sleep_completeness"] = (accounted.get("breakdown") or {}).get("completeness")
+                if d == on_d:
+                    day_sleep = accounted["scored_hours"]
+                    selected_sleep_present = accounted
+                    sleep_ring_target = accounted["target_display"]
         day_strips.append({
             "date": d.isoformat(),
             "label": s_row["label"],
@@ -981,11 +1017,43 @@ async def build_rhythm_review(
             "cells": d_rec["compact_cells"],
         })
 
-    # 以整觉归属后的最终 day_sleep 统一重算睡眠环、总分与摘要，避免环和评语口径打架
-    sleep_pct = min(100, int(round((day_sleep / 7.5) * 100))) if day_sleep is not None else 0
+    # 以整觉归属后的最终 series[i]["sleep_hours"] 同步回填 health_groups 里的睡眠卡片，保证上下两处睡眠口径完全一致
+    for grp in health_groups:
+        for card in grp.get("items") or []:
+            if card.get("metric") in ("sleep", "sleep_hours"):
+                synced_vals: list[float] = []
+                for idx_pt, pt in enumerate(card.get("points") or []):
+                    if idx_pt < len(series) and series[idx_pt].get("sleep_hours") is not None:
+                        pt["value"] = round(float(series[idx_pt]["sleep_hours"]), 2)
+                    if pt.get("value") is not None:
+                        synced_vals.append(float(pt["value"]))
+                if day_sleep is not None:
+                    card["day_measured"] = True
+                    card["day_value"] = round(float(day_sleep), 2)
+                    card["day_display"] = _fmt_metric_num(day_sleep, card["metric"], card.get("unit") or "h")
+                if synced_vals:
+                    card["recorded_days"] = len(synced_vals)
+                    card["avg_display"] = _fmt_metric_num(sum(synced_vals) / len(synced_vals), card["metric"], card.get("unit") or "h")
+                    card["max_value"] = round(max(synced_vals), 2)
+                    if len(synced_vals) >= 2:
+                        card["range_display"] = f"{_fmt_metric_num(min(synced_vals), card['metric'], '')} – {_fmt_metric_num(max(synced_vals), card['metric'], card.get('unit') or 'h')}"
+
+    # 圆环只按夜间有效睡眠给进度。残片和纯卧床留数字，不拿来拉低当天分数。
+    if selected_sleep_present is not None:
+        day_sleep = selected_sleep_present["scored_hours"]
+        sleep_pct = int(selected_sleep_present["pct"]) if selected_sleep_present["measured"] else 0
+        sleep_ring_measured = bool(selected_sleep_present["measured"])
+        sleep_ring_value = str(selected_sleep_present["value_display"])
+        sleep_ring_target = str(selected_sleep_present["target_display"])
+        sleep_ring_breakdown = selected_sleep_present.get("breakdown")
+    else:
+        sleep_pct = min(100, int(round((day_sleep / domains.DAILY_SLEEP_TARGET_HOURS) * 100))) if day_sleep is not None else 0
+        sleep_ring_measured = day_sleep is not None
+        sleep_ring_value = f"{day_sleep:.1f}h" if day_sleep is not None else "未测"
+        sleep_ring_breakdown = None
     m_pcts = (
         ([focus_pct] if mac_synced_day else [])
-        + ([sleep_pct] if day_sleep is not None else [])
+        + ([sleep_pct] if sleep_ring_measured else [])
         + ([walk_pct] if day_steps is not None else [])
     )
     score_pct = int(round(sum(m_pcts) / len(m_pcts))) if m_pcts else None
@@ -1021,21 +1089,22 @@ async def build_rhythm_review(
                     "measured": mac_synced_day,
                     "pct": focus_pct,
                     "value_display": f"{focus_hours:.1f}h" if mac_synced_day else "未同步",
-                    "target_display": "目标 4.0h",
+                    "target_display": f"目标 {domains.DAILY_DEEP_FOCUS_TARGET_HOURS:.1f}h",
                 },
                 "sleep": {
                     "label": "睡眠恢复",
-                    "measured": day_sleep is not None,
+                    "measured": sleep_ring_measured,
                     "pct": sleep_pct,
-                    "value_display": f"{day_sleep:.1f}h" if day_sleep is not None else "未测",
+                    "value_display": sleep_ring_value,
                     "target_display": sleep_ring_target,
+                    "breakdown": sleep_ring_breakdown,
                 },
                 "walk": {
                     "label": "日常步数",
                     "measured": day_steps is not None,
                     "pct": walk_pct,
                     "value_display": f"{int(round(day_steps)):,}" if day_steps is not None else "未测",
-                    "target_display": "目标 8,000 步",
+                    "target_display": f"目标 {domains.DAILY_STEPS_TARGET:,} 步",
                 },
             },
             "vitals": [

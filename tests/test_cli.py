@@ -11,7 +11,7 @@ DATA = {
     "cards": [{"id": 3, "version": 1, "kind": "notice", "state": "closed", "title": "年轮", "body": "ChatGPT Team 还有 10 天到期", "options": [],
                "recommend": None, "choice": None, "answer": None, "result": None,
                "received_at": "2026-11-05T18:44:00.24146+00:00", "updated_at": "2026-11-05T18:44:00.24146+00:00"}],
-    "watch": [{"key": "host_8.example.com", "fails": 3, "since": "2026-11-05T18:43:59.1+00:00", "card_id": None}],
+    "watch": [{"key": "comfy.example.com", "fails": 3, "since": "2026-11-05T18:43:59.1+00:00", "card_id": None}],
     "told": [{"key": "renew-718ee82b7c56-20261116-30"}],
 }
 
@@ -22,7 +22,7 @@ async def test_load_state_takes_iso_strings_and_skips_duplicates(pool, clean, se
         await load_state(await asyncpg.connect(settings.dsn), json.loads(json.dumps(DATA)))
     async with pool.acquire() as c:
         assert await c.fetchval("SELECT count(*) FROM loop_cards") == 1
-        assert await c.fetchval("SELECT fails FROM watch_state WHERE key='host_8.example.com'") == 3
+        assert await c.fetchval("SELECT fails FROM watch_state WHERE key='comfy.example.com'") == 3
         assert await c.fetchval("SELECT count(*) FROM told") == 1
 
 
@@ -55,7 +55,7 @@ async def test_alife_hands_check_outputs_clean_redacted_json_and_detects_dishone
     monkeypatch.setattr(cli, "_jconn", fake_jconn)
     monkeypatch.setattr(cli, "get_settings", lambda: settings)
     # agy、codex 的探测先看这台机器上有没有这两个命令。这条测试测的是诊断输出和「诚实」判定，不该取决于跑测试的机器：
-    # 合并上线前的检查在 cloud_server 上跑，那边没装这两个（2026-11-13）。给它们各放一个假的可执行文件。
+    # 合并上线前的检查在 OCI 上跑，那边没装这两个（2026-11-13）。给它们各放一个假的可执行文件。
     real_which = hands.shutil.which
     for name in ("agy", "codex"):
         (tmp_path / name).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -69,17 +69,17 @@ async def test_alife_hands_check_outputs_clean_redacted_json_and_detects_dishone
         cmd_str = " ".join(argv)
         if "rules.json" in cmd_str:
             routes = {
-                f"butler.dispatch.{h}": {"agent": h, "worker": "cloud_server"}
+                f"butler.dispatch.{h}": {"agent": h, "worker": "oci"}
                 for h in (
-                    "grok-research", "grok-review", "cursor", "cursor-cloud_server-check", "cursor-cloud_server",
+                    "grok-research", "grok-review", "cursor", "cursor-oci-check", "cursor-oci",
                     "agy-answer", "agy-review", "claude-review", "claude-edit", "codex-review",
                     "worktree-dev", "worktree-revise",
-                    "codex-edit", "dsh-research", "dsh-edit", "workstation_4-shop-check", "workstation_4-shop-mutate",
+                    "codex-edit", "dsh-research", "dsh-edit", "macmini-shop-check", "macmini-shop-mutate",
                     "colab-check", "colab-compute", "mika-check", "mika-operate",
                     "t3-chief", "t3-coder", "t3-review", "t3-research", "t3-check", "t3-troubleshoot",
                 )
             }
-            return 0, json.dumps({"ok": True, "dispatch_types": routes, "workers": {"cloud_server": True}}), ""
+            return 0, json.dumps({"ok": True, "dispatch_types": routes, "workers": {"oci": True}}), ""
         if "t3_wsl_ready" in cmd_str:
             return 0, "t3_wsl_ready\n", ""
         if "claude" in cmd_str and "auth" in cmd_str:

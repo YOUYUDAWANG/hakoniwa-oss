@@ -241,6 +241,13 @@ async def test_order_ref_thread_and_person_contacts(pool, clean, settings):
     assert mail.extract_order_ref("商品z123456789 待发货") == "z123456789"
     assert mail.extract_order_ref("Order #AB12CD34 thanks") == "AB12CD34"
     assert mail.extract_order_ref("注文番号：ORD-10086", "备用") == "ORD-10086"
+    assert mail.extract_order_ref("Orders Are Ready", "", "Order Details\nhttps://www.seagm.com") == ""
+    assert mail.extract_order_ref(
+        "Payment Success for SEA GAMER MALL SDN BHD [ S-95956126-70164018 ]",
+        "",
+        "Order Number\n S-95956126-70164018",
+    ) == "S-95956126-70164018"
+    assert mail.extract_order_ref("SEAGM确认订单P95956126已用支付宝支付277.35元。") == "P95956126"
     assert mail.extract_order_ref("m1234567890123") == ""
     assert mail.extract_order_ref("hello") == ""
     msg = EmailMessage()
@@ -253,7 +260,7 @@ async def test_order_ref_thread_and_person_contacts(pool, clean, settings):
 
     sealer = Sealer(settings.seal_key.get_secret_value())
     parsed = mail.parse_message(_gmail(
-        "g-order", "商品 m12345678901 已购买", "谢谢", datetime(2026, 11, 11, 1, tzinfo=TZ), "Mercari <no-reply@example.com>"))
+        "g-order", "商品 m12345678901 已购买", "谢谢", datetime(2026, 11, 11, 1, tzinfo=TZ), "Mercari <user@example.com>"))
     assert parsed["thread_id"] == "thread-99" and parsed["list_id"] == "news.mercari.com"
     llm = FakeLLM([json.dumps({"items": [{"i": 0, "kind": "receipt", "summary": "买了卡盒", "action": "确认收货", "charges": []}]}, ensure_ascii=False)])
     cfg = Config("openai", "https://gw.test/v1", "sk", "m", "", True)
@@ -268,7 +275,7 @@ async def test_order_ref_thread_and_person_contacts(pool, clean, settings):
     async with pool.acquire() as c:
         assert await c.fetchval("SELECT order_ref FROM mail_info WHERE message_id='g-order'") == "m12345678901"
         person = await domains.create(
-            c, domains.COLLECTIONS["people"], {"name": "示例大学老师", "contact": "研究室 <office@example.com>，备用 lab@example.com"},
+            c, domains.COLLECTIONS["people"], {"name": "早稻田老师", "contact": "研究室 <office@example.com>，备用 lab@example.com"},
             sealer, "owner:test", "test")
         emails = [r["email"] for r in await c.fetch("SELECT email FROM person_contacts WHERE person_id=$1 ORDER BY email", person["id"])]
         assert emails == ["lab@example.com", "office@example.com"]
@@ -286,7 +293,7 @@ async def test_attention_floor_mute_and_route(pool, clean, settings):
     async with pool.acquire() as c:
         rules = await attention.list_rules(c)
         keys = {r["rule_key"] for r in rules}
-        assert {"seed:github-ci-mute", "seed:example_univ-allow", "seed:host_8-offline-quiet", "seed:nijika-brought-quiet"} <= keys
+        assert {"seed:github-ci-mute", "seed:waseda-allow", "seed:comfy-offline-quiet", "seed:nijika-brought-quiet"} <= keys
         effect, matched = attention.evaluate_mail(
             rules, sender="ci@example.com", domain="github.com", list_id="", subject="workflow run failed",
             summary="", kind="other", due=None)
@@ -312,12 +319,12 @@ async def test_attention_floor_mute_and_route(pool, clean, settings):
             summary="", kind="other", due=None, known_person=True)
         assert effect == "mute"
         waseda_mute = await attention.upsert_rule(c, {
-            "kind": "mute", "scope": "mail", "sender_domain": "example.edu", "keyword": "workflow", "note": "不该压过放行"})
+            "kind": "mute", "scope": "mail", "sender_domain": "example.com", "keyword": "workflow", "note": "不该压过放行"})
         rules = await attention.list_rules(c)
         effect, allow = attention.evaluate_mail(
-            rules, sender="office@example.com", domain="example.edu", list_id="", subject="workflow 通知",
+            rules, sender="office@example.com", domain="example.com", list_id="", subject="workflow 通知",
             summary="", kind="other", due=None)
-        assert effect == "allow" and allow["rule_key"] == "seed:example_univ-allow"
+        assert effect == "allow" and allow["rule_key"] == "seed:waseda-allow"
         shadow = await attention.upsert_rule(c, {
             "kind": "mute", "sender_domain": "shadow.test", "shadow": True, "note": "只观察"})
         rules = await attention.list_rules(c)
@@ -325,7 +332,7 @@ async def test_attention_floor_mute_and_route(pool, clean, settings):
             rules, sender="a@shadow.test", domain="shadow.test", list_id="", subject="hi",
             summary="", kind="newsletter", due=None)
         assert effect == "normal" and hit["id"] == shadow["id"]
-        quiet, _ = attention.evaluate_event(rules, source="host_8", kind="probe", title="node offline", urgency="urgent")
+        quiet, _ = attention.evaluate_event(rules, source="comfy", kind="probe", title="node offline", urgency="urgent")
         assert quiet == "quiet"
         normal, _ = attention.evaluate_event(rules, source="github", kind="push", title="workflow run failed", urgency="normal")
         assert normal == "normal"
@@ -402,8 +409,6 @@ async def test_runner_keeps_interactive_budget(pool, clean, settings):
     brain, _ = await make_brain(pool, settings, FakeLLM())
     at = datetime.combine(TODAY, dtime(12), TZ)
     async with pool.acquire() as c:
-        from hakoniwa.chat_bridge_runtime import set_prefs
-        await set_prefs(c, {"daily_tokens": 10_000}, "owner:test")
         await c.execute(
             """INSERT INTO model_calls(purpose, interactive, model, tokens_in, tokens_out, at)
                VALUES ('morning', false, 'm', 8000, 0, $1)""", at)
@@ -436,7 +441,7 @@ async def test_t3_dispatch_aliases_and_ready_deliverable(pool, clean):
         assert repos["抽卡工坊"]["repo_path"].endswith("/抽卡游戏")
         assert repos["抽卡工坊"]["test_cmd"] == "npm test" and repos["抽卡工坊"]["auto_merge_backend"] is True
         assert repos["日谷自拼盒"]["repo_path"].endswith("/日谷自拼盒")
-        assert repos["日谷自拼盒"]["deploy_cmd"] == "bash scripts/deploy-cloud_server.sh" and repos["日谷自拼盒"]["auto_merge_backend"] is True
+        assert repos["日谷自拼盒"]["deploy_cmd"] == "bash scripts/deploy-oci.sh" and repos["日谷自拼盒"]["auto_merge_backend"] is True
         d = await t3_dispatch.handle_dev_report_payload(c, {
             "kind": "dev_deliverable",
             "event_id": "dispatch-m1-01",
@@ -449,7 +454,12 @@ async def test_t3_dispatch_aliases_and_ready_deliverable(pool, clean):
             "test_passed": 5,
             "test_skipped": 0,
             "test_failed": 0,
+            "coder_hand": "agy",
         })
+        assert d["state"] == "ready_unreviewed"
+        d = await t3_dispatch.record_deliverable_review(
+            c, d["id"], reviewer_hand="codex", verdict="pass", head_sha="88776655", actor="reviewer:codex",
+        )
         assert d["state"] == "ready" and d["can_merge"] is True and d["can_revise"] is True and d["can_discard"] is True
 
 

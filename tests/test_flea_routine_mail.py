@@ -2,7 +2,7 @@
 
 用户 2026-11-15：「煤炉的那些事情别老是推送到箱庭让我来定 像是什么被买了要发货 还有时间太久了没发货
 这些都是以前习惯了的东西 不需要它再来提醒」；agent 只收起交易例行信、留着取消申请、交易消息、付不了款、账单、
-账号安全、事务局警告之后，需求说明：「上面那几类也都不要提醒」。
+账号安全、事务局警告之后，需求：「上面那几类也都不要提醒」。
 回归：每封「の発送をお願いします」「発送されていない商品があります」「評価をお願いします」都成了一条只能本人办的待办，
 线上一度挂着 530 条没结的，今天页还把它们排在「账单」档；抽成「账单」「截止」的煤炉信还会被安全底线强制放行。
 """
@@ -25,13 +25,13 @@ PLATFORM = [
     ("mercari.jp", "【メルペイ】11月のご請求金額のお知らせ"),
     ("mercari.jp", "ご利用状況を確認中のためお待ち下さい"),
     ("mercari.jp", "【重要】事務局にて取引を完了いたしました。受取評価の放置は、警告や利用制限の対象となります"),
-    ("mercari-shops.com", "【総合アニメショップ】ご購入ありがとうございます"),
     ("mail.yahoo.co.jp", "【Yahoo!フリマ】「ゼンゼロ グッズ セット」が購入されました"),
     ("mail.yahoo.co.jp", "Yahoo!フリマ - 取引メッセージ：ポケモンカードゲーム スペシャルセット"),
     ("mail.yahoo.co.jp", "Yahoo!かんたん決済 - 支払い受付のお知らせ"),
 ]
-# 别家的信不受影响
+# 别家与メルカリShops非HiFi信不受整域静音影响（2026-12-06 ref：mercari-shops.com 不再整域静音，仅窄抑制卖家侧 HiFi 音频）
 OTHERS = [
+    ("mercari-shops.com", "【総合アニメショップ】ご購入ありがとうございます"),
     ("amazon.co.jp", "ご注文の商品が発送されました"),
     ("mail.yahoo.co.jp", "Yahoo! JAPAN IDの登録情報が変更されました"),
     ("smbc-card.com", "カードご利用代金のお支払い"),
@@ -41,7 +41,7 @@ OTHERS = [
 @pytest.mark.parametrize("domain,subject", PLATFORM)
 def test_flea_platform_mail_is_not_a_todo(domain, subject):
     assert mail.is_flea_platform_mail(domain, subject)
-    assert mail.auto_mute_key("no-reply@example.com", domain, subject, "要处理", "去处理") == "flea-platform"
+    assert mail.auto_mute_key("user@example.com", domain, subject, "要处理", "去处理") == "flea-platform"
     assert mail.classify_action("bill", "要处理", "去处理", domain, subject) == ("none", False)
 
 

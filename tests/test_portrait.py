@@ -1,4 +1,4 @@
-"""助手对用户的理解（2026-11-10 阶段 B）：每条必须有设计说明当依据，用户能说对、不对、别记；会过期；只给本人和助手看。模型是假的。"""
+"""虹夏对用户的理解（2026-11-10 阶段 B）：每条必须有设计约定当依据，用户能说对、不对、别记；会过期；只给本人和虹夏看。模型是假的。"""
 
 from __future__ import annotations
 
@@ -51,10 +51,12 @@ async def test_chat_correction_survives_until_the_next_related_conversation(pool
     assert not (await respond("bg", words))["ok"]
     assert (await respond("chat", words))["ok"]
     async with pool.acquire() as conn:
-        items = []
-        await context_builder._add_heart_portrait(conn, sealer, items, TODAY, "我说过练钢琴的事吗")
-        assert len(items) == 1 and items[0].ref != f"portrait:{old}"
-        assert "旧判断「想每天练钢琴」" in items[0].excerpt and words in items[0].excerpt
+        await context_builder.observe_incremental(conn, sealer, TODAY)
+        built = await context_builder.build_for_user_chat(conn, sealer, user_text="我说过练钢琴的事吗", today_d=TODAY, mode="inject")
+        joined_obs = "\n".join(built.observations)
+        assert "想每天练钢琴" not in joined_obs
+        profile = await portrait.block(conn, sealer, TODAY)
+        assert "纠正了旧判断「想每天练钢琴」" in profile and words in profile
         child, = await portrait.listing(conn, sealer, TODAY)
         assert child["quotes"][0]["quote"] == words and not child["share"]
         await conn.execute("UPDATE butler_runs SET status='done' WHERE id=$1", rid)
@@ -153,7 +155,7 @@ async def test_one_step_confirm_share_and_missing_facets_proposal(pool, clean, s
     缺失的 focus/state 可从近期本人真实原话提议为 proposed（绝不自动确认或偷开 share，且拦截群聊他人发言）。"""
     sealer = Sealer(settings.seal_key.get_secret_value())
     nen = StubNenrin()
-    await said(pool, sealer, "这几天一直在推进箱庭和助手书房的联动，感觉节奏终于顺起来了", at(14))
+    await said(pool, sealer, "这几天一直在推进箱庭和虹夏书房的联动，感觉节奏终于顺起来了", at(14))
     async with pool.acquire() as c:
         # 注入一条群聊他人发言，验证 propose_missing_facets 不会误采别人的话
         await c.execute(
@@ -163,7 +165,7 @@ async def test_one_step_confirm_share_and_missing_facets_proposal(pool, clean, s
         # Wave B 已彻底删除死空壳 propose_missing_facets
         assert not hasattr(portrait, "propose_missing_facets")
 
-        focus_item = await portrait.propose(c, sealer, "focus", "这几天一直在推进箱庭和助手书房的联动", ["这几天一直在推进箱庭和助手书房的联动"], TODAY, TZ)
+        focus_item = await portrait.propose(c, sealer, "focus", "这几天一直在推进箱庭和虹夏书房的联动", ["这几天一直在推进箱庭和虹夏书房的联动"], TODAY, TZ)
         state_item = await portrait.propose(c, sealer, "state", "感觉节奏终于顺起来了", ["感觉节奏终于顺起来了"], TODAY, TZ)
         # 对话工具侧（owner:chat）不能调 confirm_share 替用户打开共享
         with pytest.raises(portrait.PortraitError):
@@ -218,7 +220,7 @@ async def test_one_step_confirm_share_and_missing_facets_proposal(pool, clean, s
 @pytest.mark.asyncio(loop_scope="session")
 async def test_portrait_block_keeps_all_confirmed_wants_ahead_of_other_facets(pool, clean, settings):
     """回归（2026-11-21）：线上 32 条 confirmed 画像达 1971 字时旧 1500 字上限截掉了 confirmed want 项。
-    放宽 BLOCK_LIMIT 并将 want/focus/drive 排在 confirmed 前列，保证全部 confirmed want 完整到达助手。"""
+    放宽 BLOCK_LIMIT 并将 want/focus/drive 排在 confirmed 前列，保证全部 confirmed want 完整到达虹夏。"""
     sealer = Sealer(settings.seal_key.get_secret_value())
     async with pool.acquire() as c:
         # 21 条其他维度（含更晚的 seen_at）+ 11 条更早确认的 want，总字数超过旧 1500 上限

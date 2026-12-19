@@ -1,4 +1,4 @@
-"""管家、助手信箱、简报、笔记与心跳的 HTTP 路由（2026-11-22 阶段 5.2 从 server.py 拆出）。"""
+"""管家、虹夏信箱、简报、笔记与心跳的 HTTP 路由（2026-11-22 阶段 5.2 从 server.py 拆出）。"""
 
 from __future__ import annotations
 
@@ -17,21 +17,29 @@ from starlette.routing import Route
 
 from . import (
     attachments,
+    attention,
     auth as auth_gate,
+    card_followup,
+    chat_tasks,
     daytalk,
     domains,
     events,
     follow,
     heart,
     insight,
+    jobs_registry,
     live,
-    mail,
-    mailbox,
-    music_control,
+    mail_projection,
+    music_runtime_adapter,
+    nijika_artifacts,
     nijika_bridge,
     ops_health,
     plain_chat,
+    persona_cards,
     portrait,
+    task_execution,
+    task_reliability,
+    relayed_consent,
     space_control,
     views,
 )
@@ -54,15 +62,19 @@ from .chat_bridge_runtime import (
     set_prefs,
 )
 from .chat_scope import scope_key, scoped_parent
-from .http_core import _body, _json, api, audit, now, server_stopping, state, today
+from .http_core import _body, _json, _normalize_focus_context, api, audit, jobs_on, now, server_stopping, state, today
 from .making_clean import present_making_brief
 from .nenrin import NenrinError
 
 log = logging.getLogger("hakoniwa")
+heart.bind_bridge_status(
+    lambda conn: nijika_bridge.bridge_is_online(conn),
+    lambda conn: nijika_bridge.bridge_ever_connected(conn),
+)
 
 # ---------- 管家 ----------
 
-ASK_JOBS = ("ask", "intake", "mentor")  # 带 sealed+write 的 key（外部代理、Grok Bot）能用的；别的只有本人能点
+ASK_JOBS = ("ask", "intake", "mentor")  # 带 sealed+write 的 key（爱丽丝、Grok Bot）能用的；别的只有本人能点
 PERIODIC_BRIEF_KINDS = ("早报", "晚间整理", "周回顾", "月报", "年度回顾")
 MAKING_BASE_KINDS = ("自由时间制物", "深研手记", "晨间带回")
 
@@ -70,14 +82,6 @@ MAKING_BASE_KINDS = ("自由时间制物", "深研手记", "晨间带回")
 def _normalize_brief_kind(raw_kind: str) -> tuple[str, bool]:
     base = (raw_kind or "").split("·", 1)[0]
     return base, base in MAKING_BASE_KINDS
-
-
-_FOCUS_COLLECTION_MAP = {
-    "person": "people", "people": "people", "goal": "goals", "goals": "goals",
-    "mail": "mail", "making": "briefs", "brief": "briefs", "briefs": "briefs",
-    "transaction": "transactions", "life_event": "life_events", "journal": "journal",
-    "conclusion": "conclusions", "promise": "promises",
-}
 
 
 def _enrich_making_brief_item(item: dict[str, Any], title: str, body: str, kind: str, slug: str) -> dict[str, Any]:
@@ -88,49 +92,6 @@ def _enrich_making_brief_item(item: dict[str, Any], title: str, body: str, kind:
     item["clean_body"] = pres["clean_body"]
     item["meta_lines"] = pres["meta_lines"]
     return item
-
-
-def _normalize_focus_context(raw: Any) -> dict[str, Any] | None:
-    if raw is None:
-        return None
-    if not isinstance(raw, dict):
-        raise ValueError("focus_context 必须是 JSON 对象")
-    out: dict[str, Any] = {}
-    for key, lim in (
-        ("app_id", 40),
-        ("app_label", 40),
-        ("kind", 40),
-        ("collection", 40),
-        ("title", 160),
-        ("subtitle", 200),
-        ("summary", 400),
-    ):
-        val = str(raw.get(key) or "").strip()
-        if val:
-            out[key] = val[:lim]
-    for key, lim in (("domain", 40),):
-        val = str(raw.get(key) or "").strip()
-        if val:
-            out[key] = val[:lim]
-    raw_id = raw.get("id")
-    target_id = raw.get("target_id")
-    if isinstance(raw_id, int) and not isinstance(raw_id, bool):
-        out["id"] = str(raw_id)
-    elif isinstance(raw_id, str) and raw_id.strip():
-        out["id"] = raw_id.strip()[:80]
-    elif isinstance(target_id, int) and not isinstance(target_id, bool):
-        out["id"] = str(target_id)
-    elif isinstance(target_id, str) and target_id.strip():
-        out["id"] = target_id.strip()[:80]
-    if not out.get("collection"):
-        kind_key = str(out.get("kind") or raw.get("kind") or "").strip().lower()
-        domain_key = str(out.get("domain") or raw.get("domain") or "").strip().lower()
-        mapped = _FOCUS_COLLECTION_MAP.get(kind_key) or _FOCUS_COLLECTION_MAP.get(domain_key)
-        if mapped:
-            out["collection"] = mapped
-    if not out.get("title") and not out.get("app_id"):
-        return None
-    return out
 
 
 async def _briefs(conn: Any, d: Any) -> list[dict[str, Any]]:
@@ -195,9 +156,14 @@ async def api_butler(request: Request, who: Principal) -> Response:
                ), selected AS (
                  SELECT root_id FROM chats GROUP BY root_id ORDER BY max(id) DESC LIMIT 30
                ) SELECT r.*, c.root_id FROM butler_runs r LEFT JOIN chats c ON c.id=r.id
-               WHERE c.root_id IN (SELECT root_id FROM selected)
-                  OR r.id IN (SELECT id FROM butler_runs WHERE trigger <> 'heart' ORDER BY id DESC LIMIT 12)   -- 心跳一天上百轮，不占「最近几轮」，在「她的心事」里看
-               ORDER BY r.id DESC"""
+               WHERE (c.root_id IN (SELECT root_id FROM selected)
+                  OR r.id IN (SELECT id FROM butler_runs WHERE trigger <> 'heart' ORDER BY id DESC LIMIT 12))
+                 AND ($1 OR (
+                      NOT EXISTS (SELECT 1 FROM chat_messages cm JOIN persona_cards pc ON pc.thread_id=cm.thread_id WHERE cm.run_id=r.id)
+                      AND NOT EXISTS (SELECT 1 FROM chat_threads ct WHERE ct.id=r.origin_thread_id AND ct.thread_kind='task')
+                      AND NOT EXISTS (SELECT 1 FROM chat_messages cm JOIN chat_threads ct ON ct.id=cm.thread_id WHERE cm.run_id=r.id AND ct.thread_kind='task')
+                 ))   -- 心跳一天上百轮，不占「最近几轮」，在「她的心事」里看
+               ORDER BY r.id DESC""", persona_cards.owner_can_read(who)
         )
         items_by_run: dict[int, list[dict[str, Any]]] = {}
         run_ids = [r["id"] for r in run_rows]
@@ -281,7 +247,7 @@ PORTRAIT_SHOWN = 3   # 「等你定」里一次摆几条她对你的理解（数
 @api("sealed")
 async def api_space_decide(request: Request, who: Principal) -> Response:
     """新空间顶栏「等你定」（2026-11-15）：旧桌面「今天」里要你点头的几样，一次取齐。
-    设计说明：「老版的桌面里面的今天 那种卡片式的提案 请求确认之类的做的还挺好的 … 重写一下放进新版界面」。
+    设计约定：「老版的桌面里面的今天 那种卡片式的提案 请求确认之类的做的还挺好的 … 重写一下放进新版界面」。
     /api/butler 一次五六百 KB（带着对话历史），/api/today 还要连年轮算资源；顶栏的件数隔一会儿要刷新，不能每次拉那两个。
     每一样都和那两个接口里同名的字段是同一个函数算的、同样的筛法，意思不变；定、回、发、标处理了仍走原来的接口。
     sampled_at：这份件数是什么时候采的（backend-standard 规范 1）；读不到时前端标 unavailable，不把失败画成「0 件刚刷新」。"""
@@ -304,8 +270,8 @@ async def api_space_decide(request: Request, who: Principal) -> Response:
                          for x in (await portrait.listing(conn, state.sealer, d, ("proposed",)))[:PORTRAIT_SHOWN]],
         }
         if who.can("mail"):   # 同 /api/today 的 mail.pending 和 mail.todo
-            out["drafts"] = (await mailbox.today(conn, state.sealer))["pending"]
-            out["mail_todo"] = (await mail.info_today(conn, state.sealer, d))["todo"]
+            out["drafts"] = (await mail_projection.mailbox_today(conn, state.sealer))["pending"]
+            out["mail_todo"] = (await mail_projection.info_today(conn, state.sealer, d))["todo"]
     return _json(200, out)
 
 
@@ -395,7 +361,7 @@ async def api_butler_config_get(request: Request, who: Principal) -> Response:
         hg_console_url = ""
         if cfg.base_url and cfg.api_key and any(
             str(m or "").strip().startswith("slot/")
-            for m in (cfg.model_chat, cfg.model_deep, cfg.model_fast, cfg.model_image, cfg.model_review)
+            for m in (cfg.model_chat, cfg.model_deep, cfg.model_fast, cfg.model_image, cfg.model_review, cfg.model_song_art)
         ):
             client = butler_llm.LLM(cfg, transport=getattr(state, "llm_transport", None), timeout=3.0)
             try:
@@ -403,13 +369,17 @@ async def api_butler_config_get(request: Request, who: Principal) -> Response:
             finally:
                 await client.aclose()
             hg_console_url = os.environ.get("HAKONIWA_HG_CONSOLE_URL", "").strip()
-            if not hg_console_url and cfg.base_url.startswith("https://"):
+            if not hg_console_url and cfg.base_url.startswith(("https://", "http://")):
                 from urllib.parse import urlsplit
                 u = urlsplit(cfg.base_url)
                 host = u.netloc
-                if host.startswith("cpa."):
-                    host = "hg." + host[4:]
-                hg_console_url = f"https://{host}/#slots"
+                if host:
+                    if u.scheme == "https":
+                        if host.startswith("cpa."):
+                            host = "hg." + host[4:]
+                        hg_console_url = f"https://{host}/#slots"
+                    elif hg_slots:
+                        hg_console_url = f"http://{host}/#slots"
         out = {
             "config": butler_llm.public_config(cfg),
             "prefs": await get_prefs(conn),
@@ -432,16 +402,49 @@ async def api_butler_config_get(request: Request, who: Principal) -> Response:
     return _json(200, out)
 
 
+_OPS_SOURCE_LABELS = {
+    "mac": "Mac 采集器（日记、照片）",
+    "mac-collector": "Mac 采集器",
+    "github": "GitHub",
+    "nenrin": "年轮",
+    "hibi": "日々 Hibi",
+    "iphone": "iPhone 快捷指令",
+    "wallet": "Apple Pay 流水",
+    "apple_health": "Apple 健康",
+    "health": "Apple 健康",
+}
+
+
 @api("sealed", owner_only=True)
 async def api_butler_ops(request: Request, who: Principal) -> Response:
-    """「机器」页运维面板轻量读取：用量统计、最近 12 轮非心跳运行记录与漏跑期次，不带对话历史。"""
+    """「机器」页运维面板轻量读取：采集源断流、周期任务健康、用量统计、最近 12 轮非心跳运行记录与漏跑期次，不带对话历史。"""
+    sampled = now()
     async with state.pool.acquire() as conn:
         cfg = await butler_llm.load_config(conn, state.sealer)
         usage = await state.brain.usage(conn)
-        missed = await butler_schedule.missed(conn, now())
+        missed = await butler_schedule.missed(conn, sampled)
+        jobs = await jobs_registry.health(conn, jobs_on())
+        srcs = await events.sources(conn)
+        sources_down = [
+            {
+                "source": s["source"],
+                "label": _OPS_SOURCE_LABELS.get(s["source"], s["source"]),
+                "hours": round(s["age"] / 3600) if s.get("age") is not None else None,
+                "last_at": s.get("last_at"),
+                "expect": s.get("expect"),
+            }
+            for s in srcs
+            if s.get("stale")
+        ]
         run_rows = await conn.fetch(
             """SELECT id, job, trigger, model, status, steps, tokens_in, tokens_out, error, summary, started_at, finished_at
-               FROM butler_runs WHERE trigger <> 'heart' ORDER BY id DESC LIMIT 12"""
+               FROM butler_runs WHERE trigger <> 'heart'
+                 AND ($1 OR (
+                      NOT EXISTS (SELECT 1 FROM chat_messages cm JOIN persona_cards pc ON pc.thread_id=cm.thread_id WHERE cm.run_id=butler_runs.id)
+                      AND NOT EXISTS (SELECT 1 FROM chat_threads ct WHERE ct.id=butler_runs.origin_thread_id AND ct.thread_kind='task')
+                      AND NOT EXISTS (SELECT 1 FROM chat_messages cm JOIN chat_threads ct ON ct.id=cm.thread_id WHERE cm.run_id=butler_runs.id AND ct.thread_kind='task')
+                 ))
+               ORDER BY id DESC LIMIT 12""", persona_cards.owner_can_read(who)
         )
         runs_out: list[dict[str, Any]] = []
         for r in run_rows:
@@ -466,7 +469,15 @@ async def api_butler_ops(request: Request, who: Principal) -> Response:
                 "started_at": r["started_at"].isoformat(),
                 "finished_at": r["finished_at"].isoformat() if r["finished_at"] else None,
             })
-    return _json(200, {"ready": cfg.ready, "usage": usage, "runs": runs_out, "missed": missed})
+    return _json(200, {
+        "ready": cfg.ready,
+        "sampled_at": sampled.isoformat(),
+        "sources_down": sources_down,
+        "jobs": jobs,
+        "usage": usage,
+        "runs": runs_out,
+        "missed": missed,
+    })
 
 
 @api("sealed", owner_only=True)
@@ -479,9 +490,17 @@ async def api_butler_config(request: Request, who: Principal) -> Response:
             await set_prefs(conn, prefs, who.actor)
         cfg = await butler_llm.load_config(conn, state.sealer)
         out: dict[str, Any] = {"config": butler_llm.public_config(cfg), "prefs": await get_prefs(conn)}
-    insight_sync = await insight.sync_runtime_config(state.settings, cfg, restart=True, wait_ready=False)
+    insight_sync = (
+        {"ok": True, "changed": False, "skipped": "native_backend"}
+        if insight.uses_native(state.settings)
+        else await insight.sync_runtime_config(state.settings, cfg, restart=True, wait_ready=False)
+    )
     out["insight_sync"] = insight_sync
-    out["insight"] = insight.read_runtime_status(state.settings, cfg)
+    out["insight"] = (
+        {"backend": "native", "ok": True}
+        if insight.uses_native(state.settings)
+        else insight.read_runtime_status(state.settings, cfg)
+    )
     await audit(who, "butler_config", {"fields": sorted(b), "prefs": sorted(prefs or {})}, {"ready": cfg.ready, "insight_changed": bool(insight_sync.get("changed"))})
     return _json(200, out)
 
@@ -504,7 +523,7 @@ async def api_butler_models(request: Request, who: Principal) -> Response:
     return _json(200, {"models": models})
 
 
-REPLY_FORMS = ("bubble", "page", "long")   # 从哪个入口说的：气泡、整页对话、请她细说
+REPLY_FORMS = ("bubble", "page", "long", "voice_call")   # 从哪个入口说的：气泡、整页对话、请她细说
 
 
 @api("sealed")
@@ -515,6 +534,10 @@ async def api_butler_run(request: Request, who: Principal) -> Response:
         return _json(403, {"error": "forbidden", "detail": f"key 只能问管家（ask）和一句话录入（intake）；{auth_gate.RESOURCE_HINTS['butler_turn']}"})
     thread = b.get("thread")
     thread_id = int(thread) if isinstance(thread, int) and not isinstance(thread, bool) else None
+    if thread_id is not None:
+        async with state.pool.acquire() as conn:
+            if not await persona_cards.can_read_run(conn, who, thread_id):
+                return _json(404, {"detail": "没有这一轮"})
     depth = str(b.get("depth") or "auto")
     context: dict[str, Any] = {}
     text = str(b.get("text") or "")
@@ -545,7 +568,7 @@ async def api_butler_run(request: Request, who: Principal) -> Response:
                     ans_txt = str(b["intent"].get("answer") or "").strip()
                     async with state.pool.acquire() as conn:
                         replied_it = await butler_items.reply(conn, state.brain.env(), iid, ans_txt, who)
-                    prompt_b = f"你之前主动问我：「{replied_it.get('title') or ''}」。\n我现在回答你：「{ans_txt}」。"
+                    prompt_b = _build_inquire_reply_prompt(replied_it, ans_txt)
                     run_id = await state.brain.start(
                         "ask",
                         "owner",
@@ -570,7 +593,7 @@ async def api_butler_run(request: Request, who: Principal) -> Response:
     if isinstance(b.get("intent"), dict):   # 前端按钮只传意图，提示词在服务端拼（2026-11-08）
         try:
             async with state.pool.acquire() as conn:
-                resolved = await resolve_intent(conn, state.sealer, b["intent"], today(), who.kind)
+                resolved = await resolve_intent(conn, state.sealer, b["intent"], today(), who.kind, can_mail=who.kind == "owner" or who.can("mail"))
         except IntentError as exc:
             return _json(400, {"error": "invalid", "detail": str(exc)})
         text, job, depth = resolved["text"], resolved["job"], str(b.get("depth") or resolved["depth"])
@@ -605,11 +628,12 @@ async def api_butler_run(request: Request, who: Principal) -> Response:
         async with state.pool.acquire() as conn:
             context["attachments"] = await attachments.validate(conn, who.actor, b["attachments"])
     if who.kind == "owner" and job == "ask" and b.get("music_session"):
-        sid = music_control.session_id(b["music_session"])
         async with state.pool.acquire() as conn:
-            r = await conn.fetchrow("SELECT revision FROM music_sessions WHERE id=$1 AND owner=$2 AND enabled AND updated_at>now()-interval '30 seconds'", sid, who.actor)
-        if r:
-            context["music"] = {"session": sid, "revision": r["revision"]}
+            music_ctx = await music_runtime_adapter.verify_music_session(
+                conn, b["music_session"], who.actor, max_age_seconds=30,
+            )
+        if music_ctx:
+            context["music"] = music_ctx
     if who.kind == "owner" and job == "ask" and b.get("space_session"):
         sid = space_control.session_id(b["space_session"])
         surface = str(b.get("space_surface") or "").strip().lower()
@@ -627,10 +651,20 @@ async def api_butler_run(request: Request, who: Principal) -> Response:
         if r:
             context["space"] = {"session": sid, "revision": r["revision"], "surface": r["surface"]}
     context["_caller_scopes"] = sorted(who.scopes)
+    raw_cid = str(b.get("consent_id") or "").strip()
+    raw_rc = b.get("relayed_consent")
+    if raw_cid or raw_rc is not None:
+        async with state.pool.acquire() as conn, conn.transaction():
+            consent = await relayed_consent.resolve_for_enqueue(
+                conn, state.sealer, state.settings, who,
+                consent_id=raw_cid, relayed_consent=raw_rc, default_matter=text[:400],
+            )
+        if consent is not None:
+            context.update(relayed_consent.enqueue_context_fields(consent))
     run_id = await state.brain.start(job, "owner" if who.kind == "owner" else who.actor, text,
                                      int(thread) if isinstance(thread, int) and not isinstance(thread, bool) else None, depth=depth, context=context)
-    await audit(who, f"butler_run:{job}", {"chars": len(text), "depth": depth, "intent": (b.get("intent") or {}).get("kind") if isinstance(b.get("intent"), dict) else None}, {"run": run_id})
-    return _json(200, {"run": run_id})
+    await audit(who, f"butler_run:{job}", {"chars": len(text), "depth": depth, "intent": (b.get("intent") or {}).get("kind") if isinstance(b.get("intent"), dict) else None, **({"consent_id": context["relayed_consent_id"]} if context.get("relayed_consent_id") else {})}, {"run": run_id})
+    return _json(200, {"run": run_id, **({"consent_id": context["relayed_consent_id"]} if context.get("relayed_consent_id") else {})})
 
 
 @api("sealed", owner_only=True)
@@ -650,6 +684,9 @@ async def api_butler_upload(request: Request, who: Principal) -> Response:
 @api("sealed")
 async def api_butler_events(request: Request, who: Principal) -> Response:
     run_id = request.path_params["run_id"]
+    async with state.pool.acquire() as conn:
+        if not await persona_cards.can_read_run(conn, who, run_id):
+            return _json(404, {"detail": "没有这一轮"})
     res = await state.brain.result(run_id)
     if res is None or (who.kind != "owner" and res["trigger"] != who.actor):
         return _json(404, {"detail": "没有这一轮"})
@@ -658,7 +695,7 @@ async def api_butler_events(request: Request, who: Principal) -> Response:
         agui = request.query_params.get("protocol") == "ag-ui"
         agui_state: dict[str, Any] = {}
         while not await request.is_disconnected() and not server_stopping():
-            current = await state.brain.result(run_id)
+            current = await card_followup.present(state, who, await state.brain.result(run_id))
             payload = json.dumps(current, ensure_ascii=False, default=str)
             if payload != last:
                 if agui:   # 标准 AG-UI 事件：增量在前，STATE_SNAPSHOT 在后（快照是真相），RUN_FINISHED / RUN_ERROR 压轴
@@ -688,9 +725,9 @@ async def api_butler_events(request: Request, who: Principal) -> Response:
 
 @api("sealed", owner_only=True)
 async def api_portrait(request: Request, who: Principal) -> Response:
-    """助手对用户的理解：确认过的、她提过还没确认的，每条带依据的原话。只有本人能看。"""
+    """虹夏对用户的理解：确认过的、她提过还没确认的，每条带依据的原话。只有本人能看。"""
     async with state.pool.acquire() as conn:
-        rows = await portrait.listing(conn, state.sealer, daytalk.diary_date(now()))
+        rows = await portrait.listing(conn, state.sealer, daytalk.diary_date(now()), for_editor=True)
     return _json(200, {"items": rows, "facets": {k: {"label": v[0], "can_share": v[1] and k in portrait.SHARE_SLOTS} for k, v in portrait.FACETS.items()}})
 
 
@@ -720,6 +757,9 @@ async def api_portrait_decide(request: Request, who: Principal) -> Response:
 async def api_butler_cancel(request: Request, who: Principal) -> Response:
     """停下正在跑的一轮。本人能停所有的；用 key 的 agent 只能停自己开的那几轮。"""
     run_id = request.path_params["run_id"]
+    async with state.pool.acquire() as conn:
+        if not await persona_cards.can_read_run(conn, who, run_id):
+            return _json(404, {"detail": "没有这一轮"})
     res = await state.brain.result(run_id)
     if res is None or (who.kind != "owner" and res["trigger"] != who.actor):
         return _json(404, {"error": "not_found", "detail": "没有这一轮"})
@@ -730,12 +770,15 @@ async def api_butler_cancel(request: Request, who: Principal) -> Response:
 
 @api("sealed", owner_only=True)
 async def api_butler_steer(request: Request, who: Principal) -> Response:
-    """忙时插话：不另开一轮，注入助手正在跑的这一轮（steer）。"""
+    """忙时插话：不另开一轮，注入虹夏正在跑的这一轮（steer）。"""
     run_id = int(request.path_params["run_id"])
     b = await _body(request)
     text = str(b.get("text") or "").strip()
     if not text:
         return _json(400, {"error": "invalid", "detail": "插话不能是空的"})
+    async with state.pool.acquire() as conn:
+        if not await persona_cards.can_read_run(conn, who, run_id):
+            return _json(404, {"detail": "没有这一轮"})
     res = await state.brain.result(run_id)
     if res is None or res.get("status") != "running":
         return _json(409, {"error": "not_running", "detail": "这一轮已经不在跑了，直接发新的一句吧"})
@@ -748,10 +791,13 @@ async def api_butler_steer(request: Request, who: Principal) -> Response:
 
 @api("sealed")
 async def api_butler_result(request: Request, who: Principal) -> Response:
+    async with state.pool.acquire() as conn:
+        if not await persona_cards.can_read_run(conn, who, request.path_params["run_id"]):
+            return _json(404, {"detail": "没有这一轮"})
     res = await state.brain.result(request.path_params["run_id"])
     if res is None or (who.kind != "owner" and res["trigger"] != who.actor):
         return _json(404, {"error": "not_found", "detail": "没有这一轮"})
-    return _json(200, res)
+    return _json(200, await card_followup.present(state, who, res))
 
 
 @api("sealed", owner_only=True)
@@ -762,6 +808,9 @@ async def api_butler_item_get(request: Request, who: Principal) -> Response:
         item = await butler_items.get(conn, state.sealer, item_id, today())
     if item is None:
         return _json(404, {"error": "not_found", "detail": "没有这一条待确认事项"})
+    hi_reason = task_reliability.high_impact_reason(item) or ""
+    hi = bool(hi_reason) or item.get("kind") in ("派活", "结案") or bool(item.get("due"))
+    item = {**item, "high_risk": hi, "high_impact_reason": hi_reason, "can_allow_24h": not hi}
     return _json(200, {"item": item})
 
 
@@ -769,14 +818,41 @@ async def api_butler_item_get(request: Request, who: Principal) -> Response:
 async def api_butler_decide(request: Request, who: Principal) -> Response:
     b = await _body(request)
     decision = str(b.get("decision") or "")
+    allow_24h = bool(b.get("allow_24h"))
     only = b.get("only")
     if only is not None and not (isinstance(only, list) and all(isinstance(x, int) and not isinstance(x, bool) for x in only)):
         return _json(400, {"error": "invalid", "detail": "only 要是待办编号的列表"})
     async with state.pool.acquire() as conn:
         item = await butler_items.decide(conn, state.brain.env(), request.path_params["item_id"], decision, who, only, reason=str(b.get("reason") or ""))
+        async with conn.transaction():
+            rc_dec = await relayed_consent.on_confirm_item_decided(conn, state.sealer, state.brain, item_id=int(item["id"]), decision=decision, who=who)
+            rel_dec = await task_reliability.record_approval_decision(conn, state.sealer, item=item, decision=decision, allow_24h=allow_24h, who=who)
+            tasks_changed = await chat_tasks.on_confirm_item_decided(
+                conn, state.sealer, item_id=int(item["id"]),
+                resumed_threads=rel_dec.get("resumed_threads") or [],
+                decision=decision, item_title=str(item.get("title") or ""),
+            )
+    if tasks_changed:
+        task_execution.publish_tasks_changed_after_commit("approval_decided")
+    resumed_threads: list[int] = []
+    if rel_dec.get("resumed_threads"):
+        resumed_threads = await task_reliability.resume_tasks_after_approval(
+            state.pool, state.sealer,
+            thread_ids=rel_dec["resumed_threads"], decision=decision,
+            item_title=str(item.get("title") or ""), who=who,
+            approval_item_id=int(item["id"]),
+            recover_launch_fn=chat_tasks._runtime_hooks.get("recover_launch"),
+        )
     secret = item.pop("secret", None) or {}   # 邀请码：只回给这一次请求，不进审计、不进库
-    await audit(who, f"butler_decide:{decision}", {"item": item["id"]}, {"status": item["status"], **({"invite": True} if secret.get("invite_code") else {})})
-    return _json(200, {"item": item, **({"invite_code": secret["invite_code"], "invite_minutes": secret.get("minutes")} if secret.get("invite_code") else {})})
+    await audit(who, f"butler_decide:{decision}", {"item": item["id"], "allow_24h": allow_24h}, {"status": item["status"], "grant_created": rel_dec["grant_created"], **({"invite": True} if secret.get("invite_code") else {}), **({"relayed_consent": rc_dec["consent_id"]} if rc_dec else {})})
+    return _json(200, {
+        "item": item,
+        "grant_created": rel_dec["grant_created"],
+        "grant_expires_at": rel_dec["grant_expires_at"],
+        "resumed_task_threads": resumed_threads,
+        **({"invite_code": secret["invite_code"], "invite_minutes": secret.get("minutes")} if secret.get("invite_code") else {}),
+        **({"relayed_consent": rc_dec} if rc_dec else {}),
+    })
 
 
 @api("sealed", owner_only=True)
@@ -801,7 +877,7 @@ async def api_butler_verify_dispatch(request: Request, who: Principal) -> Respon
 
 @api("sealed", owner_only=True)
 async def api_butler_self_verify(request: Request, who: Principal) -> Response:
-    """让助手自己核实一件派活（2026-11-09）：开一轮「核实派活」，她查完把一句话结论记到卡上。"""
+    """让虹夏自己核实一件派活（2026-11-09）：开一轮「核实派活」，她查完把一句话结论记到卡上。"""
     item_id = int(request.path_params["item_id"])
     async with state.pool.acquire() as conn:
         it = await butler_items.get(conn, state.sealer, item_id, today())
@@ -817,12 +893,12 @@ async def api_butler_self_verify(request: Request, who: Principal) -> Response:
 
 NIJIKA_WAKE_WAIT_SECONDS = 8.0
 NIJIKA_CLAIM_TIMEOUT_SECONDS = 180.0
-NIJIKA_OFFLINE_MSG = "助手那边的书房暂时离线，留言已存进收件箱，她醒来接着回"
+NIJIKA_OFFLINE_MSG = "小夏那边的书房暂时离线，留言已存进收件箱，她醒来接着回"
 
 
 def _can_nijika_inbox(who: Principal, write: bool) -> bool:
-    """助手收件箱、制物：nijika，或写要 write 加 sealed、读要 sealed。
-    以前按名字给 nijika-home-out 开特例（只带 write 也行）；2026-11-14 起它带 nijika 作用域，特例去掉（）。"""
+    """虹夏收件箱、制物：nijika，或写要 write 加 sealed、读要 sealed。
+    以前按名字给 nijika-home-out 开特例（只带 write 也行）；2026-11-14 起它带 nijika 作用域，特例去掉（年轮问题记录）。"""
     if who.kind == "owner" or who.can("nijika"):
         return True
     if write:
@@ -889,6 +965,7 @@ async def _wait_or_settle_nijika_bridge(run_id: int, event_id: int, item_id: int
 
 async def _bridge_brought_reply(
     who: Principal, *, item_id: int | None, answer: str, thread_id: int | None, wait_inline: bool,
+    expected_revision: str | None = None,
 ) -> dict[str, Any]:
     ans = (answer or "").strip()
     if not ans or len(ans) > 1000:
@@ -912,7 +989,7 @@ async def _bridge_brought_reply(
                 raise ValueError("无权继续这条会话")
             ancestor = parent["thread_id"]
         if item_id is not None:
-            item = await butler_items.reply(conn, state.brain.env(), item_id, ans, who)
+            item = await butler_items.reply(conn, state.brain.env(), item_id, ans, who, expected_revision=expected_revision)
             item_key = str(item["key"] or "")
             brought_date = item_key.removeprefix("brought:")[:10]
             brought_title = str(item.get("title") or "")
@@ -950,7 +1027,7 @@ async def _bridge_brought_reply(
                 """UPDATE butler_items SET result=$2,
                      exec=exec || jsonb_build_object('state', 'queued_nijika_inbox', 'processing_run', $3::bigint)
                    WHERE id=$1""",
-                int(item_id), "已投递到助手书房收件箱，等她续聊回复", run_id,
+                int(item_id), "已投递到小夏书房收件箱，等她续聊回复", run_id,
             )
         ev_payload = {
             "item_id": item_id,
@@ -999,7 +1076,7 @@ async def nijika_inbox_op(
         raise ValueError("action 只能是 poll、reply 或 fail")
     need_write = act != "poll" or bool(claim)
     if not _can_nijika_inbox(who, write=need_write):
-        raise PermissionError("403 需要助手书房受控钥匙或对应读写作用域")
+        raise PermissionError("403 需要虹夏书房受控钥匙或对应读写作用域")
     if act == "poll":
         lim = max(1, min(int(limit or 10), 50))
         async with state.pool.acquire() as conn:
@@ -1030,7 +1107,7 @@ async def nijika_inbox_op(
                     "phase": "thinking",
                     "steps": 1,
                     "active_tool": "hermes_resume",
-                    "tool_log": [{"step": 1, "name": "hermes_resume", "label": "唤醒助手书房续聊", "ok": True}],
+                    "tool_log": [{"step": 1, "name": "hermes_resume", "label": "唤醒小夏书房续聊", "ok": True}],
                     "partial_text": "",
                 }
             items_out.append({
@@ -1053,7 +1130,7 @@ async def nijika_inbox_op(
     if not isinstance(event_id, int) or isinstance(event_id, bool) or event_id <= 0:
         raise ValueError("请提供有效的 event_id")
     if act == "fail":
-        err_msg = (error or "助手书房续聊失败").strip()[:300]
+        err_msg = (error or "小夏书房续聊失败").strip()[:300]
         async with state.pool.acquire() as conn, conn.transaction():
             r = await conn.fetchrow("SELECT * FROM events WHERE id=$1 AND source='hakoniwa-reply' AND routed_to='nijika_inbox' FOR UPDATE", event_id)
             if r is None:
@@ -1109,7 +1186,7 @@ async def nijika_inbox_op(
                    SET result=$2,
                        exec=exec || jsonb_build_object('state', 'answered', 'processing_status', 'done', 'processing_run', $3::bigint, 'offline_notice', false, 'nijika_session', $4::text)
                    WHERE id=$1""",
-                iid, "助手已在书房回信，见对话", int(rid or 0), sid_clean,
+                iid, "小夏已在书房回信，见对话", int(rid or 0), sid_clean,
             )
         await conn.execute(
             "UPDATE events SET status='done', note='done', payload=$2, routed_at=now() WHERE id=$1",
@@ -1121,7 +1198,7 @@ async def nijika_inbox_op(
 
 @api(SCOPES)   # 认证、跨站检查走 api()；谁能读、谁能回由 nijika_inbox_op 按动作判
 async def api_nijika_inbox(request: Request, who: Principal) -> Response:
-    """助手 agent_host_15 书房收件箱（适配单向隧道轮询拉取与回传续聊结果）。"""
+    """虹夏 WSL 书房收件箱（适配单向隧道轮询拉取与回传续聊结果）。"""
     try:
         if request.method == "GET":
             claim = request.query_params.get("claim", "").lower() in ("1", "true", "yes")
@@ -1155,9 +1232,9 @@ async def nijika_making_op(
     on_date: str | None = None,
     kind: str = "自由时间制物",
 ) -> dict[str, Any]:
-    """助手 agent_host_15 自由时间制物 / 晨间带回长文幂等入库（受 nijika-home-out 写钥匙或本人权限保护）。"""
+    """虹夏 WSL 自由时间制物 / 晨间带回长文幂等入库（受 nijika-home-out 写钥匙或本人权限保护）。"""
     if not _can_nijika_inbox(who, write=True):
-        raise PermissionError("403 需要助手书房受控写钥匙或本人权限")
+        raise PermissionError("403 需要虹夏书房受控写钥匙或本人权限")
     clean_slug = re.sub(r"[^a-zA-Z0-9._:/-]+", "-", (slug or "").strip()).strip("-")[:120]
     if len(clean_slug) < 2:
         raise ValueError("slug 不能为空且至少 2 个字符")
@@ -1228,7 +1305,7 @@ async def nijika_making_op(
 
 @api(SCOPES)   # 认证、跨站检查走 api()；谁能写由 nijika_making_op 判
 async def api_nijika_making(request: Request, who: Principal) -> Response:
-    """助手 agent_host_15 制物长文受控幂等同步接口（支持 nijika-home-out 出口钥匙与本人会话）。"""
+    """虹夏 WSL 制物长文受控幂等同步接口（支持 nijika-home-out 出口钥匙与本人会话）。"""
     try:
         b = await _body(request)
         out = await nijika_making_op(
@@ -1246,10 +1323,68 @@ async def api_nijika_making(request: Request, who: Principal) -> Response:
         return _json(400, {"error": "invalid", "detail": str(exc)})
 
 
+def _build_inquire_reply_prompt(item: dict[str, Any], answer: str) -> str:
+    """组装叩问卡回答的对话提示词：带齐卡片真实背景与已自动收口回执，避免前后台盲搜或误把前台逼进后台。"""
+    title = str(item.get("title") or "").strip()
+    act = item.get("action") if isinstance(item.get("action"), dict) else {}
+    ctx_parts: list[str] = []
+    for raw in (item.get("why"), act.get("context"), item.get("detail")):
+        piece = str(raw or "").strip()
+        if not piece or any(piece in existing for existing in ctx_parts):
+            continue
+        ctx_parts = [existing for existing in ctx_parts if existing not in piece]
+        ctx_parts.append(piece)
+    ctx = "\n".join(ctx_parts)
+    if len(ctx) > 420:
+        ctx = ctx[:419] + "…"
+
+    refs: list[str] = []
+    if item.get("id"):
+        refs.append(f"卡片 #{item['id']}")
+    key = str(item.get("key") or "").strip()
+    if key:
+        refs.append(f"key={key}")
+    ck = str(item.get("concern_key") or "").strip()
+    if ck:
+        refs.append(f"关联心事={ck}")
+    basis = item.get("basis")
+    if isinstance(basis, int) and not isinstance(basis, bool) and basis > 0:
+        refs.append(f"来源年轮 #{basis}")
+
+    done_bits: list[str] = ["该卡片已由系统记为已回答"]
+    ns = (item.get("exec") or {}).get("nenrin_sync") if isinstance(item.get("exec"), dict) else None
+    if isinstance(ns, dict):
+        if ns.get("closed_fact"):
+            rep = ns.get("replaced_by")
+            done_bits.append(f"年轮 #{ns['closed_fact']} 已自动结案" + (f"并记为 #{rep}" if rep else ""))
+        elif ns.get("already_closed"):
+            done_bits.append(f"年轮 #{ns.get('basis') or basis} 原待办此前已关闭")
+        elif ns.get("error"):
+            done_bits.append(f"年轮同步失败（{str(ns['error'])[:80]}）")
+
+    lines = [
+        f"你之前主动问我：「{title}」。",
+        f"我现在回答你：「{answer}」。",
+    ]
+    if ctx:
+        lines.append(f"原问题相关背景：{ctx}")
+    meta_parts = ["，".join(refs)] if refs else []
+    meta_parts.append("；".join(done_bits))
+    lines.append(f"卡片状态：{'；'.join(meta_parts)}。")
+    lines.append(
+        "原卡片已自动收口，无需重复建卡或再收该卡；如果只需顺着回答自然接话或追问细节，直接回复我就好；"
+        "只有确实需要另改心事、记长期备忘或后续查办时，再交后台处理。"
+    )
+    return "\n".join(lines)
+
+
 @api("sealed", owner_only=True)
 async def api_butler_reply(request: Request, who: Principal) -> Response:
     b = await _body(request)
     answer = str(b.get("answer") or "").strip()
+    expected_revision = b.get("expected_revision")
+    if "expected_revision" in b and (not isinstance(expected_revision, str) or not expected_revision):
+        raise butler_items.ItemError("问题版本无效，请重新查看后回答")
     thread = b.get("thread")
     thread_id = int(thread) if isinstance(thread, int) and not isinstance(thread, bool) else None
     item_id = int(request.path_params["item_id"])
@@ -1257,29 +1392,25 @@ async def api_butler_reply(request: Request, who: Principal) -> Response:
         item_key = await conn.fetchval("SELECT key FROM butler_items WHERE id=$1", item_id)
         unified_bridge = await nijika_bridge.bridge_is_online(conn) or await nijika_bridge.bridge_ever_connected(conn)
     if isinstance(item_key, str) and item_key.startswith("brought:") and not unified_bridge:
-        out = await _bridge_brought_reply(who, item_id=item_id, answer=answer, thread_id=thread_id, wait_inline=True)
+        out = await _bridge_brought_reply(who, item_id=item_id, answer=answer, thread_id=thread_id, wait_inline=True,
+                                          expected_revision=expected_revision)
         await audit(who, "butler_reply", {"item": item_id, "chars": len(answer), "bridged": True}, {"status": (out["item"] or {}).get("status"), "run": out["run"], "processing": out["processing"]})
         return _json(200, {k: v for k, v in out.items() if k != "event_id"})
     async with state.pool.acquire() as conn:
-        item = await butler_items.reply(conn, state.brain.env(), item_id, answer, who)
+        item = await butler_items.reply(conn, state.brain.env(), item_id, answer, who, expected_revision=expected_revision)
     run_id: int | None = None
-    ctx = (item.get("action") or {}).get("context") or ""
-    prompt = (
-        f"你之前主动问我：「{item['title']}」。\n"
-        f"我现在回答你：「{answer}」。\n"
-        f"原问题相关背景：{ctx}\n"
-        f"请按我的回答更新判断（有需要长期记下的可用 hakoniwa_nijika_action / hakoniwa_nijika_note / hakoniwa_goal_steps 处理），直接自然回应我就好。"
-    )
+    prompt = _build_inquire_reply_prompt(item, answer)
     chat_thread: int | None = None
+    message_id: int | None = None
     if who.kind == "owner" and thread_id is None:
-        # 接进她提问的那段对话（计划阶段 2.1）：卡片是哪一轮写的就回哪一段，找不到就进「助手找你」；他的原话进那段对话
+        # 接进她提问的那段对话（计划阶段 2.1）：卡片是哪一轮写的就回哪一段，找不到就进「虹夏找你」；他的原话进那段对话
         async with state.pool.acquire() as conn:
             origin_run = await conn.fetchval("SELECT run_id FROM butler_items WHERE id=$1", int(item["id"]))
             origin_thread = await plain_chat.thread_of_run(conn, origin_run)
         with contextlib.suppress(ButlerOff, ValueError):
             got = await plain_chat.answer_in_thread(thread_id=origin_thread, answer=answer, prompt=prompt, who=who,
                                                     context={"answered_quote": answer, "replied_item_id": int(item["id"])})
-            run_id, chat_thread = got["run_id"], got["thread_id"]
+            run_id, chat_thread, message_id = got["run_id"], got["thread_id"], got["message_id"]
     else:
         with contextlib.suppress(ButlerOff, ValueError):
             run_id = await state.brain.start(
@@ -1291,7 +1422,8 @@ async def api_butler_reply(request: Request, who: Principal) -> Response:
                 context={"answered_quote": answer, "replied_item_id": int(item["id"])},
             )
     await audit(who, "butler_reply", {"item": item["id"], "chars": len(answer)}, {"status": item["status"], "run": run_id})
-    return _json(200, {"item": item, "run": run_id, "thread": chat_thread, "processing": "started" if run_id else "not_started"})
+    return _json(200, {"item": item, "run": run_id, "thread": chat_thread, "processing": "started" if run_id else "not_started",
+                       **({"message_id": message_id} if message_id else {})})
 
 
 @api("sealed", owner_only=True)
@@ -1307,26 +1439,27 @@ async def api_briefs(request: Request, who: Principal) -> Response:
     kind = request.query_params.get("kind") or None
     q = (request.query_params.get("q") or "").strip().lower()
     limit = max(1, min(int(request.query_params.get("limit", "30")), 100))
+    fetch_limit = max(limit, 400) if q else limit
     async with state.pool.acquire() as conn:
         if kind == "自由时间":
             rows = await conn.fetch(
                 "SELECT id, kind, slug, on_date, title, body, waiting, run_id, created_at, seen_at FROM briefs WHERE kind NOT IN ('早报', '晚间整理', '周回顾', '月报', '年度回顾') ORDER BY on_date DESC, id DESC LIMIT $1",
-                limit,
+                fetch_limit,
             )
         elif kind == "周期简报":
             rows = await conn.fetch(
                 "SELECT id, kind, slug, on_date, title, body, waiting, run_id, created_at, seen_at FROM briefs WHERE kind IN ('早报', '晚间整理', '周回顾', '月报', '年度回顾') ORDER BY on_date DESC, id DESC LIMIT $1",
-                limit,
+                fetch_limit,
             )
         elif kind in MAKING_BASE_KINDS:
             rows = await conn.fetch(
                 "SELECT id, kind, slug, on_date, title, body, waiting, run_id, created_at, seen_at FROM briefs WHERE (kind=$1 OR kind LIKE $1 || '·%') ORDER BY on_date DESC, id DESC LIMIT $2",
-                kind, limit,
+                kind, fetch_limit,
             )
         else:
             rows = await conn.fetch(
                 "SELECT id, kind, slug, on_date, title, body, waiting, run_id, created_at, seen_at FROM briefs WHERE ($1::text IS NULL OR kind=$1) ORDER BY on_date DESC, id DESC LIMIT $2",
-                kind, limit,
+                kind, fetch_limit,
             )
         run_ids = [r["run_id"] for r in rows if r["run_id"] is not None]
         by_run: dict[int, list[dict[str, Any]]] = {}
@@ -1372,7 +1505,9 @@ async def api_briefs(request: Request, who: Principal) -> Response:
         if is_making:
             _enrich_making_brief_item(item, title, body, base_kind, slug_val)
         briefs_out.append(item)
-    return _json(200, {"briefs": briefs_out})
+        if len(briefs_out) >= limit:
+            break
+    return _json(200, {"briefs": briefs_out, **({"scanned": len(rows)} if q else {})})
 
 
 @api("sealed")
@@ -1418,7 +1553,7 @@ async def api_butler_note_save(request: Request, who: Principal) -> Response:
 IDENTITY_PROJECT = "用户画像与偏好"
 
 
-# ---------- 助手的心跳：她心里挂着的事，她怎么看、做过什么（影子模式：只想不动、不开口） ----------
+# ---------- 虹夏的心跳：她心里挂着的事，她怎么看、做过什么（影子模式：只想不动、不开口） ----------
 
 @api("sealed", owner_only=True)
 async def api_heart(request: Request, who: Principal) -> Response:
@@ -1479,13 +1614,16 @@ async def api_understanding(request: Request, who: Principal) -> Response:
         err = f"年轮暂时读不到：{str(exc)[:120]}"
     async with state.pool.acquire() as conn:
         stats = await butler_items.stats(conn)
-        mine_items = await portrait.listing(conn, state.sealer, daytalk.diary_date(now()))
-    # 2026-11-10 连接：三处「理解」一次给全，网页放在同一页。助手的理解（要用户确认）、思考层的速写和洞察（机器综合）、年轮身份层（所有 agent 看到的）。
+        mine_items = await portrait.listing(conn, state.sealer, daytalk.diary_date(now()), for_editor=True)
+    # 2026-11-10 连接：三处「理解」一次给全，网页放在同一页。虹夏的理解（要用户确认）、思考层的速写和洞察（机器综合）、年轮身份层（所有 agent 看到的）。
     sketch, models = "", []
     if insight.enabled(state.settings):
-        sketch = await insight.brief(state.settings)
+        sketch = await insight.brief(state.settings, pool=state.pool, sealer=state.sealer)
         try:
-            models = [m for m in (await insight.models(state.settings)).get("models", []) if m["id"] != insight.BRIEF_ID]
+            models = [
+                m for m in (await insight.models(state.settings, pool=state.pool, sealer=state.sealer)).get("models", [])
+                if m["id"] != insight.BRIEF_ID
+            ]
         except Exception:  # noqa: BLE001 — 思考层读不到不影响另外两处
             models = []
     return _json(200, {"identity": identity, "identity_error": err, "feedback": stats,
@@ -1502,7 +1640,19 @@ async def api_understanding_insight(request: Request, who: Principal) -> Respons
     if not insight.enabled(state.settings):
         return _json(409, {"error": "insight_off", "detail": "思考层没开"})
     try:
-        m = await insight.models(state.settings, mid)
+        ask_fn = None
+        if insight.uses_native(state.settings):
+            cfg = await state.brain.config()
+            if cfg.ready:
+                async def _ask_native(purpose: str, sys_p: str, usr_p: str) -> str:
+                    cli = butler_llm.LLM(cfg, purpose=purpose)
+                    rep = await cli.chat(cfg.model(deep=True), sys_p, [{"role": "user", "content": usr_p}], [])
+                    return rep.text or ""
+                ask_fn = _ask_native
+        m = await insight.models(
+            state.settings, mid, pool=state.pool, sealer=state.sealer,
+            nenrin=getattr(state, "nenrin", None), ask=ask_fn, today_d=daytalk.diary_date(now()),
+        )
     except Exception as exc:  # noqa: BLE001 — 思考层读不到：说清楚，不当成空白
         log.info("思考层洞察 %s 读不到：%s", mid, str(exc)[:120])
         return _json(502, {"error": "insight", "detail": "思考层暂时读不到，过一会儿再试"})
@@ -1543,8 +1693,34 @@ async def api_butler_note_delete(request: Request, who: Principal) -> Response:
 
 
 
+@api("sealed")
+async def api_attention_rules(request: Request, who: Principal) -> Response:
+    async with state.pool.acquire() as conn:
+        return _json(200, {"rules": await attention.list_rules(conn)})
+
+
+@api("write", owner_only=True)
+async def api_attention_rule_save(request: Request, who: Principal) -> Response:
+    body = await _body(request)
+    async with state.pool.acquire() as conn:
+        row = await attention.upsert_rule(conn, body)
+    await audit(who, "attention_rule", {"id": row["id"], "kind": row["kind"]}, {"ok": True})
+    return _json(200, {"rule": row})
+
+
+@api("write", owner_only=True)
+async def api_attention_rule_delete(request: Request, who: Principal) -> Response:
+    async with state.pool.acquire() as conn:
+        ok = await attention.delete_rule(conn, int(request.path_params["rule_id"]))
+    await audit(who, "attention_rule_delete", {"id": request.path_params["rule_id"]}, {"ok": ok})
+    return _json(200 if ok else 404, {"ok": ok})
+
+
 def routes() -> list[Route]:
     return [
+        Route("/api/attention/rules", api_attention_rules),
+        Route("/api/attention/rules", api_attention_rule_save, methods=["POST"]),
+        Route("/api/attention/rules/{rule_id:int}", api_attention_rule_delete, methods=["DELETE"]),
         Route("/api/butler", api_butler),
         Route("/api/space/decide", api_space_decide),
         Route("/api/butler/config", api_butler_config_get, methods=["GET"]),
@@ -1565,6 +1741,7 @@ def routes() -> list[Route]:
         Route("/api/nijika/inbox", api_nijika_inbox, methods=["GET", "POST"]),
         Route("/api/nijika/making", api_nijika_making, methods=["POST"]),
         *nijika_bridge.build_routes(),
+        *nijika_artifacts.routes(),
         Route("/api/butler/items/{item_id:int}/unclear", api_butler_unclear, methods=["POST"]),
         Route("/api/butler/items/{item_id:int}/verify", api_butler_verify_dispatch, methods=["POST"]),
         Route("/api/butler/items/{item_id:int}/self-verify", api_butler_self_verify, methods=["POST"]),

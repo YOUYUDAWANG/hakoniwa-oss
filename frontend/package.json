@@ -17,6 +17,8 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
+    "build:space": "node build-space.mjs",
+    "build:all": "node build.mjs && node build-space.mjs",
     "check": "tsc --noEmit"
   }
 }

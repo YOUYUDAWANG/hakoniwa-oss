@@ -1,4 +1,4 @@
-// 定事卡：助手带着结果请你定一件事（2026-11-10，设计稿 docs/plans/say-things-20261110.md）。
+// 定事卡：虹夏带着结果请你定一件事（2026-11-10，设计稿 docs/plans/say-things-20261110.md）。
 // butler_items 里等你定的事只有这一种画法：她窗口的「等你定」、经典页、今天里的提醒都用它。
 // 从上到下：来源和缓急 → 一句结论 → 她做了什么 → 可展开的逐条依据 → 最多三个写明结果的选项 → 下面一行别的动作。
 // 服务器确认之后才改界面：点了先等结果，成了收成一行「已定」（能撤销的带撤销），失败时卡片原样留着并说明原因。
@@ -12,7 +12,7 @@ const add = (node, ...kids) => { node.append(...kids.flat(Infinity).filter((k) =
 export const MUTE_REASON = '这类别再问';   // 和 brain/items.py 的 MUTE_REASON 一致
 export const SHOWN = 3;                     // 「等你定」一次摆开几张，其余收成「还有 N 件不急的」
 
-const SOURCE_BY_KEY = [['reach:', '想找你聊聊'], ['brought:', '她带给你的'], ['renew:', '订阅续费'], ['charge-big:', '大额扣费'], ['mail-todo:', '来信'], ['hands_on:', '要你亲手做']];
+const SOURCE_BY_KEY = [['reach:', '想找你聊聊'], ['brought:', '她带给你的'], ['renew:', '订阅续费'], ['charge-big:', '大额扣费'], ['mail-todo:', '来信'], ['hands_on:', '要你亲手做'], ['commit:rec:', '录音里的约定'], ['commit:mail:', '来信里的约定'], ['commit:', '约定提炼']];
 const SOURCE_BY_KIND = { 叩问: '想请你拿主意', 派活: '要交给别人办的', 结案: '待办收尾', 回填: '补记录时发现的', 整理: '整理时发现的', 联系: '联系人', 目标: '目标', 提醒: '提醒', 待办: '待办', 记录: '记录' };
 const OUTCOME = { done: '做完了', drop: '不再做', rewrite: '改写剩下的' };
 
@@ -83,34 +83,31 @@ function evidenceFold(i, openIds, foldTitle = '') {
   return fold;
 }
 
-// 只有真正的远程桌面地址才算「她的屏幕」；普通箱庭页与 /api/connect/ OAuth 跳转分开处理
-export function isHerScreen(url) {
-  try {
-    const u = new URL(url, location.href);
-    return u.origin === location.origin && (u.hash === '#/space/screen' || u.hash.startsWith('#/space/screen?'));
-  } catch { return false; }
-}
 export function isOwnPage(url) {
   try { const u = new URL(url, location.href); return u.origin === location.origin && u.hash.startsWith('#/'); } catch { return false; }
 }
 function isOwnConnectPath(url) {
   try { const u = new URL(url, location.href); return u.origin === location.origin && u.pathname.startsWith('/api/connect/'); } catch { return false; }
 }
-// 要他自己去别家网站或箱庭设置动手的直达链接：区分远程屏幕、站内设置、OAuth 授权与外部网站
+// 要他自己去别家网站或箱庭设置动手的直达链接：区分站内设置、OAuth 授权与外部网站
 export function goLabel(url) {
-  if (isHerScreen(url)) return '去远程屏幕 ›';
   if (isOwnConnectPath(url)) return '前往授权 ↗';
   if (isOwnPage(url)) {
     try {
       const h = new URL(url, location.href).hash;
       if (h.startsWith('#/settings')) return '去箱庭设置 ›';
+      if (h.startsWith('#/space/workshop') || h.startsWith('#/space/t3')) return '去工坊看原会话 ›';
     } catch { /* ignore */ }
     return '去对应页面 ›';
   }
   try { return `打开 ${new URL(url).hostname.replace(/^www\./, '')} ↗`; } catch { return '打开网页 ↗'; }
 }
 const goLink = (url) => (isOwnPage(url)
-  ? el('a', { class: 'say-go', href: new URL(url, location.href).hash }, goLabel(url))
+  ? el('a', {
+      class: 'say-go',
+      href: new URL(url, location.href).hash,
+      onclick: (e) => { try { e.currentTarget.closest('dialog')?.close(); } catch { /* ignore */ } },
+    }, goLabel(url))
   : el('a', { class: 'say-go', href: url, target: '_blank', rel: 'noopener noreferrer' }, goLabel(url)));
 
 /** 定完以后的那一行：✓ 已定：……，能撤销的带撤销；要他自己去别家网站动手的，直达链接就放在这一行。 */
@@ -192,14 +189,7 @@ export function sayCard(i, { primary = false, onReply = null, onOpenChat = null,
     else {
       settle(sayDone(`${it.status === 'partial' ? '部分办成' : it.status === 'running' ? '在办了' : '已定'}：${label}`, { sub: [nextLine(label) || title, result].filter(Boolean).join(' · '), undo: canUndo(it), go: chosen(label).url || '' }), it, 'accepted');
       const go = chosen(label).url || '';
-      if (decision === 'accept' && isHerScreen(go)) {
-        location.hash = new URL(go, location.href).hash;   // 仅远程屏幕卡片才触发「去她的屏幕登录」
-        try {
-          window.dispatchEvent(new CustomEvent('hakoniwa:open-her-screen', {
-            detail: { reason: i?.action?.type === 'login_help' ? 'login_help' : 'own_page', site: i?.action?.site || '' },
-          }));
-        } catch { /* ignore */ }
-      } else if (decision === 'accept' && isOwnPage(go)) {
+      if (decision === 'accept' && isOwnPage(go)) {
         location.hash = new URL(go, location.href).hash;
       } else if (decision === 'accept' && isOwnConnectPath(go)) {
         window.open(go, '_blank', 'noopener,noreferrer');
@@ -207,15 +197,22 @@ export function sayCard(i, { primary = false, onReply = null, onOpenChat = null,
     }
   };
   const answer = (text) => async () => {
-    const r = await post(`/api/butler/items/${i.id}/reply`, { answer: text, ...(answerExtra ? answerExtra() : {}) });
+    const r = await post(`/api/butler/items/${i.id}/reply`, { answer: text, ...(answerExtra ? answerExtra() : {}), ...(i.revision ? { expected_revision: i.revision } : {}) });
     if (onAnswered) onAnswered(r.item || i, r.run, text);
     const after = r.run ? (followRun ? '' : '她接着办，结果在聊天里') : '回答存好了，她这会儿没接着办（管家没开）';
     const row = sayDone(`已回答：${text}`, {
       sub: [nextLine(text), after].filter(Boolean).join(' · '),
       go: chosen(text).url || '',
       // r.thread：回答接进了哪段对话（2026-11-15 起接回她提问的那段，不再每答一次新开一段）
-      link: onOpenChat ? { label: r.run && followRun ? '去聊天看全文' : '去聊天看', fn: () => onOpenChat(r.item || i, r.run, r.thread) } : null,
+      link: onOpenChat && Number.isSafeInteger(r.thread) && r.thread > 0 ? { label: r.run && followRun ? '去聊天看全文' : '去聊天看', fn: () => onOpenChat(r.item || i, r.run, r.thread) } : null,
     });
+    // 只认这次回答的正式回执。看全文仍是纯导航，接着聊不会代发。
+    if (onOpenChat && followRun && r.processing === 'started' && r.item?.id === i.id &&
+        r.item.status === 'accepted' && r.item.action?.type === 'inquire' && r.item.action.answer === text.trim() &&
+        [i.id, r.thread, r.run, r.message_id].every(n => Number.isSafeInteger(n) && n > 0)) {
+      const ctx = {itemId: i.id, messageId: r.message_id, title: cleanPreview(r.item.title), answer: r.item.action.answer};
+      row.append(link('就这条接着聊', () => onOpenChat(r.item, r.run, r.thread, ctx)));
+    }
     settle(row, r.item || i, 'answered');
     if (r.run && followRun) followRun(r.run, row);
   };
@@ -242,16 +239,24 @@ export function sayCard(i, { primary = false, onReply = null, onOpenChat = null,
   const hasLater = options.some((o) => o.does === 'later');
   const link = (label, fn, attrs = {}) => { const b = el('button', { type: 'button', class: 'say-link', ...attrs, onclick: () => fn(b) }, label); return b; };
 
-  // 没有交给聊天的办法时（经典页），提问可以就地回一句
-  const inlineReply = () => {
+  // 提问（inquire）一律走 /reply 就地回答并结案，不被跳去自由聊天的 onReply 劫持；
+  // 非提问卡（提案）的「换个说法告诉她」仍交给 onReply 唤出对话。
+  let inlineBox = null;
+  const makeInlineReply = ({ solid = false } = {}) => {
     const input = el('input', { type: 'text', class: 'ui-input', placeholder: '用你自己的话回她', 'aria-label': '用你自己的话回她' });
-    const send = el('button', { type: 'button', class: 'btn sm quiet', onclick: () => { const v = input.value.trim(); if (!v) { input.focus(); return; } run(send, answer(v)); } }, '回她');
+    const send = el('button', { type: 'button', class: solid ? 'btn' : 'btn sm quiet', onclick: () => { const v = input.value.trim(); if (!v) { input.focus(); return; } run(send, answer(v)); } }, '回她');
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); send.click(); } });
-    const box = el('div', { class: 'say-reply' }, input, send);
-    more.after(box);
-    input.focus();
+    return { box: el('div', { class: 'say-reply' }, input, send), input };
   };
-  const reply = onReply ? () => onReply(i) : question ? (b) => { b.hidden = true; inlineReply(); } : null;
+  const openInlineReply = () => {
+    if (!inlineBox) {
+      inlineBox = makeInlineReply();
+      more.after(inlineBox.box);
+    }
+    inlineBox.input.focus();
+  };
+  const directReply = question && !options.length ? makeInlineReply({ solid: primary }) : null;
+  const reply = question ? openInlineReply : (onReply ? () => onReply(i) : null);
 
   const opener = /^(reach|brought):/.test(String(i.key || ''));   // 她先开口、她带来的东西：是聊天的话头，回她一句就好
   const more = el('div', { class: 'say-more' },
@@ -260,6 +265,14 @@ export function sayCard(i, { primary = false, onReply = null, onOpenChat = null,
     hasLater ? null : link('以后再说', (b) => run(b, decide('以后再说', 'later'))),
     opener ? link('不用回了', (b) => run(b, decide('不用回了', 'reject'))) : link('这类事别再问我', (b) => run(b, decide('不办', 'reject', { reason: MUTE_REASON })), { title: `「${sourceText(i) || i.kind || '这一类'}」这类事 90 天内不再问你；点了可以撤销` }));
 
+  const optsRow = options.length
+    ? el('div', { class: stacked ? 'say-opts is-stacked' : 'say-opts' }, options.flatMap(optionBtn))
+    : directReply
+      ? directReply.box
+      : reply
+        ? el('div', { class: 'say-opts' }, el('button', { type: 'button', class: primary ? 'btn' : 'btn quiet', onclick: (e) => reply(e.currentTarget) }, '回她一句'))
+        : null;
+
   add(card,
     head ? el('div', { class: 'say-eyebrow' }, sourceText(i) ? el('span', {}, sourceText(i)) : null, urgency(i), thoughtAt(i)) : null,
     head ? el('h3', { class: 'say-title' }, title) : null,
@@ -267,9 +280,7 @@ export function sayCard(i, { primary = false, onReply = null, onOpenChat = null,
     evidenceFold(i, openIds, foldTitle),
     batch ? el('details', { class: 'ui-disclosure say-fold', open: true }, el('summary', {}, `勾选要办的（${batch.children.length} 项）`), batch) : null,
     (i.changed || []).length ? el('p', { class: 'say-note' }, `提出以后，有 ${i.changed.length} 条相关记录更新过`) : null,
-    el('div', { class: stacked ? 'say-opts is-stacked' : 'say-opts' },
-      options.length ? options.flatMap(optionBtn)
-        : reply ? el('button', { type: 'button', class: primary ? 'btn' : 'btn quiet', onclick: (e) => reply(e.currentTarget) }, '回她一句') : null),
+    optsRow,
     more,
     error);
   return card;

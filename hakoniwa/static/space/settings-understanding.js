@@ -66,7 +66,9 @@ function renderIdentitySection(u, reload) {
     list);
 }
 
-function renderNotesSection(notes, reload, uiState) {
+function renderNotesSection(notesData, reload, uiState) {
+  const notes = Array.isArray(notesData) ? notesData : (Array.isArray(notesData?.notes) ? notesData.notes : []);
+  const notesError = !Array.isArray(notesData) && notesData?.error ? String(notesData.error) : '';
   let query = uiState.query || '';
   let showAll = Boolean(uiState.showAll);
   const listHost = el('div', {});
@@ -91,7 +93,7 @@ function renderNotesSection(notes, reload, uiState) {
       ? notes.filter((n) => `${n.body || ''} ${n.key || ''}`.toLowerCase().includes(query))
       : notes;
     if (!matched.length) {
-      listHost.replaceChildren(el('p', { class: 'hint' }, query ? '没有找到匹配的笔记。' : '还没有观察笔记。'));
+      listHost.replaceChildren(notesError ? el('p', { class: 'sp-set-err' }, notesError) : el('p', { class: 'hint' }, query ? '没有找到匹配的笔记。' : '还没有观察笔记。'));
       return;
     }
     const visible = (query || showAll) ? matched : matched.slice(0, NOTES_PREVIEW);
@@ -138,6 +140,7 @@ function renderNotesSection(notes, reload, uiState) {
       el('span', { class: 'sp-set-count num' }, `${notes.length} 条`),
       el('button', { type: 'button', class: 'sp-set-pill-btn sp-set-head-act', onclick: addEd.toggle }, '+ 补充一条')),
     addEd.box,
+    notesError && notes.length ? el('p', { class: 'sp-set-err' }, notesError) : null,
     notes.length > NOTES_PREVIEW ? searchIn : null,
     listHost);
 }
@@ -225,26 +228,187 @@ function renderFeedbackFold(feedback) {
         ].filter(Boolean).join(' · ')))))));
 }
 
+function renderPortraitSection(portrait, reload, uiState) {
+  const items = Array.isArray(portrait?.items) ? portrait.items.filter((it) => it.status !== 'dropped') : [];
+  if (!items.length) return null;
+  const facets = portrait?.facets || {};
+  const isPending = (it) => it.status === 'proposed' || it.status === 'pending';
+  const itemText = (it) => it.text ?? it.words ?? '';
+  const itemShared = (it) => Boolean(it.share ?? it.shared);
+  const pending = items.filter(isPending);
+  const active = items.filter((it) => !isPending(it));
+  const ordered = [...pending, ...active];
+  const statusLabel = { proposed: '待确认', pending: '待确认', confirmed: '已确认', corrected: '已纠正' };
+  const listHost = el('div', {});
+  let moreBtn = null;
+
+  const paint = () => {
+    const shown = uiState.showAllPortrait ? ordered : ordered.slice(0, NOTES_PREVIEW);
+    const list = shown.length
+      ? el('ul', { class: 'sp-set-list' }, ...shown.map((it) => {
+        const fMeta = facets[it.facet] || {};
+        const bodyText = itemText(it);
+        const shared = itemShared(it);
+        const canShare = Boolean(it.can_share ?? fMeta.can_share);
+        const quotes = Array.isArray(it.quotes) ? it.quotes.filter((q) => q && (q.quote || q.text)) : [];
+        const quotesBox = quotes.length
+          ? el('div', { class: 'sp-set-quotes', hidden: true }, ...quotes.slice(-4).map((q) => el('p', { class: 'sp-set-quote-line' },
+            q.date ? el('span', { class: 'sp-set-quote-date num' }, String(q.date).slice(0, 10)) : null,
+            String(q.quote || q.text || ''))))
+          : null;
+        const ed = inlineEditor(bodyText, async (words) => {
+          await post(`/api/portrait/${it.id}`, { verdict: 'correct', words });
+          toast('已按你的说法更新');
+          reload();
+        }, '保存纠正');
+        const acts = [];
+        if (isPending(it)) {
+          acts.push(el('button', {
+            type: 'button', class: 'sp-set-pill-btn is-accent',
+            onclick: async (ev) => {
+              ev.currentTarget.disabled = true;
+              try { await post(`/api/portrait/${it.id}`, { verdict: 'confirm' }); toast('已确认'); reload(); }
+              catch (err) { ev.currentTarget.disabled = false; toast(err?.message || '操作失败', 'error'); }
+            },
+          }, '确认'));
+        } else if (it.status === 'confirmed' && canShare) {
+          acts.push(el('button', {
+            type: 'button', class: 'sp-set-pill-btn', 'aria-pressed': String(shared),
+            onclick: async (ev) => {
+              ev.currentTarget.disabled = true;
+              try {
+                await post(`/api/portrait/${it.id}`, { share: !shared });
+                toast(shared ? '已从年轮收回' : '已同步到年轮');
+                reload();
+              } catch (err) { ev.currentTarget.disabled = false; toast(err?.message || '操作失败', 'error'); }
+            },
+          }, shared ? '收回年轮' : '同步年轮'));
+        }
+        if (quotesBox) {
+          acts.push(el('button', {
+            type: 'button', class: 'sp-set-pill-btn', 'aria-expanded': 'false',
+            onclick: (ev) => {
+              quotesBox.hidden = !quotesBox.hidden;
+              ev.currentTarget.setAttribute('aria-expanded', String(!quotesBox.hidden));
+              ev.currentTarget.setAttribute('aria-pressed', String(!quotesBox.hidden));
+            },
+          }, '依据'));
+        }
+        acts.push(el('button', { type: 'button', class: 'sp-set-pill-btn', onclick: ed.toggle }, '改'));
+        acts.push(el('button', {
+          type: 'button', class: 'sp-set-pill-btn is-danger',
+          onclick: async (ev) => {
+            if (!await confirmDialog('让小夏删掉这条画像理解？', { detail: bodyText, confirm: '删掉', destructive: true })) return;
+            ev.currentTarget.disabled = true;
+            try { await post(`/api/portrait/${it.id}`, { verdict: 'drop' }); toast('已删除'); reload(); }
+            catch (err) { ev.currentTarget.disabled = false; toast(err?.message || '删不掉', 'error'); }
+          },
+        }, '删'));
+        return el('li', { class: 'sp-set-item' },
+          el('div', { class: 'sp-set-row' },
+            el('div', { class: 'sp-set-row-copy' },
+              el('span', { class: 'sp-set-row-title' }, bodyText),
+              el('span', { class: 'sp-set-row-sub num' }, [fMeta.label || it.facet_label || it.facet, statusLabel[it.status] || it.status, shared ? '已同步年轮' : '仅箱庭'].filter(Boolean).join(' · '))),
+            el('div', { class: 'sp-set-row-acts' }, ...acts)),
+          quotesBox,
+          ed.box);
+      }))
+      : el('p', { class: 'hint' }, '还没有小夏整理的画像条目。');
+    listHost.replaceChildren(list);
+    if (moreBtn) moreBtn.textContent = uiState.showAllPortrait ? '收起' : `展开全部 ${items.length} 条`;
+  };
+
+  if (items.length > NOTES_PREVIEW) {
+    moreBtn = el('button', {
+      type: 'button', class: 'sp-set-pill-btn sp-set-head-act',
+      onclick: () => { uiState.showAllPortrait = !uiState.showAllPortrait; paint(); },
+    }, '');
+  }
+  paint();
+
+  return el('section', { class: 'sp-set-sec' },
+    el('div', { class: 'sp-set-sec-head' },
+      el('h2', {}, '小夏对你的画像'),
+      el('span', { class: 'sp-set-count num' }, `${items.length} 条${pending.length ? `（待确认 ${pending.length}）` : ''}`),
+      moreBtn),
+    listHost);
+}
+
+function renderInsightSection(ins, uiState) {
+  if (!ins || (!ins.sketch && !(Array.isArray(ins.models) && ins.models.length))) return null;
+  const models = Array.isArray(ins.models) ? ins.models : [];
+  const openSet = uiState.openInsights || (uiState.openInsights = new Set());
+  const rows = models.map((m) => {
+    const body = el('div', { class: 'sp-set-fold-body' }, el('p', { class: 'hint' }, '展开后读取全文…'));
+    const updatedAt = m.updated_at || m.refreshed_at || '';
+    const isReady = Boolean(updatedAt || m.ready || m.stale === false);
+    const metaEl = el('span', { class: 'sp-set-fold-meta num' }, updatedAt ? clock(updatedAt) : (isReady ? '已生成' : '待生成'));
+    let loaded = false;
+    const det = el('details', { class: 'sp-set-fold', 'data-insight-id': m.id },
+      el('summary', {},
+        el('span', {}, m.name || m.id),
+        metaEl),
+      body);
+    const loadFull = async () => {
+      if (loaded) return;
+      loaded = true;
+      try {
+        const full = await api(`/api/understanding/insight/${encodeURIComponent(m.id)}`);
+        const txt = String(full?.content || full?.body || '').trim();
+        const ts = full?.updated_at || full?.refreshed_at || '';
+        if (ts) metaEl.textContent = clock(ts);
+        else if (txt) metaEl.textContent = '已生成';
+        body.replaceChildren(el('pre', { class: 'sp-set-pre' }, txt || '暂无内容'));
+      } catch (err) {
+        loaded = false;
+        body.replaceChildren(el('p', { class: 'sp-set-err' }, err?.message || '读取失败'));
+      }
+    };
+    det.addEventListener('toggle', () => {
+      if (det.open) {
+        openSet.add(m.id);
+        loadFull();
+      } else {
+        openSet.delete(m.id);
+      }
+    });
+    if (openSet.has(m.id)) {
+      det.open = true;
+      loadFull();
+    }
+    return det;
+  });
+  return el('section', { class: 'sp-set-sec' },
+    el('div', { class: 'sp-set-sec-head' },
+      el('h2', {}, '长期画像与周期洞察'),
+      el('span', { class: 'sp-set-count num' }, `${models.length} 份`)),
+    ins.sketch ? el('p', { class: 'sp-set-note' }, ins.sketch) : null,
+    rows.length ? el('div', { class: 'sp-set-folds' }, ...rows) : null);
+}
+
 export function createUnderstandingPanel() {
   const host = el('div', { class: 'sp-set-stack' }, el('p', { class: 'sp-set-loading' }, '读取画像与规则…'));
-  const notesUiState = { query: '', showAll: false };
+  const notesUiState = { query: '', showAll: false, showAllPortrait: false, openInsights: new Set() };
 
   const load = async () => {
-    const scroller = host.closest('.sp-set-body') || host.parentElement;
+    const scroller = host.closest('.subtab-panel') || host.closest('.sp-set-body') || host.parentElement;
     const prevScroll = scroller ? scroller.scrollTop : 0;
     try {
       const [u, n, att] = await Promise.all([
         api('/api/understanding').catch((e) => ({ identity: [], identity_error: e?.message || '读取失败', feedback: {} })),
-        api('/api/butler/notes').catch(() => ({ notes: [] })),
+        api('/api/butler/notes').catch((e) => ({ notes: [], error: e?.message || '观察笔记暂时读不到' })),
         api('/api/attention/rules').catch((e) => ({ rules: [], error: e?.message })),
       ]);
       host.replaceChildren(...[
         renderIdentitySection(u, load),
-        renderNotesSection(n.notes || [], load, notesUiState),
+        renderPortraitSection(u.portrait, load, notesUiState),
+        renderInsightSection(u.insight, notesUiState),
+        renderNotesSection(n, load, notesUiState),
         renderAttentionSection(att, load),
         renderFeedbackFold(u.feedback),
       ].filter(Boolean));
       if (scroller && prevScroll > 0) {
+        scroller.scrollTop = prevScroll;
         requestAnimationFrame(() => { scroller.scrollTop = prevScroll; });
       }
     } catch (err) {

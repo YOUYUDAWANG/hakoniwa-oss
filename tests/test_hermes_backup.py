@@ -1,4 +1,4 @@
-"""阶段 1：家里 agent_host_15 助手 Hermes 会话库加密备份的端到端与单元测试。"""
+"""阶段 1：家里 WSL 虹夏 Hermes 会话库加密备份的端到端与单元测试。"""
 
 from __future__ import annotations
 
@@ -21,10 +21,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_wsl_backup_module():
-    wsl_dir = str(ROOT / "deploy" / "agent_host_15")
+    wsl_dir = str(ROOT / "deploy" / "runtime")
     if wsl_dir not in sys.path:
         sys.path.insert(0, wsl_dir)
-    spec = importlib.util.spec_from_file_location("hermes_backup_mod", ROOT / "deploy" / "agent_host_15" / "hermes-backup.py")
+    spec = importlib.util.spec_from_file_location("hermes_backup_mod", ROOT / "deploy" / "runtime" / "hermes-backup.py")
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -50,6 +50,7 @@ def test_pack_hermes_uses_sqlite_backup_and_excludes_secrets(tmp_path: Path):
     (hdir / "SOUL.md").write_text("soul content", encoding="utf-8")
     (hdir / "config.yaml").write_text("model: test\n", encoding="utf-8")
     (hdir / "nijika_main_session.json").write_text('{"id":"s1"}', encoding="utf-8")
+    (hdir / "nijika_frozen_prefixes.json").write_text('{"s1":{"epoch":1}}', encoding="utf-8")
     (hdir / ".env").write_text("SECRET=never-leave-host\n", encoding="utf-8")
     (hdir / "auth.json").write_text('{"token":"secret"}', encoding="utf-8")
     (hdir / "SOUL.md.bak-20261113").write_text("old", encoding="utf-8")
@@ -70,7 +71,8 @@ def test_pack_hermes_uses_sqlite_backup_and_excludes_secrets(tmp_path: Path):
         names = set(tf.getnames())
     assert "state.db" in names
     assert "SOUL.md" in names
-    assert "config.yaml" in names
+    assert "config.yaml" not in names
+    assert "nijika_frozen_prefixes.json" in names
     assert "memories/m1.md" in names
     assert "plugins/ok.py" in names
     assert ".env" not in names
@@ -90,6 +92,24 @@ def test_pack_hermes_uses_sqlite_backup_and_excludes_secrets(tmp_path: Path):
         assert rc.execute("SELECT body FROM messages WHERE id = 1").fetchone()[0] == "hello"
     finally:
         rc.close()
+
+
+def test_role_database_is_backed_up_and_restores_its_own_history(tmp_path):
+    mod = _load_wsl_backup_module()
+    home = tmp_path / "home"
+    rel = Path("persona-state") / ("card_" + "a" * 24) / "state.db"
+    (home / rel.parent).mkdir(parents=True)
+    for file, word in [(Path("state.db"), "main"), (rel, "role")]:
+        with sqlite3.connect(home / file) as conn:
+            conn.execute("CREATE TABLE messages(body text)")
+            conn.execute("INSERT INTO messages VALUES (?)", [word])
+    archive = tmp_path / "snapshot.tar.gz"
+    assert mod.pack_hermes(home, archive)["sqlite"] == 2
+    with tarfile.open(archive) as tf:
+        tf.extractall(tmp_path / "restored", filter="data")
+    for file, word in [(Path("state.db"), "main"), (rel, "role")]:
+        with sqlite3.connect(tmp_path / "restored" / file) as conn:
+            assert conn.execute("SELECT body FROM messages").fetchone() == (word,)
 
 
 def test_prune_hermes_backups_keeps_7_daily_and_4_sundays(tmp_path: Path):
@@ -185,8 +205,8 @@ async def test_bridge_backup_endpoint_seals_writes_heartbeat_and_health(settings
     # 4. 桥有记录后，/health/deep 的 jobs_registry.health 显示 hermes-backup 为 ok
     async with pool.acquire() as conn:
         await conn.execute(
-            "INSERT INTO nijika_bridge_state(id, host, last_seen_at) VALUES (1, 'agent_host_15-nijika', now()) "
-            "ON CONFLICT (id) DO UPDATE SET host = 'agent_host_15-nijika', last_seen_at = now()"
+            "INSERT INTO nijika_bridge_state(id, host, last_seen_at) VALUES (1, 'wsl-nijika', now()) "
+            "ON CONFLICT (id) DO UPDATE SET host = 'wsl-nijika', last_seen_at = now()"
         )
         h1 = await jobs_registry.health(conn, {})
         await conn.execute("UPDATE nijika_bridge_state SET host = '', last_seen_at = 'epoch' WHERE id = 1")

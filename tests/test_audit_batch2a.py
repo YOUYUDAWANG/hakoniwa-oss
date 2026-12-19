@@ -19,7 +19,7 @@ def test_agent_ui_recognizes_hakoniwa_nijika_action_record():
         "hakoniwa_nijika_action",
         {"op": "record", "action": {"type": "add", "collection": "transactions", "data": {"amount": 100}}},
     )
-    assert ref2 == {"kind": "page", "page": "ledger"}
+    assert ref2 == {"kind": "page", "page": "economy", "track": "personal"}
     # suggest 不是直接写入，不产生页面写入指针
     assert agent_ui.tool_ui_reference(
         "hakoniwa_nijika_action",

@@ -18,6 +18,10 @@ _SECRET_LITERAL_RE = re.compile(
 )
 
 _SKIP_PREFIXES = ("hakoniwa/static/vendor/", "hakoniwa/static/agent-ui/")
+_SECRET_SCAN_EXTS = (
+    ".py", ".js", ".ts", ".tsx", ".sh", ".sql", ".json", ".yaml", ".yml",
+    ".swift", ".plist", ".entitlements", ".xcconfig", ".toml",
+)
 
 
 def _repo_source_files() -> list[str]:
@@ -35,7 +39,7 @@ def test_no_hardcoded_secrets_in_tracked_code():
     """Repository must never contain hardcoded private keys or production API keys."""
     hits: list[str] = []
     for rel in ps.tracked_files():
-        if not rel.endswith((".py", ".js", ".ts", ".tsx", ".sh", ".sql", ".json", ".yaml", ".yml")):
+        if not rel.endswith(_SECRET_SCAN_EXTS):
             continue
         if rel.startswith("tests/"):
             continue

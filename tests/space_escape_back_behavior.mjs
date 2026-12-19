@@ -1,4 +1,4 @@
-// 按 Esc 退出到上一层（2026-11-14 需求说明：「我希望esc键可以退出到上一层」）。
+// 按 Esc 退出到上一层（2026-11-14 需求：「我希望esc键可以退出到上一层」）。
 // 夹具页把新空间真的画出来：台面 ↔ 整页对话 ↔ 听歌，菜单和右栏先收一层，打字时不换页。
 // 用法：node tests/space_escape_back_behavior.mjs
 import assert from 'node:assert/strict';
@@ -126,7 +126,7 @@ async function boot(page, hash) {
   await page.evaluate(() => localStorage.removeItem('hk.space.shortcuts.v1'));
 }
 
-const TABS = 'desk,music,talk,economy,review,projects,fleet,sanctuary,calendar,mail,gallery,atelier,cinema';
+const TABS = 'desk,music,talk,calendar,mail,economy,projects,review,gallery,cinema,fleet,screen,sanctuary,books';
 
 try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
@@ -215,7 +215,7 @@ try {
   assert.equal(now.menu, false);
   assert.equal(now.posture, 'music', '菜单开着时第一次 Esc 只关菜单');
 
-  await page.locator('.sp-vinyl-pod .sp-chip-btn', { hasText: '接下来' }).click();
+  await page.locator('.sp-vinyl-pod .sp-chip-btn', { hasText: '播放列表' }).click();
   await page.waitForFunction(() => {
     const right = document.querySelector('.spm-right');
     return Boolean(right && !right.hidden);
@@ -341,12 +341,10 @@ try {
 
   async function openBackRow() {
     await page.locator('.sp-settings-link').click();
-    await page.waitForSelector('dialog.sp-settings[open]');
-    await page.waitForSelector('.sp-hk-panel .sp-hk-row', { timeout: 15000 });
-    const tab = page.locator('dialog.sp-settings .subtabs > button', { hasText: '快捷键' });
-    if (await tab.count()) await tab.click();
-    const row = page.locator('.sp-hk-row', { hasText: '回到上一层' });
-    await row.waitFor();
+    const settings = page.locator('dialog.sp-settings[open]');
+    await settings.getByRole('tab', { name: '快捷键', exact: true }).click();
+    const row = settings.locator('.sp-hk-row', { hasText: '回到上一层' });
+    await row.waitFor({ timeout: 15000 });
     return row;
   }
 
@@ -361,7 +359,6 @@ try {
     const chord = line?.querySelector('.sp-hk-chord');
     return chord && !chord.classList.contains('is-capturing') && chord.textContent.trim() === 'Esc';
   });
-  row = page.locator('.sp-hk-row', { hasText: '回到上一层' });
   await row.locator('.sp-hk-chord').click();
   await page.waitForSelector('.sp-hk-chord.is-capturing');
   await page.keyboard.press('b');
@@ -382,7 +379,8 @@ try {
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'desk');
 
   row = await openBackRow();
-  await row.locator('button', { hasText: '默认' }).click();
+  await row.hover();
+  await row.getByRole('button', { name: '恢复「回到上一层」默认快捷键' }).click();
   await page.waitForFunction(() => {
     const line = [...document.querySelectorAll('.sp-hk-row')].find((r) => r.textContent.includes('回到上一层'));
     return line?.querySelector('.sp-hk-chord')?.textContent?.trim() === 'Esc';

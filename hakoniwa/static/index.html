@@ -4,12 +4,26 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#141210">
 <script>
 try {
-  const th = localStorage.getItem('hk-theme');
-  if (th === 'light' || th === 'dark') {
-    document.querySelector('meta[name="color-scheme"]').content = th;
-    document.documentElement.dataset.theme = th;
+  const spApp = localStorage.getItem('hk.space.appearance');
+  const inSpace = !location.hash || location.hash === '#/' || location.hash.startsWith('#/space');
+  if (inSpace) {
+    const resolved = spApp === 'light'
+      ? 'light'
+      : (spApp === 'auto' && window.matchMedia && !window.matchMedia('(prefers-color-scheme: dark)').matches ? 'light' : 'dark');
+    document.documentElement.dataset.spaceAppearance = resolved;
+    document.documentElement.dataset.theme = resolved;
+    document.querySelector('meta[name="color-scheme"]').content = resolved;
+    document.querySelector('meta[name="theme-color"]').content = resolved === 'light' ? '#F6F4F0' : '#141210';
+  } else {
+    const th = localStorage.getItem('hk-theme');
+    if (th === 'light' || th === 'dark') {
+      document.querySelector('meta[name="color-scheme"]').content = th;
+      document.documentElement.dataset.theme = th;
+      document.querySelector('meta[name="theme-color"]').content = th === 'light' ? '#F6F4F0' : '#141210';
+    }
   }
   const sk = localStorage.getItem('hk-skin') || 'nijika';
   document.documentElement.dataset.skin = sk;
@@ -19,8 +33,6 @@ try {
 </script>
 <title>箱庭 · Hakoniwa</title>
 <meta name="description" content="箱庭（Hakoniwa）：以我为中心的个人数字空间与生活操作系统，统一理顺日常、经历轨迹、认知沉淀、目标、人脉、账本、项目、健康与资源。">
-<meta name="theme-color" content="#F7F5F2" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#141210" media="(prefers-color-scheme: dark)">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">

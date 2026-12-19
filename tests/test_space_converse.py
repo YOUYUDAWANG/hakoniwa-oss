@@ -1,4 +1,4 @@
-"""新空间（#/space）底部对话：必须显示助手的真回复，不许用写死的成功话兜底。
+"""新空间（#/space）底部对话：必须显示虹夏的真回复，不许用写死的成功话兜底。
 
 2026-11-12 线上事故：/api/butler/run 返回 {"run": 编号}，前端当对象读，取不到回复，
 每句都回「已经替你办妥啦！」，她实际回的 550 字被丢掉。纯逻辑在 static/space/converse-core.js，这里用 node 直接跑。"""
@@ -36,7 +36,7 @@ def test_talk_stays_on_the_current_view():
     parts = (SPACE / "music-parts.js").read_text(encoding="utf-8")
     css = (SPACE / "space-clear.css").read_text(encoding="utf-8")
     assert "createSpaceTalkController" in shell and "postureAfterHash" in shell and "postureInHash" in shell
-    # 侧面那颗对话按钮 2026-11-16 删了（需求说明：「左边的这个对话图标可以删掉」，别的页也选了「全部删掉」）；只剩顶栏「说话」和 ⌘K
+    # 侧面那颗对话按钮 2026-11-16 删了（需求：「左边的这个对话图标可以删掉」，别的页也选了「全部删掉」）；只剩顶栏「说话」和 ⌘K
     assert "sp-chat-edge" not in shell and "sideChatBtn" not in shell
     assert "spIcon('speak'), el('span', {}, '说话')" in shell
     assert "if (!fromHash) return;" in shell and "resolvePosture(postureAfterHash(" in shell
@@ -51,9 +51,8 @@ def test_talk_stays_on_the_current_view():
     assert "songTalkContext(s, { autoSend: true })" not in parts
     assert "musicAuto.say('about')" in parts and "music-lyric-model.js" in parts
     # 浮层保持主干的底和听歌页让位，叫出来时浮在内容上（不是钉死在窗口上）
-    assert "bottom: 170px" in css and "bottom: 82px" in css
-    dock = css.split("和助手说话的那一栏", 1)[1].split("@keyframes spDockIn", 1)[0]
-    assert "blur(22px)" in css and "position: fixed" not in dock
+    dock = css.split("/* ---------- 和虹夏说话的那一栏", 1)[1].split("@keyframes spDockIn", 1)[0]
+    assert "--sp-blur:" in css and "position: fixed" not in dock
 
 
 def test_omni_converse_reads_real_reply_and_keeps_thread():
@@ -66,24 +65,29 @@ def test_omni_converse_reads_real_reply_and_keeps_thread():
     # 点「新的一段」就不接（fresh）；接着哪段写在气泡上
     assert "/api/chat/current" in src and "/api/chat/threads?limit=1" not in src
     assert "thread_id: chatThread" in src and "fresh: freshNext" in src and "接着「" in src and "新的一段" in src
-    # 用户 2026-11-16「同一段，那句照旧隔离」：每一句都带着当时的页面话题
-    assert "scope: draft.state.scope" in src
+    # 2026-12-01 回归：邮件页带去对话、加日历、拟草稿与 getTalkContext 共享同一 threadTalkContext，
+    # 保证 scope 与 focus.collection='mail' 一致且不再往用户可见输入里塞内部 mail_id=
+    mail_js = (SPACE / "mail-view.js").read_text(encoding="utf-8")
+    assert "function threadTalkContext(" in mail_js
+    assert mail_js.count("threadTalkContext(") >= 5
+    assert "collection: 'mail'" in mail_js
+    assert "mail_id=${" not in mail_js
 
 
 def test_talk_page_is_its_own_entry_with_full_history_and_attachments():
     """用户 2026-11-12：「有时候就想要一整页的对话 想要 我能给他发图片」「用入口来区分形态 不要强行融合」。
     整页对话是新空间里单独的一个界面：有自己的入口和输入栏，回复不折叠，能发图片。"""
     shell = (SPACE / "space-shell.js").read_text(encoding="utf-8")
-    # 2026-11-13 顶部拆成九个入口后，整页对话是第 3 个；数字键按入口表的顺序走，不再一个个写死
-    assert "['talk', '3'," in shell and "createAskView" in shell and "createTalkView" not in shell
+    loader = (SPACE / "space-loader.js").read_text(encoding="utf-8")
+    assert "createAskView" in shell and "createTalkView" not in shell
     # 2026-11-14 快捷键可在设置里改：姿态键走 postureChord / eventMatchesChord，不再写死 numKey === e.key
-    assert "postureChord" in shell and "eventMatchesChord" in shell and "if (byKey) switchPosture(byKey[0]);" in shell
+    assert "postureChord" in shell and "eventMatchesChord" in shell and "if (byKey) {" in shell and "switchPosture(byKey[0]);" in shell
     # 打字 / IME 组字时不抢 ⌘K 与数字切页（须在 onKeyDown 里、这些快捷键之前判断）
     assert "keysShouldYieldToTyping" in shell
     on_key = shell.split("const onKeyDown = (e) => {", 1)[1].split("\n  };", 1)[0]
     assert on_key.index("keysShouldYieldToTyping(e)") < on_key.index("getBinding('global.chat')")
     assert on_key.index("keysShouldYieldToTyping(e)") < on_key.index("switchPosture(byKey[0])")
-    assert "space-talk.css" in shell
+    assert "space-talk.css" in (shell + loader)
     # 整页对话是新对话页（frontend/src/ask.tsx）：附件走 /api/chat/files，能发图；回复不折叠；有「新对话」。旧页 talk-view.js 11-16 删了
     view = (ROOT / "frontend" / "src" / "ask.tsx").read_text(encoding="utf-8")
     assert "/api/chat/files" in (SPACE / "conversation-draft.js").read_text() and "AttachmentAdapter" in view   # 图片随这一句发出去
@@ -91,15 +95,14 @@ def test_talk_page_is_its_own_entry_with_full_history_and_attachments():
     assert "展开全文" not in view                                                                # 整页里不折叠
     assert "新对话" in view and "ACTIVE_THREAD_KEY" in (SPACE / "converse-core.js").read_text(encoding="utf-8")
     css = (SPACE / "space-talk.css").read_text(encoding="utf-8")
+    ask_css = (ROOT / "frontend" / "src" / "ask.css").read_text(encoding="utf-8")
     assert '[data-posture="talk"] .sp-omni-dock' in css      # 这一页不再叠一条底部对话栏
-    assert "blur(" not in css                                # 整页消息不上磨砂玻璃
-    assert ".sp-talk-threads" in css
-    # 2026-11-13：整页对话的字浮在壁纸上。你的话靠右，没有实心底和描边；页壳仍铺满
-    said = css.split(".sp-talk-said {", 1)[1].split("}", 1)[0]
-    assert "background: transparent" in said and "border: 0" in said and "justify-self: end" in said
-    assert "42rem" in said
-    assert "rgba(28, 25, 23" not in said
-    assert "margin: 0 auto" not in css.split(".sp-talk {", 1)[1].split("}", 1)[0]
+    assert "blur(" not in css                                # 气泡消息不上磨砂玻璃
+    assert ".ask-side" in ask_css
+    # 2026-11-13 / 11-15：整页对话（ask.css）的字浮在壁纸上，你的话靠右，没有实心底和描边
+    said = ask_css.split(".ask-said {", 1)[1].split("}", 1)[0]
+    assert "align-self: flex-end" in said and "38rem" in said
+    assert "background" not in said and "border" not in said
     # 会话列表能归档（旧页那几条 matureChat / mountThreadList 的检查随 talk-view.js 删了）
     assert "archive" in (ROOT / "frontend" / "src" / "ask-api.ts").read_text(encoding="utf-8")
 
@@ -149,10 +152,10 @@ def test_bubble_entry_keeps_the_reply_next_to_the_input():
     # 长回复就地展开；要换形态才点「整页」（2026-11-14 审计 #6 #8）
     assert "onOpenPage" in omni and "在气泡里展开" in omni and "整页对话" in omni
     assert "… 全文" not in omni and "bubbleExpanded" in omni
-    # 等回复的秒数就地改字，不每秒 renderStream / 不把 waited 写进节点 key（会闪）
+    # 等回复的秒数就地改字；流式分块也原地更新并差量同步子节点，不销毁重建节点、不再用 is-under-bubble 隐藏舞台块
     assert "paintWaited(" in omni and "syncWaitedSpan(" in omni
     assert 't.waited || \'\'' not in omni.split("function turnNode", 1)[1].split("function syncWaitedSpan", 1)[0]
-    assert "prev.has(node)" in omni  # syncShell 只改有差的 under-bubble，避免 opacity 过渡闪
+    assert "syncChildren(" in omni and "is-under-bubble" not in omni
     # 「整页」的交接 2026-11-22 从壳里拆到 bubble-handoff.js（壳文件只许变短）
     handoff = (SPACE / "bubble-handoff.js").read_text(encoding="utf-8")
     assert "switchPosture('talk')" in handoff and "summonChat(false)" in handoff
@@ -163,7 +166,17 @@ def test_bubble_entry_keeps_the_reply_next_to_the_input():
     assert "bottom: calc(100%" in bubble and "left:" in bubble   # 贴在输入栏正上方，和它同一侧
     assert "1.8em * 8" in css and "is-expanded" in css   # 最后一条回复默认八行（行高跟整页对话一样是 1.8）
     assert "tone: 'blocked'" in (SPACE / "converse-core.js").read_text(encoding="utf-8")
-    assert "['talk', '3', '对话'" in shell
     # 侧面按钮整个删了：哪一页的样式里都不该再有它
     for f in [*SPACE.glob("*.css"), ROOT / "hakoniwa" / "static" / "agent-ui" / "ask.css", ROOT / "frontend" / "src" / "ask.css"]:
         assert "sp-chat-edge" not in f.read_text(encoding="utf-8"), f.name
+
+
+def test_mobile_music_hero_cascade():
+    """「现在听」双舞台卡片的移动端规则要盖过基础规则，避免标题裁切。"""
+    music_css = (SPACE / "space-music.css").read_text(encoding="utf-8")
+    base_idx = music_css.index(".spm-hero-stage {")
+    mobile_idx = music_css.rindex(".spm-hero-stage {")
+    assert mobile_idx > base_idx, "移动端 .spm-hero-stage 覆盖规则必须位于基础规则之后"
+    tail = music_css[mobile_idx - 40 : mobile_idx + 280]
+    assert "@media (max-width: 720px)" in tail
+    assert ".spm-stage-body h2" in tail and "white-space: normal;" in tail

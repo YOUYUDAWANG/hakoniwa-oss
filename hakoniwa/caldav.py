@@ -14,24 +14,42 @@ from __future__ import annotations
 import base64
 import binascii
 import hmac
-import re
+import logging
 import secrets
 import uuid
 import xml.etree.ElementTree as ET
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote, unquote
 from xml.sax.saxutils import escape
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
 import asyncpg
 import httpx
 from starlette.requests import Request
 from starlette.responses import Response
 
-from . import gcal, viewer
+from . import gcal, ics_recurrence, viewer
 from .config import Settings
 from .seal import Sealer
+
+log = logging.getLogger("hakoniwa.caldav")
+
+
+def _open(sealer: Sealer, sealed: str, default: str, *, what: str = "", row_id: Any = None) -> str:
+    """解密一个封存字段；Sealer 未就绪或密文损坏时返回 `default` 并记一条日志，不让一次读写变成 500。"""
+    if not sealed:
+        return default
+    try:
+        return str(sealer.open(sealed) or default)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("%s解密失败，按默认值处理 id=%s: %s", what, row_id, exc)
+        return default
+
+
+def _patch_tz_name(start_at: datetime) -> str:
+    """解析 / 补丁 raw_ics 时用的默认时区：跟随库里的会话时区，取不到就用东京。"""
+    return getattr(start_at.tzinfo, "key", None) or "Asia/Tokyo"
 
 METHODS = ["OPTIONS", "GET", "HEAD", "PUT", "DELETE", "PROPFIND", "PROPPATCH", "REPORT", "MKCALENDAR"]
 SETTINGS_TOKEN_KEY = "calendar.caldav_token"
@@ -47,21 +65,15 @@ NS_CALDAV = "urn:ietf:params:xml:ns:caldav"
 NS_CS = "http://calendarserver.org/ns/"
 NS_ICAL = "http://apple.com/ns/ical/"
 
-TOKYO_VTIMEZONE = (
-    "BEGIN:VTIMEZONE\r\n"
-    "TZID:Asia/Tokyo\r\n"
-    "BEGIN:STANDARD\r\n"
-    "TZOFFSETFROM:+0900\r\n"
-    "TZOFFSETTO:+0900\r\n"
-    "TZNAME:JST\r\n"
-    "DTSTART:19700101T000000\r\n"
-    "END:STANDARD\r\n"
-    "END:VTIMEZONE\r\n"
-)
+TOKYO_VTIMEZONE = ics_recurrence.TOKYO_VTIMEZONE
 
 
 class CalDAVConflictError(Exception):
     """ETag 并发校验未通过（412 Precondition Failed）。"""
+
+
+class CalDAVForbiddenError(Exception):
+    """只读来源：他人组织的谷歌邀请，或还不能安全写回的谷歌重复日程。"""
 
 
 class InvalidICSError(ValueError):
@@ -166,9 +178,13 @@ async def save_owner_event(
     if_match: str | None = None,
     if_none_match_star: bool = False,
     http: httpx.AsyncClient | None = None,
+    keep_row_fields: bool = False,
 ) -> tuple[asyncpg.Record, bool, str]:
     """原子保存主人创建或编辑的日程，并在可连接 Google 时即时同步（失败则入队重试）。
     返回 (最新数据库记录, 是否新建, 同步回执状态)。
+
+    `raw_ics` 只含 RECURRENCE-ID 例外块而库里已有同一 UID 的重复主串时（CalDAV 客户端改期 / 取消单次），
+    例外块被并进原主串，主规则原样保留；此时 `keep_row_fields` 为真则主行的标题、地点、备注、起止时间也不被这一次的字段覆盖。
     """
     clean_title = (title or "").strip()[:300] or "（无标题）"
     clean_loc = (location or "").strip()[:300]
@@ -183,13 +199,26 @@ async def save_owner_event(
         if rid:
             existing = await conn.fetchrow("SELECT * FROM calendar_events WHERE id = $1 FOR UPDATE", rid)
         elif uid:
-            existing = await conn.fetchrow(
+            uid_rows = await conn.fetch(
                 """SELECT * FROM calendar_events
                    WHERE uid = $1 OR event_id = $1
                    ORDER BY (status <> 'cancelled') DESC, seq DESC
-                   LIMIT 1 FOR UPDATE""",
+                   FOR UPDATE""",
                 uid,
             )
+            active_rows = [r for r in uid_rows if r["status"] != "cancelled"]
+            if len(active_rows) > 1 and any((r["source_kind"] or "") == "gcal" for r in active_rows):
+                raise CalDAVConflictError("同一 UID 有多条日程，请先在日历里核对")
+            existing = uid_rows[0] if uid_rows else None
+
+        if existing is not None:
+            reason = gcal.readonly_reason(existing, sealer)
+            if reason:
+                raise CalDAVForbiddenError(reason)
+            if existing["raw_ics"]:
+                _, raw_err = gcal.recurrence_plaintext(existing, sealer)
+                if raw_err:
+                    raise CalDAVForbiddenError("这条日程的重复数据读不出来，不能改删（数据损坏，不是网络问题）")
 
         active_existing = existing is not None and existing["status"] != "cancelled"
         if if_none_match_star and active_existing:
@@ -200,13 +229,73 @@ async def save_owner_event(
                 raise CalDAVConflictError("日程已被其他设备修改（ETag 不匹配）")
 
         seq = await gcal._next_seq(conn)
-        sealed_ics = sealer.seal(raw_ics) if raw_ics else (existing["raw_ics"] if existing and source_kind != "caldav" else "")
+        final_uid = ((uid or existing["uid"] or existing["event_id"])[:200]) if existing is not None else ""
+
+        # 主行字段：合并单次例外时沿用库里这一行的，不被这一次的改期字段污染。
+        if keep_row_fields and existing is not None:
+            clean_title = _open(sealer, existing["summary"], clean_title, what="标题", row_id=existing["id"])
+            clean_loc = _open(sealer, existing["location"], "", what="地点", row_id=existing["id"])
+            clean_desc = _open(sealer, existing["description"], "", what="备注", row_id=existing["id"])
+            start_at, end_at, all_day = existing["start_at"], existing["end_at"], bool(existing["all_day"])
+
+        merge_into_series = False
+        merged = ""
+        patched = ""
+        if raw_ics:
+            sealed_ics = sealer.seal(raw_ics)
+            try:
+                merge_into_series = not ics_recurrence.parse_ics_resource(raw_ics, tz_name=_patch_tz_name(start_at)).has_master
+            except ValueError:
+                merge_into_series = False
+            if merge_into_series and existing is not None and existing["raw_ics"]:
+                old_ics, _ = gcal.recurrence_plaintext(existing, sealer)
+                # 传来的只是例外块：并进库里的重复主串，绝不把整串重复规则洗成单次事件。
+                if old_ics and ics_recurrence.ics_has_recurrence(old_ics):
+                    try:
+                        merged = ics_recurrence.merge_ics_put(old_ics, raw_ics, tz_name=_patch_tz_name(start_at))
+                    except ValueError as exc:
+                        raise InvalidICSError(str(exc)) from exc
+                else:
+                    merged = ""
+                if merged:
+                    sealed_ics = sealer.seal(merged)
+                else:
+                    # 库里没有可合并的主串（例如旧串没有 RRULE）：按普通单次资源保存。
+                    merge_into_series = False
+            elif merge_into_series:
+                # 库里还没有主串时收到纯例外块（例如客户端先新建了一条单例外），按普通单次保存，不崩溃。
+                merge_into_series = False
+        elif existing is not None and source_kind != "caldav" and existing["raw_ics"]:
+            old_ics, _ = gcal.recurrence_plaintext(existing, sealer)
+            if old_ics:
+                try:
+                    patched = ics_recurrence.patch_ics_master(
+                        old_ics,
+                        title=clean_title,
+                        location=clean_loc,
+                        description=clean_desc,
+                        start_at=start_at,
+                        end_at=end_at,
+                        all_day=all_day,
+                        status="confirmed",
+                        uid=final_uid,
+                        tz_name=_patch_tz_name(start_at),
+                    )
+                except ValueError as exc:
+                    raise InvalidICSError(str(exc)) from exc
+            sealed_ics = sealer.seal(patched) if patched else existing["raw_ics"]
+        else:
+            sealed_ics = ""
+
+        # 推到 Google 的载荷只有单次的起止时间，带不上重复规则。含重复规则的资源如果照推，Google 上只剩主实例那一场，
+        # 两边从此分叉；所以这类行只留在本地（已经对应 Google 远端事件的行除外，由推送入口另行拦住）。
+        effective_ics = merged if merge_into_series else (raw_ics or patched)
+        keeps_rule_local = bool(effective_ics) and ics_recurrence.ics_has_recurrence(effective_ics)
 
         if existing is not None:
             cur_id = existing["id"]
             is_remote_gcal = "@" in (existing["account"] or "") and existing["calendar_id"] not in ("", gcal.LOCAL_CALENDAR, gcal.CALDAV_CALENDAR)
-            next_sync = "local_only" if (sync_target == "local" and not is_remote_gcal) else "pending_push"
-            final_uid = (uid or existing["uid"] or existing["event_id"])[:200]
+            next_sync = "local_only" if (sync_target == "local" and not is_remote_gcal) or (keeps_rule_local and not is_remote_gcal) else "pending_push"
             etag = gcal.make_etag(cur_id, "confirmed", seq)
             row = await conn.fetchrow(
                 """UPDATE calendar_events
@@ -245,7 +334,7 @@ async def save_owner_event(
             cal_id = gcal.CALDAV_CALENDAR if source_kind == "caldav" else gcal.LOCAL_CALENDAR
             cur_id = f"{acct}/{cal_id}/{eid}"
             final_uid = (uid or f"hk-{eid}@hakoniwa")[:200]
-            next_sync = "local_only" if sync_target == "local" else "pending_push"
+            next_sync = "local_only" if sync_target == "local" or keeps_rule_local else "pending_push"
             etag = gcal.make_etag(cur_id, "confirmed", seq)
             row = await conn.fetchrow(
                 """INSERT INTO calendar_events(
@@ -304,14 +393,25 @@ async def delete_owner_event(
                 rid,
             )
         elif uid:
-            existing = await conn.fetchrow(
+            uid_rows = await conn.fetch(
                 """SELECT * FROM calendar_events
                    WHERE (uid = $1 OR event_id = $1) AND status <> 'cancelled'
-                   ORDER BY seq DESC LIMIT 1 FOR UPDATE""",
+                   ORDER BY seq DESC
+                   FOR UPDATE""",
                 uid,
             )
+            if len(uid_rows) > 1 and any((r["source_kind"] or "") == "gcal" for r in uid_rows):
+                raise CalDAVConflictError("同一 UID 有多条日程，请先在日历里核对")
+            existing = uid_rows[0] if uid_rows else None
         if existing is None:
             return False, "not_found"
+        reason = gcal.readonly_reason(existing, sealer)
+        if reason:
+            raise CalDAVForbiddenError(reason)
+        if existing["raw_ics"]:
+            _, raw_err = gcal.recurrence_plaintext(existing, sealer)
+            if raw_err:
+                raise CalDAVForbiddenError("这条日程的重复数据读不出来，不能改删（数据损坏，不是网络问题）")
         if if_match is not None:
             want = if_match.strip().strip('"')
             if want and want != "*" and existing["etag"] != want:
@@ -339,178 +439,27 @@ async def delete_owner_event(
 
 
 # ============================================================================
-# RFC 5545 iCalendar (.ics) Parsing & Serialization
+# RFC 5545 iCalendar (.ics) Parsing & Lossless Serialization (via ics_recurrence)
 # ============================================================================
-def _unfold_ics(text: str) -> list[str]:
-    norm = text.replace("\r\n", "\n").replace("\r", "\n")
-    unfolded = re.sub(r"\n[ \t]", "", norm)
-    return [ln for ln in unfolded.split("\n") if ln.strip()]
-
-
-def _unescape_ics(val: str) -> str:
-    out: list[str] = []
-    i = 0
-    n = len(val)
-    while i < n:
-        ch = val[i]
-        if ch == "\\" and i + 1 < n:
-            nxt = val[i + 1]
-            if nxt in ("n", "N"):
-                out.append("\n")
-            elif nxt in ("\\", ";", ","):
-                out.append(nxt)
-            else:
-                out.append(nxt)
-            i += 2
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out)
-
-
-def _escape_ics(val: str) -> str:
-    return (
-        (val or "")
-        .replace("\\", "\\\\")
-        .replace(";", "\\;")
-        .replace(",", "\\,")
-        .replace("\r\n", "\\n")
-        .replace("\n", "\\n")
-    )
-
-
-def _parse_prop_line(line: str) -> tuple[str, dict[str, str], str]:
-    if ":" not in line:
-        return line.upper(), {}, ""
-    left, value = line.split(":", 1)
-    parts = left.split(";")
-    name = parts[0].strip().upper()
-    params: dict[str, str] = {}
-    for p in parts[1:]:
-        if "=" in p:
-            k, v = p.split("=", 1)
-            params[k.strip().upper()] = v.strip().strip('"')
-    return name, params, value
-
-
-def _parse_ics_dt(val: str, params: dict[str, str], default_tz: ZoneInfo) -> tuple[datetime, bool]:
-    s = val.strip()
-    is_date = params.get("VALUE", "").upper() == "DATE" or (len(s) == 8 and s.isdigit())
-    if is_date:
-        d = date(int(s[0:4]), int(s[4:6]), int(s[6:8]))
-        return datetime.combine(d, datetime.min.time(), default_tz), True
-
-    tz = default_tz
-    tzid = params.get("TZID", "")
-    if tzid:
-        try:
-            tz = ZoneInfo(tzid)
-        except (ZoneInfoNotFoundError, ValueError):
-            tz = default_tz
-
-    is_utc = s.endswith("Z")
-    core = s[:-1] if is_utc else s
-    if "T" not in core or len(core) < 15:
-        raise InvalidICSError(f"不认识的 iCalendar 时间格式：{val}")
-    dt_naive = datetime(
-        int(core[0:4]),
-        int(core[4:6]),
-        int(core[6:8]),
-        int(core[9:11]),
-        int(core[11:13]),
-        int(core[13:15]),
-    )
-    if is_utc:
-        return dt_naive.replace(tzinfo=timezone.utc).astimezone(default_tz), False
-    return dt_naive.replace(tzinfo=tz), False
-
-
-_DUR_RE = re.compile(
-    r"^(?P<sign>[+-])?P(?:(?P<weeks>\d+)W)?(?:(?P<days>\d+)D)?(?:T(?:(?P<hours>\d+)H)?(?:(?P<minutes>\d+)M)?(?:(?P<seconds>\d+)S)?)?$"
-)
-
-
-def _parse_duration(val: str) -> timedelta | None:
-    m = _DUR_RE.match(val.strip().upper())
-    if not m:
-        return None
-    delta = timedelta(
-        weeks=int(m.group("weeks") or 0),
-        days=int(m.group("days") or 0),
-        hours=int(m.group("hours") or 0),
-        minutes=int(m.group("minutes") or 0),
-        seconds=int(m.group("seconds") or 0),
-    )
-    return -delta if m.group("sign") == "-" else delta
-
-
 def parse_ics_vevent(raw_ics: str, tz_name: str = "Asia/Tokyo") -> dict[str, Any]:
-    lines = _unfold_ics(raw_ics)
-    default_tz = ZoneInfo(tz_name)
-    in_vevent = False
-    in_subcomp = 0
-    props: dict[str, tuple[dict[str, str], str]] = {}
-
-    for ln in lines:
-        up = ln.strip().upper()
-        if up == "BEGIN:VEVENT":
-            in_vevent = True
-            in_subcomp = 0
-            continue
-        if up == "END:VEVENT":
-            if in_vevent and in_subcomp == 0:
-                break
-        if not in_vevent:
-            continue
-        if up.startswith("BEGIN:"):
-            in_subcomp += 1
-            continue
-        if up.startswith("END:"):
-            in_subcomp = max(0, in_subcomp - 1)
-            continue
-        if in_subcomp > 0:
-            continue
-        name, params, val = _parse_prop_line(ln)
-        # 首条主事件（忽略 RECURRENCE-ID 派生覆盖行时优先保留首块）
-        if name not in props or name in ("SUMMARY", "LOCATION", "DESCRIPTION", "DTSTART", "DTEND", "STATUS", "UID"):
-            props[name] = (params, val)
-
-    if "DTSTART" not in props:
-        raise InvalidICSError("iCalendar 缺少 VEVENT 或 DTSTART")
-
-    start_params, start_val = props["DTSTART"]
-    start_at, all_day = _parse_ics_dt(start_val, start_params, default_tz)
-
-    end_at: datetime | None = None
-    if "DTEND" in props:
-        end_params, end_val = props["DTEND"]
-        end_at, _ = _parse_ics_dt(end_val, end_params, default_tz)
-    elif "DURATION" in props:
-        dur = _parse_duration(props["DURATION"][1])
-        if dur is not None and dur > timedelta(0):
-            end_at = start_at + dur
-
-    if end_at is None:
-        end_at = start_at + (timedelta(days=1) if all_day else timedelta(hours=1))
-    elif end_at <= start_at:
-        end_at = start_at + (timedelta(days=1) if all_day else timedelta(hours=1))
-
-    uid = _unescape_ics(props["UID"][1]).strip() if "UID" in props else ""
-    summary = _unescape_ics(props["SUMMARY"][1]).strip() if "SUMMARY" in props else "（无标题）"
-    location = _unescape_ics(props["LOCATION"][1]).strip() if "LOCATION" in props else ""
-    description = _unescape_ics(props["DESCRIPTION"][1]).strip() if "DESCRIPTION" in props else ""
-    status_raw = props["STATUS"][1].strip().lower() if "STATUS" in props else "confirmed"
-    status = status_raw if status_raw in ("confirmed", "tentative", "cancelled") else "confirmed"
-
+    try:
+        res = ics_recurrence.parse_ics_resource(raw_ics, tz_name=tz_name)
+    except ValueError as exc:
+        raise InvalidICSError(str(exc)) from exc
+    m = res.master
+    z = ZoneInfo(tz_name)
+    start_at = m.start_at.astimezone(z) if m.start_is_utc else m.start_at
+    end_at = m.end_at.astimezone(z) if m.start_is_utc else m.end_at
     return {
-        "uid": uid,
-        "title": summary or "（无标题）",
-        "location": location,
-        "description": description,
+        "uid": res.uid or m.uid,
+        "title": m.title or "（无标题）",
+        "location": m.location,
+        "description": m.description,
         "start_at": start_at,
         "end_at": end_at,
-        "all_day": all_day,
-        "status": status,
+        "all_day": m.all_day,
+        "status": m.status,
+        "has_master": res.has_master,
     }
 
 
@@ -534,56 +483,55 @@ def _uid_from_href_path(path: str) -> str:
 def render_event_ics(r: asyncpg.Record, sealer: Sealer, tz_name: str = "Asia/Tokyo") -> str:
     z = ZoneInfo(tz_name)
     uid = _event_uid(r)
-    summary = sealer.open(r["summary"]) if r["summary"] else "（无标题）"
-    location = sealer.open(r["location"]) if r["location"] else ""
-    description = sealer.open(r["description"]) if r["description"] else ""
+    row_id = r["id"] if "id" in r else None
+    summary = _open(sealer, r["summary"], "（无标题）", what="标题", row_id=row_id)
+    location = _open(sealer, r["location"], "", what="地点", row_id=row_id)
+    description = _open(sealer, r["description"], "", what="备注", row_id=row_id)
     updated = (r["updated_at"] or datetime.now(timezone.utc)).astimezone(timezone.utc)
     created = (r["created_at"] or updated).astimezone(timezone.utc)
-
-    lines = [
-        "BEGIN:VCALENDAR",
-        "VERSION:2.0",
-        "PRODID:-//Hakoniwa//Panoramic Calendar//CN",
-        "CALSCALE:GREGORIAN",
-    ]
-    all_day = bool(r["all_day"])
-    if not all_day and tz_name == "Asia/Tokyo":
-        lines.extend(ln for ln in TOKYO_VTIMEZONE.strip().split("\r\n"))
-
-    lines.append("BEGIN:VEVENT")
-    lines.append(f"UID:{_escape_ics(uid)}")
-    lines.append(f"DTSTAMP:{updated:%Y%m%dT%H%M%SZ}")
-    lines.append(f"CREATED:{created:%Y%m%dT%H%M%SZ}")
-    lines.append(f"LAST-MODIFIED:{updated:%Y%m%dT%H%M%SZ}")
-
     start_at: datetime = r["start_at"] or datetime.now(z)
     end_at: datetime | None = r["end_at"]
-    if all_day:
-        s_day = start_at.astimezone(z).date()
-        e_day = end_at.astimezone(z).date() if end_at else (s_day + timedelta(days=1))
-        if e_day <= s_day:
-            e_day = s_day + timedelta(days=1)
-        lines.append(f"DTSTART;VALUE=DATE:{s_day:%Y%m%d}")
-        lines.append(f"DTEND;VALUE=DATE:{e_day:%Y%m%d}")
-    else:
-        s_local = start_at.astimezone(z)
-        e_local = (end_at if end_at and end_at > start_at else (start_at + timedelta(hours=1))).astimezone(z)
-        lines.append(f"DTSTART;TZID={tz_name}:{s_local:%Y%m%dT%H%M%S}")
-        lines.append(f"DTEND;TZID={tz_name}:{e_local:%Y%m%dT%H%M%S}")
+    all_day = bool(r["all_day"])
+    status = r["status"] or "confirmed"
+    html_link = r["html_link"] or ""
 
-    lines.append(f"SUMMARY:{_escape_ics(summary)}")
-    if location:
-        lines.append(f"LOCATION:{_escape_ics(location)}")
-    if description:
-        lines.append(f"DESCRIPTION:{_escape_ics(description)}")
-    if r["html_link"]:
-        lines.append(f"URL:{r['html_link']}")
-    st_up = (r["status"] or "confirmed").upper()
-    if st_up in ("CONFIRMED", "TENTATIVE", "CANCELLED"):
-        lines.append(f"STATUS:{st_up}")
-    lines.append("END:VEVENT")
-    lines.append("END:VCALENDAR")
-    return "\r\n".join(lines) + "\r\n"
+    sealed_raw = r["raw_ics"] if "raw_ics" in r and r["raw_ics"] else ""
+    if sealed_raw:
+        try:
+            old_ics = _open(sealer, sealed_raw, "", what="raw_ics", row_id=row_id)
+            if old_ics:
+                # 原资源是什么时区写法就保持什么写法（America/New_York 不会被库里按会话时区读出的 start_at 改写成东京）。
+                return ics_recurrence.patch_ics_master(
+                    old_ics,
+                    uid=uid,
+                    title=summary,
+                    location=location,
+                    description=description,
+                    start_at=start_at,
+                    end_at=end_at,
+                    all_day=all_day,
+                    status=status,
+                    html_link=html_link or None,
+                    tz_name=tz_name,
+                    now_utc=updated,
+                )
+        except Exception as exc:  # noqa: BLE001 —— Sealer 未就绪、密文损坏或坏 ICS：退回按行字段渲染，不让一次 GET 变成 500
+            log.warning("raw_ics 修补失败，按行字段渲染 id=%s: %s", r["id"] if "id" in r else "", exc)
+
+    return ics_recurrence.render_basic_event_ics(
+        uid=uid,
+        title=summary,
+        start_at=start_at,
+        end_at=end_at,
+        all_day=all_day,
+        location=location,
+        description=description,
+        status=status,
+        html_link=html_link,
+        tz_name=tz_name,
+        created_at=created,
+        updated_at=updated,
+    )
 
 
 # ============================================================================
@@ -645,7 +593,7 @@ def _calendar_collection_xml(ctag: int) -> str:
         f"<D:response><D:href>{DEFAULT_CAL_HREF}</D:href><D:propstat><D:prop>"
         "<D:resourcetype><D:collection/><C:calendar/></D:resourcetype>"
         "<D:displayname>箱庭日历</D:displayname>"
-        "<C:calendar-description>箱庭全景日程（与网页、助手、Google 日历双向同步）</C:calendar-description>"
+        "<C:calendar-description>箱庭全景日程（与网页、虹夏、Google 日历双向同步）</C:calendar-description>"
         "<C:supported-calendar-component-set><C:comp name=\"VEVENT\"/></C:supported-calendar-component-set>"
         f"<CS:getctag>\"{ctag}\"</CS:getctag>"
         f"<D:sync-token>{SYNC_TOKEN_PREFIX}{ctag}</D:sync-token>"
@@ -734,10 +682,13 @@ def _parse_report_xml(body: bytes, default_tz: ZoneInfo) -> dict[str, Any]:
     for el in root.iter(f"{{{NS_CALDAV}}}time-range"):
         s_attr = el.attrib.get("start", "")
         e_attr = el.attrib.get("end", "")
-        if s_attr:
-            start_dt, _ = _parse_ics_dt(s_attr, {}, default_tz)
-        if e_attr:
-            end_dt, _ = _parse_ics_dt(e_attr, {}, default_tz)
+        try:
+            if s_attr:
+                start_dt, _ = ics_recurrence.parse_ics_datetime(s_attr, {}, default_tz)
+            if e_attr:
+                end_dt, _ = ics_recurrence.parse_ics_datetime(e_attr, {}, default_tz)
+        except ValueError as exc:
+            raise InvalidICSError(str(exc)) from exc
         break
     return {"kind": "query", "include_data": include_data or True, "start": start_dt, "end": end_dt}
 
@@ -848,21 +799,25 @@ async def handle_caldav(
                 tail = f"<D:sync-token>{SYNC_TOKEN_PREFIX}{ctag}</D:sync-token>"
                 return Response(content=_multistatus_xml(items, extra_tail=tail), status_code=207, media_type="application/xml; charset=utf-8", headers=_dav_headers())
 
-            # calendar-query
+            # calendar-query（兼容 raw_ics 周期日程时间窗匹配）
             lo, hi = spec["start"], spec["end"]
             if lo and hi:
                 rows = await conn.fetch(
                     """SELECT * FROM calendar_events
                        WHERE status <> 'cancelled' AND start_at < $2
-                         AND (end_at > $1 OR (end_at IS NULL AND start_at >= $1))
+                         AND (end_at > $1 OR (end_at IS NULL AND start_at >= $1) OR raw_ics <> '')
                        ORDER BY start_at""",
                     lo, hi,
                 )
+                rows = [r for r in rows if ics_recurrence.row_matches_window(r, sealer, lo, hi, tz_name=tz_name)]
             elif lo:
                 rows = await conn.fetch(
-                    "SELECT * FROM calendar_events WHERE status <> 'cancelled' AND COALESCE(end_at, start_at) >= $1 ORDER BY start_at",
+                    """SELECT * FROM calendar_events
+                       WHERE status <> 'cancelled' AND (COALESCE(end_at, start_at) >= $1 OR raw_ics <> '')
+                       ORDER BY start_at""",
                     lo,
                 )
+                rows = [r for r in rows if ics_recurrence.row_matches_window(r, sealer, lo, None, tz_name=tz_name)]
             else:
                 rows = await conn.fetch("SELECT * FROM calendar_events WHERE status <> 'cancelled' ORDER BY start_at NULLS LAST")
             items = [_event_prop_xml(r, sealer, tz_name, include_data=bool(spec["include_data"])) for r in rows]
@@ -906,11 +861,19 @@ async def handle_caldav(
             if_match = request.headers.get("if-match")
             if_none_match = (request.headers.get("if-none-match") or "").strip() == "*"
 
-            if parsed["status"] == "cancelled":
+            # 只提交了一个带 RECURRENCE-ID 的例外块（改期或取消单次）：这是对已有重复日程里某一场的修改，
+            # 要并进库里的主串。只有整条资源都标成取消（没有例外块）才是删除整条日程。
+            override_only = not parsed.get("has_master", True)
+            if override_only and parsed["status"] == "cancelled" and await _find_active_by_uid(conn, uid) is None:
+                # 取消一个本地并不存在的重复日程里的一场：没有可合并的主串，落库只会留下一条看不见的记录。按「已取消」回应即可。
+                return Response(status_code=204, headers=_dav_headers())
+            if parsed["status"] == "cancelled" and not override_only:
                 try:
                     await delete_owner_event(conn, sealer, uid=uid, if_match=if_match, http=http)
                 except CalDAVConflictError:
                     return Response(status_code=412, headers=_dav_headers())
+                except CalDAVForbiddenError as exc:
+                    return Response(str(exc), status_code=403, media_type="text/plain; charset=utf-8", headers=_dav_headers())
                 return Response(status_code=204, headers=_dav_headers())
 
             try:
@@ -930,9 +893,14 @@ async def handle_caldav(
                     if_match=if_match,
                     if_none_match_star=if_none_match,
                     http=http,
+                    keep_row_fields=override_only,
                 )
+            except InvalidICSError as exc:
+                return Response(str(exc), status_code=400, headers=_dav_headers())
             except CalDAVConflictError:
                 return Response(status_code=412, headers=_dav_headers())
+            except CalDAVForbiddenError as exc:
+                return Response(str(exc), status_code=403, media_type="text/plain; charset=utf-8", headers=_dav_headers())
 
             return Response(
                 status_code=201 if created else 204,
@@ -951,8 +919,12 @@ async def handle_caldav(
                     if_match=request.headers.get("if-match"),
                     http=http,
                 )
+            except InvalidICSError as exc:
+                return Response(str(exc), status_code=400, headers=_dav_headers())
             except CalDAVConflictError:
                 return Response(status_code=412, headers=_dav_headers())
+            except CalDAVForbiddenError as exc:
+                return Response(str(exc), status_code=403, media_type="text/plain; charset=utf-8", headers=_dav_headers())
             return Response(status_code=204 if removed else 404, headers=_dav_headers())
 
         return Response(status_code=405, headers=_dav_headers())

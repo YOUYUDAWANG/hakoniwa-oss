@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 from collections import Counter, defaultdict
+from datetime import datetime
 from typing import Any
 
 import asyncpg
@@ -54,26 +55,39 @@ def _round_opt(val: float | None, digits: int = 2) -> float | None:
     return None if val is None else round(val, digits)
 
 
+_TURN_SQL = """
+    SELECT i.id, i.created_at,
+           extract(epoch FROM i.replied_at - i.created_at) AS total_s,
+           extract(epoch FROM i.replied_at - i.claimed_at) AS exec_s,
+           extract(epoch FROM i.claimed_at - i.created_at) AS wait_s,
+           i.timing, r.steps
+      FROM nijika_inbox i
+      LEFT JOIN butler_runs r ON r.id = i.run_id
+     WHERE i.task_kind = 'user_chat'
+       AND i.replied_at IS NOT NULL AND i.claimed_at IS NOT NULL
+"""
+
+
 async def summarize_chat_timing(conn: asyncpg.Connection, *, days: int = 7) -> dict[str, Any]:
-    """按步数分桶统计近 `days` 天用户对话耗时、首条进度、首字可见、模型次数与工具分布。"""
+    """CLI 保留所有来源的近 days 天总览。"""
     days = max(1, min(int(days), 365))
     rows = await conn.fetch(
-        """SELECT i.id,
-                  extract(epoch FROM i.replied_at - i.created_at) AS total_s,
-                  extract(epoch FROM i.replied_at - i.claimed_at) AS exec_s,
-                  extract(epoch FROM i.claimed_at - i.created_at) AS wait_s,
-                  i.timing,
-                  r.steps
-           FROM nijika_inbox i
-           LEFT JOIN butler_runs r ON r.id = i.run_id
-           WHERE i.task_kind = 'user_chat'
-             AND i.replied_at IS NOT NULL
-             AND i.claimed_at IS NOT NULL
-             AND i.created_at > now() - ($1::int * interval '1 day')
-           ORDER BY i.created_at DESC""",
+        _TURN_SQL + " AND i.created_at > now() - ($1::int * interval '1 day') ORDER BY i.created_at DESC",
         days,
     )
+    return {"days": days, **summarize_rows(rows)}
 
+
+async def owner_turns(conn: asyncpg.Connection, since: datetime, until: datetime) -> list[asyncpg.Record]:
+    """反馈只看本窗口内发起并已完成的本人回合，不把外部入口的耗时归给本人。"""
+    return await conn.fetch(
+        _TURN_SQL + """ AND r.trigger = 'owner' AND i.created_at > $1 AND i.replied_at <= $2
+                        ORDER BY i.created_at DESC, i.id DESC""",
+        since, until,
+    )
+
+
+def summarize_rows(rows: list[asyncpg.Record], *, tool_limit: int | None = 15) -> dict[str, Any]:
     totals: list[float] = []
     waits: list[float] = []
     waited_gt_2s = 0
@@ -173,7 +187,7 @@ async def summarize_chat_timing(conn: asyncpg.Connection, *, days: int = 7) -> d
         })
 
     tools_out = []
-    for tn, cnt in tool_counts.most_common(15):
+    for tn, cnt in tool_counts.most_common(tool_limit):
         ms_list = tool_ms.get(tn, [])
         tools_out.append({
             "name": tn,
@@ -194,7 +208,6 @@ async def summarize_chat_timing(conn: asyncpg.Connection, *, days: int = 7) -> d
     ]
 
     return {
-        "days": days,
         "n": len(totals),
         "timed_n": timed_n,
         "p50_s": _round_opt(_percentile(totals, 0.5)),

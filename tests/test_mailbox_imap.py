@@ -146,8 +146,8 @@ async def connect_imap(pool, sealer, email_addr=ME, provider="icloud", host="ima
 
 INBOX = {
     3: (letter("来週の打ち合わせ", "来週の火曜 14 時でいかがでしょうか。", mid="<m3@example.jp>", refs="<root@example.jp>"), False),
-    5: (letter("お見積りの件", "見積書を添付します。ご確認ください。", sender="示例联系人 <sato@example.co.jp>", attach=True), True),
-    8: (letter("Your receipt from Apple", "Total 1,200 JPY", sender="no_reply@example.com"), True),
+    5: (letter("お見積りの件", "見積書を添付します。ご確認ください。", sender="佐藤 <sato@example.co.jp>", attach=True), True),
+    8: (letter("Your receipt from Apple", "Total 1,200 JPY", sender="user@example.com"), True),
 }
 
 
@@ -195,7 +195,7 @@ async def test_search_falls_back_to_recent_headers_when_server_cannot_search(poo
         assert box["account"] == "me@example.com" and len(box["messages"]) == 3
         got = tc.get("/api/mailbox?q=打ち合わせ", headers=H).json()
         assert [m["subject"] for m in got["messages"]] == ["来週の打ち合わせ"]
-        assert tc.get("/api/mailbox?q=示例联系人", headers=H).json()["messages"][0]["subject"] == "お見積りの件"   # 发件人里找到的
+        assert tc.get("/api/mailbox?q=佐藤", headers=H).json()["messages"][0]["subject"] == "お見積りの件"   # 发件人里找到的
         assert tc.get("/api/mailbox?q=没有这个词", headers=H).json()["messages"] == []
 
 
@@ -327,7 +327,7 @@ async def test_primary_mailbox_is_an_explicit_setting_and_survives_reconnect(poo
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_viewer_can_open_a_mailbox_without_writing_the_list_cache(pool, clean, settings, servers):
-    """2026-11-16 线上：只读旁观（助手看页面用的登录）打开邮箱 500——读列表时顺手写列表缓存，连接是只读的，
+    """2026-11-16 线上：只读旁观（虹夏看页面用的登录）打开邮箱 500——读列表时顺手写列表缓存，连接是只读的，
     ReadOnlySQLTransactionError。现在旁观时不写缓存，照常给列表。"""
     from hakoniwa import mailbox, viewer
     sealer = Sealer(settings.seal_key.get_secret_value())

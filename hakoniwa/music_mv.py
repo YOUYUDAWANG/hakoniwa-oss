@@ -4,7 +4,7 @@
 切到 MV 时暂停曲库的音频、改放 MV 自带的声音，切回来接着放，播放记录照常记这首歌（这一半在网页的播放内核里）。
 
 怎么找、怎么挑是 agent 定的，可以改：
-- 搜索走 workstation_3 上的入库服务的 /youtube-search（带歌用的同一个，music_bring.Online），不另申请 YouTube 的密钥。
+- 搜索走 Mac mini 上的入库服务的 /youtube-search（带歌用的同一个，music_bring.Online），不另申请 YouTube 的密钥。
 - 不调模型，按标题打分：标题里要有歌名；有演唱者、Official / MV 字样加分；翻唱、歌ってみた、现场、歌词版、伴奏这类扣分
   （曲库里这首本身就是翻唱、现场时不扣对应的那项）；时长和曲库里的差太多扣分；搜索结果排得越前越加一点。
   过了门槛的第一名就是这首的 MV，其余留作「换一个」的候选。
@@ -22,21 +22,14 @@ from typing import Any
 
 import asyncpg
 
-Online = Any
-
-
-def norm(value: Any) -> str:
-    return re.sub(
-        r"[\s/、,，・·\-_~〜()（）\[\]【】「」『』!！?？.。:：'\"]+",
-        "",
-        unicodedata.normalize("NFKC", str(value or "")).casefold(),
-    )
+from . import viewer
+from .music_bring import Online, norm
 
 VIDEO_RE = re.compile(r"^[\w-]{11}$")
 RETRY_NONE = timedelta(days=14)
 # 找 MV 的规则第几版（迁移 103 的 rules 列）：旧版本找的歌，下次查时按新规则重新搜一次（用户自己说「这首没有 MV」的除外）。
 # 第 2 版（2026-11-16）：带版本字样再搜一次、认英文/罗马字标题、排掉直播切片和长出一大截的视频
-# （需求说明：「アイネクライネ … 这首明明有mv 但是找到的只有切片」「点开MV 进度条也很异常 会跳到一百多分钟」）。
+# （需求：「アイネクライネ … 这首明明有mv 但是找到的只有切片」「点开MV 进度条也很异常 会跳到一百多分钟」）。
 RULES = 2
 MIN_SCORE = 4.0
 KEEP = 6
@@ -224,6 +217,13 @@ async def _find_save(
     return public(await get(conn, owner, song["id"])) | {"searched": True}
 
 
+def _unsaved_result(row: dict[str, Any] | None, cands: list[dict[str, Any]]) -> dict[str, Any]:
+    keep = bool(row and row["picked_by"] == "user" and row["video_id"] in {c["id"] for c in cands})
+    vid = row["video_id"] if keep else (cands[0]["id"] if cands else None)
+    video = next((c for c in cands if c["id"] == vid), None)
+    return {"video": video, "candidates": cands, "picked_by": "user" if keep else "auto", "searched": True}
+
+
 async def find(conn: asyncpg.Connection, online: Online | None, owner: str, song: dict[str, Any], now: datetime | None = None,
                force: bool = False) -> dict[str, Any]:
     """这首的 MV：存过的直接用；没存过、上次没找到且过了 14 天、规则改过以后还没按新规则找过、或用户点了「重新找」的，去搜一次。
@@ -234,6 +234,8 @@ async def find(conn: asyncpg.Connection, online: Online | None, owner: str, song
         return public(row) | {"searched": False}
     bad = set(row["bad"]) if row else set()
     cands = rank(song, await search(online, song), bad)
+    if not viewer.writes_allowed():
+        return _unsaved_result(row, cands)
     return await _find_save(conn, owner, song, row, cands, bad, now)
 
 
@@ -247,6 +249,8 @@ async def find_with_pool(pool: asyncpg.Pool, online: Online | None, owner: str, 
         return public(row) | {"searched": False}
     bad = set(row["bad"]) if row else set()
     cands = rank(song, await search(online, song), bad)
+    if not viewer.writes_allowed():
+        return _unsaved_result(row, cands)
     async with pool.acquire() as conn:
         return await _find_save(conn, owner, song, row, cands, bad, now)
 
@@ -256,6 +260,8 @@ async def _rerank(conn: asyncpg.Connection, owner: str, song: dict[str, Any], ro
     if not row["legacy"] and [c["id"] for c in kept] == [c["id"] for c in row["candidates"] if c["id"] not in row["bad"]]:
         return row
     video = row["video_id"] if row["video_id"] in {c["id"] for c in kept} else (kept[0]["id"] if kept else None)
+    if not viewer.writes_allowed():
+        return row | {"candidates": kept, "video_id": video}
     await conn.execute("UPDATE music_mv SET candidates=$3, video_id=$4 WHERE owner=$1 AND song_id=$2", owner, song["id"], kept, video)
     return await get(conn, owner, song["id"])
 
@@ -308,10 +314,10 @@ async def broken(conn: asyncpg.Connection, owner: str, song_id: str, video_id: s
     return public(await get(conn, owner, song_id))
 
 
-# ---------- MV 的字幕当歌词（2026-11-16，需求说明：「直接把这个mv的字幕 当做歌词来加载 这样就不怕没对齐了」） ----------
+# ---------- MV 的字幕当歌词（2026-11-16，需求：「直接把这个mv的字幕 当做歌词来加载 这样就不怕没对齐了」） ----------
 # 只用上传者自己做的字幕；YouTube 自动识别的对唱歌很差（满是 [音楽]、听错），不用（agent 实测后定的）。
 # 原文挑视频本身的语言，没有就按 日、韩、英 的顺序；另有中文字幕时作译文放在下面（和平时的歌词一样）。
-# 用 yt-dlp 读字幕列表，经反向 SOCKS 从家里的网络出去（cloud_server 的机房地址常被 YouTube 拦）；每支视频取一次存 music_mv_subs，
+# 用 yt-dlp 读字幕列表，经反向 SOCKS 从家里的网络出去（OCI 的机房地址常被 YouTube 拦）；每支视频取一次存 music_mv_subs，
 # 没有字幕的 7 天后再看一次。一次最多取两种语言：连着取多种会被 YouTube 限流（429）。
 SUBS_RETRY = timedelta(days=7)
 _ZH = ("zh-Hans", "zh-CN", "zh", "zh-SG", "zh-Hant", "zh-TW", "zh-HK")

@@ -97,9 +97,9 @@ const errors = [];
 const SECONDARY_PAGES = [
   ['economy', '经济', 'observatory'],
   ['calendar', '日历', 'calendar'],
-  ['mail', '邮箱', 'mail'],
-  ['gallery', '看图', 'gallery'],
-  ['cinema', '放映厅', 'cinema'],
+  ['projects', '项目', 'observatory'],
+  ['atelier', '画桌', 'atelier'],
+  ['review', '复盘', 'review'],
 ];
 
 async function measureTopbar(page) {
@@ -107,19 +107,16 @@ async function measureTopbar(page) {
     const topbar = document.querySelector('.sp-topbar');
     const nav = document.querySelector('.sp-posture-tabs');
     const right = document.querySelector('.sp-top-right');
-    const capsule = document.querySelector('.sp-top-right .spm-capsule');
     const glider = document.querySelector('.sp-tab-glider');
     const more = document.querySelector('.sp-more-nav-btn');
     const moreLabel = more?.querySelector('.sp-more-label');
     const desk = document.querySelector('[data-posture-tab="desk"]');
-    const music = document.querySelector('[data-posture-tab="music"]');
     const talk = document.querySelector('[data-posture-tab="talk"]');
     const rectOf = (el) => {
       if (!el) return null;
       const r = el.getBoundingClientRect();
       return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
     };
-    const capsuleVisible = Boolean(capsule && !capsule.hidden && capsule.getBoundingClientRect().width > 0);
     const rightVisibleCount = [...(right?.children || [])].filter((el) => {
       if (el.hidden) return false;
       const r = el.getBoundingClientRect();
@@ -136,19 +133,16 @@ async function measureTopbar(page) {
       },
       right: rectOf(right),
       rightVisibleCount,
-      capsuleVisible,
-      capsuleRect: rectOf(capsule),
       glider: rectOf(glider),
       gliderHidden: glider?.classList.contains('is-hidden') ?? true,
       moreActive: more?.classList.contains('is-active') ?? false,
       moreAria: more?.getAttribute('aria-label') || '',
-      moreTitle: more?.getAttribute('title') || '',
+      moreTitle: more?.getAttribute('data-tip') || more?.getAttribute('title') || '',
       moreLabelText: moreLabel?.textContent || '',
       moreLabelDisplay: moreLabel ? getComputedStyle(moreLabel).display : '',
       moreLabelWidth: moreLabel ? moreLabel.getBoundingClientRect().width : 0,
       buttons: [
         { id: 'desk', rect: rectOf(desk) },
-        { id: 'music', rect: rectOf(music) },
         { id: 'talk', rect: rectOf(talk) },
         { id: 'launchpad', rect: rectOf(more) },
       ],
@@ -165,14 +159,8 @@ try {
   assert.equal(await page.evaluate(() => document.documentElement.dataset.spaceError || ''), '');
   await page.waitForFunction(() => Boolean(document.querySelector('link[data-hk-space-clear-css]')?.sheet), null, { timeout: 10000 });
 
-  // 注入一首在播/暂停歌曲，让右上角音乐胶囊（播放/下一首）出现，模拟真实最挤场景
-  await page.evaluate(async () => {
-    await window.__hkMusicPlayer.play([{ id: 's1', title: '青春コンプレックス', artist: '示例乐队', duration: 200 }], 0);
-  });
-  await page.waitForFunction(() => {
-    const c = document.querySelector('.sp-top-right .spm-capsule');
-    return Boolean(c && !c.hidden && c.getBoundingClientRect().width >= 56);
-  }, null, { timeout: 10000 });
+  // 确认顶栏已收掉音栖迷你胶囊
+  assert.equal(await page.locator('.sp-topbar .spm-capsule').count(), 0, '顶栏不应再渲染音乐迷你胶囊');
   // 等 decide 入口也刷出来（含待定角标），测试右侧满载情况
   await page.waitForFunction(() => {
     const d = document.querySelector('.sp-decide-pill');
@@ -180,8 +168,7 @@ try {
   }, null, { timeout: 10000 });
 
   const deskMeasure = await measureTopbar(page);
-  assert.equal(deskMeasure.capsuleVisible, true, '窄屏台面下音乐胶囊应可见');
-  assert.ok(deskMeasure.rightVisibleCount >= 5, `右侧应含对话/音乐胶囊/等你定/搜索/设置，实测 ${deskMeasure.rightVisibleCount}`);
+  assert.ok(deskMeasure.rightVisibleCount >= 4, `右侧应含对话/等你定/搜索/外观/设置，实测 ${deskMeasure.rightVisibleCount}`);
   const baselineLefts = deskMeasure.buttons.map((b) => b.rect.left);
 
   for (const [id, label, expectedPosture] of SECONDARY_PAGES) {
@@ -190,7 +177,6 @@ try {
     await page.waitForTimeout(80);
 
     const m = await measureTopbar(page);
-    assert.equal(m.capsuleVisible, true, `${id}: 音乐胶囊应保持可见`);
     assert.ok(m.nav.scrollWidth <= m.nav.clientWidth, `${id}: .sp-posture-tabs 不应横向溢出 (scrollWidth=${m.nav.scrollWidth}, clientWidth=${m.nav.clientWidth})`);
     assert.equal(m.nav.scrollLeft, 0, `${id}: .sp-posture-tabs 不应自动右滚 (scrollLeft=${m.nav.scrollLeft})`);
     assert.equal(m.moreActive, true, `${id}: 启动台按钮应高亮`);
@@ -208,49 +194,53 @@ try {
       if (i > 0) {
         assert.ok(b.rect.left >= m.buttons[i - 1].rect.right - 0.5, `${id}/${b.id}: 不应与左侧按钮重叠`);
       }
-      assert.ok(Math.abs(b.rect.left - baselineLefts[i]) < 0.5, `${id}/${b.id}: 四颗主入口位置不应跳动 (${b.rect.left} vs ${baselineLefts[i]})`);
+      assert.ok(Math.abs(b.rect.left - baselineLefts[i]) < 0.5, `${id}/${b.id}: 主入口位置不应跳动 (${b.rect.left} vs ${baselineLefts[i]})`);
     }
 
     assert.equal(m.gliderHidden, false, `${id}: 选中滑块应可见`);
-    const moreRect = m.buttons[3].rect;
+    const moreRect = m.buttons[m.buttons.length - 1].rect;
     assert.ok(Math.abs(m.glider.width - moreRect.width) <= 1, `${id}: 滑块宽度应对齐紧凑圆形 (${m.glider.width} vs ${moreRect.width})`);
     assert.ok(Math.abs(m.glider.left - moreRect.left) <= 1, `${id}: 滑块左边界应对齐启动台 (${m.glider.left} vs ${moreRect.left})`);
-
-    if (SAVE_SHOTS && (id === 'cinema' || id === 'economy')) {
-      await page.screenshot({ path: `/tmp/hakoniwa-phone-topbar-${id}.png` });
-    }
   }
 
-  // 在三字页「放映厅」直接点左上角「台面」房子图标，能顺利回到台面
+  // 直接点左上角「台面」房子图标，能顺利回到台面
   await page.locator('[data-posture-tab="desk"]').click();
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'desk', null, { timeout: 10000 });
 
-  // 切到桌面 1280×800：启动台胶囊仍正常显示当前页名（如「放映厅」「经济」）
+  // 切到桌面 1280×800：桌面左脊柱（76px 竖排）展开全部 10 个核心页，隐藏多余的启动台按钮且无横向溢出
   await page.setViewportSize({ width: 1280, height: 800 });
-  await page.waitForFunction(() => document.querySelector('[data-posture-tab="desk"]')?.getBoundingClientRect().width >= 36, null, { timeout: 5000 });
-  for (const [id, label, expectedPosture] of [['cinema', '放映厅', 'cinema'], ['economy', '经济', 'observatory']]) {
+  await page.waitForFunction(() => {
+    const r = document.querySelector('.sp-topbar')?.getBoundingClientRect();
+    return Boolean(r && r.height > r.width && Math.round(r.width) === 76);
+  }, null, { timeout: 5000 });
+  for (const [id, expectedPosture] of [['atelier', 'atelier'], ['economy', 'observatory'], ['fleet', 'observatory'], ['growth', 'growth']]) {
     await page.evaluate((next) => { location.hash = `#/space/${next}`; }, id);
     await page.waitForFunction((p) => document.querySelector('.hk-space-root')?.dataset.posture === p, expectedPosture, { timeout: 10000 });
     await page.waitForTimeout(80);
     const dm = await measureTopbar(page);
-    assert.notEqual(dm.moreLabelDisplay, 'none', `桌面 ${id}: 启动台当前页名胶囊应显示`);
-    assert.equal(dm.moreLabelText, label, `桌面 ${id}: 启动台文字应为 ${label}`);
-    assert.ok(dm.moreLabelWidth > 20, `桌面 ${id}: 启动台文字应有实际宽度，实测 ${dm.moreLabelWidth}`);
-    const moreRect = dm.buttons[3].rect;
-    assert.ok(Math.abs(dm.glider.width - moreRect.width) <= 2, `桌面 ${id}: 滑块应包住完整胶囊 (${dm.glider.width} vs ${moreRect.width})`);
-    if (SAVE_SHOTS && id === 'cinema') {
-      await page.screenshot({ path: '/tmp/hakoniwa-desktop-topbar-cinema.png' });
-    }
+    assert.ok(dm.nav.scrollWidth <= dm.nav.clientWidth, `桌面 ${id}: 左脊柱不应横向溢出 (${dm.nav.scrollWidth} > ${dm.nav.clientWidth})`);
+    assert.equal(await page.locator(`[data-posture-tab="${id}"]`).evaluate((el) => el.classList.contains('is-active')), true, `桌面 ${id}: 左脊柱一级图标应高亮`);
+    assert.equal(await page.locator('.sp-more-nav-btn').isVisible(), false, `桌面 ${id}: 展开左脊柱后启动台按钮应隐藏`);
+    assert.equal(dm.moreActive, false, `桌面 ${id}: 已常驻左脊柱，启动台按钮不应高亮`);
+    assert.equal(dm.moreLabelText, '', `桌面 ${id}: 启动台文字应为空`);
   }
 
-  // 停在二级页时直接从桌面缩窄到 390×844，验证 resize 同步滑块与零溢出
+  // 停在二级页（成长）时直接从桌面缩窄到 390×844，验证水平顶栏回归与 resize 同步滑块、零溢出
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.waitForFunction(() => document.querySelector('[data-posture-tab="desk"]')?.getBoundingClientRect().width <= 34.5, null, { timeout: 5000 });
-  await page.waitForTimeout(80);
+  await page.waitForFunction(() => {
+    const r = document.querySelector('.sp-topbar')?.getBoundingClientRect();
+    return Boolean(r && r.width > r.height);
+  }, null, { timeout: 5000 });
+  await page.waitForFunction(() => {
+    const nav = document.querySelector('.sp-posture-tabs');
+    const active = nav.querySelector('.sp-more-nav-btn');
+    return nav.scrollWidth <= nav.clientWidth &&
+      Math.abs(nav.querySelector('.sp-tab-glider').getBoundingClientRect().width - active.getBoundingClientRect().width) <= 1;
+  }, null, { timeout: 2000 });
   const resized = await measureTopbar(page);
   assert.ok(resized.nav.scrollWidth <= resized.nav.clientWidth, '从桌面缩窄到手机后不应溢出');
   assert.equal(resized.moreLabelDisplay, 'none', '缩窄到手机后应隐藏页名文字');
-  assert.ok(Math.abs(resized.glider.width - resized.buttons[3].rect.width) <= 1, '缩窄后滑块应对齐圆形按钮');
+  assert.ok(Math.abs(resized.glider.width - resized.buttons[resized.buttons.length - 1].rect.width) <= 1, '缩窄后滑块应对齐圆形按钮');
 
   assert.deepEqual(errors, []);
   console.log('phone topbar ok');

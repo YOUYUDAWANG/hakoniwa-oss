@@ -1,6 +1,6 @@
 // 新空间「看数」的页面：显示的要和实际的一样（2026-11-15 后端审查，docs/backend-standard.md 规范 1）。
 // 不用演示数据，真的把外壳画出来，接口由这里的假服务给：
-//   1. 机器药丸：读数过期的带时间、淡显示、不亮绿灯；一个读数都没有写「读不到」；助手不在线但电脑开着照实写。
+//   1. 机器药丸：读数过期的带时间、淡显示、不亮绿灯；一个读数都没有写「读不到」；虹夏不在线但电脑开着照实写。
 //   2. 这份数是什么时候的写在标题行；页面开着每 60 秒重取，页面不可见时不取、回来补取，切回看板时旧了就重取。
 //   3. 接口读不到：看板写「读不到」，不画 ¥0；之前读到过的那份照旧显示并写明没读到新的。
 //   4. 台面读不到写「台面读不到」，不是「台面是空的」；底册读不到不写「完好保存」；卡带没存上返回失败。
@@ -58,12 +58,12 @@ function curve(endMs, n, cpu, mem, extra = {}) {
 }
 
 // 和后端 _build_fleet_telemetry 给的形状一样：MacBook 两小时前合盖，macbook 的样本停在那时；
-// workstation_3 一个读数都没有；cloud_server 有 Beszel 的新鲜读数；Windows 主机开着，但 agent_host_15 里的桥没有心跳。
+// Mac mini 一个读数都没有；OCI 有 Beszel 的新鲜读数；Windows 主机开着，但 WSL 里的桥没有心跳。
 function snapshotPayload() {
   const fresh = state.now - 2 * 60000;
   const old = state.now - 125 * 60000;
   const home = curve(fresh, 6, 12, 55, { vram_pct: 71 });
-  const cloud_server = curve(state.now - 40000, 6, 6, 40);
+  const oci = curve(state.now - 40000, 6, 6, 40);
   const mac = curve(old, 6, 3, 59);
   mac[mac.length - 1].cpu_pct = 4;
   return {
@@ -78,16 +78,16 @@ function snapshotPayload() {
     projects_momentum: [{ id: 'project:箱庭', slug: '箱庭', name: '箱庭', milestone: '看数的页面带上采样时间', series: [0, 0, 1, 0, 2, 1, 3], status_label: '近7日有推进', activity_label: '7日 7 次改动' }],
     fleet_telemetry: {
       nodes: [
-        { id: 'agent_host_15-nijika', sample_key: 'home', name: '助手书房（agent_host_15）', role: '唯一对话与策展主脑', spec_summary: 'Desktop Workstation · 32 GB',
+        { id: 'wsl-nijika', sample_key: 'home', name: '虹夏书房（WSL）', role: '唯一对话与策展主脑', spec_summary: 'Ryzen 7 7700X · RTX 5070 Ti · 31 GB',
           online: false, status_label: '电脑开着 · 她不在线', reading_note: '电脑开着 · 她不在线', stale: false, age_label: '',
           sampled_at: home.at(-1).at, latest: home.at(-1), samples: home },
-        { id: 'cloud_server', sample_key: 'cloud_server', name: '云端中枢（cloud_server）', role: '数据库与静音护盾网关', spec_summary: 'Cloud Server · 16 GB',
+        { id: 'oci', sample_key: 'oci', name: '云端中枢（OCI）', role: '数据库与静音护盾网关', spec_summary: 'aarch64 4核 · 22 GB',
           online: true, status_label: '在线', reading_note: '', stale: false, age_label: '',
-          sampled_at: cloud_server.at(-1).at, latest: cloud_server.at(-1), samples: cloud_server },
+          sampled_at: oci.at(-1).at, latest: oci.at(-1), samples: oci },
         { id: 'macbook', sample_key: 'macbook', name: '随身工坊（MacBook）', role: '多编码手与实时预览台', spec_summary: 'Apple M4 · 16 GB',
           online: false, status_label: '2 小时前的读数', reading_note: '2 小时前', stale: true, age_label: '2 小时前',
           sampled_at: mac.at(-1).at, latest: mac.at(-1), samples: mac },
-        { id: 'workstation_4', sample_key: 'workstation_4', name: '家庭网关（workstation_3）', role: '模型配额巡检与音乐库', spec_summary: 'Apple M4 · 16 GB',
+        { id: 'macmini', sample_key: 'macmini', name: '家庭网关（Mac mini）', role: '模型配额巡检与音乐库', spec_summary: 'Apple M4 · 16 GB',
           online: false, status_label: '读不到', reading_note: '', stale: true, age_label: '', sampled_at: null, latest: null, samples: [] },
       ],
       hands: [
@@ -146,8 +146,9 @@ await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const port = server.address().port;
 const browser = await launchChromium();
 
-async function open(hash) {
+async function open(hash, setup) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
+  if (setup) await setup(page);
   await page.clock.install({ time: new Date(state.now) });   // 页面里的时钟和假服务的 state.now 对齐，之后一起往前拨
   await page.goto(`http://127.0.0.1:${port}/harness.html${hash}`, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => document.documentElement.dataset.spaceReady || document.documentElement.dataset.spaceError, null, { timeout: 20000 });
@@ -202,14 +203,14 @@ try {
   assert.equal(p.macbook.text, '2 小时前 · CPU 4% · 内存 59%', '过期的读数要带上是多久以前的');
   assert.equal(p.macbook.stale, true, '过期的那行小字要淡显示');
   assert.equal(p.macbook.dotOn, false, '只有旧样本的机器不亮绿灯');
-  assert.equal(p.workstation_4.text, 'Apple M4 · 16 GB · 读不到', '一个读数都没有就写读不到');
-  assert.equal(p.workstation_4.dotOn, false);
-  assert.equal(p.cloud_server.dotOn, true);
-  assert.equal(p.cloud_server.stale, false);
-  assert.ok(/^CPU \d+% · 内存 40%$/.test(p.cloud_server.text), p.cloud_server.text);
-  assert.ok(p['agent_host_15-nijika'].text.startsWith('电脑开着 · 她不在线 · CPU '), p['agent_host_15-nijika'].text);
-  assert.equal(p['agent_host_15-nijika'].dotOn, false, 'Windows 开着但桥不在线：助手书房不亮绿灯');
-  assert.equal(p['agent_host_15-nijika'].stale, false);
+  assert.equal(p.macmini.text, 'Apple M4 · 16 GB · 读不到', '一个读数都没有就写读不到');
+  assert.equal(p.macmini.dotOn, false);
+  assert.equal(p.oci.dotOn, true);
+  assert.equal(p.oci.stale, false);
+  assert.ok(/^CPU \d+% · 内存 40%$/.test(p.oci.text), p.oci.text);
+  assert.ok(p['wsl-nijika'].text.startsWith('电脑开着 · 她不在线 · CPU '), p['wsl-nijika'].text);
+  assert.equal(p['wsl-nijika'].dotOn, false, 'Windows 开着但桥不在线：虹夏书房不亮绿灯');
+  assert.equal(p['wsl-nijika'].stale, false);
   assert.equal(await asOf(page), '刚刚更新');
   assert.ok((await stageText(page)).includes('今日静音收起 6 条'), '静音按东京自然日今日统计，与台面同口径');
   assert.ok(!(await stageText(page)).includes('近 24 小时静音'));
@@ -263,15 +264,15 @@ try {
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.board === 'projects');
   await waitCalls(page, 5);
   await page.waitForFunction(() => (document.querySelector('.sp-projects-card .sp-card-caption')?.textContent || '').endsWith('刚刚更新'));
-  await page.keyboard.press('7');
+  await page.locator('[data-posture-tab="fleet"]').click();
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.board === 'fleet');
-  await page.keyboard.press('4');
+  await page.keyboard.press('5');
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.board === 'economy');
   assert.equal(await page.locator('.sp-econ-head .sp-obs-asof').textContent(), '刚刚更新');
   assert.equal(state.snapshotCalls, 5, '刚取过的数，切看板不用再取');
 
   // ---------- 4a. 底册读不到：照实写，不写「完好保存」 ----------
-  await page.keyboard.press('7');
+  await page.locator('[data-posture-tab="fleet"]').click();
   await page.waitForSelector('.sp-mchart-sheet-btn');
   await page.locator('.sp-mchart-sheet-btn').click();
   await page.waitForFunction(() => (document.querySelector('dialog[open]')?.textContent || '').includes('读不到'));
@@ -303,23 +304,24 @@ try {
   assert.equal(await page.locator('.sp-node-pill').count(), 0, '读不到时不画机器（原来的回落会画出一台「回落机器」）');
   assert.ok(!(await stageText(page)).includes('回落'));
   if (SHOTS) await page.screenshot({ path: path.join(SHOTS, 'fleet-unavailable-1440.png') });
-  for (const key of ['4', '6']) {
+  for (const key of ['5', '6']) {
     await page.keyboard.press(key);
-    await page.waitForFunction((k) => document.querySelector('.hk-space-root')?.dataset.board === (k === '4' ? 'economy' : 'projects'), key);
+    await page.waitForFunction((k) => document.querySelector('.hk-space-root')?.dataset.board === (k === '5' ? 'economy' : 'projects'), key);
     const text = await stageText(page);
     assert.ok(text.includes('读不到，稍后再试'), text);
     assert.ok(!/¥\s*0|暂无波动|尚未登记项目/.test(text), `读不到时不能画成零或空：${text}`);
   }
-  // 接口好了：下一轮重取就恢复
+  // 手动重试取得的数必须也成为 shell 的最近有效快照。
   state.snapshot = 'ok';
-  await page.keyboard.press('7');
-  await advance(page, 31000);   // 同上：定时器装上的时刻随启动快慢变，没恢复就一秒一秒往前拨，最多到开页后 90 秒
-  for (let s = 0; s < 30 && !(await page.locator('.sp-node-pill').count()); s++) {
-    await new Promise((r) => setTimeout(r, 200));
-    if (!(await page.locator('.sp-node-pill').count())) await advance(page, 1000);
-  }
+  await page.locator('[data-posture-tab="fleet"]').click();
+  await page.locator('.sp-obs-posture').getByRole('button',{name:'重试',exact:true}).press('Enter');
   await page.waitForSelector('.sp-node-pill');
   assert.equal((await pills(page)).macbook.text, '2 小时前 · CPU 4% · 内存 59%');
+  const seen = state.snapshotCalls;
+  state.snapshot = 'fail';
+  await advanceToFirstRefresh(page, seen+1);
+  await page.waitForFunction(()=>document.querySelector('.sp-obs-asof')?.textContent?.includes('刚才没读到新的'));
+  assert.equal((await pills(page)).macbook.text, '2 小时前 · CPU 4% · 内存 59%','a temporary automatic failure keeps the snapshot fetched by hand');
   await page.close();
 
   // ---------- 4c. 台面读不到：不是「台面是空的」 ----------
@@ -330,6 +332,64 @@ try {
   assert.ok(deskText.includes('台面读不到，稍后再试'), deskText);
   assert.ok(!/台面是空的|现在没有等你定的事|回落不该把这条摆出来/.test(deskText), deskText);
   if (SHOTS) await page.screenshot({ path: path.join(SHOTS, 'desk-unavailable-1440.png') });
+  await page.close();
+
+  // 切换任务、核对零额度，再带着选择开草稿；不发出真实委托。
+  state.snapshot = 'ok';
+  const models = [{ id: 'grok-4.7', name: 'Grok 4.7' }];
+  const grok = { id: 'grok', name: 'Grok', channel: '工坊', ready: true, remaining: 84,
+    models, accounts: [], sessions: [], reviews: [], suggested_work: '调研' };
+  let launches = 0;
+  let loads = 0;
+  page = await open('#/space/fleet', p => p.route('**/api/ai-resources', route => {
+    loads++;
+    return route.fulfill({ json: {
+      online: true, sampled_at: iso(state.now), rows: [grok, { ...grok, id: 'codex', name: 'Codex', remaining: 0 }],
+      subscriptions: [{ provider: 'codex', name: '个人', windows: [
+        { window: 'five_hour', remaining: 100, unit: '%', source: 'hg' },
+        { window: 'weekly', remaining: 0, unit: '%', source: 'hg' },
+      ] }],
+      suggestions: { 调研: { id: 'grok', model: models[0].id }, 排障: null },
+    } });
+  }));
+  await page.route('**/api/t3/overview', route => route.fulfill({ json: {
+    ok: true, reachable: true, configured: true, environment: { id: 'kettu-studio' },
+    kettu_online: true, kettu_agents: [{ ...grok, status: 'ready' }], threads: [], projects: [], peers: [],
+  } }));
+  await page.route('**/api/t3/threads/start', route => { launches++; return route.abort(); });
+  const btn = name => page.getByRole('button', { name, exact: true });
+  const tab = name => page.locator('.sp-fleet-tabs').getByRole('tab', { name, exact: true });
+  assert.equal(await tab('机器').getAttribute('aria-selected'), 'true');
+  assert.equal(loads, 0, '查看机器时不请求 AI 资源');
+  await tab('机器').press('ArrowRight');
+  assert.equal(await tab('AI 助手').getAttribute('aria-selected'), 'true');
+  assert.equal(await page.locator('.sp-node-grid').isVisible(), false);
+  await btn('准备委托').waitFor({ state: 'visible' });
+  assert.equal(await page.getByRole('dialog').count(), 0);
+  await tab('订阅额度').click();
+  assert.equal(await btn('准备委托').count(), 0);
+  await page.locator('.sp-fleet-hg summary').click();
+  assert.equal(await page.locator('.sp-hand-list').isVisible(), true);
+  const personal = page.locator('.air-subs summary').filter({ hasText: 'Codex' });
+  assert.match(await personal.innerText(), /HG[\s\S]*100%[\s\S]*本周\s*0%/);
+  await personal.click();
+  await tab('机器').click();
+  await page.locator('[data-node-id="macbook"]').click();
+  await tab('订阅额度').click();
+  assert.equal(loads, 1, '切换机器不重取订阅、不丢掉展开的明细');
+  assert.ok(await page.locator('.air-subs details[open]').count());
+  assert.equal(await page.getByText('0%', { exact: true }).last().isVisible(), true);
+  await tab('AI 助手').click();
+  await btn('排障').click();
+  assert.equal(await btn('准备委托').count(), 0);
+  await page.getByRole('button', { name: /Codex.*额度已尽/ }).click();
+  assert.equal(await btn('准备委托').count(), 0);
+  await btn('全部助手').click();
+  await btn('调研').click();
+  await btn('准备委托').click();
+  assert.equal(await page.getByLabel('选择 Agent').inputValue({ timeout: 5000 }), 'grok');
+  assert.equal(await page.getByLabel('选择模型').inputValue(), models[0].id);
+  assert.equal(launches, 0);
   await page.close();
 
   console.log('ok');

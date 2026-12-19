@@ -2,8 +2,8 @@
 
 挂在盯梢那一轮里（hakoniwa watch once，hakoniwa-watch.timer 每 10 分钟），只在线上目录（有 .deployed-revision 的那份代码）跑。
 
-回报重放：cloud_server 上「采纳上线」回报结果没送到时存在 ~/.agent-autoloop/hands/pending-reports/。2026-11-15 以前重放只在 Mac 下一次派活的
-开头做，线上 cloud_server 这个目录里有一份 11-12 的回执一直没传上去。现在这里每轮重放：在本进程里调 cli.apply_dev_report（和
+回报重放：OCI 上「采纳上线」回报结果没送到时存在 ~/.agent-autoloop/hands/pending-reports/。2026-11-15 以前重放只在 Mac 下一次派活的
+开头做，线上 OCI 这个目录里有一份 11-12 的回执一直没传上去。现在这里每轮重放：在本进程里调 cli.apply_dev_report（和
 dev-report 命令同一个函数，不再起一个进程用可能刚被部署弄坏的代码），收下了就删文件；被拒收的移到 rejected/、写明原因，不再每次重试；
 别的错（库一时连不上）留着下一轮再试。
 
@@ -11,9 +11,12 @@ dev-report 命令同一个函数，不再起一个进程用可能刚被部署弄
 用本地对象库判断「线上这个提交在不在」之前，先 git fetch（只拉不推、不 reset）。拉取失败就写明失败，不当成「仓里没有这个提交」。
 - 线上版本就是 GitHub main：对得上，记 record_ok。
 - 线上版本比 GitHub main 新、发布仓里有这个提交（上线后推 GitHub 没成，发布仓 _pending_github_main 或 main 上留着）：占部署锁，补推（不强推）。
-- 线上提交已在 GitHub main 的历史上、main 只是更新：仍算 deploy_drift，文案是「仓库比线上新，还没部署」，带两个短哈希。这一步只读，不占部署锁。
+- 线上提交已在 GitHub main 的历史上、main 只是更新：先用只读 `git diff --name-only -z` 核对差异路径；若全部改动都在
+  非 OCI 运行路径内（如 `clients/`、`deploy/mac/`、`deploy/wsl/`、`deploy/hands/`、`docs/`、`tests/` 等），不算线上代码落后，
+  记 `record_ok`（`detail.non_oci_only = true`）；若包含任何 OCI 运行/部署文件或 diff 失败，仍算 `deploy_drift`，文案是
+  「仓库比线上新，还没部署」，带两个短哈希。这一步只读，不占部署锁。
 - 补不了的（取不到 GitHub main、拉取失败、发布仓里没有线上那个提交、两边分叉、上次部署回滚也没成、有回报被拒收）：
-  记进故障表 deploy_drift（ops_health.record_fail），连着两轮都这样就成了开着的故障，观测台和助手能看到。
+  记进故障表 deploy_drift（ops_health.record_fail），连着两轮都这样就成了开着的故障，观测台和虹夏能看到。
   仓里没有线上那个提交时只写查到的事实，不给出会把已更新的 main 推回去的命令。
 正在部署（部署锁占着）时这一轮不对账：那几十秒里线上和 GitHub main 本来就会差一步。
 """
@@ -39,6 +42,28 @@ log = logging.getLogger("hakoniwa.release_watch")
 DRIFT_KEY = "deploy_drift"
 APP_DIR = Path(__file__).resolve().parents[1]   # 线上是 ~/services/hakoniwa；.deployed-revision、deploy/release-lock.sh 都在这里
 GIT_TIMEOUT = 40
+
+# 不在 OCI 线上目录执行的路径前缀与顶层文件：GitHub main 只比线上多出这些改动时，
+# 线上运行中的服务与定时任务代码完全一致，不应把客户端/Mac/WSL/文档改动误报成「线上未部署」。
+NON_OCI_PREFIXES: tuple[str, ...] = (
+    "clients/",
+    "deploy/mac/",
+    "deploy/wsl/",
+    "deploy/hands/",
+    "docs/",
+    "tests/",
+    "evalbench/",
+    "open-source/",
+    "reports/",
+    "scripts/",
+    "frontend/",
+    ".cursor/",
+)
+NON_OCI_FILES: frozenset[str] = frozenset({
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".gitignore",
+})
 
 
 def autoloop_root() -> Path:
@@ -142,6 +167,20 @@ def _short(sha: str) -> str:
     return sha.strip()[:7]
 
 
+def _is_non_oci_path(path: str) -> bool:
+    clean = path.strip().lstrip("./")
+    return bool(clean) and (clean in NON_OCI_FILES or clean.startswith(NON_OCI_PREFIXES))
+
+
+def _only_non_oci_changes(release_dir: Path, live_full: str, gh_ref: str) -> bool:
+    """判断 live_full..gh_ref 的差异是否全部落在非 OCI 运行路径内。diff 失败时按有 OCI 改动处理（宁报不漏）。"""
+    cp = _git(release_dir, "diff", "--name-only", "-z", f"{live_full}..{gh_ref}")
+    if not _ok(cp):
+        return False
+    files = [p for p in cp.stdout.split("\0") if p]
+    return all(_is_non_oci_path(p) for p in files)
+
+
 def _rejected_reports(pending_dir: Path) -> list[str]:
     rejected = pending_dir / "rejected"
     return sorted(p.name for p in rejected.glob("*.json")) if rejected.is_dir() else []
@@ -208,6 +247,9 @@ def check_versions(*, app_dir: Path, release_dir: Path, pending_dir: Path) -> di
     if gh_full == live_full:
         return out
     if _ok(_git(release_dir, "merge-base", "--is-ancestor", live_full, gh_ref)):
+        if _only_non_oci_changes(release_dir, live_full, gh_ref):
+            out["non_oci_only"] = True
+            return out
         problems.append(f"仓库比线上新，还没部署：GitHub main {_short(gh_full)}，线上 {_short(live)}")
         return out
 
@@ -228,6 +270,9 @@ def check_versions(*, app_dir: Path, release_dir: Path, pending_dir: Path) -> di
         if gh_full == live_full:
             return out
         if _ok(_git(release_dir, "merge-base", "--is-ancestor", live_full, gh_ref)):
+            if _only_non_oci_changes(release_dir, live_full, gh_ref):
+                out["non_oci_only"] = True
+                return out
             problems.append(f"仓库比线上新，还没部署：GitHub main {_short(gh_full)}，线上 {_short(live)}")
             return out
         if not _ok(_git(release_dir, "merge-base", "--is-ancestor", gh_ref, live_full)):
@@ -254,6 +299,8 @@ async def reconcile(conn: asyncpg.Connection, *, app_dir: Path, release_dir: Pat
     if out["skipped"]:
         return out
     detail = {k: out[k] for k in ("live", "github_main", "release_main", "pushed") if out[k]}
+    if out.get("non_oci_only"):
+        detail["non_oci_only"] = True
     if out["problems"]:
         await ops_health.record_fail(conn, DRIFT_KEY, "；".join(out["problems"]), detail=detail)
     else:

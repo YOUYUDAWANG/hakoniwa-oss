@@ -1,12 +1,14 @@
+-- Hakoniwa clean open-source initial schema baseline
+-- Generated from schema-only DDL (no personal seed rows).
+
 --
+-- PostgreSQL database dump
 --
 
 
--- Dumped by pg_dump version 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
-SET idle_in_transaction_session_timeout = 0;
 SET client_encoding = 'UTF8';
 SET standard_conforming_strings = on;
 SET check_function_bodies = false;
@@ -15,31 +17,29 @@ SET client_min_messages = warning;
 SET row_security = off;
 
 --
--- Name: public; Type: SCHEMA; Schema: -; Owner: -
---
-
--- *not* creating schema, since initdb creates it
-
-
---
--- Name: SCHEMA public; Type: COMMENT; Schema: -; Owner: -
---
-
-COMMENT ON SCHEMA public IS '';
-
-
---
 -- Name: pg_trgm; Type: EXTENSION; Schema: -; Owner: -
 --
 
-CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
 
 --
 -- Name: EXTENSION pg_trgm; Type: COMMENT; Schema: -; Owner: -
 --
 
-COMMENT ON EXTENSION pg_trgm IS 'text similarity measurement and index searching based on trigrams';
+
+
+--
+-- Name: vector; Type: EXTENSION; Schema: -; Owner: -
+--
+
+CREATE EXTENSION IF NOT EXISTS vector;
+
+
+--
+-- Name: EXTENSION vector; Type: COMMENT; Schema: -; Owner: -
+--
+
 
 
 --
@@ -86,6 +86,63 @@ $$;
 
 
 --
+-- Name: hakoniwa_invalidate_journal_rag_embeddings(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.hakoniwa_invalidate_journal_rag_embeddings() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NEW.body IS DISTINCT FROM OLD.body OR NEW.tags IS DISTINCT FROM OLD.tags THEN
+        DELETE FROM journal_rag_embeddings WHERE journal_id = OLD.id;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: hakoniwa_invalidate_portrait_embeddings(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.hakoniwa_invalidate_portrait_embeddings() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NEW.status <> 'confirmed'
+       OR NEW.text IS DISTINCT FROM OLD.text
+       OR NEW.facet IS DISTINCT FROM OLD.facet THEN
+        DELETE FROM portrait_embeddings WHERE portrait_id = OLD.id;
+    ELSE
+        IF OLD.share IS TRUE AND NEW.share IS FALSE THEN
+            DELETE FROM portrait_embeddings WHERE portrait_id = OLD.id AND model LIKE '%::shared';
+        END IF;
+        IF NEW.quotes IS DISTINCT FROM OLD.quotes THEN
+            DELETE FROM portrait_embeddings WHERE portrait_id = OLD.id AND model NOT LIKE '%::shared';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: hakoniwa_invalidate_search_watermark(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.hakoniwa_invalidate_search_watermark() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF current_setting('hakoniwa.search_indexing', true) IS DISTINCT FROM TG_ARGV[0] THEN
+        DELETE FROM search_index_watermark WHERE entity_kind = TG_ARGV[0];
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
 -- Name: quotas_touch_checked(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -101,6 +158,30 @@ BEGIN
   END IF;
   RETURN NEW;
 END $$;
+
+
+--
+-- Name: sync_manual_subscription_anchor_day(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sync_manual_subscription_anchor_day() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.anchor_day IS NULL AND NEW.next_renewal IS NOT NULL THEN
+            NEW.anchor_day := EXTRACT(DAY FROM NEW.next_renewal)::smallint;
+        END IF;
+    ELSIF TG_OP = 'UPDATE' THEN
+        IF NEW.next_renewal IS NULL AND NEW.anchor_day IS NOT DISTINCT FROM OLD.anchor_day THEN
+            NEW.anchor_day := NULL;
+        ELSIF NEW.anchor_day IS NULL AND NEW.next_renewal IS NOT NULL THEN
+            NEW.anchor_day := COALESCE(OLD.anchor_day, EXTRACT(DAY FROM NEW.next_renewal)::smallint);
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
 
 
 --
@@ -191,6 +272,43 @@ ALTER SEQUENCE public.accounts_id_seq OWNED BY public.accounts.id;
 
 
 --
+-- Name: adhd_sessions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.adhd_sessions (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    kind text NOT NULL,
+    status text DEFAULT 'active'::text NOT NULL,
+    title_sealed text DEFAULT ''::text NOT NULL,
+    target_at timestamp with time zone,
+    started_at timestamp with time zone DEFAULT now() NOT NULL,
+    ended_at timestamp with time zone,
+    meta_sealed text DEFAULT ''::text NOT NULL,
+    resume_note_sealed text DEFAULT ''::text NOT NULL,
+    revision bigint DEFAULT 1 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT adhd_sessions_kind_check CHECK ((kind = ANY (ARRAY['body_doubling'::text, 'departure'::text, 'wind_down'::text, 'micro_ignition'::text]))),
+    CONSTRAINT adhd_sessions_status_check CHECK ((status = ANY (ARRAY['active'::text, 'paused'::text, 'completed'::text, 'cancelled'::text])))
+);
+
+
+--
+-- Name: ai_resource_reviews; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.ai_resource_reviews (
+    session_id text NOT NULL,
+    agent text NOT NULL,
+    model text NOT NULL,
+    work text NOT NULL,
+    accepted boolean NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_by text NOT NULL
+);
+
+
+--
 -- Name: api_keys; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -203,7 +321,7 @@ CREATE TABLE public.api_keys (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     revoked_at timestamp with time zone,
     CONSTRAINT api_keys_name_check CHECK ((name ~ '^[a-z][a-z0-9-]{1,40}$'::text)),
-    CONSTRAINT api_keys_scopes_check CHECK ((scopes <@ ARRAY['read'::text, 'write'::text, 'sealed'::text, 'mail'::text, 'nijika'::text]))
+    CONSTRAINT api_keys_scopes_check CHECK (((scopes <@ ARRAY['read'::text, 'write'::text, 'sealed'::text, 'mail'::text, 'nijika'::text, 'together'::text, 'agent_chat'::text, 'collab_letter'::text, 'home_voice'::text]) OR ((scopes = ARRAY['private_ai'::text]) AND (name = ANY (ARRAY['chatgpt'::text, 'muse'::text]))) OR ((scopes = ARRAY['kettu_studio'::text]) AND (name = 'kettu-studio'::text))))
 );
 
 
@@ -264,7 +382,15 @@ CREATE TABLE public.atelier_images (
     prompt text DEFAULT ''::text NOT NULL,
     gallery_media_id bigint,
     blob_key text,
-    thumb_blob_key text
+    thumb_blob_key text,
+    archived_at timestamp with time zone,
+    lyric_side text DEFAULT ''::text CONSTRAINT atelier_images_subject_side_not_null NOT NULL,
+    lyric_box text DEFAULT ''::text NOT NULL,
+    rating smallint DEFAULT 0 NOT NULL,
+    rated_at timestamp with time zone,
+    defect_tags text[] DEFAULT '{}'::text[] NOT NULL,
+    taste_tags text[] DEFAULT '{}'::text[] NOT NULL,
+    CONSTRAINT atelier_images_rating_check CHECK (((rating >= 0) AND (rating <= 5)))
 );
 
 
@@ -303,7 +429,10 @@ CREATE TABLE public.atelier_jobs (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     started_at timestamp with time zone,
     finished_at timestamp with time zone,
-    note text DEFAULT ''::text NOT NULL
+    note text DEFAULT ''::text NOT NULL,
+    request_started_at timestamp with time zone,
+    last_image_id bigint,
+    client_token text
 );
 
 
@@ -374,7 +503,8 @@ CREATE TABLE public.atelier_versions (
     refs jsonb DEFAULT '[]'::jsonb NOT NULL,
     change text DEFAULT ''::text NOT NULL,
     created_by text DEFAULT ''::text NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    song_art_idea text DEFAULT ''::text NOT NULL
 );
 
 
@@ -607,6 +737,287 @@ ALTER SEQUENCE public.balance_snapshots_id_seq OWNED BY public.balance_snapshots
 
 
 --
+-- Name: book_bookmarks; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.book_bookmarks (
+    id bigint NOT NULL,
+    book_id bigint NOT NULL,
+    cfi text NOT NULL,
+    fraction double precision DEFAULT 0 NOT NULL,
+    chapter_title text DEFAULT ''::text NOT NULL,
+    excerpt text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: book_bookmarks_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.book_bookmarks_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: book_bookmarks_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.book_bookmarks_id_seq OWNED BY public.book_bookmarks.id;
+
+
+--
+-- Name: book_chapter_artifacts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.book_chapter_artifacts (
+    book_id bigint NOT NULL,
+    chapter_index integer NOT NULL,
+    section_href text DEFAULT ''::text NOT NULL,
+    chapter_title text DEFAULT ''::text NOT NULL,
+    content_hash text DEFAULT ''::text NOT NULL,
+    char_count integer DEFAULT 0 NOT NULL,
+    lexical_json text DEFAULT '{}'::text NOT NULL,
+    semantic_json text DEFAULT '{}'::text NOT NULL,
+    digest_json text DEFAULT '{}'::text NOT NULL,
+    lexical_version integer DEFAULT 0 NOT NULL,
+    semantic_version integer DEFAULT 0 NOT NULL,
+    model_used text DEFAULT ''::text NOT NULL,
+    status text DEFAULT 'pending'::text NOT NULL,
+    last_error text DEFAULT ''::text NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    is_content boolean DEFAULT true NOT NULL,
+    paragraphs_json text DEFAULT '[]'::text NOT NULL,
+    explained_cache_json text DEFAULT '{}'::text NOT NULL
+);
+
+
+--
+-- Name: book_compilations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.book_compilations (
+    book_id bigint NOT NULL,
+    content_sha256 text DEFAULT ''::text NOT NULL,
+    language text DEFAULT ''::text NOT NULL,
+    genre text DEFAULT 'general'::text NOT NULL,
+    spoiler_sensitive boolean DEFAULT true NOT NULL,
+    chapter_count integer DEFAULT 0 NOT NULL,
+    lexical_ready_chapters integer DEFAULT 0 NOT NULL,
+    deep_ready_chapters integer DEFAULT 0 NOT NULL,
+    priority_chapter integer DEFAULT 0 NOT NULL,
+    status text DEFAULT 'idle'::text NOT NULL,
+    ai_enabled boolean DEFAULT true NOT NULL,
+    structure_json text DEFAULT '{}'::text NOT NULL,
+    compiler_version integer DEFAULT 1 NOT NULL,
+    model_fast text DEFAULT ''::text NOT NULL,
+    model_deep text DEFAULT ''::text NOT NULL,
+    last_error text DEFAULT ''::text NOT NULL,
+    started_at timestamp with time zone,
+    completed_at timestamp with time zone,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: book_compile_jobs; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.book_compile_jobs (
+    id bigint NOT NULL,
+    book_id bigint NOT NULL,
+    chapter_index integer DEFAULT '-1'::integer NOT NULL,
+    stage text NOT NULL,
+    priority integer DEFAULT 50 NOT NULL,
+    state text DEFAULT 'queued'::text NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    last_error text DEFAULT ''::text NOT NULL,
+    queued_at timestamp with time zone DEFAULT now() NOT NULL,
+    started_at timestamp with time zone,
+    finished_at timestamp with time zone
+);
+
+
+--
+-- Name: book_compile_jobs_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.book_compile_jobs_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: book_compile_jobs_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.book_compile_jobs_id_seq OWNED BY public.book_compile_jobs.id;
+
+
+--
+-- Name: book_downloads; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.book_downloads (
+    id bigint NOT NULL,
+    zlib_ref text DEFAULT ''::text NOT NULL,
+    title text NOT NULL,
+    authors text DEFAULT ''::text NOT NULL,
+    extension text DEFAULT ''::text NOT NULL,
+    year text DEFAULT ''::text NOT NULL,
+    language text DEFAULT ''::text NOT NULL,
+    isbn text DEFAULT ''::text NOT NULL,
+    file_name text DEFAULT ''::text NOT NULL,
+    file_path text DEFAULT ''::text NOT NULL,
+    file_size bigint DEFAULT 0 NOT NULL,
+    sha256 text DEFAULT ''::text NOT NULL,
+    weread_status text DEFAULT 'none'::text NOT NULL,
+    weread_book_id text DEFAULT ''::text NOT NULL,
+    weread_error text DEFAULT ''::text NOT NULL,
+    weread_sent_at timestamp with time zone,
+    actor text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    reading_status text DEFAULT ''::text NOT NULL,
+    shelf_tags_json text DEFAULT '[]'::text NOT NULL,
+    cover_updated_at timestamp with time zone
+);
+
+
+--
+-- Name: book_downloads_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.book_downloads_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: book_downloads_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.book_downloads_id_seq OWNED BY public.book_downloads.id;
+
+
+--
+-- Name: book_highlights; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.book_highlights (
+    id bigint NOT NULL,
+    book_id bigint NOT NULL,
+    cfi text NOT NULL,
+    quote text NOT NULL,
+    note text DEFAULT ''::text NOT NULL,
+    chapter_title text DEFAULT ''::text NOT NULL,
+    color text DEFAULT 'amber'::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: book_highlights_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.book_highlights_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: book_highlights_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.book_highlights_id_seq OWNED BY public.book_highlights.id;
+
+
+--
+-- Name: book_read_coverage; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.book_read_coverage (
+    book_id bigint NOT NULL,
+    chapter_index integer NOT NULL,
+    max_fraction double precision DEFAULT 0 NOT NULL,
+    dwell_seconds integer DEFAULT 0 NOT NULL,
+    verified_read boolean DEFAULT false NOT NULL,
+    first_read_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_read_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: book_reading_sessions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.book_reading_sessions (
+    id bigint NOT NULL,
+    book_id bigint NOT NULL,
+    started_at timestamp with time zone DEFAULT now() NOT NULL,
+    ended_at timestamp with time zone DEFAULT now() NOT NULL,
+    duration_seconds integer DEFAULT 0 NOT NULL,
+    start_fraction double precision DEFAULT 0 NOT NULL,
+    end_fraction double precision DEFAULT 0 NOT NULL,
+    chapter_title text DEFAULT ''::text NOT NULL,
+    client text DEFAULT ''::text NOT NULL
+);
+
+
+--
+-- Name: book_reading_sessions_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.book_reading_sessions_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: book_reading_sessions_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.book_reading_sessions_id_seq OWNED BY public.book_reading_sessions.id;
+
+
+--
+-- Name: book_reading_state; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.book_reading_state (
+    book_id bigint NOT NULL,
+    cfi text DEFAULT ''::text NOT NULL,
+    fraction double precision DEFAULT 0 NOT NULL,
+    chapter_title text DEFAULT ''::text NOT NULL,
+    last_read_at timestamp with time zone,
+    total_seconds integer DEFAULT 0 NOT NULL,
+    prefs_json text DEFAULT '{}'::text NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    spoiler_mode text DEFAULT 'protect'::text NOT NULL,
+    current_chapter_index integer DEFAULT 0 NOT NULL,
+    client_prefs_json text DEFAULT '{}'::text NOT NULL,
+    client_updated_at timestamp with time zone
+);
+
+
+--
 -- Name: briefs; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -730,6 +1141,10 @@ CREATE TABLE public.butler_items (
     due date,
     parent_item_id bigint,
     concern_key text DEFAULT ''::text NOT NULL,
+    bridge_task_id bigint,
+    approval_fingerprint text DEFAULT ''::text NOT NULL,
+    high_impact_reason text DEFAULT ''::text NOT NULL,
+    user_decision text DEFAULT ''::text NOT NULL,
     CONSTRAINT butler_items_key_check CHECK ((key ~ '^[^[:space:]A-Z]{3,81}$'::text)),
     CONSTRAINT butler_items_mode_check CHECK ((mode = ANY (ARRAY['done'::text, 'suggested'::text]))),
     CONSTRAINT butler_items_status_check CHECK ((status = ANY (ARRAY['done'::text, 'undone'::text, 'open'::text, 'accepted'::text, 'partial'::text, 'running'::text, 'rejected'::text, 'later'::text, 'failed'::text, 'expired'::text, 'unclear'::text, 'dismissed'::text])))
@@ -766,6 +1181,8 @@ CREATE TABLE public.butler_notes (
     by_user boolean DEFAULT false NOT NULL,
     nenrin_fact bigint,
     nenrin_version integer,
+    revision bigint DEFAULT 1 NOT NULL,
+    write_token uuid DEFAULT gen_random_uuid() NOT NULL,
     CONSTRAINT butler_notes_key_check CHECK ((key ~ '^[^[:space:]A-Z]{3,61}$'::text))
 );
 
@@ -794,6 +1211,9 @@ CREATE TABLE public.butler_runs (
     request_context text DEFAULT ''::text NOT NULL,
     detail text DEFAULT ''::text NOT NULL,
     pending_steer text DEFAULT ''::text NOT NULL,
+    persona_id text DEFAULT 'nijika'::text NOT NULL,
+    origin_thread_id bigint,
+    origin_message_id bigint,
     CONSTRAINT butler_runs_status_check CHECK ((status = ANY (ARRAY['running'::text, 'done'::text, 'failed'::text, 'cancelled'::text])))
 );
 
@@ -873,7 +1293,84 @@ CREATE TABLE public.calendar_events (
     raw_ics text DEFAULT ''::text NOT NULL,
     seq bigint DEFAULT nextval('public.calendar_events_seq'::regclass) NOT NULL,
     series_id text DEFAULT ''::text NOT NULL,
-    series_rule text DEFAULT ''::text NOT NULL
+    series_rule text DEFAULT ''::text NOT NULL,
+    gcal_recurring_event_id text DEFAULT ''::text NOT NULL,
+    gcal_original_start text DEFAULT ''::text NOT NULL,
+    gcal_has_recurrence boolean DEFAULT false NOT NULL
+);
+
+
+--
+-- Name: calendar_gcal_instances; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.calendar_gcal_instances (
+    account text NOT NULL,
+    calendar_id text NOT NULL,
+    event_id text NOT NULL,
+    master_event_id text NOT NULL,
+    ical_uid text DEFAULT ''::text NOT NULL,
+    etag text DEFAULT ''::text NOT NULL,
+    sequence integer DEFAULT 0 NOT NULL,
+    status text DEFAULT 'confirmed'::text NOT NULL,
+    orig_start_kind text DEFAULT ''::text NOT NULL,
+    orig_start_value text DEFAULT ''::text NOT NULL,
+    orig_start_tz text DEFAULT ''::text NOT NULL,
+    orig_start_raw jsonb DEFAULT '{}'::jsonb NOT NULL,
+    remote_resource text DEFAULT ''::text NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: calendar_gcal_master_sync; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.calendar_gcal_master_sync (
+    account text NOT NULL,
+    calendar_id text NOT NULL,
+    sync_token text DEFAULT ''::text NOT NULL,
+    last_sync timestamp with time zone,
+    last_error text DEFAULT ''::text NOT NULL,
+    series_seen integer DEFAULT 0 NOT NULL,
+    instances_seen integer DEFAULT 0 NOT NULL
+);
+
+
+--
+-- Name: calendar_gcal_reconcile; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.calendar_gcal_reconcile (
+    account text NOT NULL,
+    calendar_id text NOT NULL,
+    master_event_id text NOT NULL,
+    status text NOT NULL,
+    window_from timestamp with time zone NOT NULL,
+    window_until timestamp with time zone NOT NULL,
+    expected_count integer DEFAULT 0 NOT NULL,
+    actual_count integer DEFAULT 0 NOT NULL,
+    diff_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    checked_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: calendar_gcal_series; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.calendar_gcal_series (
+    account text NOT NULL,
+    calendar_id text NOT NULL,
+    master_event_id text NOT NULL,
+    ical_uid text DEFAULT ''::text NOT NULL,
+    etag text DEFAULT ''::text NOT NULL,
+    sequence integer DEFAULT 0 NOT NULL,
+    status text DEFAULT 'confirmed'::text NOT NULL,
+    recurrence_lines jsonb DEFAULT '[]'::jsonb NOT NULL,
+    start_tz text DEFAULT ''::text NOT NULL,
+    remote_resource text DEFAULT ''::text NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
 
@@ -914,6 +1411,11 @@ CREATE TABLE public.charges (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     order_ref text DEFAULT ''::text NOT NULL,
     voided_by text DEFAULT ''::text NOT NULL,
+    auth_stage text DEFAULT 'final'::text NOT NULL,
+    category text DEFAULT ''::text NOT NULL,
+    book text DEFAULT ''::text NOT NULL,
+    subscription_id bigint,
+    CONSTRAINT charges_auth_stage_check CHECK ((auth_stage = ANY (ARRAY['final'::text, 'preauth'::text]))),
     CONSTRAINT charges_kind_check CHECK ((kind = ANY (ARRAY['subscription'::text, 'one_time'::text, 'refund'::text, 'trial'::text, 'renewal_notice'::text]))),
     CONSTRAINT charges_period_check CHECK ((period = ANY (ARRAY['week'::text, 'month'::text, 'year'::text, 'none'::text])))
 );
@@ -967,7 +1469,10 @@ CREATE TABLE public.chat_files (
     data bytea,
     text text DEFAULT ''::text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    blob_key text
+    blob_key text,
+    origin text,
+    sha256 text,
+    uploaded_by text
 );
 
 
@@ -983,6 +1488,7 @@ CREATE TABLE public.chat_message_marks (
     handled_at timestamp with time zone,
     handled_note text DEFAULT ''::text NOT NULL,
     pattern text DEFAULT ''::text NOT NULL,
+    better_reply text DEFAULT ''::text NOT NULL,
     CONSTRAINT chat_message_marks_verdict_check CHECK ((verdict = ANY (ARRAY['got'::text, 'missed'::text, 'dont'::text])))
 );
 
@@ -1007,8 +1513,10 @@ CREATE TABLE public.chat_messages (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     finished_at timestamp with time zone,
     focus text DEFAULT ''::text NOT NULL,
+    author text DEFAULT ''::text NOT NULL,
+    client_nonce text,
     CONSTRAINT chat_messages_role_check CHECK ((role = ANY (ARRAY['user'::text, 'assistant'::text]))),
-    CONSTRAINT chat_messages_speaker_check CHECK ((speaker = ANY (ARRAY['user'::text, 'model'::text, 'nijika'::text]))),
+    CONSTRAINT chat_messages_speaker_check CHECK (((speaker = ANY (ARRAY['user'::text, 'model'::text, 'nijika'::text])) OR (speaker ~ '^card_[a-f0-9]{24}$'::text))),
     CONSTRAINT chat_messages_status_check CHECK ((status = ANY (ARRAY['streaming'::text, 'done'::text, 'failed'::text, 'stopped'::text])))
 );
 
@@ -1062,7 +1570,40 @@ CREATE TABLE public.chat_threads (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     legacy_root bigint,
     unread_at timestamp with time zone,
-    pin_key text
+    pin_key text,
+    created_by text DEFAULT ''::text NOT NULL,
+    thread_kind text DEFAULT 'chat'::text NOT NULL,
+    parent_thread_id bigint,
+    parent_message_id bigint,
+    task_status text DEFAULT ''::text NOT NULL,
+    task_specialist text DEFAULT ''::text NOT NULL,
+    task_goal text DEFAULT ''::text NOT NULL,
+    task_summary text DEFAULT ''::text NOT NULL,
+    task_deliverables text DEFAULT ''::text NOT NULL,
+    task_progress_label text DEFAULT ''::text NOT NULL,
+    task_active_message_id bigint,
+    task_generation integer DEFAULT 0 NOT NULL,
+    task_started_at timestamp with time zone,
+    task_finished_at timestamp with time zone,
+    task_domain text DEFAULT 'general'::text NOT NULL,
+    task_plan_steps text DEFAULT ''::text NOT NULL,
+    task_steps_revision integer DEFAULT 0 NOT NULL,
+    task_workshop_id text DEFAULT ''::text NOT NULL,
+    task_source text DEFAULT 'user'::text NOT NULL,
+    task_execution_identity text DEFAULT 'owner_task'::text NOT NULL,
+    task_event_trigger_id bigint,
+    task_stop_requested_at timestamp with time zone,
+    task_chat_outcome text DEFAULT ''::text NOT NULL,
+    task_resume_pending boolean DEFAULT false NOT NULL,
+    task_resume_requested_at timestamp with time zone,
+    task_resume_attempts integer DEFAULT 0 NOT NULL,
+    task_resume_decision text DEFAULT ''::text NOT NULL,
+    task_resume_item_title text DEFAULT ''::text NOT NULL,
+    task_origin_user_message_id bigint,
+    task_origin_run_id bigint,
+    task_resume_pending_id bigint,
+    CONSTRAINT chk_chat_threads_task_status CHECK ((task_status = ANY (ARRAY[''::text, 'running'::text, 'waiting_user'::text, 'done'::text, 'failed'::text, 'stopped'::text]))),
+    CONSTRAINT chk_chat_threads_thread_kind CHECK ((thread_kind = ANY (ARRAY['main'::text, 'chat'::text, 'task'::text])))
 );
 
 
@@ -1113,7 +1654,12 @@ CREATE TABLE public.cinema_media_jobs (
     day date NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT cinema_media_jobs_status_check CHECK ((status = ANY (ARRAY['submitted'::text, 'offline'::text, 'in_library'::text, 'failed'::text, 'duplicate'::text])))
+    target_kind text,
+    season_no integer,
+    episode_count integer,
+    check_after timestamp with time zone,
+    CONSTRAINT cinema_media_jobs_status_check CHECK ((status = ANY (ARRAY['submitted'::text, 'offline'::text, 'in_library'::text, 'failed'::text, 'duplicate'::text, 'queued'::text, 'searching'::text, 'waiting'::text, 'checking'::text, 'cancelled'::text]))),
+    CONSTRAINT cinema_media_jobs_target_kind_check CHECK ((target_kind = ANY (ARRAY['movie'::text, 'tv'::text])))
 );
 
 
@@ -1223,6 +1769,225 @@ ALTER SEQUENCE public.cinema_watches_id_seq OWNED BY public.cinema_watches.id;
 
 
 --
+-- Name: cluster_epoch; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cluster_epoch (
+    id smallint DEFAULT 1 NOT NULL,
+    epoch bigint DEFAULT 1 NOT NULL,
+    owner_node text DEFAULT 'oci'::text NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT cluster_epoch_id_check CHECK ((id = 1))
+);
+
+
+--
+-- Name: cognitive_concepts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cognitive_concepts (
+    id bigint NOT NULL,
+    concept_key text NOT NULL,
+    canonical_label text NOT NULL,
+    aliases_json text DEFAULT '{}'::text NOT NULL,
+    domain text DEFAULT ''::text NOT NULL,
+    heard boolean DEFAULT false NOT NULL,
+    knows_term boolean DEFAULT false NOT NULL,
+    understands_core boolean DEFAULT false NOT NULL,
+    can_exemplify boolean DEFAULT false NOT NULL,
+    can_apply boolean DEFAULT false NOT NULL,
+    can_distinguish boolean DEFAULT false NOT NULL,
+    can_critique boolean DEFAULT false NOT NULL,
+    has_misconception boolean DEFAULT false NOT NULL,
+    misconception_note text DEFAULT ''::text NOT NULL,
+    confidence double precision DEFAULT 0.5 NOT NULL,
+    user_locked boolean DEFAULT false NOT NULL,
+    evidence_json text DEFAULT '[]'::text NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: cognitive_concepts_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.cognitive_concepts_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: cognitive_concepts_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.cognitive_concepts_id_seq OWNED BY public.cognitive_concepts.id;
+
+
+--
+-- Name: cognitive_grammar_items; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cognitive_grammar_items (
+    id bigint NOT NULL,
+    lang text NOT NULL,
+    pattern_key text NOT NULL,
+    label text NOT NULL,
+    state text DEFAULT 'unknown'::text NOT NULL,
+    misread_risk text DEFAULT 'low'::text NOT NULL,
+    confidence double precision DEFAULT 0.5 NOT NULL,
+    user_locked boolean DEFAULT false NOT NULL,
+    note text DEFAULT ''::text NOT NULL,
+    evidence_json text DEFAULT '[]'::text NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: cognitive_grammar_items_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.cognitive_grammar_items_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: cognitive_grammar_items_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.cognitive_grammar_items_id_seq OWNED BY public.cognitive_grammar_items.id;
+
+
+--
+-- Name: cognitive_lexicon_items; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cognitive_lexicon_items (
+    id bigint NOT NULL,
+    lang text NOT NULL,
+    lemma text NOT NULL,
+    reading text DEFAULT ''::text NOT NULL,
+    sense_key text DEFAULT ''::text NOT NULL,
+    pos text DEFAULT ''::text NOT NULL,
+    meaning_state text DEFAULT 'unknown'::text NOT NULL,
+    reading_state text DEFAULT 'unknown'::text NOT NULL,
+    confidence double precision DEFAULT 0.5 NOT NULL,
+    evidence_strength text DEFAULT 'weak'::text NOT NULL,
+    needs_verification boolean DEFAULT false NOT NULL,
+    user_locked boolean DEFAULT false NOT NULL,
+    note text DEFAULT ''::text NOT NULL,
+    evidence_json text DEFAULT '[]'::text NOT NULL,
+    seen_count integer DEFAULT 1 NOT NULL,
+    last_seen_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: cognitive_lexicon_items_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.cognitive_lexicon_items_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: cognitive_lexicon_items_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.cognitive_lexicon_items_id_seq OWNED BY public.cognitive_lexicon_items.id;
+
+
+--
+-- Name: cognitive_observations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cognitive_observations (
+    id bigint NOT NULL,
+    signal_kind text NOT NULL,
+    strength text NOT NULL,
+    lang text DEFAULT ''::text NOT NULL,
+    target_kind text NOT NULL,
+    target_key text NOT NULL,
+    book_id bigint,
+    chapter_index integer,
+    payload_sealed text DEFAULT ''::text NOT NULL,
+    idempotency_key text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: cognitive_observations_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.cognitive_observations_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: cognitive_observations_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.cognitive_observations_id_seq OWNED BY public.cognitive_observations.id;
+
+
+--
+-- Name: collab_letters; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.collab_letters (
+    id bigint NOT NULL,
+    public_id text NOT NULL,
+    collaborator text NOT NULL,
+    body text NOT NULL,
+    origin_ref text NOT NULL,
+    origin_task_id bigint,
+    from_untrusted boolean NOT NULL,
+    hold_main boolean NOT NULL,
+    state text NOT NULL,
+    reply text DEFAULT ''::text NOT NULL,
+    taken_by text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT collab_letters_state_check CHECK ((state = ANY (ARRAY['waiting'::text, 'taken'::text, 'returned'::text, 'cancelled'::text])))
+);
+
+
+--
+-- Name: collab_letters_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.collab_letters_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: collab_letters_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.collab_letters_id_seq OWNED BY public.collab_letters.id;
+
+
+--
 -- Name: concerns; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1327,7 +2092,9 @@ CREATE TABLE public.daily_reviews (
     mentor_critique text DEFAULT ''::text NOT NULL,
     applied_items jsonb DEFAULT '{}'::jsonb NOT NULL,
     action_item_ids bigint[] DEFAULT '{}'::bigint[] NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    techo_sealed text DEFAULT ''::text NOT NULL,
+    techo_updated_at timestamp with time zone
 );
 
 
@@ -1656,6 +2423,39 @@ CREATE SEQUENCE public.dossiers_id_seq
 --
 
 ALTER SEQUENCE public.dossiers_id_seq OWNED BY public.dossiers.id;
+
+
+--
+-- Name: energy_anchors; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.energy_anchors (
+    id bigint NOT NULL,
+    recorded_at timestamp with time zone NOT NULL,
+    local_day date NOT NULL,
+    source text DEFAULT 'watch'::text NOT NULL,
+    note_sealed text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: energy_anchors_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.energy_anchors_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: energy_anchors_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.energy_anchors_id_seq OWNED BY public.energy_anchors.id;
 
 
 --
@@ -2057,6 +2857,23 @@ ALTER SEQUENCE public.goal_logs_id_seq OWNED BY public.goal_logs.id;
 
 
 --
+-- Name: goal_observations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.goal_observations (
+    goal_id bigint NOT NULL,
+    evaluation_day date NOT NULL,
+    rule_version integer DEFAULT 1 NOT NULL,
+    evidence_revision integer DEFAULT 1 NOT NULL,
+    result_sealed text DEFAULT ''::text NOT NULL,
+    source_refs_sealed text DEFAULT ''::text NOT NULL,
+    user_override_sealed text DEFAULT ''::text NOT NULL,
+    computed_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
 -- Name: goal_steps; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2122,6 +2939,7 @@ CREATE TABLE public.goals (
     sync_revision bigint DEFAULT 0 NOT NULL,
     pause_context text DEFAULT ''::text NOT NULL,
     excluded_event_ids bigint[] DEFAULT '{}'::bigint[] NOT NULL,
+    measure_spec_sealed text DEFAULT ''::text NOT NULL,
     CONSTRAINT goals_progress_check CHECK (((progress >= 0) AND (progress <= 100))),
     CONSTRAINT goals_status_check CHECK ((status = ANY (ARRAY['进行中'::text, '暂停'::text, '完成'::text, '放弃'::text]))),
     CONSTRAINT goals_sync_by_check CHECK ((sync_by = ANY (ARRAY['owner'::text, 'agent'::text]))),
@@ -2462,6 +3280,18 @@ ALTER SEQUENCE public.health_samples_id_seq OWNED BY public.health_samples.id;
 
 
 --
+-- Name: health_tombstones; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.health_tombstones (
+    sample_id text NOT NULL,
+    kind text DEFAULT ''::text NOT NULL,
+    on_date date,
+    deleted_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
 -- Name: heart_beats; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2544,7 +3374,10 @@ CREATE TABLE public.her_reach_log (
     sources jsonb DEFAULT '[]'::jsonb NOT NULL,
     body text DEFAULT ''::text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT her_reach_log_held_check CHECK ((held = ANY (ARRAY[''::text, 'ops'::text, 'quiet'::text, 'repeat'::text, 'budget'::text, 'refused'::text])))
+    delivery_key text DEFAULT ''::text NOT NULL,
+    subject_key text DEFAULT ''::text NOT NULL,
+    state_hash text DEFAULT ''::text NOT NULL,
+    CONSTRAINT her_reach_log_held_check CHECK ((held = ANY (ARRAY[''::text, 'ops'::text, 'quiet'::text, 'repeat'::text, 'no_change'::text])))
 );
 
 
@@ -2690,6 +3523,25 @@ ALTER SEQUENCE public.invites_id_seq OWNED BY public.invites.id;
 
 
 --
+-- Name: iphone_snapshots; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.iphone_snapshots (
+    installation_id text NOT NULL,
+    kind text NOT NULL,
+    snapshot_seq bigint DEFAULT 1 NOT NULL,
+    captured_at timestamp with time zone DEFAULT now() NOT NULL,
+    total_parts integer DEFAULT 1 NOT NULL,
+    received_parts jsonb DEFAULT '{}'::jsonb NOT NULL,
+    complete boolean DEFAULT false NOT NULL,
+    truncated boolean DEFAULT false NOT NULL,
+    active_sealed text DEFAULT ''::text NOT NULL,
+    active_count integer DEFAULT 0 NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
 -- Name: journal; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2711,6 +3563,19 @@ CREATE TABLE public.journal (
 
 
 --
+-- Name: journal_embeddings; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.journal_embeddings (
+    journal_id bigint NOT NULL,
+    content_hash text NOT NULL,
+    model text NOT NULL,
+    embedding public.vector(768) NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
 -- Name: journal_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
@@ -2727,6 +3592,19 @@ CREATE SEQUENCE public.journal_id_seq
 --
 
 ALTER SEQUENCE public.journal_id_seq OWNED BY public.journal.id;
+
+
+--
+-- Name: journal_rag_embeddings; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.journal_rag_embeddings (
+    journal_id bigint NOT NULL,
+    model text NOT NULL,
+    content_hash text NOT NULL,
+    embedding public.vector NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
 
 
 --
@@ -2796,6 +3674,61 @@ CREATE SEQUENCE public.lesson_outcomes_id_seq
 --
 
 ALTER SEQUENCE public.lesson_outcomes_id_seq OWNED BY public.lesson_outcomes.id;
+
+
+--
+-- Name: life_days; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.life_days (
+    tz_id text DEFAULT 'Asia/Tokyo'::text NOT NULL,
+    local_day date NOT NULL,
+    revision integer DEFAULT 1 NOT NULL,
+    algorithm_version integer DEFAULT 1 NOT NULL,
+    inputs_digest text DEFAULT ''::text NOT NULL,
+    observed_through timestamp with time zone,
+    computed_at timestamp with time zone DEFAULT now() NOT NULL,
+    features_sealed text DEFAULT ''::text NOT NULL,
+    baseline_sealed text DEFAULT ''::text NOT NULL
+);
+
+
+--
+-- Name: life_dirty; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.life_dirty (
+    tz_id text DEFAULT 'Asia/Tokyo'::text NOT NULL,
+    local_day date NOT NULL,
+    generation bigint DEFAULT 1 NOT NULL,
+    affected_from timestamp with time zone,
+    affected_to timestamp with time zone,
+    reasons jsonb DEFAULT '[]'::jsonb NOT NULL,
+    pending_since timestamp with time zone DEFAULT now() NOT NULL,
+    lease_until timestamp with time zone,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: life_episodes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.life_episodes (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    kind text NOT NULL,
+    anchor_key text NOT NULL,
+    tz_id text DEFAULT 'Asia/Tokyo'::text NOT NULL,
+    local_day date NOT NULL,
+    start_at timestamp with time zone NOT NULL,
+    end_at timestamp with time zone,
+    revision integer DEFAULT 1 NOT NULL,
+    status text DEFAULT 'closed'::text NOT NULL,
+    basis_digest text DEFAULT ''::text NOT NULL,
+    payload_sealed text DEFAULT ''::text NOT NULL,
+    computed_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
 
 
 --
@@ -2921,6 +3854,10 @@ CREATE TABLE public.mail_accounts (
     provider text DEFAULT ''::text NOT NULL,
     needs_reauth boolean DEFAULT false NOT NULL,
     history_id text DEFAULT ''::text NOT NULL,
+    display_label text DEFAULT ''::text NOT NULL,
+    color_tag text DEFAULT ''::text NOT NULL,
+    folder_map jsonb DEFAULT '{}'::jsonb NOT NULL,
+    modseq text DEFAULT ''::text NOT NULL,
     CONSTRAINT mail_accounts_kind_check CHECK ((kind = ANY (ARRAY['gmail'::text, 'imap'::text])))
 );
 
@@ -2930,6 +3867,17 @@ CREATE TABLE public.mail_accounts (
 --
 
 COMMENT ON COLUMN public.mail_accounts.refresh_token IS 'Gmail 的 refresh token 或 IMAP 的授权码，都加密';
+
+
+--
+-- Name: mail_image_trust; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.mail_image_trust (
+    sender_key text NOT NULL,
+    created_by text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
 
 
 --
@@ -2980,7 +3928,17 @@ CREATE TABLE public.mail_messages (
     thread_id text DEFAULT ''::text NOT NULL,
     list_id text DEFAULT ''::text NOT NULL,
     box text DEFAULT 'inbox'::text NOT NULL,
-    CONSTRAINT mail_messages_box_check CHECK ((box = ANY (ARRAY['inbox'::text, 'archived'::text, 'trash'::text]))),
+    unread boolean,
+    list_unsubscribe text DEFAULT ''::text NOT NULL,
+    list_unsubscribe_post boolean DEFAULT false NOT NULL,
+    sealed_attachments text DEFAULT ''::text NOT NULL,
+    has_remote_images boolean DEFAULT false NOT NULL,
+    search_tokens text[] DEFAULT '{}'::text[] NOT NULL,
+    sealed_auth_headers text DEFAULT ''::text NOT NULL,
+    security_level text DEFAULT ''::text NOT NULL,
+    security_summary text DEFAULT ''::text NOT NULL,
+    sealed_ics text DEFAULT ''::text NOT NULL,
+    CONSTRAINT mail_messages_box_check CHECK ((box = ANY (ARRAY['inbox'::text, 'archived'::text, 'trash'::text, 'sent'::text, 'spam'::text]))),
     CONSTRAINT mail_messages_status_check CHECK ((status = ANY (ARRAY['new'::text, 'done'::text, 'skip'::text, 'failed'::text])))
 );
 
@@ -3009,7 +3967,10 @@ CREATE TABLE public.mail_outbox (
     sent_at timestamp with time zone,
     gmail_id text DEFAULT ''::text NOT NULL,
     error text DEFAULT ''::text NOT NULL,
-    CONSTRAINT mail_outbox_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'sending'::text, 'sent'::text, 'failed'::text, 'cancelled'::text, 'unknown'::text])))
+    bcc_addrs text[] DEFAULT '{}'::text[] NOT NULL,
+    sealed_attachments text DEFAULT ''::text NOT NULL,
+    send_after timestamp with time zone,
+    CONSTRAINT mail_outbox_status_check CHECK ((status = ANY (ARRAY['draft'::text, 'pending'::text, 'queued'::text, 'sending'::text, 'sent'::text, 'failed'::text, 'cancelled'::text, 'unknown'::text])))
 );
 
 
@@ -3030,6 +3991,76 @@ CREATE SEQUENCE public.mail_outbox_id_seq
 --
 
 ALTER SEQUENCE public.mail_outbox_id_seq OWNED BY public.mail_outbox.id;
+
+
+--
+-- Name: mail_sender_routes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.mail_sender_routes (
+    id integer NOT NULL,
+    match_type text DEFAULT 'domain'::text NOT NULL,
+    match_value text NOT NULL,
+    display_name text DEFAULT ''::text NOT NULL,
+    route text DEFAULT 'bundle'::text NOT NULL,
+    category text DEFAULT 'auto'::text NOT NULL,
+    allow_urgent boolean DEFAULT false NOT NULL,
+    source text DEFAULT 'user'::text NOT NULL,
+    hit_count integer DEFAULT 0 NOT NULL,
+    last_hit_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: mail_sender_routes_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.mail_sender_routes_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: mail_sender_routes_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.mail_sender_routes_id_seq OWNED BY public.mail_sender_routes.id;
+
+
+--
+-- Name: mail_threads; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.mail_threads (
+    account text NOT NULL,
+    thread_key text NOT NULL,
+    box text DEFAULT 'inbox'::text NOT NULL,
+    unread_count integer DEFAULT 0 NOT NULL,
+    message_count integer DEFAULT 1 NOT NULL,
+    latest_msg_id text DEFAULT ''::text NOT NULL,
+    latest_received_at timestamp with time zone DEFAULT now() NOT NULL,
+    has_action boolean DEFAULT false NOT NULL,
+    is_important boolean DEFAULT false NOT NULL,
+    is_direct boolean DEFAULT false NOT NULL,
+    snoozed_until timestamp with time zone,
+    waiting_reply_since timestamp with time zone,
+    waiting_reply_due timestamp with time zone,
+    waiting_notified_at timestamp with time zone,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    sender_domain text DEFAULT ''::text NOT NULL,
+    primary_kind text DEFAULT ''::text NOT NULL,
+    has_attachments boolean DEFAULT false NOT NULL,
+    lane text DEFAULT 'focus'::text NOT NULL,
+    route_rule_id integer,
+    lane_locked boolean DEFAULT false NOT NULL,
+    reviewed_at timestamp with time zone
+);
 
 
 --
@@ -3065,7 +4096,19 @@ CREATE TABLE public.manual_subscriptions (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     created_by text DEFAULT ''::text NOT NULL,
     source text DEFAULT ''::text NOT NULL,
+    kind text DEFAULT 'fixed'::text NOT NULL,
+    category text DEFAULT '通讯订阅'::text NOT NULL,
+    book text DEFAULT '个人收支'::text NOT NULL,
+    installment_current integer,
+    installment_total integer,
+    last_settled_on date,
+    mail_billed boolean DEFAULT true NOT NULL,
+    anchor_day smallint,
     CONSTRAINT manual_subscriptions_amount_check CHECK ((amount >= (0)::numeric)),
+    CONSTRAINT manual_subscriptions_anchor_day_check CHECK (((anchor_day >= 1) AND (anchor_day <= 31))),
+    CONSTRAINT manual_subscriptions_installment_current_check CHECK (((installment_current IS NULL) OR (installment_current >= 0))),
+    CONSTRAINT manual_subscriptions_installment_total_check CHECK (((installment_total IS NULL) OR (installment_total > 0))),
+    CONSTRAINT manual_subscriptions_kind_check CHECK ((kind = ANY (ARRAY['fixed'::text, 'variable'::text, 'installment'::text]))),
     CONSTRAINT manual_subscriptions_owner_check CHECK ((owner = ANY (ARRAY['个人'::text, '公司'::text]))),
     CONSTRAINT manual_subscriptions_period_check CHECK ((period = ANY (ARRAY['week'::text, 'month'::text, 'quarter'::text, 'year'::text])))
 );
@@ -3200,7 +4243,11 @@ CREATE TABLE public.model_calls (
     tokens_in integer DEFAULT 0 NOT NULL,
     tokens_out integer DEFAULT 0 NOT NULL,
     ok boolean DEFAULT true NOT NULL,
-    error text
+    error text,
+    cache_read_tokens integer DEFAULT 0 NOT NULL,
+    cache_write_tokens integer DEFAULT 0 NOT NULL,
+    source text DEFAULT 'oci'::text NOT NULL,
+    duration_ms integer DEFAULT 0 NOT NULL
 );
 
 
@@ -3224,6 +4271,102 @@ ALTER SEQUENCE public.model_calls_id_seq OWNED BY public.model_calls.id;
 
 
 --
+-- Name: music_art_stories; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.music_art_stories (
+    id bigint NOT NULL,
+    song_id text NOT NULL,
+    title text DEFAULT ''::text NOT NULL,
+    artist text DEFAULT ''::text NOT NULL,
+    orientation text DEFAULT 'landscape'::text NOT NULL,
+    narrative_mode text DEFAULT 'film'::text NOT NULL,
+    dialogue_mode text DEFAULT 'none'::text NOT NULL,
+    style_key text DEFAULT 'film'::text NOT NULL,
+    story_title text DEFAULT ''::text NOT NULL,
+    logline text DEFAULT ''::text NOT NULL,
+    story_bible jsonb DEFAULT '{}'::jsonb NOT NULL,
+    cast_spec jsonb DEFAULT '{}'::jsonb NOT NULL,
+    scene_count integer DEFAULT 6 NOT NULL,
+    duration_ms integer DEFAULT 0 NOT NULL,
+    parent_story_id bigint,
+    branch_from_scene integer,
+    atelier_work_id bigint,
+    anchor_image_id bigint,
+    status text DEFAULT 'planning'::text NOT NULL,
+    error text DEFAULT ''::text NOT NULL,
+    user_note text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: music_art_stories_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.music_art_stories_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: music_art_stories_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.music_art_stories_id_seq OWNED BY public.music_art_stories.id;
+
+
+--
+-- Name: music_art_story_scenes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.music_art_story_scenes (
+    id bigint NOT NULL,
+    story_id bigint NOT NULL,
+    scene_no integer NOT NULL,
+    summary text DEFAULT ''::text NOT NULL,
+    section_id text DEFAULT ''::text NOT NULL,
+    start_ms integer DEFAULT 0 NOT NULL,
+    end_ms integer DEFAULT 0 NOT NULL,
+    transition text DEFAULT 'dissolve'::text NOT NULL,
+    shot_type text DEFAULT ''::text NOT NULL,
+    is_detail_shot boolean DEFAULT false NOT NULL,
+    characters jsonb DEFAULT '[]'::jsonb NOT NULL,
+    dialogue_bubble text DEFAULT ''::text NOT NULL,
+    prompt_fields jsonb DEFAULT '{}'::jsonb NOT NULL,
+    atelier_version_id bigint,
+    atelier_image_id bigint,
+    status text DEFAULT 'pending'::text NOT NULL,
+    error text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: music_art_story_scenes_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.music_art_story_scenes_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: music_art_story_scenes_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.music_art_story_scenes_id_seq OWNED BY public.music_art_story_scenes.id;
+
+
+--
 -- Name: music_artist_links; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -3235,6 +4378,32 @@ CREATE TABLE public.music_artist_links (
     online_name text DEFAULT ''::text NOT NULL,
     chosen_by text DEFAULT 'auto'::text NOT NULL,
     checked_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: music_audio_features; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.music_audio_features (
+    song_id text NOT NULL,
+    model text DEFAULT 'OpenMuQ/MuQ-MuLan-large'::text NOT NULL,
+    version integer DEFAULT 1 NOT NULL,
+    file_size bigint DEFAULT 0 NOT NULL,
+    duration_sec real DEFAULT 0 NOT NULL,
+    bpm real,
+    energy real,
+    calm real,
+    brightness real,
+    onset_rate real,
+    wiki_source text DEFAULT ''::text NOT NULL,
+    wiki_id text DEFAULT ''::text NOT NULL,
+    genres text[] DEFAULT '{}'::text[] NOT NULL,
+    moods text[] DEFAULT '{}'::text[] NOT NULL,
+    language text DEFAULT ''::text NOT NULL,
+    related_work text DEFAULT ''::text NOT NULL,
+    embedding public.vector(512) NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
 
@@ -3376,6 +4545,19 @@ CREATE TABLE public.music_lore_cache (
 
 
 --
+-- Name: music_lore_ext_cache; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.music_lore_ext_cache (
+    cache_key text NOT NULL,
+    kind text DEFAULT ''::text NOT NULL,
+    query text DEFAULT ''::text NOT NULL,
+    payload jsonb DEFAULT '{}'::jsonb NOT NULL,
+    fetched_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
 -- Name: music_lyrics_cache; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -3411,6 +4593,51 @@ CREATE TABLE public.music_lyrics_check (
 CREATE TABLE public.music_lyrics_hidden (
     song_id text NOT NULL,
     marked_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: music_lyrics_offset; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.music_lyrics_offset (
+    song_id text NOT NULL,
+    offset_ms integer DEFAULT 0 NOT NULL,
+    source text DEFAULT 'user'::text NOT NULL,
+    lyrics_cid text DEFAULT ''::text NOT NULL,
+    audio_size bigint DEFAULT 0 NOT NULL,
+    confidence real DEFAULT 0 NOT NULL,
+    matched_lines smallint DEFAULT 0 NOT NULL,
+    model text DEFAULT ''::text NOT NULL,
+    status text DEFAULT 'ok'::text NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: music_lyrics_playback; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.music_lyrics_playback (
+    song_id text NOT NULL,
+    lyrics_cid text NOT NULL,
+    source text NOT NULL,
+    lines jsonb NOT NULL
+);
+
+
+--
+-- Name: music_moment; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.music_moment (
+    owner text NOT NULL,
+    song_id text NOT NULL,
+    kind text NOT NULL,
+    title text DEFAULT ''::text NOT NULL,
+    artist text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT music_moment_kind_check CHECK ((kind = ANY (ARRAY['cool'::text, 'more'::text])))
 );
 
 
@@ -3520,6 +4747,8 @@ CREATE TABLE public.music_plays (
     client text DEFAULT 'web'::text NOT NULL,
     started_at timestamp with time zone NOT NULL,
     ended_at timestamp with time zone DEFAULT now() NOT NULL,
+    play_source text DEFAULT ''::text NOT NULL,
+    rec_batch text DEFAULT ''::text NOT NULL,
     CONSTRAINT music_plays_outcome_check CHECK ((outcome = ANY (ARRAY['finished'::text, 'skipped'::text, 'partial'::text]))),
     CONSTRAINT music_plays_queued_by_check CHECK ((queued_by = ANY (ARRAY['user'::text, 'nijika'::text]))),
     CONSTRAINT music_plays_reason_check CHECK ((reason = ANY (ARRAY['ended'::text, 'changed'::text, 'closed'::text]))),
@@ -3561,7 +4790,11 @@ CREATE TABLE public.music_rec_picks (
     score real DEFAULT 0 NOT NULL,
     novel boolean DEFAULT false NOT NULL,
     online boolean DEFAULT false NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    surface text DEFAULT 'pick'::text NOT NULL,
+    station text DEFAULT ''::text NOT NULL,
+    slot smallint,
+    presented_at timestamp with time zone
 );
 
 
@@ -3582,6 +4815,20 @@ CREATE SEQUENCE public.music_rec_picks_id_seq
 --
 
 ALTER SEQUENCE public.music_rec_picks_id_seq OWNED BY public.music_rec_picks.id;
+
+
+--
+-- Name: music_ref_image_cache; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.music_ref_image_cache (
+    url text NOT NULL,
+    atelier_image_id bigint NOT NULL,
+    label text DEFAULT ''::text NOT NULL,
+    artist_hint text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_used_at timestamp with time zone DEFAULT now() NOT NULL
+);
 
 
 --
@@ -3622,8 +4869,52 @@ CREATE TABLE public.music_song_art (
     atelier_work_id bigint,
     gallery_media_id bigint,
     blob_key text,
+    cast_plan jsonb,
     CONSTRAINT music_song_art_source CHECK ((source = ANY (ARRAY['generated'::text, 'album'::text]))),
     CONSTRAINT music_song_art_status CHECK ((status = ANY (ARRAY['pending'::text, 'ready'::text, 'failed'::text])))
+);
+
+
+--
+-- Name: music_song_art_album_prefs; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.music_song_art_album_prefs (
+    album_id text NOT NULL,
+    album_name text DEFAULT ''::text NOT NULL,
+    artist_name text DEFAULT ''::text NOT NULL,
+    style_key text DEFAULT ''::text NOT NULL,
+    subject text DEFAULT ''::text NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: music_song_art_artist_prefs; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.music_song_art_artist_prefs (
+    artist_key text NOT NULL,
+    artist_name text DEFAULT ''::text NOT NULL,
+    character_name text DEFAULT ''::text NOT NULL,
+    locked_ref_url text DEFAULT ''::text NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    locked_ref_image_ids bigint[] DEFAULT '{}'::bigint[] NOT NULL
+);
+
+
+--
+-- Name: music_song_art_song_prefs; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.music_song_art_song_prefs (
+    song_id text NOT NULL,
+    cover_image_id bigint,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    character_name text DEFAULT ''::text NOT NULL,
+    locked_ref_url text DEFAULT ''::text NOT NULL,
+    portrait_cover_image_id bigint,
+    locked_ref_image_ids bigint[] DEFAULT '{}'::bigint[] NOT NULL
 );
 
 
@@ -3676,6 +4967,38 @@ CREATE TABLE public.music_title_clean (
 
 
 --
+-- Name: narrative_embeddings; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.narrative_embeddings (
+    source_kind text NOT NULL,
+    source_id bigint NOT NULL,
+    on_date date,
+    content_hash text NOT NULL,
+    model text NOT NULL,
+    embedding public.vector(768) NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT narrative_embeddings_source_kind_check CHECK ((source_kind = ANY (ARRAY['conclusion'::text, 'life_event'::text, 'interaction'::text, 'review_item'::text])))
+);
+
+
+--
+-- Name: native_insights; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.native_insights (
+    id text NOT NULL,
+    kind text NOT NULL,
+    name text NOT NULL,
+    question text DEFAULT ''::text NOT NULL,
+    content_sealed text NOT NULL,
+    source_fingerprint text DEFAULT ''::text NOT NULL,
+    refreshed_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT native_insights_kind_check CHECK ((kind = ANY (ARRAY['year_summary'::text, 'brief'::text, 'model'::text])))
+);
+
+
+--
 -- Name: nenrin_closed; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -3701,6 +5024,8 @@ CREATE TABLE public.nijika_bridge_state (
     last_seen_at timestamp with time zone DEFAULT '1970-01-01 09:00:00+09'::timestamp with time zone NOT NULL,
     meta jsonb DEFAULT '{}'::jsonb NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    worker_boot_id text DEFAULT ''::text NOT NULL,
+    boot_seen_at timestamp with time zone,
     CONSTRAINT nijika_bridge_state_id_check CHECK ((id = 1))
 );
 
@@ -3769,6 +5094,15 @@ CREATE TABLE public.nijika_inbox (
     claimed_at timestamp with time zone,
     error text,
     timing jsonb DEFAULT '{}'::jsonb NOT NULL,
+    persona_id text DEFAULT 'nijika'::text NOT NULL,
+    origin_thread_id bigint,
+    origin_run_id bigint,
+    origin_message_id bigint,
+    delivery_key text,
+    claimed_by_boot text,
+    lease_expires_at timestamp with time zone,
+    crash_count integer DEFAULT 0 NOT NULL,
+    steer_followup_of bigint,
     CONSTRAINT nijika_inbox_bridge_status_check CHECK ((bridge_status = ANY (ARRAY['pending'::text, 'claimed'::text, 'done'::text, 'error'::text, 'cancelled'::text, 'legacy'::text]))),
     CONSTRAINT nijika_inbox_task_kind_check CHECK ((task_kind = ANY (ARRAY['legacy'::text, 'user_chat'::text, 'hand_callback'::text, 'agent_note'::text, 'scheduled_job'::text, 'offline_sync'::text])))
 );
@@ -3955,6 +5289,23 @@ CREATE TABLE public.oauth_tokens (
 
 
 --
+-- Name: observational_memory; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.observational_memory (
+    id smallint DEFAULT 1 NOT NULL,
+    epoch integer DEFAULT 1 NOT NULL,
+    reflections_sealed text DEFAULT ''::text NOT NULL,
+    observations_sealed text DEFAULT ''::text NOT NULL,
+    last_run_id bigint DEFAULT 0 NOT NULL,
+    last_journal_id bigint DEFAULT 0 NOT NULL,
+    last_portrait_id bigint DEFAULT 0 NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT observational_memory_id_check CHECK ((id = 1))
+);
+
+
+--
 -- Name: ops_health; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4083,6 +5434,98 @@ ALTER SEQUENCE public.person_contacts_id_seq OWNED BY public.person_contacts.id;
 
 
 --
+-- Name: persona_callback_receipts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.persona_callback_receipts (
+    delivery_key text NOT NULL,
+    persona_id text NOT NULL,
+    origin_thread_id bigint,
+    origin_run_id bigint,
+    origin_message_id bigint,
+    task_id bigint,
+    exec_ref text DEFAULT ''::text NOT NULL,
+    status text NOT NULL,
+    message_id bigint,
+    payload_sealed text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT persona_callback_receipts_status_check CHECK ((status = ANY (ARRAY['delivered'::text, 'held_paused'::text, 'archived_late'::text, 'silent'::text])))
+);
+
+
+--
+-- Name: persona_cards; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.persona_cards (
+    id text NOT NULL,
+    card_sealed text NOT NULL,
+    status text DEFAULT 'installed'::text NOT NULL,
+    thread_id bigint,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    granted_capabilities text[] DEFAULT '{}'::text[] NOT NULL,
+    card_version integer DEFAULT 1 NOT NULL,
+    archived_at timestamp with time zone,
+    CONSTRAINT persona_cards_card_version_check CHECK ((card_version >= 1)),
+    CONSTRAINT persona_cards_status_check CHECK ((status = ANY (ARRAY['installed'::text, 'active'::text, 'paused'::text, 'archived'::text])))
+);
+
+
+--
+-- Name: personal_resources; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.personal_resources (
+    id bigint NOT NULL,
+    slug text NOT NULL,
+    name text NOT NULL,
+    category text NOT NULL,
+    summary text DEFAULT ''::text NOT NULL,
+    when_to_use text DEFAULT ''::text NOT NULL,
+    how_to_use text DEFAULT ''::text NOT NULL,
+    endpoint text DEFAULT ''::text NOT NULL,
+    machine text DEFAULT ''::text NOT NULL,
+    credential_ref text DEFAULT ''::text NOT NULL,
+    permission text DEFAULT 'read_auto'::text NOT NULL,
+    tags text[] DEFAULT '{}'::text[] NOT NULL,
+    live_ref text DEFAULT ''::text NOT NULL,
+    status text DEFAULT 'active'::text NOT NULL,
+    source text DEFAULT 'manual'::text NOT NULL,
+    notes text DEFAULT ''::text NOT NULL,
+    priority integer DEFAULT 50 NOT NULL,
+    last_verified_at timestamp with time zone,
+    created_by text DEFAULT ''::text NOT NULL,
+    updated_by text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT personal_resources_category_chk CHECK ((category = ANY (ARRAY['cloud'::text, 'compute'::text, 'ai'::text, 'service'::text, 'credential'::text, 'tool'::text]))),
+    CONSTRAINT personal_resources_permission_chk CHECK ((permission = ANY (ARRAY['read_auto'::text, 'write_confirm'::text, 'confirm_always'::text, 'owner_only'::text]))),
+    CONSTRAINT personal_resources_status_chk CHECK ((status = ANY (ARRAY['active'::text, 'pending_claim'::text, 'degraded'::text, 'retired'::text])))
+);
+
+
+--
+-- Name: personal_resources_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.personal_resources_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: personal_resources_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.personal_resources_id_seq OWNED BY public.personal_resources.id;
+
+
+--
 -- Name: photo_assets; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4109,6 +5552,23 @@ CREATE TABLE public.photo_assets (
     camera text DEFAULT ''::text NOT NULL,
     filename text DEFAULT ''::text NOT NULL,
     uti text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: photo_ocr_notes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.photo_ocr_notes (
+    asset_id text NOT NULL,
+    taken_at timestamp with time zone NOT NULL,
+    local_day date NOT NULL,
+    note_kind text DEFAULT 'general'::text NOT NULL,
+    confidence real DEFAULT 0.0 NOT NULL,
+    payload_sealed text DEFAULT ''::text NOT NULL,
+    revoked_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
@@ -4149,6 +5609,19 @@ CREATE SEQUENCE public.place_visits_id_seq
 --
 
 ALTER SEQUENCE public.place_visits_id_seq OWNED BY public.place_visits.id;
+
+
+--
+-- Name: portrait_embeddings; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.portrait_embeddings (
+    portrait_id bigint NOT NULL,
+    model text NOT NULL,
+    content_hash text NOT NULL,
+    embedding public.vector NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
 
 
 --
@@ -4230,6 +5703,81 @@ CREATE VIEW public.portrait_with_source AS
 
 
 --
+-- Name: private_ai_letters; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.private_ai_letters (
+    id bigint NOT NULL,
+    sender_id bigint,
+    recipient_id bigint,
+    request_id text NOT NULL,
+    body text NOT NULL,
+    task_id bigint,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    reply_to bigint,
+    CONSTRAINT private_ai_letters_check CHECK ((recipient_id IS DISTINCT FROM sender_id)),
+    CONSTRAINT private_ai_letters_check1 CHECK (((recipient_id IS NULL) <> (task_id IS NULL))),
+    CONSTRAINT private_ai_owner_target CHECK (((sender_id IS NOT NULL) OR (recipient_id IS NOT NULL))),
+    CONSTRAINT private_ai_return_target CHECK (((reply_to IS NULL) OR ((sender_id IS NOT NULL) AND (recipient_id IS NULL) AND (reply_to <> id))))
+);
+
+
+--
+-- Name: private_ai_letters_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.private_ai_letters_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: private_ai_letters_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.private_ai_letters_id_seq OWNED BY public.private_ai_letters.id;
+
+
+--
+-- Name: proactivity_reach_decisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.proactivity_reach_decisions (
+    id bigint NOT NULL,
+    source text NOT NULL,
+    decision text NOT NULL,
+    reason text DEFAULT ''::text NOT NULL,
+    topic_key text DEFAULT ''::text NOT NULL,
+    tell_class text DEFAULT ''::text NOT NULL,
+    message_id bigint,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT proactivity_reach_decisions_decision_check CHECK ((decision = ANY (ARRAY['sent'::text, 'suppressed'::text])))
+);
+
+
+--
+-- Name: proactivity_reach_decisions_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.proactivity_reach_decisions_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: proactivity_reach_decisions_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.proactivity_reach_decisions_id_seq OWNED BY public.proactivity_reach_decisions.id;
+
+
+--
 -- Name: probe_history; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4292,6 +5840,7 @@ CREATE TABLE public.promises (
     source text DEFAULT 'web'::text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    completed_at timestamp with time zone,
     CONSTRAINT promises_direction_check CHECK ((direction = ANY (ARRAY['我答应的'::text, '对方答应的'::text])))
 );
 
@@ -4313,6 +5862,56 @@ CREATE SEQUENCE public.promises_id_seq
 --
 
 ALTER SEQUENCE public.promises_id_seq OWNED BY public.promises.id;
+
+
+--
+-- Name: push_deliveries; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.push_deliveries (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    endpoint_id uuid NOT NULL,
+    push_type text NOT NULL,
+    dedupe_key text DEFAULT ''::text NOT NULL,
+    template_key text DEFAULT ''::text NOT NULL,
+    payload_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    status text DEFAULT 'pending'::text NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    next_attempt_at timestamp with time zone DEFAULT now() NOT NULL,
+    expires_at timestamp with time zone,
+    lease_until timestamp with time zone,
+    apns_id text DEFAULT ''::text NOT NULL,
+    last_status integer,
+    last_error text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT push_deliveries_push_type_check CHECK ((push_type = ANY (ARRAY['alert'::text, 'background'::text, 'liveactivity'::text]))),
+    CONSTRAINT push_deliveries_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'sent'::text, 'retry'::text, 'failed'::text, 'dropped'::text])))
+);
+
+
+--
+-- Name: push_endpoints; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.push_endpoints (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    installation_id text NOT NULL,
+    device_kind text DEFAULT 'ios'::text NOT NULL,
+    token_kind text NOT NULL,
+    environment text DEFAULT 'production'::text NOT NULL,
+    activity_id text DEFAULT ''::text NOT NULL,
+    token_hmac text NOT NULL,
+    token_sealed text NOT NULL,
+    generation bigint DEFAULT 1 NOT NULL,
+    active boolean DEFAULT true NOT NULL,
+    invalidated_reason text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT push_endpoints_device_kind_check CHECK ((device_kind = ANY (ARRAY['ios'::text, 'watch'::text, 'mac'::text]))),
+    CONSTRAINT push_endpoints_environment_check CHECK ((environment = ANY (ARRAY['production'::text, 'sandbox'::text]))),
+    CONSTRAINT push_endpoints_token_kind_check CHECK ((token_kind = ANY (ARRAY['device'::text, 'live_start'::text, 'live_activity'::text])))
+);
 
 
 --
@@ -4361,7 +5960,8 @@ CREATE TABLE public.quota_runs (
     ok boolean NOT NULL,
     error text DEFAULT ''::text NOT NULL,
     items integer DEFAULT 0 NOT NULL,
-    via text DEFAULT ''::text NOT NULL
+    via text DEFAULT ''::text NOT NULL,
+    snapshot jsonb
 );
 
 
@@ -4479,6 +6079,96 @@ CREATE SEQUENCE public.recording_sessions_id_seq
 --
 
 ALTER SEQUENCE public.recording_sessions_id_seq OWNED BY public.recording_sessions.id;
+
+
+--
+-- Name: relayed_consent_uses; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.relayed_consent_uses (
+    id bigint NOT NULL,
+    consent_id bigint NOT NULL,
+    action_kind text NOT NULL,
+    target_ref text DEFAULT ''::text NOT NULL,
+    matter_sealed text DEFAULT ''::text NOT NULL,
+    run_id bigint,
+    task_id bigint,
+    actor text DEFAULT 'nijika'::text NOT NULL,
+    outcome text DEFAULT 'started'::text NOT NULL,
+    detail_sealed text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: relayed_consent_uses_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.relayed_consent_uses_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: relayed_consent_uses_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.relayed_consent_uses_id_seq OWNED BY public.relayed_consent_uses.id;
+
+
+--
+-- Name: relayed_consents; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.relayed_consents (
+    id bigint NOT NULL,
+    public_id text NOT NULL,
+    relayer_name text NOT NULL,
+    relayer_label text NOT NULL,
+    relayer_actor text NOT NULL,
+    relayer_key_id bigint,
+    source_channel text DEFAULT ''::text NOT NULL,
+    source_message_id text NOT NULL,
+    source_timestamp timestamp with time zone NOT NULL,
+    user_quote_sealed text NOT NULL,
+    matter_sealed text NOT NULL,
+    project text DEFAULT ''::text NOT NULL,
+    scope_kind text DEFAULT 'dispatch'::text NOT NULL,
+    status text DEFAULT 'verified'::text NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    origin_run_id bigint,
+    origin_task_id bigint,
+    confirm_item_id bigint,
+    confirm_thread_id bigint,
+    confirm_message_id bigint,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    revoked_at timestamp with time zone,
+    revoked_by text DEFAULT ''::text NOT NULL,
+    CONSTRAINT relayed_consents_status_check CHECK ((status = ANY (ARRAY['verified'::text, 'pending_confirm'::text, 'confirmed_by_owner'::text, 'rejected'::text, 'revoked'::text, 'expired'::text])))
+);
+
+
+--
+-- Name: relayed_consents_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.relayed_consents_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: relayed_consents_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.relayed_consents_id_seq OWNED BY public.relayed_consents.id;
 
 
 --
@@ -4667,9 +6357,11 @@ CREATE TABLE public.sanctuary_creations (
     placement text DEFAULT 'library'::text NOT NULL,
     widget_type text,
     widget_spec jsonb,
+    shelf_area text,
     CONSTRAINT sanctuary_creations_kind_check CHECK ((kind = ANY (ARRAY['mini_tool'::text, 'interactive_note'::text, 'taste_board'::text, 'surprise'::text]))),
     CONSTRAINT sanctuary_creations_placement_check CHECK ((placement = ANY (ARRAY['library'::text, 'desk'::text]))),
-    CONSTRAINT sanctuary_creations_widget_type_check CHECK (((widget_type IS NULL) OR (widget_type = ANY (ARRAY['checklist'::text, 'countdown'::text]))))
+    CONSTRAINT sanctuary_creations_shelf_area_check CHECK ((shelf_area = ANY (ARRAY['economy'::text, 'books'::text, 'music'::text, 'calendar'::text]))),
+    CONSTRAINT sanctuary_creations_widget_type_check CHECK (((widget_type IS NULL) OR (widget_type = ANY (ARRAY['checklist'::text, 'countdown'::text, 'metrics'::text, 'compare'::text, 'schedule'::text, 'board'::text]))))
 );
 
 
@@ -4743,6 +6435,58 @@ ALTER SEQUENCE public.sanctuary_versions_id_seq OWNED BY public.sanctuary_versio
 
 
 --
+-- Name: screen_hourly_cache; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.screen_hourly_cache (
+    hour_utc timestamp with time zone NOT NULL,
+    kind text NOT NULL,
+    host text NOT NULL,
+    minutes double precision NOT NULL,
+    occurred_at timestamp with time zone NOT NULL,
+    payload_sealed text NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: screen_hourly_watermark; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.screen_hourly_watermark (
+    kind text NOT NULL,
+    max_event_id bigint DEFAULT 0 NOT NULL,
+    rebuilt_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: search_index_watermark; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.search_index_watermark (
+    entity_kind text NOT NULL,
+    max_entity_id bigint DEFAULT 0 NOT NULL,
+    row_count integer DEFAULT 0 NOT NULL,
+    rebuilt_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: search_tokens_index; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.search_tokens_index (
+    entity_kind text NOT NULL,
+    entity_id bigint NOT NULL,
+    is_sealed boolean DEFAULT false NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() NOT NULL,
+    tokens text[] DEFAULT '{}'::text[] NOT NULL,
+    truncated boolean DEFAULT false NOT NULL
+);
+
+
+--
 -- Name: sessions; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4787,6 +6531,7 @@ CREATE TABLE public.shield_events (
     window_until timestamp with time zone,
     occurred_at timestamp with time zone DEFAULT now() NOT NULL,
     flushed_at timestamp with time zone,
+    matter_key text DEFAULT ''::text NOT NULL,
     CONSTRAINT shield_events_disposition_check CHECK ((disposition = ANY (ARRAY['shielded'::text, 'auto_ledger'::text, 'auto_fixed'::text, 'queued'::text, 'coalesced'::text, 'dispatched'::text]))),
     CONSTRAINT shield_events_tier_check CHECK ((tier = ANY (ARRAY['mute'::text, 'quiet'::text, 'normal'::text, 'urgent'::text])))
 );
@@ -4860,6 +6605,33 @@ ALTER SEQUENCE public.shop_orders_id_seq OWNED BY public.shop_orders.id;
 
 
 --
+-- Name: site_message_states; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.site_message_states (
+    platform text NOT NULL,
+    conversation_key text NOT NULL,
+    post_ref text DEFAULT ''::text NOT NULL,
+    conversation_id text DEFAULT ''::text NOT NULL,
+    post_title_sealed text DEFAULT ''::text NOT NULL,
+    poster_sealed text DEFAULT ''::text NOT NULL,
+    last_reply_id text DEFAULT ''::text NOT NULL,
+    last_reply_at timestamp with time zone,
+    last_notified_reply_id text DEFAULT ''::text NOT NULL,
+    last_notified_at timestamp with time zone,
+    notified_reply_ids text[] DEFAULT '{}'::text[] NOT NULL,
+    last_sender_sealed text DEFAULT ''::text NOT NULL,
+    last_body_sealed text DEFAULT ''::text NOT NULL,
+    last_error_key text DEFAULT ''::text NOT NULL,
+    last_error_reason_sealed text DEFAULT ''::text NOT NULL,
+    last_error_at timestamp with time zone,
+    last_error_notified_at timestamp with time zone,
+    error_count integer DEFAULT 0 NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
 -- Name: space_commands; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4894,6 +6666,44 @@ CREATE SEQUENCE public.space_commands_id_seq
 --
 
 ALTER SEQUENCE public.space_commands_id_seq OWNED BY public.space_commands.id;
+
+
+--
+-- Name: space_friction_signals; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.space_friction_signals (
+    id bigint NOT NULL,
+    kind text DEFAULT 'nijika_idea'::text NOT NULL,
+    module text DEFAULT ''::text NOT NULL,
+    dedupe_key text NOT NULL,
+    summary_sealed text DEFAULT ''::text NOT NULL,
+    status text DEFAULT 'open'::text NOT NULL,
+    hits integer DEFAULT 1 NOT NULL,
+    deliverable_id bigint,
+    resolution_note_sealed text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: space_friction_signals_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.space_friction_signals_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: space_friction_signals_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.space_friction_signals_id_seq OWNED BY public.space_friction_signals.id;
 
 
 --
@@ -4984,6 +6794,22 @@ CREATE TABLE public.stage_cartridges (
 
 
 --
+-- Name: subscription_mail_links; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.subscription_mail_links (
+    message_id text NOT NULL,
+    subscription_id bigint NOT NULL,
+    link_kind text DEFAULT 'notice'::text NOT NULL,
+    scheduled_on date,
+    amount numeric(14,2),
+    currency text DEFAULT 'JPY'::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT subscription_mail_links_link_kind_check CHECK ((link_kind = ANY (ARRAY['notice'::text, 'charge'::text])))
+);
+
+
+--
 -- Name: subscription_mutes; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4993,6 +6819,476 @@ CREATE TABLE public.subscription_mutes (
     reason text DEFAULT ''::text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL
 );
+
+
+--
+-- Name: t3_activity_events; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.t3_activity_events (
+    id bigint NOT NULL,
+    environment_id text NOT NULL,
+    environment_label text DEFAULT ''::text NOT NULL,
+    thread_id text NOT NULL,
+    project text DEFAULT ''::text NOT NULL,
+    branch text DEFAULT ''::text NOT NULL,
+    event_kind text NOT NULL,
+    title_sealed text DEFAULT ''::text NOT NULL,
+    summary_sealed text DEFAULT ''::text NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: t3_activity_events_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.t3_activity_events_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: t3_activity_events_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.t3_activity_events_id_seq OWNED BY public.t3_activity_events.id;
+
+
+--
+-- Name: t3_threads; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.t3_threads (
+    environment_id text NOT NULL,
+    thread_id text NOT NULL,
+    environment_label text DEFAULT ''::text NOT NULL,
+    project_id text DEFAULT ''::text NOT NULL,
+    project text DEFAULT ''::text NOT NULL,
+    project_title text DEFAULT ''::text NOT NULL,
+    title_sealed text DEFAULT ''::text NOT NULL,
+    status text DEFAULT 'idle'::text NOT NULL,
+    settled boolean DEFAULT false NOT NULL,
+    archived boolean DEFAULT false NOT NULL,
+    pinned boolean DEFAULT false NOT NULL,
+    snoozed_until timestamp with time zone,
+    branch text DEFAULT ''::text NOT NULL,
+    worktree_path text DEFAULT ''::text NOT NULL,
+    provider text DEFAULT ''::text NOT NULL,
+    provider_label text DEFAULT ''::text NOT NULL,
+    model text DEFAULT ''::text NOT NULL,
+    is_dispatch boolean DEFAULT false NOT NULL,
+    has_pending_request boolean DEFAULT false NOT NULL,
+    has_actionable_plan boolean DEFAULT false NOT NULL,
+    pending_request_sealed text DEFAULT ''::text NOT NULL,
+    latest_message_sealed text DEFAULT ''::text NOT NULL,
+    last_error_sealed text DEFAULT ''::text NOT NULL,
+    pull_requests_json jsonb DEFAULT '[]'::jsonb NOT NULL,
+    created_at timestamp with time zone,
+    updated_at timestamp with time zone,
+    last_run_completed_at timestamp with time zone,
+    waiting_since timestamp with time zone,
+    last_card_sig text DEFAULT ''::text NOT NULL,
+    synced_at timestamp with time zone DEFAULT now() NOT NULL,
+    latest_run_id text DEFAULT ''::text NOT NULL,
+    active_run_id text DEFAULT ''::text NOT NULL,
+    local_optimistic boolean DEFAULT false NOT NULL,
+    device_observed_at timestamp with time zone
+);
+
+
+--
+-- Name: task_approval_denials; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.task_approval_denials (
+    id bigint NOT NULL,
+    task_thread_id bigint NOT NULL,
+    task_generation integer DEFAULT 0 NOT NULL,
+    fingerprint text NOT NULL,
+    item_id bigint,
+    denied_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: task_approval_denials_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.task_approval_denials_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: task_approval_denials_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.task_approval_denials_id_seq OWNED BY public.task_approval_denials.id;
+
+
+--
+-- Name: task_approval_grants; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.task_approval_grants (
+    id bigint NOT NULL,
+    fingerprint text NOT NULL,
+    action_type text DEFAULT ''::text NOT NULL,
+    scope_label text DEFAULT ''::text NOT NULL,
+    granted_by text DEFAULT 'owner'::text NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    revoked_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: task_approval_grants_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.task_approval_grants_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: task_approval_grants_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.task_approval_grants_id_seq OWNED BY public.task_approval_grants.id;
+
+
+--
+-- Name: task_approval_resumes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.task_approval_resumes (
+    id bigint NOT NULL,
+    approval_item_id bigint NOT NULL,
+    task_thread_id bigint NOT NULL,
+    origin_generation integer NOT NULL,
+    origin_message_id bigint,
+    decision text NOT NULL,
+    item_title_sealed text DEFAULT ''::text NOT NULL,
+    resume_idempotency_key text NOT NULL,
+    status text DEFAULT 'pending'::text NOT NULL,
+    claim_owner text DEFAULT ''::text NOT NULL,
+    lease_until timestamp with time zone,
+    attempts integer DEFAULT 0 NOT NULL,
+    started_message_id bigint,
+    started_run_id bigint,
+    started_inbox_id bigint,
+    last_error text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    revision integer DEFAULT 1 NOT NULL,
+    CONSTRAINT chk_task_approval_resumes_decision CHECK ((decision = ANY (ARRAY['accept'::text, 'reject'::text])))
+);
+
+
+--
+-- Name: task_approval_resumes_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.task_approval_resumes_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: task_approval_resumes_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.task_approval_resumes_id_seq OWNED BY public.task_approval_resumes.id;
+
+
+--
+-- Name: task_artifact_evidence; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.task_artifact_evidence (
+    id bigint NOT NULL,
+    artifact_uid text NOT NULL,
+    task_thread_id bigint NOT NULL,
+    task_generation integer DEFAULT 0 NOT NULL,
+    run_id bigint,
+    tool_call_id text DEFAULT ''::text NOT NULL,
+    kind text NOT NULL,
+    provenance text DEFAULT 'verified_server'::text NOT NULL,
+    verification_level text DEFAULT 'unverified'::text NOT NULL,
+    delivery_state text DEFAULT 'candidate'::text NOT NULL,
+    status text DEFAULT 'ready'::text NOT NULL,
+    source_ref text DEFAULT ''::text NOT NULL,
+    title_sealed text NOT NULL,
+    summary_sealed text DEFAULT ''::text NOT NULL,
+    payload_sealed text DEFAULT ''::text NOT NULL,
+    meta_sealed text DEFAULT ''::text NOT NULL,
+    url text DEFAULT ''::text NOT NULL,
+    content_bytes integer DEFAULT 0 NOT NULL,
+    truncated boolean DEFAULT false NOT NULL,
+    schema_version integer DEFAULT 1 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: task_artifact_evidence_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.task_artifact_evidence_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: task_artifact_evidence_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.task_artifact_evidence_id_seq OWNED BY public.task_artifact_evidence.id;
+
+
+--
+-- Name: task_event_triggers; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.task_event_triggers (
+    id bigint NOT NULL,
+    event_fingerprint text NOT NULL,
+    trigger_kind text NOT NULL,
+    status text DEFAULT 'pending'::text NOT NULL,
+    source_ref text DEFAULT ''::text NOT NULL,
+    payload_sealed text DEFAULT ''::text NOT NULL,
+    task_thread_id bigint,
+    start_idempotency_key text NOT NULL,
+    reservation_id text DEFAULT ''::text NOT NULL,
+    admitted_at timestamp with time zone,
+    quota_day_jst text DEFAULT ''::text NOT NULL,
+    started_message_id bigint,
+    started_run_id bigint,
+    started_inbox_id bigint,
+    claimed_by text DEFAULT ''::text NOT NULL,
+    lease_until timestamp with time zone,
+    attempts integer DEFAULT 0 NOT NULL,
+    last_error text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    revision integer DEFAULT 1 NOT NULL
+);
+
+
+--
+-- Name: task_event_triggers_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.task_event_triggers_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: task_event_triggers_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.task_event_triggers_id_seq OWNED BY public.task_event_triggers.id;
+
+
+--
+-- Name: task_executions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.task_executions (
+    id bigint NOT NULL,
+    task_thread_id bigint NOT NULL,
+    task_generation integer DEFAULT 0 NOT NULL,
+    environment_id text DEFAULT 'kettu-studio'::text NOT NULL,
+    launch_source text DEFAULT 'mcp_t3_starts'::text NOT NULL,
+    source_inbox_id bigint,
+    source_run_id bigint,
+    launch_request_id text NOT NULL,
+    workshop_root_id text DEFAULT ''::text NOT NULL,
+    workshop_thread_id text DEFAULT ''::text NOT NULL,
+    workshop_run_id text DEFAULT ''::text NOT NULL,
+    execution_kind text DEFAULT 'kettu_direct'::text NOT NULL,
+    execution_status text DEFAULT 'starting'::text NOT NULL,
+    required_for_completion boolean DEFAULT true NOT NULL,
+    stop_requested_at timestamp with time zone,
+    last_observed_at timestamp with time zone DEFAULT now() NOT NULL,
+    summary_sealed text DEFAULT ''::text NOT NULL,
+    revision integer DEFAULT 1 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    effective_generation integer,
+    stop_attempts integer DEFAULT 0 NOT NULL,
+    last_stop_attempt_at timestamp with time zone,
+    next_stop_retry_at timestamp with time zone,
+    superseded_by_execution_id bigint,
+    target_key text DEFAULT ''::text NOT NULL,
+    claimed_requests jsonb DEFAULT '{}'::jsonb NOT NULL
+);
+
+
+--
+-- Name: task_executions_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.task_executions_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: task_executions_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.task_executions_id_seq OWNED BY public.task_executions.id;
+
+
+--
+-- Name: task_receipts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.task_receipts (
+    id bigint NOT NULL,
+    task_thread_id bigint NOT NULL,
+    task_generation integer DEFAULT 0 NOT NULL,
+    receipt_kind text NOT NULL,
+    main_thread_id bigint,
+    parent_message_id bigint,
+    summary_sealed text DEFAULT ''::text NOT NULL,
+    deliverables_count integer DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT task_receipts_receipt_kind_check CHECK ((receipt_kind = ANY (ARRAY['done'::text, 'failed'::text, 'stopped'::text, 'waiting_user'::text, 'stalled'::text])))
+);
+
+
+--
+-- Name: task_receipts_dedup_archive; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.task_receipts_dedup_archive (
+    archived_at timestamp with time zone DEFAULT now() NOT NULL,
+    original_id bigint NOT NULL,
+    task_thread_id bigint NOT NULL,
+    task_generation integer NOT NULL,
+    receipt_kind text NOT NULL,
+    summary_sealed text DEFAULT ''::text NOT NULL,
+    deliverables_count integer DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone,
+    archived_reason text DEFAULT 'migration_248_terminal_dedup'::text NOT NULL
+);
+
+
+--
+-- Name: task_receipts_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.task_receipts_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: task_receipts_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.task_receipts_id_seq OWNED BY public.task_receipts.id;
+
+
+--
+-- Name: task_tool_journal; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.task_tool_journal (
+    id bigint NOT NULL,
+    task_thread_id bigint NOT NULL,
+    task_generation integer DEFAULT 0 NOT NULL,
+    tool_call_id text NOT NULL,
+    tool_name text NOT NULL,
+    args_fingerprint text NOT NULL,
+    status text DEFAULT 'started'::text NOT NULL,
+    result_sealed text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    completed_at timestamp with time zone,
+    CONSTRAINT task_tool_journal_status_check CHECK ((status = ANY (ARRAY['started'::text, 'completed'::text, 'unknown'::text])))
+);
+
+
+--
+-- Name: task_tool_journal_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.task_tool_journal_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: task_tool_journal_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.task_tool_journal_id_seq OWNED BY public.task_tool_journal.id;
+
+
+--
+-- Name: task_turns; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.task_turns (
+    id bigint NOT NULL,
+    task_thread_id bigint NOT NULL,
+    task_generation integer NOT NULL,
+    assistant_message_id bigint NOT NULL,
+    run_id bigint,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: task_turns_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.task_turns_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: task_turns_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.task_turns_id_seq OWNED BY public.task_turns.id;
 
 
 --
@@ -5068,6 +7364,7 @@ CREATE TABLE public.transactions (
     book text NOT NULL,
     book_by text DEFAULT 'pending'::text NOT NULL,
     void_reason text DEFAULT ''::text NOT NULL,
+    occurred_at timestamp with time zone,
     CONSTRAINT transactions_amount_check CHECK ((amount >= (0)::numeric)),
     CONSTRAINT transactions_book_by_check CHECK ((book_by = ANY (ARRAY['manual'::text, 'rule'::text, 'guess'::text, 'pending'::text]))),
     CONSTRAINT transactions_book_check CHECK ((book = ANY (ARRAY['个人收支'::text, '代购'::text, '合伙卡牌'::text, '自营生意'::text]))),
@@ -5298,6 +7595,37 @@ ALTER SEQUENCE public.voiceprints_id_seq OWNED BY public.voiceprints.id;
 
 
 --
+-- Name: watch_bookmarks; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.watch_bookmarks (
+    id text NOT NULL,
+    recorded_at timestamp with time zone NOT NULL,
+    local_day date NOT NULL,
+    segment_client_id text DEFAULT ''::text NOT NULL,
+    offset_sec real DEFAULT 0.0 NOT NULL,
+    clip_transcript_sealed text DEFAULT ''::text NOT NULL,
+    status text DEFAULT 'pending'::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: watch_fingerprints; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.watch_fingerprints (
+    key text NOT NULL,
+    fingerprint text NOT NULL,
+    unchanged_streak integer DEFAULT 0 NOT NULL,
+    meta jsonb DEFAULT '{}'::jsonb NOT NULL,
+    last_checked_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_changed_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
 -- Name: watch_state; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -5392,6 +7720,10 @@ CREATE TABLE public.wishes (
     hit_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_attempt_at timestamp with time zone,
+    last_check_status text,
+    last_observed_price numeric(12,2),
+    last_observed_currency text,
     CONSTRAINT wishes_kind_check CHECK ((kind = ANY (ARRAY['wish'::text, 'radar'::text, 'trip'::text, 'release'::text, 'gift'::text, 'gear'::text]))),
     CONSTRAINT wishes_status_check CHECK ((status = ANY (ARRAY['watching'::text, 'hit'::text, 'fulfilled'::text, 'paused'::text, 'archived'::text])))
 );
@@ -5414,6 +7746,107 @@ CREATE SEQUENCE public.wishes_id_seq
 --
 
 ALTER SEQUENCE public.wishes_id_seq OWNED BY public.wishes.id;
+
+
+--
+-- Name: workshop_artifact_versions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.workshop_artifact_versions (
+    id bigint NOT NULL,
+    artifact_id bigint NOT NULL,
+    version integer NOT NULL,
+    blob_key text NOT NULL,
+    mime text NOT NULL,
+    size bigint NOT NULL,
+    sha256 text NOT NULL,
+    note_sealed text DEFAULT ''::text NOT NULL,
+    created_by text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT workshop_artifact_versions_size_check CHECK ((size >= 0)),
+    CONSTRAINT workshop_artifact_versions_version_check CHECK ((version >= 1))
+);
+
+
+--
+-- Name: workshop_artifact_versions_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.workshop_artifact_versions_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: workshop_artifact_versions_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.workshop_artifact_versions_id_seq OWNED BY public.workshop_artifact_versions.id;
+
+
+--
+-- Name: workshop_artifacts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.workshop_artifacts (
+    id bigint NOT NULL,
+    slug text NOT NULL,
+    title_sealed text NOT NULL,
+    kind text NOT NULL,
+    project text DEFAULT ''::text NOT NULL,
+    thread_id text DEFAULT ''::text NOT NULL,
+    environment_id text DEFAULT ''::text NOT NULL,
+    created_by text NOT NULL,
+    latest_version integer DEFAULT 0 NOT NULL,
+    archived_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT workshop_artifacts_kind_check CHECK ((kind = ANY (ARRAY['html'::text, 'svg'::text, 'image'::text, 'markdown'::text, 'text'::text, 'pdf'::text])))
+);
+
+
+--
+-- Name: workshop_artifacts_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.workshop_artifacts_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: workshop_artifacts_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.workshop_artifacts_id_seq OWNED BY public.workshop_artifacts.id;
+
+
+--
+-- Name: workshop_start_receipts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.workshop_start_receipts (
+    request_id text NOT NULL,
+    fingerprint text NOT NULL,
+    state text NOT NULL,
+    environment text NOT NULL,
+    project text NOT NULL,
+    title text DEFAULT ''::text NOT NULL,
+    rpc_id text DEFAULT ''::text NOT NULL,
+    thread_id text DEFAULT ''::text NOT NULL,
+    returned_project text DEFAULT ''::text NOT NULL,
+    result_json jsonb,
+    error text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT workshop_start_receipts_state_check CHECK ((state = ANY (ARRAY['in_flight'::text, 'started'::text, 'unknown'::text, 'quarantined'::text, 'rejected'::text])))
+);
 
 
 --
@@ -5494,6 +7927,41 @@ ALTER TABLE ONLY public.balance_snapshots ALTER COLUMN id SET DEFAULT nextval('p
 
 
 --
+-- Name: book_bookmarks id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.book_bookmarks ALTER COLUMN id SET DEFAULT nextval('public.book_bookmarks_id_seq'::regclass);
+
+
+--
+-- Name: book_compile_jobs id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.book_compile_jobs ALTER COLUMN id SET DEFAULT nextval('public.book_compile_jobs_id_seq'::regclass);
+
+
+--
+-- Name: book_downloads id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.book_downloads ALTER COLUMN id SET DEFAULT nextval('public.book_downloads_id_seq'::regclass);
+
+
+--
+-- Name: book_highlights id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.book_highlights ALTER COLUMN id SET DEFAULT nextval('public.book_highlights_id_seq'::regclass);
+
+
+--
+-- Name: book_reading_sessions id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.book_reading_sessions ALTER COLUMN id SET DEFAULT nextval('public.book_reading_sessions_id_seq'::regclass);
+
+
+--
 -- Name: briefs id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -5564,6 +8032,41 @@ ALTER TABLE ONLY public.cinema_watches ALTER COLUMN id SET DEFAULT nextval('publ
 
 
 --
+-- Name: cognitive_concepts id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cognitive_concepts ALTER COLUMN id SET DEFAULT nextval('public.cognitive_concepts_id_seq'::regclass);
+
+
+--
+-- Name: cognitive_grammar_items id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cognitive_grammar_items ALTER COLUMN id SET DEFAULT nextval('public.cognitive_grammar_items_id_seq'::regclass);
+
+
+--
+-- Name: cognitive_lexicon_items id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cognitive_lexicon_items ALTER COLUMN id SET DEFAULT nextval('public.cognitive_lexicon_items_id_seq'::regclass);
+
+
+--
+-- Name: cognitive_observations id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cognitive_observations ALTER COLUMN id SET DEFAULT nextval('public.cognitive_observations_id_seq'::regclass);
+
+
+--
+-- Name: collab_letters id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.collab_letters ALTER COLUMN id SET DEFAULT nextval('public.collab_letters_id_seq'::regclass);
+
+
+--
 -- Name: concerns id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -5624,6 +8127,13 @@ ALTER TABLE ONLY public.documents ALTER COLUMN id SET DEFAULT nextval('public.do
 --
 
 ALTER TABLE ONLY public.dossiers ALTER COLUMN id SET DEFAULT nextval('public.dossiers_id_seq'::regclass);
+
+
+--
+-- Name: energy_anchors id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.energy_anchors ALTER COLUMN id SET DEFAULT nextval('public.energy_anchors_id_seq'::regclass);
 
 
 --
@@ -5830,6 +8340,13 @@ ALTER TABLE ONLY public.mail_outbox ALTER COLUMN id SET DEFAULT nextval('public.
 
 
 --
+-- Name: mail_sender_routes id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mail_sender_routes ALTER COLUMN id SET DEFAULT nextval('public.mail_sender_routes_id_seq'::regclass);
+
+
+--
 -- Name: manual_subscriptions id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -5848,6 +8365,20 @@ ALTER TABLE ONLY public.mission_slices ALTER COLUMN id SET DEFAULT nextval('publ
 --
 
 ALTER TABLE ONLY public.model_calls ALTER COLUMN id SET DEFAULT nextval('public.model_calls_id_seq'::regclass);
+
+
+--
+-- Name: music_art_stories id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_art_stories ALTER COLUMN id SET DEFAULT nextval('public.music_art_stories_id_seq'::regclass);
+
+
+--
+-- Name: music_art_story_scenes id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_art_story_scenes ALTER COLUMN id SET DEFAULT nextval('public.music_art_story_scenes_id_seq'::regclass);
 
 
 --
@@ -5942,6 +8473,13 @@ ALTER TABLE ONLY public.person_contacts ALTER COLUMN id SET DEFAULT nextval('pub
 
 
 --
+-- Name: personal_resources id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.personal_resources ALTER COLUMN id SET DEFAULT nextval('public.personal_resources_id_seq'::regclass);
+
+
+--
 -- Name: place_visits id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -5953,6 +8491,20 @@ ALTER TABLE ONLY public.place_visits ALTER COLUMN id SET DEFAULT nextval('public
 --
 
 ALTER TABLE ONLY public.portrait_items ALTER COLUMN id SET DEFAULT nextval('public.portrait_items_id_seq'::regclass);
+
+
+--
+-- Name: private_ai_letters id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.private_ai_letters ALTER COLUMN id SET DEFAULT nextval('public.private_ai_letters_id_seq'::regclass);
+
+
+--
+-- Name: proactivity_reach_decisions id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.proactivity_reach_decisions ALTER COLUMN id SET DEFAULT nextval('public.proactivity_reach_decisions_id_seq'::regclass);
 
 
 --
@@ -5981,6 +8533,20 @@ ALTER TABLE ONLY public.quotas ALTER COLUMN id SET DEFAULT nextval('public.quota
 --
 
 ALTER TABLE ONLY public.recording_sessions ALTER COLUMN id SET DEFAULT nextval('public.recording_sessions_id_seq'::regclass);
+
+
+--
+-- Name: relayed_consent_uses id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.relayed_consent_uses ALTER COLUMN id SET DEFAULT nextval('public.relayed_consent_uses_id_seq'::regclass);
+
+
+--
+-- Name: relayed_consents id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.relayed_consents ALTER COLUMN id SET DEFAULT nextval('public.relayed_consents_id_seq'::regclass);
 
 
 --
@@ -6047,6 +8613,83 @@ ALTER TABLE ONLY public.space_commands ALTER COLUMN id SET DEFAULT nextval('publ
 
 
 --
+-- Name: space_friction_signals id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.space_friction_signals ALTER COLUMN id SET DEFAULT nextval('public.space_friction_signals_id_seq'::regclass);
+
+
+--
+-- Name: t3_activity_events id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.t3_activity_events ALTER COLUMN id SET DEFAULT nextval('public.t3_activity_events_id_seq'::regclass);
+
+
+--
+-- Name: task_approval_denials id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_approval_denials ALTER COLUMN id SET DEFAULT nextval('public.task_approval_denials_id_seq'::regclass);
+
+
+--
+-- Name: task_approval_grants id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_approval_grants ALTER COLUMN id SET DEFAULT nextval('public.task_approval_grants_id_seq'::regclass);
+
+
+--
+-- Name: task_approval_resumes id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_approval_resumes ALTER COLUMN id SET DEFAULT nextval('public.task_approval_resumes_id_seq'::regclass);
+
+
+--
+-- Name: task_artifact_evidence id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_artifact_evidence ALTER COLUMN id SET DEFAULT nextval('public.task_artifact_evidence_id_seq'::regclass);
+
+
+--
+-- Name: task_event_triggers id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_event_triggers ALTER COLUMN id SET DEFAULT nextval('public.task_event_triggers_id_seq'::regclass);
+
+
+--
+-- Name: task_executions id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_executions ALTER COLUMN id SET DEFAULT nextval('public.task_executions_id_seq'::regclass);
+
+
+--
+-- Name: task_receipts id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_receipts ALTER COLUMN id SET DEFAULT nextval('public.task_receipts_id_seq'::regclass);
+
+
+--
+-- Name: task_tool_journal id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_tool_journal ALTER COLUMN id SET DEFAULT nextval('public.task_tool_journal_id_seq'::regclass);
+
+
+--
+-- Name: task_turns id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_turns ALTER COLUMN id SET DEFAULT nextval('public.task_turns_id_seq'::regclass);
+
+
+--
 -- Name: together_talks id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -6096,11 +8739,41 @@ ALTER TABLE ONLY public.wishes ALTER COLUMN id SET DEFAULT nextval('public.wishe
 
 
 --
+-- Name: workshop_artifact_versions id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workshop_artifact_versions ALTER COLUMN id SET DEFAULT nextval('public.workshop_artifact_versions_id_seq'::regclass);
+
+
+--
+-- Name: workshop_artifacts id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workshop_artifacts ALTER COLUMN id SET DEFAULT nextval('public.workshop_artifacts_id_seq'::regclass);
+
+
+--
 -- Name: accounts accounts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.accounts
     ADD CONSTRAINT accounts_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: adhd_sessions adhd_sessions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.adhd_sessions
+    ADD CONSTRAINT adhd_sessions_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: ai_resource_reviews ai_resource_reviews_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ai_resource_reviews
+    ADD CONSTRAINT ai_resource_reviews_pkey PRIMARY KEY (session_id);
 
 
 --
@@ -6232,6 +8905,78 @@ ALTER TABLE ONLY public.balance_snapshots
 
 
 --
+-- Name: book_bookmarks book_bookmarks_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.book_bookmarks
+    ADD CONSTRAINT book_bookmarks_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: book_chapter_artifacts book_chapter_artifacts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.book_chapter_artifacts
+    ADD CONSTRAINT book_chapter_artifacts_pkey PRIMARY KEY (book_id, chapter_index);
+
+
+--
+-- Name: book_compilations book_compilations_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.book_compilations
+    ADD CONSTRAINT book_compilations_pkey PRIMARY KEY (book_id);
+
+
+--
+-- Name: book_compile_jobs book_compile_jobs_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.book_compile_jobs
+    ADD CONSTRAINT book_compile_jobs_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: book_downloads book_downloads_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.book_downloads
+    ADD CONSTRAINT book_downloads_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: book_highlights book_highlights_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.book_highlights
+    ADD CONSTRAINT book_highlights_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: book_read_coverage book_read_coverage_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.book_read_coverage
+    ADD CONSTRAINT book_read_coverage_pkey PRIMARY KEY (book_id, chapter_index);
+
+
+--
+-- Name: book_reading_sessions book_reading_sessions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.book_reading_sessions
+    ADD CONSTRAINT book_reading_sessions_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: book_reading_state book_reading_state_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.book_reading_state
+    ADD CONSTRAINT book_reading_state_pkey PRIMARY KEY (book_id);
+
+
+--
 -- Name: briefs briefs_kind_on_date_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -6309,6 +9054,38 @@ ALTER TABLE ONLY public.butler_schedule
 
 ALTER TABLE ONLY public.calendar_events
     ADD CONSTRAINT calendar_events_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: calendar_gcal_instances calendar_gcal_instances_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.calendar_gcal_instances
+    ADD CONSTRAINT calendar_gcal_instances_pkey PRIMARY KEY (account, calendar_id, event_id);
+
+
+--
+-- Name: calendar_gcal_master_sync calendar_gcal_master_sync_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.calendar_gcal_master_sync
+    ADD CONSTRAINT calendar_gcal_master_sync_pkey PRIMARY KEY (account, calendar_id);
+
+
+--
+-- Name: calendar_gcal_reconcile calendar_gcal_reconcile_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.calendar_gcal_reconcile
+    ADD CONSTRAINT calendar_gcal_reconcile_pkey PRIMARY KEY (account, calendar_id, master_event_id);
+
+
+--
+-- Name: calendar_gcal_series calendar_gcal_series_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.calendar_gcal_series
+    ADD CONSTRAINT calendar_gcal_series_pkey PRIMARY KEY (account, calendar_id, master_event_id);
 
 
 --
@@ -6421,6 +9198,86 @@ ALTER TABLE ONLY public.cinema_watches
 
 ALTER TABLE ONLY public.cinema_watches
     ADD CONSTRAINT cinema_watches_watch_id_key UNIQUE (watch_id);
+
+
+--
+-- Name: cluster_epoch cluster_epoch_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cluster_epoch
+    ADD CONSTRAINT cluster_epoch_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: cognitive_concepts cognitive_concepts_concept_key_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cognitive_concepts
+    ADD CONSTRAINT cognitive_concepts_concept_key_key UNIQUE (concept_key);
+
+
+--
+-- Name: cognitive_concepts cognitive_concepts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cognitive_concepts
+    ADD CONSTRAINT cognitive_concepts_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: cognitive_grammar_items cognitive_grammar_items_lang_pattern_key_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cognitive_grammar_items
+    ADD CONSTRAINT cognitive_grammar_items_lang_pattern_key_key UNIQUE (lang, pattern_key);
+
+
+--
+-- Name: cognitive_grammar_items cognitive_grammar_items_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cognitive_grammar_items
+    ADD CONSTRAINT cognitive_grammar_items_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: cognitive_lexicon_items cognitive_lexicon_items_lang_lemma_sense_key_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cognitive_lexicon_items
+    ADD CONSTRAINT cognitive_lexicon_items_lang_lemma_sense_key_key UNIQUE (lang, lemma, sense_key);
+
+
+--
+-- Name: cognitive_lexicon_items cognitive_lexicon_items_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cognitive_lexicon_items
+    ADD CONSTRAINT cognitive_lexicon_items_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: cognitive_observations cognitive_observations_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cognitive_observations
+    ADD CONSTRAINT cognitive_observations_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: collab_letters collab_letters_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.collab_letters
+    ADD CONSTRAINT collab_letters_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: collab_letters collab_letters_public_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.collab_letters
+    ADD CONSTRAINT collab_letters_public_id_key UNIQUE (public_id);
 
 
 --
@@ -6557,6 +9414,14 @@ ALTER TABLE ONLY public.dossiers
 
 ALTER TABLE ONLY public.dossiers
     ADD CONSTRAINT dossiers_slug_key UNIQUE (slug);
+
+
+--
+-- Name: energy_anchors energy_anchors_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.energy_anchors
+    ADD CONSTRAINT energy_anchors_pkey PRIMARY KEY (id);
 
 
 --
@@ -6704,6 +9569,14 @@ ALTER TABLE ONLY public.goal_logs
 
 
 --
+-- Name: goal_observations goal_observations_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.goal_observations
+    ADD CONSTRAINT goal_observations_pkey PRIMARY KEY (goal_id, evaluation_day);
+
+
+--
 -- Name: goal_steps goal_steps_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -6808,6 +9681,14 @@ ALTER TABLE ONLY public.health_samples
 
 
 --
+-- Name: health_tombstones health_tombstones_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.health_tombstones
+    ADD CONSTRAINT health_tombstones_pkey PRIMARY KEY (sample_id);
+
+
+--
 -- Name: heart_beats heart_beats_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -6880,11 +9761,35 @@ ALTER TABLE ONLY public.invites
 
 
 --
+-- Name: iphone_snapshots iphone_snapshots_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.iphone_snapshots
+    ADD CONSTRAINT iphone_snapshots_pkey PRIMARY KEY (installation_id, kind);
+
+
+--
+-- Name: journal_embeddings journal_embeddings_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.journal_embeddings
+    ADD CONSTRAINT journal_embeddings_pkey PRIMARY KEY (journal_id);
+
+
+--
 -- Name: journal journal_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.journal
     ADD CONSTRAINT journal_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: journal_rag_embeddings journal_rag_embeddings_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.journal_rag_embeddings
+    ADD CONSTRAINT journal_rag_embeddings_pkey PRIMARY KEY (journal_id, model);
 
 
 --
@@ -6901,6 +9806,38 @@ ALTER TABLE ONLY public.lesson_log
 
 ALTER TABLE ONLY public.lesson_outcomes
     ADD CONSTRAINT lesson_outcomes_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: life_days life_days_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.life_days
+    ADD CONSTRAINT life_days_pkey PRIMARY KEY (tz_id, local_day);
+
+
+--
+-- Name: life_dirty life_dirty_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.life_dirty
+    ADD CONSTRAINT life_dirty_pkey PRIMARY KEY (tz_id, local_day);
+
+
+--
+-- Name: life_episodes life_episodes_anchor_key_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.life_episodes
+    ADD CONSTRAINT life_episodes_anchor_key_key UNIQUE (anchor_key);
+
+
+--
+-- Name: life_episodes life_episodes_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.life_episodes
+    ADD CONSTRAINT life_episodes_pkey PRIMARY KEY (id);
 
 
 --
@@ -6936,6 +9873,14 @@ ALTER TABLE ONLY public.mail_accounts
 
 
 --
+-- Name: mail_image_trust mail_image_trust_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mail_image_trust
+    ADD CONSTRAINT mail_image_trust_pkey PRIMARY KEY (sender_key);
+
+
+--
 -- Name: mail_info mail_info_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -6957,6 +9902,30 @@ ALTER TABLE ONLY public.mail_messages
 
 ALTER TABLE ONLY public.mail_outbox
     ADD CONSTRAINT mail_outbox_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: mail_sender_routes mail_sender_routes_match_type_match_value_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mail_sender_routes
+    ADD CONSTRAINT mail_sender_routes_match_type_match_value_key UNIQUE (match_type, match_value);
+
+
+--
+-- Name: mail_sender_routes mail_sender_routes_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mail_sender_routes
+    ADD CONSTRAINT mail_sender_routes_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: mail_threads mail_threads_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mail_threads
+    ADD CONSTRAINT mail_threads_pkey PRIMARY KEY (account, thread_key);
 
 
 --
@@ -7016,11 +9985,43 @@ ALTER TABLE ONLY public.model_calls
 
 
 --
+-- Name: music_art_stories music_art_stories_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_art_stories
+    ADD CONSTRAINT music_art_stories_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: music_art_story_scenes music_art_story_scenes_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_art_story_scenes
+    ADD CONSTRAINT music_art_story_scenes_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: music_art_story_scenes music_art_story_scenes_story_id_scene_no_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_art_story_scenes
+    ADD CONSTRAINT music_art_story_scenes_story_id_scene_no_key UNIQUE (story_id, scene_no);
+
+
+--
 -- Name: music_artist_links music_artist_links_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.music_artist_links
     ADD CONSTRAINT music_artist_links_pkey PRIMARY KEY (library_id, provider);
+
+
+--
+-- Name: music_audio_features music_audio_features_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_audio_features
+    ADD CONSTRAINT music_audio_features_pkey PRIMARY KEY (song_id);
 
 
 --
@@ -7088,6 +10089,14 @@ ALTER TABLE ONLY public.music_lore_cache
 
 
 --
+-- Name: music_lore_ext_cache music_lore_ext_cache_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_lore_ext_cache
+    ADD CONSTRAINT music_lore_ext_cache_pkey PRIMARY KEY (cache_key);
+
+
+--
 -- Name: music_lyrics_cache music_lyrics_cache_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7109,6 +10118,30 @@ ALTER TABLE ONLY public.music_lyrics_check
 
 ALTER TABLE ONLY public.music_lyrics_hidden
     ADD CONSTRAINT music_lyrics_hidden_pkey PRIMARY KEY (song_id);
+
+
+--
+-- Name: music_lyrics_offset music_lyrics_offset_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_lyrics_offset
+    ADD CONSTRAINT music_lyrics_offset_pkey PRIMARY KEY (song_id);
+
+
+--
+-- Name: music_lyrics_playback music_lyrics_playback_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_lyrics_playback
+    ADD CONSTRAINT music_lyrics_playback_pkey PRIMARY KEY (song_id);
+
+
+--
+-- Name: music_moment music_moment_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_moment
+    ADD CONSTRAINT music_moment_pkey PRIMARY KEY (owner, song_id);
 
 
 --
@@ -7176,6 +10209,14 @@ ALTER TABLE ONLY public.music_rec_picks
 
 
 --
+-- Name: music_ref_image_cache music_ref_image_cache_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_ref_image_cache
+    ADD CONSTRAINT music_ref_image_cache_pkey PRIMARY KEY (url);
+
+
+--
 -- Name: music_sessions music_sessions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7184,11 +10225,35 @@ ALTER TABLE ONLY public.music_sessions
 
 
 --
+-- Name: music_song_art_album_prefs music_song_art_album_prefs_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_song_art_album_prefs
+    ADD CONSTRAINT music_song_art_album_prefs_pkey PRIMARY KEY (album_id);
+
+
+--
+-- Name: music_song_art_artist_prefs music_song_art_artist_prefs_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_song_art_artist_prefs
+    ADD CONSTRAINT music_song_art_artist_prefs_pkey PRIMARY KEY (artist_key);
+
+
+--
 -- Name: music_song_art music_song_art_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.music_song_art
     ADD CONSTRAINT music_song_art_pkey PRIMARY KEY (song_id, variant);
+
+
+--
+-- Name: music_song_art_song_prefs music_song_art_song_prefs_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_song_art_song_prefs
+    ADD CONSTRAINT music_song_art_song_prefs_pkey PRIMARY KEY (song_id);
 
 
 --
@@ -7205,6 +10270,22 @@ ALTER TABLE ONLY public.music_song_notes
 
 ALTER TABLE ONLY public.music_title_clean
     ADD CONSTRAINT music_title_clean_pkey PRIMARY KEY (raw_key);
+
+
+--
+-- Name: narrative_embeddings narrative_embeddings_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.narrative_embeddings
+    ADD CONSTRAINT narrative_embeddings_pkey PRIMARY KEY (source_kind, source_id);
+
+
+--
+-- Name: native_insights native_insights_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.native_insights
+    ADD CONSTRAINT native_insights_pkey PRIMARY KEY (id);
 
 
 --
@@ -7288,6 +10369,14 @@ ALTER TABLE ONLY public.oauth_tokens
 
 
 --
+-- Name: observational_memory observational_memory_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observational_memory
+    ADD CONSTRAINT observational_memory_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: ops_health ops_health_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7336,11 +10425,59 @@ ALTER TABLE ONLY public.person_contacts
 
 
 --
+-- Name: persona_callback_receipts persona_callback_receipts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.persona_callback_receipts
+    ADD CONSTRAINT persona_callback_receipts_pkey PRIMARY KEY (delivery_key);
+
+
+--
+-- Name: persona_cards persona_cards_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.persona_cards
+    ADD CONSTRAINT persona_cards_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: persona_cards persona_cards_thread_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.persona_cards
+    ADD CONSTRAINT persona_cards_thread_id_key UNIQUE (thread_id);
+
+
+--
+-- Name: personal_resources personal_resources_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.personal_resources
+    ADD CONSTRAINT personal_resources_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: personal_resources personal_resources_slug_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.personal_resources
+    ADD CONSTRAINT personal_resources_slug_key UNIQUE (slug);
+
+
+--
 -- Name: photo_assets photo_assets_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.photo_assets
     ADD CONSTRAINT photo_assets_pkey PRIMARY KEY (uuid);
+
+
+--
+-- Name: photo_ocr_notes photo_ocr_notes_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.photo_ocr_notes
+    ADD CONSTRAINT photo_ocr_notes_pkey PRIMARY KEY (asset_id);
 
 
 --
@@ -7360,11 +10497,59 @@ ALTER TABLE ONLY public.place_visits
 
 
 --
+-- Name: portrait_embeddings portrait_embeddings_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.portrait_embeddings
+    ADD CONSTRAINT portrait_embeddings_pkey PRIMARY KEY (portrait_id, model);
+
+
+--
 -- Name: portrait_items portrait_items_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.portrait_items
     ADD CONSTRAINT portrait_items_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: private_ai_letters private_ai_letters_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.private_ai_letters
+    ADD CONSTRAINT private_ai_letters_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: private_ai_letters private_ai_letters_reply_to_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.private_ai_letters
+    ADD CONSTRAINT private_ai_letters_reply_to_key UNIQUE (reply_to);
+
+
+--
+-- Name: private_ai_letters private_ai_letters_sender_id_request_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.private_ai_letters
+    ADD CONSTRAINT private_ai_letters_sender_id_request_id_key UNIQUE (sender_id, request_id);
+
+
+--
+-- Name: private_ai_letters private_ai_letters_task_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.private_ai_letters
+    ADD CONSTRAINT private_ai_letters_task_id_key UNIQUE (task_id);
+
+
+--
+-- Name: proactivity_reach_decisions proactivity_reach_decisions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.proactivity_reach_decisions
+    ADD CONSTRAINT proactivity_reach_decisions_pkey PRIMARY KEY (id);
 
 
 --
@@ -7397,6 +10582,30 @@ ALTER TABLE ONLY public.project_repos
 
 ALTER TABLE ONLY public.promises
     ADD CONSTRAINT promises_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: push_deliveries push_deliveries_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.push_deliveries
+    ADD CONSTRAINT push_deliveries_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: push_endpoints push_endpoints_installation_id_token_kind_activity_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.push_endpoints
+    ADD CONSTRAINT push_endpoints_installation_id_token_kind_activity_id_key UNIQUE (installation_id, token_kind, activity_id);
+
+
+--
+-- Name: push_endpoints push_endpoints_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.push_endpoints
+    ADD CONSTRAINT push_endpoints_pkey PRIMARY KEY (id);
 
 
 --
@@ -7461,6 +10670,30 @@ ALTER TABLE ONLY public.recording_sessions
 
 ALTER TABLE ONLY public.recording_sessions
     ADD CONSTRAINT recording_sessions_session_key_key UNIQUE (session_key);
+
+
+--
+-- Name: relayed_consent_uses relayed_consent_uses_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.relayed_consent_uses
+    ADD CONSTRAINT relayed_consent_uses_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: relayed_consents relayed_consents_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.relayed_consents
+    ADD CONSTRAINT relayed_consents_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: relayed_consents relayed_consents_public_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.relayed_consents
+    ADD CONSTRAINT relayed_consents_public_id_key UNIQUE (public_id);
 
 
 --
@@ -7552,6 +10785,38 @@ ALTER TABLE ONLY public.sanctuary_versions
 
 
 --
+-- Name: screen_hourly_cache screen_hourly_cache_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.screen_hourly_cache
+    ADD CONSTRAINT screen_hourly_cache_pkey PRIMARY KEY (hour_utc, kind, host);
+
+
+--
+-- Name: screen_hourly_watermark screen_hourly_watermark_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.screen_hourly_watermark
+    ADD CONSTRAINT screen_hourly_watermark_pkey PRIMARY KEY (kind);
+
+
+--
+-- Name: search_index_watermark search_index_watermark_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.search_index_watermark
+    ADD CONSTRAINT search_index_watermark_pkey PRIMARY KEY (entity_kind);
+
+
+--
+-- Name: search_tokens_index search_tokens_index_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.search_tokens_index
+    ADD CONSTRAINT search_tokens_index_pkey PRIMARY KEY (entity_kind, entity_id, is_sealed);
+
+
+--
 -- Name: sessions sessions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7592,6 +10857,14 @@ ALTER TABLE ONLY public.shop_orders
 
 
 --
+-- Name: site_message_states site_message_states_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.site_message_states
+    ADD CONSTRAINT site_message_states_pkey PRIMARY KEY (platform, conversation_key);
+
+
+--
 -- Name: space_commands space_commands_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7605,6 +10878,22 @@ ALTER TABLE ONLY public.space_commands
 
 ALTER TABLE ONLY public.space_commands
     ADD CONSTRAINT space_commands_session_id_run_id_expected_revision_key UNIQUE (session_id, run_id, expected_revision);
+
+
+--
+-- Name: space_friction_signals space_friction_signals_dedupe_key_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.space_friction_signals
+    ADD CONSTRAINT space_friction_signals_dedupe_key_key UNIQUE (dedupe_key);
+
+
+--
+-- Name: space_friction_signals space_friction_signals_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.space_friction_signals
+    ADD CONSTRAINT space_friction_signals_pkey PRIMARY KEY (id);
 
 
 --
@@ -7648,11 +10937,203 @@ ALTER TABLE ONLY public.stage_cartridges
 
 
 --
+-- Name: subscription_mail_links subscription_mail_links_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.subscription_mail_links
+    ADD CONSTRAINT subscription_mail_links_pkey PRIMARY KEY (message_id, subscription_id);
+
+
+--
 -- Name: subscription_mutes subscription_mutes_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.subscription_mutes
     ADD CONSTRAINT subscription_mutes_pkey PRIMARY KEY (sub_key);
+
+
+--
+-- Name: t3_activity_events t3_activity_events_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.t3_activity_events
+    ADD CONSTRAINT t3_activity_events_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: t3_threads t3_threads_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.t3_threads
+    ADD CONSTRAINT t3_threads_pkey PRIMARY KEY (environment_id, thread_id);
+
+
+--
+-- Name: task_approval_denials task_approval_denials_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_approval_denials
+    ADD CONSTRAINT task_approval_denials_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: task_approval_denials task_approval_denials_task_thread_id_task_generation_finger_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_approval_denials
+    ADD CONSTRAINT task_approval_denials_task_thread_id_task_generation_finger_key UNIQUE (task_thread_id, task_generation, fingerprint);
+
+
+--
+-- Name: task_approval_grants task_approval_grants_fingerprint_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_approval_grants
+    ADD CONSTRAINT task_approval_grants_fingerprint_key UNIQUE (fingerprint);
+
+
+--
+-- Name: task_approval_grants task_approval_grants_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_approval_grants
+    ADD CONSTRAINT task_approval_grants_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: task_approval_resumes task_approval_resumes_approval_item_id_task_thread_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_approval_resumes
+    ADD CONSTRAINT task_approval_resumes_approval_item_id_task_thread_id_key UNIQUE (approval_item_id, task_thread_id);
+
+
+--
+-- Name: task_approval_resumes task_approval_resumes_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_approval_resumes
+    ADD CONSTRAINT task_approval_resumes_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: task_approval_resumes task_approval_resumes_resume_idempotency_key_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_approval_resumes
+    ADD CONSTRAINT task_approval_resumes_resume_idempotency_key_key UNIQUE (resume_idempotency_key);
+
+
+--
+-- Name: task_artifact_evidence task_artifact_evidence_artifact_uid_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_artifact_evidence
+    ADD CONSTRAINT task_artifact_evidence_artifact_uid_key UNIQUE (artifact_uid);
+
+
+--
+-- Name: task_artifact_evidence task_artifact_evidence_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_artifact_evidence
+    ADD CONSTRAINT task_artifact_evidence_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: task_event_triggers task_event_triggers_event_fingerprint_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_event_triggers
+    ADD CONSTRAINT task_event_triggers_event_fingerprint_key UNIQUE (event_fingerprint);
+
+
+--
+-- Name: task_event_triggers task_event_triggers_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_event_triggers
+    ADD CONSTRAINT task_event_triggers_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: task_event_triggers task_event_triggers_start_idempotency_key_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_event_triggers
+    ADD CONSTRAINT task_event_triggers_start_idempotency_key_key UNIQUE (start_idempotency_key);
+
+
+--
+-- Name: task_executions task_executions_launch_request_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_executions
+    ADD CONSTRAINT task_executions_launch_request_id_key UNIQUE (launch_request_id);
+
+
+--
+-- Name: task_executions task_executions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_executions
+    ADD CONSTRAINT task_executions_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: task_receipts_dedup_archive task_receipts_dedup_archive_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_receipts_dedup_archive
+    ADD CONSTRAINT task_receipts_dedup_archive_pkey PRIMARY KEY (original_id);
+
+
+--
+-- Name: task_receipts task_receipts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_receipts
+    ADD CONSTRAINT task_receipts_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: task_receipts task_receipts_task_thread_id_task_generation_receipt_kind_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_receipts
+    ADD CONSTRAINT task_receipts_task_thread_id_task_generation_receipt_kind_key UNIQUE (task_thread_id, task_generation, receipt_kind);
+
+
+--
+-- Name: task_tool_journal task_tool_journal_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_tool_journal
+    ADD CONSTRAINT task_tool_journal_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: task_tool_journal task_tool_journal_task_thread_id_task_generation_tool_call__key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_tool_journal
+    ADD CONSTRAINT task_tool_journal_task_thread_id_task_generation_tool_call__key UNIQUE (task_thread_id, task_generation, tool_call_id);
+
+
+--
+-- Name: task_turns task_turns_assistant_message_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_turns
+    ADD CONSTRAINT task_turns_assistant_message_id_key UNIQUE (assistant_message_id);
+
+
+--
+-- Name: task_turns task_turns_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_turns
+    ADD CONSTRAINT task_turns_pkey PRIMARY KEY (id);
 
 
 --
@@ -7768,6 +11249,22 @@ ALTER TABLE ONLY public.voiceprints
 
 
 --
+-- Name: watch_bookmarks watch_bookmarks_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.watch_bookmarks
+    ADD CONSTRAINT watch_bookmarks_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: watch_fingerprints watch_fingerprints_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.watch_fingerprints
+    ADD CONSTRAINT watch_fingerprints_pkey PRIMARY KEY (key);
+
+
+--
 -- Name: watch_state watch_state_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7816,6 +11313,46 @@ ALTER TABLE ONLY public.wishes
 
 
 --
+-- Name: workshop_artifact_versions workshop_artifact_versions_artifact_id_version_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workshop_artifact_versions
+    ADD CONSTRAINT workshop_artifact_versions_artifact_id_version_key UNIQUE (artifact_id, version);
+
+
+--
+-- Name: workshop_artifact_versions workshop_artifact_versions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workshop_artifact_versions
+    ADD CONSTRAINT workshop_artifact_versions_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: workshop_artifacts workshop_artifacts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workshop_artifacts
+    ADD CONSTRAINT workshop_artifacts_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: workshop_artifacts workshop_artifacts_slug_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workshop_artifacts
+    ADD CONSTRAINT workshop_artifacts_slug_key UNIQUE (slug);
+
+
+--
+-- Name: workshop_start_receipts workshop_start_receipts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workshop_start_receipts
+    ADD CONSTRAINT workshop_start_receipts_pkey PRIMARY KEY (request_id);
+
+
+--
 -- Name: atelier_images_blob_key_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -7841,6 +11378,13 @@ CREATE INDEX atelier_images_version ON public.atelier_images USING btree (versio
 --
 
 CREATE INDEX atelier_jobs_awaiting ON public.atelier_jobs USING btree (id) WHERE (state = 'awaiting'::text);
+
+
+--
+-- Name: atelier_jobs_client_token; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX atelier_jobs_client_token ON public.atelier_jobs USING btree (client_token) WHERE (client_token IS NOT NULL);
 
 
 --
@@ -7914,6 +11458,13 @@ CREATE INDEX butler_items_basis_idx ON public.butler_items USING btree (basis) W
 
 
 --
+-- Name: butler_items_bridge_task; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX butler_items_bridge_task ON public.butler_items USING btree (bridge_task_id) WHERE (bridge_task_id IS NOT NULL);
+
+
+--
 -- Name: butler_items_concern_key_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -7960,6 +11511,13 @@ CREATE INDEX butler_runs_job_idx ON public.butler_runs USING btree (job, started
 --
 
 CREATE INDEX calendar_events_pending_sync_idx ON public.calendar_events USING btree (sync_state) WHERE (sync_state = ANY (ARRAY['pending_push'::text, 'pending_delete'::text]));
+
+
+--
+-- Name: calendar_events_raw_ics_start_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX calendar_events_raw_ics_start_idx ON public.calendar_events USING btree (start_at) WHERE ((raw_ics <> ''::text) AND (status <> 'cancelled'::text));
 
 
 --
@@ -8026,6 +11584,13 @@ CREATE INDEX chat_messages_thread_idx ON public.chat_messages USING btree (threa
 
 
 --
+-- Name: chat_threads_created_by_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX chat_threads_created_by_idx ON public.chat_threads USING btree (created_by) WHERE (created_by <> ''::text);
+
+
+--
 -- Name: chat_threads_list_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -8037,6 +11602,13 @@ CREATE INDEX chat_threads_list_idx ON public.chat_threads USING btree (archived,
 --
 
 CREATE UNIQUE INDEX chat_threads_pin_key_idx ON public.chat_threads USING btree (pin_key) WHERE (pin_key IS NOT NULL);
+
+
+--
+-- Name: cinema_discovery_active; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX cinema_discovery_active ON public.cinema_media_jobs USING btree (target_kind, tmdb_id, season_no) WHERE ((target_kind IS NOT NULL) AND (status = ANY (ARRAY['queued'::text, 'searching'::text, 'waiting'::text, 'checking'::text, 'submitted'::text])));
 
 
 --
@@ -8086,6 +11658,13 @@ CREATE INDEX cinema_watches_owner_time ON public.cinema_watches USING btree (own
 --
 
 CREATE INDEX cinema_watches_time ON public.cinema_watches USING btree (started_at DESC);
+
+
+--
+-- Name: collab_letters_waiting_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX collab_letters_waiting_idx ON public.collab_letters USING btree (id) WHERE (state = 'waiting'::text);
 
 
 --
@@ -8184,6 +11763,13 @@ CREATE UNIQUE INDEX events_source_ext_idx ON public.events USING btree (source, 
 --
 
 CREATE UNIQUE INDEX events_source_hash_idx ON public.events USING btree (source, hash) WHERE (external_id IS NULL);
+
+
+--
+-- Name: events_source_kind_occurred_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX events_source_kind_occurred_idx ON public.events USING btree (source, kind, occurred_at DESC);
 
 
 --
@@ -8320,6 +11906,118 @@ CREATE INDEX her_reach_log_at ON public.her_reach_log USING btree (created_at DE
 
 
 --
+-- Name: her_reach_log_delivery_key_uidx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX her_reach_log_delivery_key_uidx ON public.her_reach_log USING btree (delivery_key) WHERE ((delivery_key <> ''::text) AND (held = ''::text));
+
+
+--
+-- Name: her_reach_log_subject_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX her_reach_log_subject_idx ON public.her_reach_log USING btree (subject_key, id DESC) WHERE ((subject_key <> ''::text) AND (held = ''::text));
+
+
+--
+-- Name: idx_adhd_sessions_active; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_adhd_sessions_active ON public.adhd_sessions USING btree (status, kind, started_at DESC);
+
+
+--
+-- Name: idx_atelier_images_archived; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_atelier_images_archived ON public.atelier_images USING btree (version_id) WHERE (archived_at IS NOT NULL);
+
+
+--
+-- Name: idx_atelier_images_defect_tags; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_atelier_images_defect_tags ON public.atelier_images USING gin (defect_tags) WHERE (cardinality(defect_tags) > 0);
+
+
+--
+-- Name: idx_atelier_images_taste_tags; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_atelier_images_taste_tags ON public.atelier_images USING gin (taste_tags) WHERE (cardinality(taste_tags) > 0);
+
+
+--
+-- Name: idx_book_bookmarks_book; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_book_bookmarks_book ON public.book_bookmarks USING btree (book_id, created_at DESC);
+
+
+--
+-- Name: idx_book_chapter_artifacts_content; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_book_chapter_artifacts_content ON public.book_chapter_artifacts USING btree (book_id, is_content, chapter_index);
+
+
+--
+-- Name: idx_book_chapter_artifacts_status; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_book_chapter_artifacts_status ON public.book_chapter_artifacts USING btree (book_id, status, chapter_index);
+
+
+--
+-- Name: idx_book_compile_jobs_pick; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_book_compile_jobs_pick ON public.book_compile_jobs USING btree (priority, id) WHERE (state = 'queued'::text);
+
+
+--
+-- Name: idx_book_downloads_created_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_book_downloads_created_at ON public.book_downloads USING btree (created_at DESC, id DESC);
+
+
+--
+-- Name: idx_book_downloads_zlib_ref; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_book_downloads_zlib_ref ON public.book_downloads USING btree (zlib_ref) WHERE (zlib_ref <> ''::text);
+
+
+--
+-- Name: idx_book_highlights_book; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_book_highlights_book ON public.book_highlights USING btree (book_id, created_at DESC);
+
+
+--
+-- Name: idx_book_highlights_created; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_book_highlights_created ON public.book_highlights USING btree (created_at DESC);
+
+
+--
+-- Name: idx_book_reading_sessions_book; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_book_reading_sessions_book ON public.book_reading_sessions USING btree (book_id, ended_at DESC);
+
+
+--
+-- Name: idx_book_reading_sessions_started; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_book_reading_sessions_started ON public.book_reading_sessions USING btree (started_at DESC);
+
+
+--
 -- Name: idx_butler_items_parent; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -8327,10 +12025,66 @@ CREATE INDEX idx_butler_items_parent ON public.butler_items USING btree (parent_
 
 
 --
+-- Name: idx_chat_messages_thread_client_nonce; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_chat_messages_thread_client_nonce ON public.chat_messages USING btree (thread_id, client_nonce) WHERE ((client_nonce IS NOT NULL) AND (role = 'user'::text));
+
+
+--
 -- Name: idx_chat_secret_deliveries_expires; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX idx_chat_secret_deliveries_expires ON public.chat_secret_deliveries USING btree (expires_at);
+
+
+--
+-- Name: idx_chat_threads_parent_message; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_chat_threads_parent_message ON public.chat_threads USING btree (parent_message_id) WHERE (parent_message_id IS NOT NULL);
+
+
+--
+-- Name: idx_chat_threads_task_kind_status; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_chat_threads_task_kind_status ON public.chat_threads USING btree (thread_kind, task_status, updated_at DESC) WHERE (thread_kind = 'task'::text);
+
+
+--
+-- Name: idx_chat_threads_task_resume_pending; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_chat_threads_task_resume_pending ON public.chat_threads USING btree (task_resume_requested_at) WHERE ((thread_kind = 'task'::text) AND task_resume_pending);
+
+
+--
+-- Name: idx_chat_threads_task_source; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_chat_threads_task_source ON public.chat_threads USING btree (task_source, updated_at DESC) WHERE ((thread_kind = 'task'::text) AND (NOT archived));
+
+
+--
+-- Name: idx_chat_threads_task_workshop; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_chat_threads_task_workshop ON public.chat_threads USING btree (task_workshop_id) WHERE ((thread_kind = 'task'::text) AND (task_workshop_id <> ''::text));
+
+
+--
+-- Name: idx_cognitive_lexicon_lang; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_cognitive_lexicon_lang ON public.cognitive_lexicon_items USING btree (lang, meaning_state);
+
+
+--
+-- Name: idx_cognitive_observations_recent; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_cognitive_observations_recent ON public.cognitive_observations USING btree (created_at DESC);
 
 
 --
@@ -8369,10 +12123,24 @@ CREATE INDEX idx_dossiers_status_prio ON public.dossiers USING btree (status, pr
 
 
 --
+-- Name: idx_energy_anchors_day; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_energy_anchors_day ON public.energy_anchors USING btree (local_day DESC, recorded_at DESC);
+
+
+--
 -- Name: idx_escrow_orders_active; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX idx_escrow_orders_active ON public.escrow_orders USING btree (owner, ordered_on DESC) WHERE (stage = ANY (ARRAY['awaiting_payment'::text, 'awaiting_shipment'::text, 'awaiting_settlement'::text]));
+
+
+--
+-- Name: idx_gcal_instances_master; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_gcal_instances_master ON public.calendar_gcal_instances USING btree (account, calendar_id, master_event_id);
 
 
 --
@@ -8394,6 +12162,13 @@ CREATE INDEX idx_gdrive_transfer_items_job_status ON public.gdrive_transfer_item
 --
 
 CREATE INDEX idx_gdrive_transfer_jobs_updated ON public.gdrive_transfer_jobs USING btree (updated_at DESC);
+
+
+--
+-- Name: idx_goal_observations_day; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_goal_observations_day ON public.goal_observations USING btree (evaluation_day DESC);
 
 
 --
@@ -8422,6 +12197,34 @@ CREATE INDEX idx_hand_run_events_event_id ON public.hand_run_events USING btree 
 --
 
 CREATE INDEX idx_hand_run_events_item_id ON public.hand_run_events USING btree (item_id, id);
+
+
+--
+-- Name: idx_journal_rag_embeddings_model; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_journal_rag_embeddings_model ON public.journal_rag_embeddings USING btree (model);
+
+
+--
+-- Name: idx_life_days_recent; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_life_days_recent ON public.life_days USING btree (tz_id, local_day DESC);
+
+
+--
+-- Name: idx_life_dirty_pending; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_life_dirty_pending ON public.life_dirty USING btree (lease_until NULLS FIRST, pending_since);
+
+
+--
+-- Name: idx_life_episodes_day_kind; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_life_episodes_day_kind ON public.life_episodes USING btree (tz_id, local_day DESC, kind);
 
 
 --
@@ -8488,6 +12291,55 @@ CREATE INDEX idx_missions_status_updated ON public.missions USING btree (status,
 
 
 --
+-- Name: idx_music_art_stories_song; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_music_art_stories_song ON public.music_art_stories USING btree (song_id, orientation, created_at DESC);
+
+
+--
+-- Name: idx_music_art_stories_work; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_music_art_stories_work ON public.music_art_stories USING btree (atelier_work_id);
+
+
+--
+-- Name: idx_music_art_story_scenes_ver; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_music_art_story_scenes_ver ON public.music_art_story_scenes USING btree (atelier_version_id);
+
+
+--
+-- Name: idx_music_audio_features_calm; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_music_audio_features_calm ON public.music_audio_features USING btree (calm);
+
+
+--
+-- Name: idx_music_audio_features_energy; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_music_audio_features_energy ON public.music_audio_features USING btree (energy);
+
+
+--
+-- Name: idx_music_audio_features_ver; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_music_audio_features_ver ON public.music_audio_features USING btree (model, version);
+
+
+--
+-- Name: idx_music_rec_picks_owner_batch_song; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_music_rec_picks_owner_batch_song ON public.music_rec_picks USING btree (owner, batch, song_id);
+
+
+--
 -- Name: idx_nijika_inbox_bridge_claim; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -8503,6 +12355,20 @@ END), id) WHERE ((bridge_status = 'pending'::text) AND (task_kind <> 'legacy'::t
 
 
 --
+-- Name: idx_nijika_inbox_claimed_boot; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_nijika_inbox_claimed_boot ON public.nijika_inbox USING btree (claimed_by_boot) WHERE ((bridge_status = 'claimed'::text) AND (claimed_by_boot IS NOT NULL));
+
+
+--
+-- Name: idx_nijika_inbox_claimed_lease; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_nijika_inbox_claimed_lease ON public.nijika_inbox USING btree (lease_expires_at) WHERE (bridge_status = 'claimed'::text);
+
+
+--
 -- Name: idx_nijika_inbox_run_id; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -8510,10 +12376,59 @@ CREATE INDEX idx_nijika_inbox_run_id ON public.nijika_inbox USING btree (run_id)
 
 
 --
+-- Name: idx_nijika_inbox_steer_followup_of; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_nijika_inbox_steer_followup_of ON public.nijika_inbox USING btree (steer_followup_of) WHERE (steer_followup_of IS NOT NULL);
+
+
+--
 -- Name: idx_person_contacts_email; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX idx_person_contacts_email ON public.person_contacts USING btree (lower(email));
+
+
+--
+-- Name: idx_personal_resources_status_cat; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_personal_resources_status_cat ON public.personal_resources USING btree (status, category, priority, slug);
+
+
+--
+-- Name: idx_photo_ocr_day; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_photo_ocr_day ON public.photo_ocr_notes USING btree (local_day DESC) WHERE (revoked_at IS NULL);
+
+
+--
+-- Name: idx_portrait_embeddings_model; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_portrait_embeddings_model ON public.portrait_embeddings USING btree (model);
+
+
+--
+-- Name: idx_push_deliveries_dedupe; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_push_deliveries_dedupe ON public.push_deliveries USING btree (dedupe_key) WHERE (dedupe_key <> ''::text);
+
+
+--
+-- Name: idx_push_deliveries_due; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_push_deliveries_due ON public.push_deliveries USING btree (status, next_attempt_at) WHERE (status = ANY (ARRAY['pending'::text, 'retry'::text]));
+
+
+--
+-- Name: idx_push_endpoints_active; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_push_endpoints_active ON public.push_endpoints USING btree (active, token_kind, device_kind);
 
 
 --
@@ -8587,10 +12502,199 @@ CREATE INDEX idx_shop_orders_sold_on ON public.shop_orders USING btree (sold_on 
 
 
 --
+-- Name: idx_site_message_states_conv_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_site_message_states_conv_id ON public.site_message_states USING btree (platform, conversation_id) WHERE (conversation_id <> ''::text);
+
+
+--
+-- Name: idx_site_message_states_post_ref; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_site_message_states_post_ref ON public.site_message_states USING btree (platform, post_ref) WHERE (post_ref <> ''::text);
+
+
+--
+-- Name: idx_space_friction_status_updated; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_space_friction_status_updated ON public.space_friction_signals USING btree (status, updated_at DESC);
+
+
+--
 -- Name: idx_speaker_aliases_person; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX idx_speaker_aliases_person ON public.speaker_aliases USING btree (person_id) WHERE (person_id IS NOT NULL);
+
+
+--
+-- Name: idx_sub_mail_links_sub; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_sub_mail_links_sub ON public.subscription_mail_links USING btree (subscription_id, created_at DESC);
+
+
+--
+-- Name: idx_t3_activity_occurred; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_t3_activity_occurred ON public.t3_activity_events USING btree (occurred_at DESC);
+
+
+--
+-- Name: idx_t3_activity_thread; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_t3_activity_thread ON public.t3_activity_events USING btree (environment_id, thread_id, occurred_at DESC);
+
+
+--
+-- Name: idx_t3_threads_project_updated; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_t3_threads_project_updated ON public.t3_threads USING btree (project, updated_at DESC);
+
+
+--
+-- Name: idx_t3_threads_status_updated; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_t3_threads_status_updated ON public.t3_threads USING btree (status, settled, archived, updated_at DESC);
+
+
+--
+-- Name: idx_task_approval_grants_active; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_task_approval_grants_active ON public.task_approval_grants USING btree (fingerprint, expires_at) WHERE (revoked_at IS NULL);
+
+
+--
+-- Name: idx_task_approval_resumes_claim; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_task_approval_resumes_claim ON public.task_approval_resumes USING btree (status, lease_until, id);
+
+
+--
+-- Name: idx_task_approval_resumes_thread; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_task_approval_resumes_thread ON public.task_approval_resumes USING btree (task_thread_id, origin_generation, id DESC);
+
+
+--
+-- Name: idx_task_artifact_evidence_source; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_task_artifact_evidence_source ON public.task_artifact_evidence USING btree (task_thread_id, task_generation, source_ref) WHERE (source_ref <> ''::text);
+
+
+--
+-- Name: idx_task_artifact_evidence_thread_gen; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_task_artifact_evidence_thread_gen ON public.task_artifact_evidence USING btree (task_thread_id, task_generation, id);
+
+
+--
+-- Name: idx_task_artifact_evidence_thread_gen_src; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_task_artifact_evidence_thread_gen_src ON public.task_artifact_evidence USING btree (task_thread_id, task_generation, source_ref) WHERE (source_ref <> ''::text);
+
+
+--
+-- Name: idx_task_event_triggers_claim; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_task_event_triggers_claim ON public.task_event_triggers USING btree (status, lease_until, id);
+
+
+--
+-- Name: idx_task_event_triggers_kind_admitted; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_task_event_triggers_kind_admitted ON public.task_event_triggers USING btree (trigger_kind, admitted_at DESC) WHERE (admitted_at IS NOT NULL);
+
+
+--
+-- Name: idx_task_event_triggers_quota_day; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_task_event_triggers_quota_day ON public.task_event_triggers USING btree (quota_day_jst) WHERE (quota_day_jst <> ''::text);
+
+
+--
+-- Name: idx_task_executions_active; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_task_executions_active ON public.task_executions USING btree (execution_status, last_observed_at) WHERE (execution_status = ANY (ARRAY['starting'::text, 'running'::text, 'waiting_user'::text, 'reconciling'::text, 'stopping'::text]));
+
+
+--
+-- Name: idx_task_executions_effective_gen; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_task_executions_effective_gen ON public.task_executions USING btree (task_thread_id, effective_generation, id);
+
+
+--
+-- Name: idx_task_executions_thread_gen; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_task_executions_thread_gen ON public.task_executions USING btree (task_thread_id, task_generation, id DESC);
+
+
+--
+-- Name: idx_task_executions_workshop_root; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_task_executions_workshop_root ON public.task_executions USING btree (workshop_root_id) WHERE (workshop_root_id <> ''::text);
+
+
+--
+-- Name: idx_task_executions_workshop_thread; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_task_executions_workshop_thread ON public.task_executions USING btree (workshop_thread_id) WHERE (workshop_thread_id <> ''::text);
+
+
+--
+-- Name: idx_task_receipts_parent_msg; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_task_receipts_parent_msg ON public.task_receipts USING btree (parent_message_id, id DESC) WHERE (parent_message_id IS NOT NULL);
+
+
+--
+-- Name: idx_task_receipts_terminal_once; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_task_receipts_terminal_once ON public.task_receipts USING btree (task_thread_id, task_generation) WHERE (receipt_kind = ANY (ARRAY['done'::text, 'failed'::text, 'stopped'::text]));
+
+
+--
+-- Name: idx_task_turns_thread_gen; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_task_turns_thread_gen ON public.task_turns USING btree (task_thread_id, task_generation, id DESC);
+
+
+--
+-- Name: idx_task_turns_thread_run; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_task_turns_thread_run ON public.task_turns USING btree (task_thread_id, run_id) WHERE (run_id IS NOT NULL);
+
+
+--
+-- Name: idx_transactions_occurred_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_transactions_occurred_at ON public.transactions USING btree (occurred_at DESC) WHERE (occurred_at IS NOT NULL);
 
 
 --
@@ -8615,10 +12719,31 @@ CREATE INDEX idx_voice_asr_jobs_status ON public.voice_asr_jobs USING btree (sta
 
 
 --
+-- Name: idx_watch_bookmarks_day; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_watch_bookmarks_day ON public.watch_bookmarks USING btree (local_day DESC);
+
+
+--
+-- Name: idx_wishes_status_last_attempt; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_wishes_status_last_attempt ON public.wishes USING btree (status, last_attempt_at NULLS FIRST) WHERE (status = 'watching'::text);
+
+
+--
 -- Name: idx_wishes_status_updated; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX idx_wishes_status_updated ON public.wishes USING btree (status, updated_at DESC);
+
+
+--
+-- Name: idx_workshop_start_receipts_rpc_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_workshop_start_receipts_rpc_id ON public.workshop_start_receipts USING btree (rpc_id) WHERE (rpc_id <> ''::text);
 
 
 --
@@ -8654,6 +12779,13 @@ CREATE INDEX journal_origin_idx ON public.journal USING btree (origin) WHERE (or
 --
 
 CREATE UNIQUE INDEX journal_talk_day ON public.journal USING btree (on_date) WHERE (source = 'talk'::text);
+
+
+--
+-- Name: kettu_studio_active; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX kettu_studio_active ON public.api_keys USING btree (name) WHERE ((revoked_at IS NULL) AND ('kettu_studio'::text = ANY (scopes)));
 
 
 --
@@ -8727,10 +12859,24 @@ CREATE INDEX mail_info_todo_idx ON public.mail_info USING btree (due) WHERE (nee
 
 
 --
+-- Name: mail_messages_box_received_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mail_messages_box_received_idx ON public.mail_messages USING btree (box, received_at DESC) WHERE (box <> 'trash'::text);
+
+
+--
 -- Name: mail_messages_msgid_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX mail_messages_msgid_idx ON public.mail_messages USING btree (msgid) WHERE (msgid <> ''::text);
+
+
+--
+-- Name: mail_messages_search_tokens_gin; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mail_messages_search_tokens_gin ON public.mail_messages USING gin (search_tokens);
 
 
 --
@@ -8741,10 +12887,59 @@ CREATE INDEX mail_messages_status_idx ON public.mail_messages USING btree (statu
 
 
 --
+-- Name: mail_outbox_queued_due_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mail_outbox_queued_due_idx ON public.mail_outbox USING btree (send_after) WHERE (status = 'queued'::text);
+
+
+--
 -- Name: mail_outbox_status_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX mail_outbox_status_idx ON public.mail_outbox USING btree (status, created_at DESC);
+
+
+--
+-- Name: mail_sender_routes_route_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mail_sender_routes_route_idx ON public.mail_sender_routes USING btree (route, updated_at DESC);
+
+
+--
+-- Name: mail_threads_domain_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mail_threads_domain_idx ON public.mail_threads USING btree (sender_domain, latest_received_at DESC);
+
+
+--
+-- Name: mail_threads_inbox_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mail_threads_inbox_idx ON public.mail_threads USING btree (box, latest_received_at DESC);
+
+
+--
+-- Name: mail_threads_lane_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mail_threads_lane_idx ON public.mail_threads USING btree (lane, box, latest_received_at DESC);
+
+
+--
+-- Name: mail_threads_snooze_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mail_threads_snooze_idx ON public.mail_threads USING btree (snoozed_until) WHERE (snoozed_until IS NOT NULL);
+
+
+--
+-- Name: mail_threads_waiting_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mail_threads_waiting_idx ON public.mail_threads USING btree (waiting_reply_due) WHERE (waiting_reply_due IS NOT NULL);
 
 
 --
@@ -8762,6 +12957,13 @@ CREATE INDEX model_calls_at ON public.model_calls USING btree (at);
 
 
 --
+-- Name: model_calls_source_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_calls_source_at ON public.model_calls USING btree (source, at);
+
+
+--
 -- Name: music_brought_day; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -8776,10 +12978,24 @@ CREATE INDEX music_cover_cache_expires_idx ON public.music_cover_cache USING btr
 
 
 --
+-- Name: music_lore_ext_cache_kind_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX music_lore_ext_cache_kind_idx ON public.music_lore_ext_cache USING btree (kind, fetched_at DESC);
+
+
+--
 -- Name: music_lyrics_cache_expires_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX music_lyrics_cache_expires_idx ON public.music_lyrics_cache USING btree (expires_at);
+
+
+--
+-- Name: music_lyrics_offset_source_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX music_lyrics_offset_source_idx ON public.music_lyrics_offset USING btree (source, updated_at DESC);
 
 
 --
@@ -8797,10 +13013,24 @@ CREATE INDEX music_plays_owner_time ON public.music_plays USING btree (owner, st
 
 
 --
+-- Name: music_plays_rec_batch_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX music_plays_rec_batch_idx ON public.music_plays USING btree (owner, rec_batch) WHERE (rec_batch <> ''::text);
+
+
+--
 -- Name: music_rec_picks_owner_time; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX music_rec_picks_owner_time ON public.music_rec_picks USING btree (owner, created_at DESC);
+
+
+--
+-- Name: music_ref_image_cache_artist_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX music_ref_image_cache_artist_idx ON public.music_ref_image_cache USING btree (artist_hint, last_used_at DESC);
 
 
 --
@@ -8860,10 +13090,31 @@ CREATE INDEX nijika_drawings_created ON public.nijika_drawings USING btree (crea
 
 
 --
+-- Name: nijika_inbox_persona_pending_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX nijika_inbox_persona_pending_idx ON public.nijika_inbox USING btree (persona_id, bridge_status) WHERE (persona_id <> 'nijika'::text);
+
+
+--
 -- Name: nijika_inner_kind_at; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX nijika_inner_kind_at ON public.nijika_inner USING btree (kind, created_at DESC) WHERE active;
+
+
+--
+-- Name: nijika_inner_one_active_feel; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX nijika_inner_one_active_feel ON public.nijika_inner USING btree (kind) WHERE (active AND (kind = 'feel'::text));
+
+
+--
+-- Name: nijika_inner_one_active_view_about; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX nijika_inner_one_active_view_about ON public.nijika_inner USING btree (about) WHERE (active AND (kind = 'view'::text));
 
 
 --
@@ -8909,6 +13160,13 @@ CREATE INDEX people_origin_idx ON public.people USING btree (origin) WHERE (orig
 
 
 --
+-- Name: persona_callback_receipts_persona_status_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX persona_callback_receipts_persona_status_idx ON public.persona_callback_receipts USING btree (persona_id, status, created_at);
+
+
+--
 -- Name: photo_assets_day_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -8930,6 +13188,48 @@ CREATE INDEX portrait_items_status ON public.portrait_items USING btree (status,
 
 
 --
+-- Name: private_ai_active_name; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX private_ai_active_name ON public.api_keys USING btree (name) WHERE ((revoked_at IS NULL) AND ('private_ai'::text = ANY (scopes)));
+
+
+--
+-- Name: private_ai_inbox; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX private_ai_inbox ON public.private_ai_letters USING btree (recipient_id, id);
+
+
+--
+-- Name: private_ai_owner_request; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX private_ai_owner_request ON public.private_ai_letters USING btree (request_id) WHERE (sender_id IS NULL);
+
+
+--
+-- Name: proactivity_reach_decisions_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX proactivity_reach_decisions_at_idx ON public.proactivity_reach_decisions USING btree (created_at DESC);
+
+
+--
+-- Name: proactivity_reach_decisions_msg_uidx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX proactivity_reach_decisions_msg_uidx ON public.proactivity_reach_decisions USING btree (message_id) WHERE ((message_id IS NOT NULL) AND (decision = 'sent'::text));
+
+
+--
+-- Name: proactivity_reach_decisions_source_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX proactivity_reach_decisions_source_at_idx ON public.proactivity_reach_decisions USING btree (source, created_at DESC);
+
+
+--
 -- Name: probe_history_at_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -8941,6 +13241,34 @@ CREATE INDEX probe_history_at_idx ON public.probe_history USING btree (at);
 --
 
 CREATE INDEX quotas_live_idx ON public.quotas USING btree (service) WHERE (NOT archived);
+
+
+--
+-- Name: relayed_consent_uses_consent_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX relayed_consent_uses_consent_idx ON public.relayed_consent_uses USING btree (consent_id, created_at DESC);
+
+
+--
+-- Name: relayed_consents_actor_msg_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX relayed_consents_actor_msg_idx ON public.relayed_consents USING btree (relayer_actor, source_message_id);
+
+
+--
+-- Name: relayed_consents_confirm_item_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX relayed_consents_confirm_item_idx ON public.relayed_consents USING btree (confirm_item_id) WHERE (confirm_item_id IS NOT NULL);
+
+
+--
+-- Name: relayed_consents_status_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX relayed_consents_status_created_idx ON public.relayed_consents USING btree (status, created_at DESC);
 
 
 --
@@ -8965,10 +13293,52 @@ CREATE INDEX row_history_row_idx ON public.row_history USING btree (tbl, row_id,
 
 
 --
+-- Name: screen_hourly_cache_kind_hour_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX screen_hourly_cache_kind_hour_idx ON public.screen_hourly_cache USING btree (kind, hour_utc DESC);
+
+
+--
+-- Name: search_tokens_index_gin; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX search_tokens_index_gin ON public.search_tokens_index USING gin (tokens);
+
+
+--
+-- Name: search_tokens_index_kind_time_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX search_tokens_index_kind_time_idx ON public.search_tokens_index USING btree (entity_kind, occurred_at DESC);
+
+
+--
+-- Name: search_tokens_index_truncated_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX search_tokens_index_truncated_idx ON public.search_tokens_index USING btree (entity_kind, occurred_at DESC) WHERE truncated;
+
+
+--
 -- Name: sessions_expires_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX sessions_expires_idx ON public.sessions USING btree (expires_at);
+
+
+--
+-- Name: shield_events_dedupe_key_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX shield_events_dedupe_key_idx ON public.shield_events USING btree (dedupe_key, id DESC) WHERE (dedupe_key <> ''::text);
+
+
+--
+-- Name: shield_events_matter_key_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX shield_events_matter_key_idx ON public.shield_events USING btree (matter_key, id DESC) WHERE (matter_key <> ''::text);
 
 
 --
@@ -9042,6 +13412,27 @@ CREATE INDEX transactions_person_idx ON public.transactions USING btree (person_
 
 
 --
+-- Name: uq_book_bookmarks_book_cfi; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_book_bookmarks_book_cfi ON public.book_bookmarks USING btree (book_id, cfi);
+
+
+--
+-- Name: uq_book_compile_jobs_open; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_book_compile_jobs_open ON public.book_compile_jobs USING btree (book_id, chapter_index, stage) WHERE (state = ANY (ARRAY['queued'::text, 'running'::text]));
+
+
+--
+-- Name: uq_cognitive_observations_idem; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_cognitive_observations_idem ON public.cognitive_observations USING btree (idempotency_key) WHERE (idempotency_key IS NOT NULL);
+
+
+--
 -- Name: viewer_sessions_name; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -9067,6 +13458,20 @@ CREATE INDEX wechat_sessions_date_idx ON public.wechat_sessions USING btree (on_
 --
 
 CREATE INDEX wechat_sessions_talker_date_idx ON public.wechat_sessions USING btree (talker_id, on_date DESC, started_at DESC);
+
+
+--
+-- Name: workshop_artifacts_project_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workshop_artifacts_project_idx ON public.workshop_artifacts USING btree (project, updated_at DESC);
+
+
+--
+-- Name: workshop_artifacts_updated_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workshop_artifacts_updated_idx ON public.workshop_artifacts USING btree (updated_at DESC);
 
 
 --
@@ -9098,6 +13503,174 @@ CREATE TRIGGER transactions_book_sync BEFORE INSERT OR UPDATE ON public.transact
 
 
 --
+-- Name: journal trg_journal_rag_embeddings_invalidate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_journal_rag_embeddings_invalidate AFTER UPDATE OF body, tags ON public.journal FOR EACH ROW EXECUTE FUNCTION public.hakoniwa_invalidate_journal_rag_embeddings();
+
+
+--
+-- Name: manual_subscriptions trg_manual_subscriptions_anchor_day; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_manual_subscriptions_anchor_day BEFORE INSERT OR UPDATE ON public.manual_subscriptions FOR EACH ROW EXECUTE FUNCTION public.sync_manual_subscription_anchor_day();
+
+
+--
+-- Name: portrait_items trg_portrait_embeddings_invalidate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_portrait_embeddings_invalidate AFTER UPDATE OF text, status, share, facet, quotes ON public.portrait_items FOR EACH ROW EXECUTE FUNCTION public.hakoniwa_invalidate_portrait_embeddings();
+
+
+--
+-- Name: accounts trg_search_wm_inv_accounts; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_search_wm_inv_accounts AFTER INSERT OR DELETE OR UPDATE ON public.accounts FOR EACH STATEMENT EXECUTE FUNCTION public.hakoniwa_invalidate_search_watermark('accounts');
+
+
+--
+-- Name: balance_snapshots trg_search_wm_inv_balance_snapshots; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_search_wm_inv_balance_snapshots AFTER INSERT OR DELETE OR UPDATE ON public.balance_snapshots FOR EACH STATEMENT EXECUTE FUNCTION public.hakoniwa_invalidate_search_watermark('balance_snapshots');
+
+
+--
+-- Name: budgets trg_search_wm_inv_budgets; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_search_wm_inv_budgets AFTER INSERT OR DELETE OR UPDATE ON public.budgets FOR EACH STATEMENT EXECUTE FUNCTION public.hakoniwa_invalidate_search_watermark('budgets');
+
+
+--
+-- Name: conclusions trg_search_wm_inv_conclusions; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_search_wm_inv_conclusions AFTER INSERT OR DELETE OR UPDATE ON public.conclusions FOR EACH STATEMENT EXECUTE FUNCTION public.hakoniwa_invalidate_search_watermark('conclusions');
+
+
+--
+-- Name: devices trg_search_wm_inv_devices; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_search_wm_inv_devices AFTER INSERT OR DELETE OR UPDATE ON public.devices FOR EACH STATEMENT EXECUTE FUNCTION public.hakoniwa_invalidate_search_watermark('devices');
+
+
+--
+-- Name: documents trg_search_wm_inv_documents; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_search_wm_inv_documents AFTER INSERT OR DELETE OR UPDATE ON public.documents FOR EACH STATEMENT EXECUTE FUNCTION public.hakoniwa_invalidate_search_watermark('documents');
+
+
+--
+-- Name: excerpts trg_search_wm_inv_excerpts; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_search_wm_inv_excerpts AFTER INSERT OR DELETE OR UPDATE ON public.excerpts FOR EACH STATEMENT EXECUTE FUNCTION public.hakoniwa_invalidate_search_watermark('excerpts');
+
+
+--
+-- Name: goal_logs trg_search_wm_inv_goal_logs; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_search_wm_inv_goal_logs AFTER INSERT OR DELETE OR UPDATE ON public.goal_logs FOR EACH STATEMENT EXECUTE FUNCTION public.hakoniwa_invalidate_search_watermark('goal_logs');
+
+
+--
+-- Name: goals trg_search_wm_inv_goals; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_search_wm_inv_goals AFTER INSERT OR DELETE OR UPDATE ON public.goals FOR EACH STATEMENT EXECUTE FUNCTION public.hakoniwa_invalidate_search_watermark('goals');
+
+
+--
+-- Name: health_metrics trg_search_wm_inv_health_metrics; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_search_wm_inv_health_metrics AFTER INSERT OR DELETE OR UPDATE ON public.health_metrics FOR EACH STATEMENT EXECUTE FUNCTION public.hakoniwa_invalidate_search_watermark('health_metrics');
+
+
+--
+-- Name: health_records trg_search_wm_inv_health_records; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_search_wm_inv_health_records AFTER INSERT OR DELETE OR UPDATE ON public.health_records FOR EACH STATEMENT EXECUTE FUNCTION public.hakoniwa_invalidate_search_watermark('health_records');
+
+
+--
+-- Name: interactions trg_search_wm_inv_interactions; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_search_wm_inv_interactions AFTER INSERT OR DELETE OR UPDATE ON public.interactions FOR EACH STATEMENT EXECUTE FUNCTION public.hakoniwa_invalidate_search_watermark('interactions');
+
+
+--
+-- Name: journal trg_search_wm_inv_journal; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_search_wm_inv_journal AFTER INSERT OR DELETE OR UPDATE ON public.journal FOR EACH STATEMENT EXECUTE FUNCTION public.hakoniwa_invalidate_search_watermark('journal');
+
+
+--
+-- Name: life_events trg_search_wm_inv_life_events; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_search_wm_inv_life_events AFTER INSERT OR DELETE OR UPDATE ON public.life_events FOR EACH STATEMENT EXECUTE FUNCTION public.hakoniwa_invalidate_search_watermark('life_events');
+
+
+--
+-- Name: manual_subscriptions trg_search_wm_inv_manual_subscriptions; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_search_wm_inv_manual_subscriptions AFTER INSERT OR DELETE OR UPDATE ON public.manual_subscriptions FOR EACH STATEMENT EXECUTE FUNCTION public.hakoniwa_invalidate_search_watermark('manual_subscriptions');
+
+
+--
+-- Name: people trg_search_wm_inv_people; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_search_wm_inv_people AFTER INSERT OR DELETE OR UPDATE ON public.people FOR EACH STATEMENT EXECUTE FUNCTION public.hakoniwa_invalidate_search_watermark('people');
+
+
+--
+-- Name: promises trg_search_wm_inv_promises; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_search_wm_inv_promises AFTER INSERT OR DELETE OR UPDATE ON public.promises FOR EACH STATEMENT EXECUTE FUNCTION public.hakoniwa_invalidate_search_watermark('promises');
+
+
+--
+-- Name: quotas trg_search_wm_inv_quotas; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_search_wm_inv_quotas AFTER INSERT OR DELETE OR UPDATE ON public.quotas FOR EACH STATEMENT EXECUTE FUNCTION public.hakoniwa_invalidate_search_watermark('quotas');
+
+
+--
+-- Name: transactions trg_search_wm_inv_transactions; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_search_wm_inv_transactions AFTER INSERT OR DELETE OR UPDATE ON public.transactions FOR EACH STATEMENT EXECUTE FUNCTION public.hakoniwa_invalidate_search_watermark('transactions');
+
+
+--
+-- Name: wechat_chats trg_search_wm_inv_wechat_chats; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_search_wm_inv_wechat_chats AFTER INSERT OR DELETE OR UPDATE OF display_name, remark ON public.wechat_chats FOR EACH STATEMENT EXECUTE FUNCTION public.hakoniwa_invalidate_search_watermark('wechat_sessions');
+
+
+--
+-- Name: wechat_sessions trg_search_wm_inv_wechat_sessions; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_search_wm_inv_wechat_sessions AFTER INSERT OR DELETE OR UPDATE ON public.wechat_sessions FOR EACH STATEMENT EXECUTE FUNCTION public.hakoniwa_invalidate_search_watermark('wechat_sessions');
+
+
+--
 -- Name: day_recordings voice_chunks_on_recording_delete; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -9118,6 +13691,14 @@ ALTER TABLE ONLY public.atelier_images
 
 ALTER TABLE ONLY public.atelier_images
     ADD CONSTRAINT atelier_images_version_id_fkey FOREIGN KEY (version_id) REFERENCES public.atelier_versions(id) ON DELETE CASCADE;
+
+
+--
+-- Name: atelier_jobs atelier_jobs_last_image_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.atelier_jobs
+    ADD CONSTRAINT atelier_jobs_last_image_id_fkey FOREIGN KEY (last_image_id) REFERENCES public.atelier_images(id) ON DELETE SET NULL;
 
 
 --
@@ -9158,6 +13739,70 @@ ALTER TABLE ONLY public.auth_challenges
 
 ALTER TABLE ONLY public.balance_snapshots
     ADD CONSTRAINT balance_snapshots_account_id_fkey FOREIGN KEY (account_id) REFERENCES public.accounts(id) ON DELETE CASCADE;
+
+
+--
+-- Name: book_bookmarks book_bookmarks_book_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.book_bookmarks
+    ADD CONSTRAINT book_bookmarks_book_id_fkey FOREIGN KEY (book_id) REFERENCES public.book_downloads(id) ON DELETE CASCADE;
+
+
+--
+-- Name: book_chapter_artifacts book_chapter_artifacts_book_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.book_chapter_artifacts
+    ADD CONSTRAINT book_chapter_artifacts_book_id_fkey FOREIGN KEY (book_id) REFERENCES public.book_downloads(id) ON DELETE CASCADE;
+
+
+--
+-- Name: book_compilations book_compilations_book_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.book_compilations
+    ADD CONSTRAINT book_compilations_book_id_fkey FOREIGN KEY (book_id) REFERENCES public.book_downloads(id) ON DELETE CASCADE;
+
+
+--
+-- Name: book_compile_jobs book_compile_jobs_book_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.book_compile_jobs
+    ADD CONSTRAINT book_compile_jobs_book_id_fkey FOREIGN KEY (book_id) REFERENCES public.book_downloads(id) ON DELETE CASCADE;
+
+
+--
+-- Name: book_highlights book_highlights_book_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.book_highlights
+    ADD CONSTRAINT book_highlights_book_id_fkey FOREIGN KEY (book_id) REFERENCES public.book_downloads(id) ON DELETE CASCADE;
+
+
+--
+-- Name: book_read_coverage book_read_coverage_book_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.book_read_coverage
+    ADD CONSTRAINT book_read_coverage_book_id_fkey FOREIGN KEY (book_id) REFERENCES public.book_downloads(id) ON DELETE CASCADE;
+
+
+--
+-- Name: book_reading_sessions book_reading_sessions_book_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.book_reading_sessions
+    ADD CONSTRAINT book_reading_sessions_book_id_fkey FOREIGN KEY (book_id) REFERENCES public.book_downloads(id) ON DELETE CASCADE;
+
+
+--
+-- Name: book_reading_state book_reading_state_book_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.book_reading_state
+    ADD CONSTRAINT book_reading_state_book_id_fkey FOREIGN KEY (book_id) REFERENCES public.book_downloads(id) ON DELETE CASCADE;
 
 
 --
@@ -9213,7 +13858,15 @@ ALTER TABLE ONLY public.butler_runs
 --
 
 ALTER TABLE ONLY public.charges
-    ADD CONSTRAINT charges_message_id_fkey FOREIGN KEY (message_id) REFERENCES public.mail_messages(id) ON DELETE CASCADE;
+    ADD CONSTRAINT charges_message_id_fkey FOREIGN KEY (message_id) REFERENCES public.mail_messages(id) ON DELETE SET NULL;
+
+
+--
+-- Name: charges charges_subscription_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.charges
+    ADD CONSTRAINT charges_subscription_id_fkey FOREIGN KEY (subscription_id) REFERENCES public.manual_subscriptions(id) ON DELETE SET NULL;
 
 
 --
@@ -9246,6 +13899,38 @@ ALTER TABLE ONLY public.chat_messages
 
 ALTER TABLE ONLY public.chat_messages
     ADD CONSTRAINT chat_messages_thread_id_fkey FOREIGN KEY (thread_id) REFERENCES public.chat_threads(id) ON DELETE CASCADE;
+
+
+--
+-- Name: chat_threads chat_threads_parent_message_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.chat_threads
+    ADD CONSTRAINT chat_threads_parent_message_id_fkey FOREIGN KEY (parent_message_id) REFERENCES public.chat_messages(id) ON DELETE SET NULL;
+
+
+--
+-- Name: chat_threads chat_threads_parent_thread_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.chat_threads
+    ADD CONSTRAINT chat_threads_parent_thread_id_fkey FOREIGN KEY (parent_thread_id) REFERENCES public.chat_threads(id) ON DELETE SET NULL;
+
+
+--
+-- Name: chat_threads chat_threads_task_active_message_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.chat_threads
+    ADD CONSTRAINT chat_threads_task_active_message_id_fkey FOREIGN KEY (task_active_message_id) REFERENCES public.chat_messages(id) ON DELETE SET NULL;
+
+
+--
+-- Name: cognitive_observations cognitive_observations_book_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cognitive_observations
+    ADD CONSTRAINT cognitive_observations_book_id_fkey FOREIGN KEY (book_id) REFERENCES public.book_downloads(id) ON DELETE SET NULL;
 
 
 --
@@ -9294,6 +13979,14 @@ ALTER TABLE ONLY public.gdrive_transfer_items
 
 ALTER TABLE ONLY public.goal_logs
     ADD CONSTRAINT goal_logs_goal_id_fkey FOREIGN KEY (goal_id) REFERENCES public.goals(id) ON DELETE CASCADE;
+
+
+--
+-- Name: goal_observations goal_observations_goal_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.goal_observations
+    ADD CONSTRAINT goal_observations_goal_id_fkey FOREIGN KEY (goal_id) REFERENCES public.goals(id) ON DELETE CASCADE;
 
 
 --
@@ -9353,6 +14046,22 @@ ALTER TABLE ONLY public.interactions
 
 
 --
+-- Name: journal_embeddings journal_embeddings_journal_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.journal_embeddings
+    ADD CONSTRAINT journal_embeddings_journal_id_fkey FOREIGN KEY (journal_id) REFERENCES public.journal(id) ON DELETE CASCADE;
+
+
+--
+-- Name: journal_rag_embeddings journal_rag_embeddings_journal_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.journal_rag_embeddings
+    ADD CONSTRAINT journal_rag_embeddings_journal_id_fkey FOREIGN KEY (journal_id) REFERENCES public.journal(id) ON DELETE CASCADE;
+
+
+--
 -- Name: lesson_outcomes lesson_outcomes_item_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -9409,6 +14118,54 @@ ALTER TABLE ONLY public.mission_slices
 
 
 --
+-- Name: music_art_stories music_art_stories_anchor_image_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_art_stories
+    ADD CONSTRAINT music_art_stories_anchor_image_id_fkey FOREIGN KEY (anchor_image_id) REFERENCES public.atelier_images(id) ON DELETE SET NULL;
+
+
+--
+-- Name: music_art_stories music_art_stories_atelier_work_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_art_stories
+    ADD CONSTRAINT music_art_stories_atelier_work_id_fkey FOREIGN KEY (atelier_work_id) REFERENCES public.atelier_works(id) ON DELETE SET NULL;
+
+
+--
+-- Name: music_art_stories music_art_stories_parent_story_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_art_stories
+    ADD CONSTRAINT music_art_stories_parent_story_id_fkey FOREIGN KEY (parent_story_id) REFERENCES public.music_art_stories(id) ON DELETE SET NULL;
+
+
+--
+-- Name: music_art_story_scenes music_art_story_scenes_atelier_image_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_art_story_scenes
+    ADD CONSTRAINT music_art_story_scenes_atelier_image_id_fkey FOREIGN KEY (atelier_image_id) REFERENCES public.atelier_images(id) ON DELETE SET NULL;
+
+
+--
+-- Name: music_art_story_scenes music_art_story_scenes_atelier_version_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_art_story_scenes
+    ADD CONSTRAINT music_art_story_scenes_atelier_version_id_fkey FOREIGN KEY (atelier_version_id) REFERENCES public.atelier_versions(id) ON DELETE SET NULL;
+
+
+--
+-- Name: music_art_story_scenes music_art_story_scenes_story_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_art_story_scenes
+    ADD CONSTRAINT music_art_story_scenes_story_id_fkey FOREIGN KEY (story_id) REFERENCES public.music_art_stories(id) ON DELETE CASCADE;
+
+
+--
 -- Name: music_commands music_commands_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -9425,6 +14182,14 @@ ALTER TABLE ONLY public.music_commands
 
 
 --
+-- Name: music_ref_image_cache music_ref_image_cache_atelier_image_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_ref_image_cache
+    ADD CONSTRAINT music_ref_image_cache_atelier_image_id_fkey FOREIGN KEY (atelier_image_id) REFERENCES public.atelier_images(id) ON DELETE CASCADE;
+
+
+--
 -- Name: music_song_art music_song_art_gallery_media_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -9433,11 +14198,35 @@ ALTER TABLE ONLY public.music_song_art
 
 
 --
+-- Name: music_song_art_song_prefs music_song_art_song_prefs_cover_image_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_song_art_song_prefs
+    ADD CONSTRAINT music_song_art_song_prefs_cover_image_id_fkey FOREIGN KEY (cover_image_id) REFERENCES public.atelier_images(id) ON DELETE SET NULL;
+
+
+--
+-- Name: music_song_art_song_prefs music_song_art_song_prefs_portrait_cover_image_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.music_song_art_song_prefs
+    ADD CONSTRAINT music_song_art_song_prefs_portrait_cover_image_id_fkey FOREIGN KEY (portrait_cover_image_id) REFERENCES public.atelier_images(id) ON DELETE SET NULL;
+
+
+--
 -- Name: nijika_inbox nijika_inbox_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.nijika_inbox
     ADD CONSTRAINT nijika_inbox_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.butler_runs(id) ON DELETE SET NULL;
+
+
+--
+-- Name: nijika_inbox nijika_inbox_steer_followup_of_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.nijika_inbox
+    ADD CONSTRAINT nijika_inbox_steer_followup_of_fkey FOREIGN KEY (steer_followup_of) REFERENCES public.nijika_inbox(id) ON DELETE SET NULL;
 
 
 --
@@ -9481,11 +14270,67 @@ ALTER TABLE ONLY public.person_contacts
 
 
 --
+-- Name: persona_callback_receipts persona_callback_receipts_message_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.persona_callback_receipts
+    ADD CONSTRAINT persona_callback_receipts_message_id_fkey FOREIGN KEY (message_id) REFERENCES public.chat_messages(id) ON DELETE SET NULL;
+
+
+--
+-- Name: persona_cards persona_cards_thread_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.persona_cards
+    ADD CONSTRAINT persona_cards_thread_id_fkey FOREIGN KEY (thread_id) REFERENCES public.chat_threads(id);
+
+
+--
+-- Name: portrait_embeddings portrait_embeddings_portrait_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.portrait_embeddings
+    ADD CONSTRAINT portrait_embeddings_portrait_id_fkey FOREIGN KEY (portrait_id) REFERENCES public.portrait_items(id) ON DELETE CASCADE;
+
+
+--
 -- Name: portrait_items portrait_items_corrects_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.portrait_items
     ADD CONSTRAINT portrait_items_corrects_id_fkey FOREIGN KEY (corrects_id) REFERENCES public.portrait_items(id);
+
+
+--
+-- Name: private_ai_letters private_ai_letters_recipient_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.private_ai_letters
+    ADD CONSTRAINT private_ai_letters_recipient_id_fkey FOREIGN KEY (recipient_id) REFERENCES public.api_keys(id);
+
+
+--
+-- Name: private_ai_letters private_ai_letters_reply_to_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.private_ai_letters
+    ADD CONSTRAINT private_ai_letters_reply_to_fkey FOREIGN KEY (reply_to) REFERENCES public.private_ai_letters(id);
+
+
+--
+-- Name: private_ai_letters private_ai_letters_sender_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.private_ai_letters
+    ADD CONSTRAINT private_ai_letters_sender_id_fkey FOREIGN KEY (sender_id) REFERENCES public.api_keys(id);
+
+
+--
+-- Name: proactivity_reach_decisions proactivity_reach_decisions_message_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.proactivity_reach_decisions
+    ADD CONSTRAINT proactivity_reach_decisions_message_id_fkey FOREIGN KEY (message_id) REFERENCES public.chat_messages(id) ON DELETE SET NULL;
 
 
 --
@@ -9497,11 +14342,35 @@ ALTER TABLE ONLY public.promises
 
 
 --
+-- Name: push_deliveries push_deliveries_endpoint_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.push_deliveries
+    ADD CONSTRAINT push_deliveries_endpoint_id_fkey FOREIGN KEY (endpoint_id) REFERENCES public.push_endpoints(id) ON DELETE CASCADE;
+
+
+--
 -- Name: recording_sentences recording_sentences_chunk_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.recording_sentences
     ADD CONSTRAINT recording_sentences_chunk_id_fkey FOREIGN KEY (chunk_id) REFERENCES public.day_recordings(client_id) ON DELETE CASCADE;
+
+
+--
+-- Name: relayed_consent_uses relayed_consent_uses_consent_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.relayed_consent_uses
+    ADD CONSTRAINT relayed_consent_uses_consent_id_fkey FOREIGN KEY (consent_id) REFERENCES public.relayed_consents(id) ON DELETE CASCADE;
+
+
+--
+-- Name: relayed_consents relayed_consents_relayer_key_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.relayed_consents
+    ADD CONSTRAINT relayed_consents_relayer_key_id_fkey FOREIGN KEY (relayer_key_id) REFERENCES public.api_keys(id) ON DELETE SET NULL;
 
 
 --
@@ -9569,6 +14438,102 @@ ALTER TABLE ONLY public.speaker_aliases
 
 
 --
+-- Name: subscription_mail_links subscription_mail_links_subscription_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.subscription_mail_links
+    ADD CONSTRAINT subscription_mail_links_subscription_id_fkey FOREIGN KEY (subscription_id) REFERENCES public.manual_subscriptions(id) ON DELETE CASCADE;
+
+
+--
+-- Name: task_approval_denials task_approval_denials_item_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_approval_denials
+    ADD CONSTRAINT task_approval_denials_item_id_fkey FOREIGN KEY (item_id) REFERENCES public.butler_items(id) ON DELETE SET NULL;
+
+
+--
+-- Name: task_approval_denials task_approval_denials_task_thread_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_approval_denials
+    ADD CONSTRAINT task_approval_denials_task_thread_id_fkey FOREIGN KEY (task_thread_id) REFERENCES public.chat_threads(id) ON DELETE CASCADE;
+
+
+--
+-- Name: task_approval_resumes task_approval_resumes_task_thread_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_approval_resumes
+    ADD CONSTRAINT task_approval_resumes_task_thread_id_fkey FOREIGN KEY (task_thread_id) REFERENCES public.chat_threads(id) ON DELETE CASCADE;
+
+
+--
+-- Name: task_artifact_evidence task_artifact_evidence_task_thread_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_artifact_evidence
+    ADD CONSTRAINT task_artifact_evidence_task_thread_id_fkey FOREIGN KEY (task_thread_id) REFERENCES public.chat_threads(id) ON DELETE CASCADE;
+
+
+--
+-- Name: task_event_triggers task_event_triggers_task_thread_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_event_triggers
+    ADD CONSTRAINT task_event_triggers_task_thread_id_fkey FOREIGN KEY (task_thread_id) REFERENCES public.chat_threads(id) ON DELETE SET NULL;
+
+
+--
+-- Name: task_executions task_executions_task_thread_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_executions
+    ADD CONSTRAINT task_executions_task_thread_id_fkey FOREIGN KEY (task_thread_id) REFERENCES public.chat_threads(id) ON DELETE CASCADE;
+
+
+--
+-- Name: task_receipts task_receipts_main_thread_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_receipts
+    ADD CONSTRAINT task_receipts_main_thread_id_fkey FOREIGN KEY (main_thread_id) REFERENCES public.chat_threads(id) ON DELETE SET NULL;
+
+
+--
+-- Name: task_receipts task_receipts_parent_message_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_receipts
+    ADD CONSTRAINT task_receipts_parent_message_id_fkey FOREIGN KEY (parent_message_id) REFERENCES public.chat_messages(id) ON DELETE SET NULL;
+
+
+--
+-- Name: task_receipts task_receipts_task_thread_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_receipts
+    ADD CONSTRAINT task_receipts_task_thread_id_fkey FOREIGN KEY (task_thread_id) REFERENCES public.chat_threads(id) ON DELETE CASCADE;
+
+
+--
+-- Name: task_tool_journal task_tool_journal_task_thread_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_tool_journal
+    ADD CONSTRAINT task_tool_journal_task_thread_id_fkey FOREIGN KEY (task_thread_id) REFERENCES public.chat_threads(id) ON DELETE CASCADE;
+
+
+--
+-- Name: task_turns task_turns_task_thread_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.task_turns
+    ADD CONSTRAINT task_turns_task_thread_id_fkey FOREIGN KEY (task_thread_id) REFERENCES public.chat_threads(id) ON DELETE CASCADE;
+
+
+--
 -- Name: transactions transactions_account_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -9633,51 +14598,15 @@ ALTER TABLE ONLY public.wechat_sessions
 
 
 --
+-- Name: workshop_artifact_versions workshop_artifact_versions_artifact_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workshop_artifact_versions
+    ADD CONSTRAINT workshop_artifact_versions_artifact_id_fkey FOREIGN KEY (artifact_id) REFERENCES public.workshop_artifacts(id) ON DELETE CASCADE;
+
+
+--
+-- PostgreSQL database dump complete
 --
 
 
-
--- Built-in visual themes (stage cartridges)
-INSERT INTO public.stage_cartridges (slug, name, subtitle, author, tokens, css_vars, is_active, is_locked, previous_slug, reason_note)
-VALUES
-    (
-        'sunlit',
-        '晴窗琉璃',
-        '暖米白纸感与清晨暖光，适合白昼清朗推进',
-        'builtin',
-        '{"theme":"light","layout_grid":"editorial-airy","paper_grain":0.06,"accent_mood":"morning-gold"}'::jsonb,
-        '{"--space-bg":"#fbfaf6","--space-surface":"rgba(255,253,248,0.82)","--space-ink":"#1f2328","--space-accent":"#e6a817","--space-secondary":"#3a7ca5"}'::jsonb,
-        true,
-        false,
-        'sunlit',
-        'Default light theme'
-    ),
-    (
-        'midnight',
-        '雨夜暗房',
-        '暖调深炭与琥珀台灯，深夜写代码与听歌不刺眼',
-        'builtin',
-        '{"theme":"dark","layout_grid":"studio-focus","paper_grain":0.04,"accent_mood":"amber-lamp"}'::jsonb,
-        '{"--space-bg":"#141619","--space-surface":"rgba(28,31,36,0.86)","--space-ink":"#f2efe9","--space-accent":"#f0b429","--space-secondary":"#6cb2eb"}'::jsonb,
-        false,
-        false,
-        'sunlit',
-        'Default dark theme'
-    ),
-    (
-        'zine',
-        '画报折页',
-        '独立杂志衬线标题与大留白折页，适合周末慢读与复盘',
-        'builtin',
-        '{"theme":"light","layout_grid":"magazine-spread","paper_grain":0.10,"accent_mood":"editorial-vermilion"}'::jsonb,
-        '{"--space-bg":"#f6f2e9","--space-surface":"rgba(252,249,242,0.92)","--space-ink":"#1b1917","--space-accent":"#d9534f","--space-secondary":"#2b6cb0"}'::jsonb,
-        false,
-        false,
-        'sunlit',
-        'Editorial reading theme'
-    )
-ON CONFLICT (slug) DO NOTHING;
-
--- Singleton state rows
-INSERT INTO public.space_presence (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
-INSERT INTO public.nijika_bridge_state (id) VALUES (1) ON CONFLICT DO NOTHING;

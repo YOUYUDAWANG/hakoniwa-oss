@@ -1,8 +1,8 @@
 // Mac 外壳里的原生看图：画面和操作都在外壳那边，网页这边只留一个「代理」。
-// 对外壳层（space-shell）和助手的看图会话（space-session）来说，它和网页版看图是同一套接口：
+// 对外壳层（space-shell）和虹夏的看图会话（space-session）来说，它和网页版看图是同一套接口：
 // root / reveal / snapshot / command / hasBackLayer …。区别只在内容从哪来：
 // - 外壳把「他现在在看什么」报上来（__hkGalleryNative 的 state 事件）→ 这里更新快照、版本号加一、上报所在页面；
-// - 助手下的指令（下一张、打开某张、收藏、换来源…）从这里转给外壳，等外壳回执再回给会话；
+// - 虹夏下的指令（下一张、打开某张、收藏、换来源…）从这里转给外壳，等外壳回执再回给会话；
 // - 外壳里点「设成壁纸」→ 这里走和网页版一样的挂壁纸回调。
 // 没有外壳、或外壳里关掉了原生看图时不走这里，网页版看图照旧。
 
@@ -97,13 +97,19 @@ export function createNativeGalleryProxy({
     invalidate() { bump(); },
     reveal() {
       live = true;
-      send({ action: 'open' });
+      let chrome = null;
+      try { chrome = win.__hkSpaceShell?.getShellChrome?.() || null; } catch { /* ignore */ }
+      send(chrome ? { action: 'open', chrome } : { action: 'open' });
       if (typeof onPresenceChange === 'function') onPresenceChange({ label: '看图' });
     },
     // 关大图、关菜单这些「先退一层」外壳自己接了 Esc，网页这边没有要先关的
     hasBackLayer: () => false,
     dismissBackLayer: () => false,
     hushForConverse: () => false,
+    conceal() {
+      live = false;
+      send({ action: 'close' });
+    },
     destroy() {
       live = false;
       send({ action: 'close' });

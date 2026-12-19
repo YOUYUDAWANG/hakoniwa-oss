@@ -41,7 +41,7 @@ def test_r1_1_voice_nonspeech_soft_reference_never_drops_real_short_quotes():
 
 
 def test_r1_2_v3_dialogue_self_line_unblocks_self_review_without_voiceprint():
-    # 声纹 0 句确认本人，原话都是「多人混着说」，但 V3 精洗已拆出「我」和「示例联系人」
+    # 声纹 0 句确认本人，原话都是「多人混着说」，但 V3 精洗已拆出「我」和「唐延」
     turns = [
         {"idx": 0, "time_label": "17:25", "speaker_label": "多人混着说", "raw_speaker": "多人混着说", "has_explicit_speaker": True,
          "is_self": False, "person_id": None, "text": "你上午见那个做GEO的靠谱吗我觉得报价虚高先不急着签"},
@@ -51,15 +51,15 @@ def test_r1_2_v3_dialogue_self_line_unblocks_self_review_without_voiceprint():
     clean = {
         "dialogue": {
             "version": 3,
-            "participants": [{"label": "我", "is_self": True}, {"label": "示例联系人", "is_self": False}],
+            "participants": [{"label": "我", "is_self": True}, {"label": "唐延", "is_self": False}],
             "sections": [{
                 "title": "GEO与美容报价",
                 "from": 0,
                 "to": 1,
                 "entries": [
-                    {"speaker": "示例联系人", "is_self": False, "inferred": True, "time": "17:25", "idxs": [0], "text": "你上午见那个做 GEO 的靠谱吗？"},
+                    {"speaker": "唐延", "is_self": False, "inferred": True, "time": "17:25", "idxs": [0], "text": "你上午见那个做 GEO 的靠谱吗？"},
                     {"speaker": "我", "is_self": True, "inferred": True, "time": "17:25", "idxs": [0], "text": "我觉得报价虚高，先不急着签。"},
-                    {"speaker": "示例联系人", "is_self": False, "inferred": True, "time": "17:26", "idxs": [1], "text": "做美容，一个三千一个五千。"},
+                    {"speaker": "唐延", "is_self": False, "inferred": True, "time": "17:26", "idxs": [1], "text": "做美容，一个三千一个五千。"},
                 ],
             }],
         }
@@ -77,7 +77,7 @@ def test_r1_2_v3_dialogue_self_line_unblocks_self_review_without_voiceprint():
                 "ja_corrections": [],
             },
             "my_gaps": {"items": [{"category": "漏追问", "point": "未追问美容渠道成本结构", "remedy": "下次问清进货价", "turn_idx": 0, "quote_anchor": "先不急着签"}]},
-            "counterparty_gaps": {"items": [{"category": "回避焦点", "speaker": "示例联系人", "point": "只报区间未给明细", "turn_idx": 1, "quote_anchor": "做美容一个三千一个五千"}]},
+            "counterparty_gaps": {"items": [{"category": "回避焦点", "speaker": "唐延", "point": "只报区间未给明细", "turn_idx": 1, "quote_anchor": "做美容一个三千一个五千"}]},
             "info_analysis": {"facts": [], "verify": [], "subtext": [], "delta": {"score": "high", "summary": "拿到了具体报价区间"}},
         },
         "promises": [],
@@ -105,8 +105,8 @@ async def test_r1_3_cross_session_memory_and_streaming_analysis(pool, clean, set
         if "【整场原始听写稿】" in joined:
             body = {
                 "title": "西池袋聊GEO与花哥业务",
-                "summary": "我和示例联系人聊起上午见的郭子豪做 GEO，以及花哥的代购渠道。",
-                "participants": [{"label": "我", "is_self": True, "clues": "聊上午面谈"}, {"label": "示例联系人", "is_self": False, "clues": "聊代购"}],
+                "summary": "我和唐延聊起上午见的郭子豪做 GEO，以及花哥的代购渠道。",
+                "participants": [{"label": "我", "is_self": True, "clues": "聊上午面谈"}, {"label": "唐延", "is_self": False, "clues": "聊代购"}],
                 "fixes": [],
                 "sections": [{"from": 0, "to": 1, "kind": "topic", "keep": True, "title": "GEO与花哥近况"}],
             }
@@ -118,7 +118,7 @@ async def test_r1_3_cross_session_memory_and_streaming_analysis(pool, clean, set
                     "to": 1,
                     "entries": [
                         {"speaker": "我", "is_self": True, "inferred": True, "time": "19:00", "idxs": [0], "text": "上午见了做 GEO 的郭子豪，另外花哥说下周给新货单。"},
-                        {"speaker": "示例联系人", "is_self": False, "inferred": True, "time": "19:01", "idxs": [1], "text": "花哥之前答应你的样本发了吗？"},
+                        {"speaker": "唐延", "is_self": False, "inferred": True, "time": "19:01", "idxs": [1], "text": "花哥之前答应你的样本发了吗？"},
                     ],
                 }]
             }
@@ -127,7 +127,7 @@ async def test_r1_3_cross_session_memory_and_streaming_analysis(pool, clean, set
             href_m = re.search(r"\[(promise:\d+)\]", joined)
             href = href_m.group(1) if href_m else ""
             body = {
-                "title": "与示例联系人复盘GEO与花哥货单",
+                "title": "与唐延复盘GEO与花哥货单",
                 "conclusions": [{"text": "跟进上午郭子豪 GEO 与花哥货单", "turn_idx": 0, "quote_anchor": "上午见了做GEO的郭子豪另外花哥说下周给新货单"}],
                 "four_dimensions": {
                     "my_expression": {"conclusion_first": None, "hedging_and_fillers": [], "ja_corrections": []},
@@ -231,10 +231,10 @@ async def test_r1_4_and_r1_5_bind_syncs_dialogue_and_noise_never_bounces_back(po
         await conn.execute("UPDATE recording_sessions SET clean_sealed=$2 WHERE id=$1", dlg_id, sealer.seal(json.dumps(v3_clean, ensure_ascii=False)))
 
         bound = await review_hub.bind_session_speaker(
-            conn, sealer, settings, session_id=dlg_id, dialogue_speaker="对方", new_person_name="示例联系人",
+            conn, sealer, settings, session_id=dlg_id, dialogue_speaker="对方", new_person_name="唐延",
         )
         entries = bound["session"]["clean"]["dialogue"]["sections"][0]["entries"]
-        assert [e["speaker"] for e in entries] == ["我", "示例联系人"]
+        assert [e["speaker"] for e in entries] == ["我", "唐延"]
         assert entries[1]["inferred"] is False
-        assert any(p["label"] == "示例联系人" for p in bound["session"]["clean"]["dialogue"]["participants"])
+        assert any(p["label"] == "唐延" for p in bound["session"]["clean"]["dialogue"]["participants"])
         assert review_hub.validate_and_anchor_analysis is review_analysis.validate_and_anchor_analysis

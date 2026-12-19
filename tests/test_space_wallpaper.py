@@ -1,4 +1,4 @@
-"""新空间壁纸：助手能挂一张图，再写盖掉上一张并留着可回退；
+"""新空间壁纸：虹夏能挂一张图，再写盖掉上一张并留着可回退；
 用户这台浏览器自己换的图优先；用户能一键回到默认图；没有 nijika 作用域的身份写不了。
 """
 
@@ -70,8 +70,8 @@ if (none.kind !== 'default' || none.src !== '') {
 
 
 def test_only_a_nijika_key_may_write():
-    assert space_wallpaper.is_nijika_writer(Principal("key", "agent_host_15-nijika", frozenset({"nijika"})))
-    assert space_wallpaper.is_nijika_writer(Principal("key", "agent_host_15-nijika", frozenset({"nijika", "write"})))
+    assert space_wallpaper.is_nijika_writer(Principal("key", "wsl-nijika", frozenset({"nijika"})))
+    assert space_wallpaper.is_nijika_writer(Principal("key", "wsl-nijika", frozenset({"nijika", "write"})))
     assert not space_wallpaper.is_nijika_writer(Principal("key", "ext-agent", frozenset({"write"})))
     assert not space_wallpaper.is_nijika_writer(Principal("key", "reader", frozenset({"read"})))
     assert not space_wallpaper.is_nijika_writer(Principal("key", "worker", frozenset({"read", "write", "sealed"})))
@@ -117,12 +117,14 @@ def test_shell_applies_server_wallpaper_without_reload_or_stopping_music():
     assert "chooseWallpaper(" in fn and "serverRevision: remote?.updatedAt" in fn
     assert "choice.kind === 'server'" in fn and "backdrop.applyWallpaper(choice.src)" in fn
     assert "musicPlayer" not in fn and "reload" not in fn and "pause(" not in fn
-    click = shell.split("createGalleryView({", 1)[1].split("});", 1)[0]
+    gallery = shell.split("galleryInstance ||= pickMod('gallery').createGalleryView({", 1)[1].split("galleryInstance.reveal()", 1)[0]
+    click = gallery.split("onPick:", 1)[1].split("onPresenceChange:", 1)[0]
     assert click.index("wallpaperApplyGen += 1") < click.index("backdrop.applyWallpaper(src)")
     assert "postureId === 'gallery'" in shell
-    fetch = picker.split("export async function fetchServerWallpaper()", 1)[1].split("function revertServerWallpaper", 1)[0]
+    fetch = picker.split("export async function fetchServerWallpaper()", 1)[1].split("function isServerSrc", 1)[0]
     assert "setItem" not in fetch
-    assert "post('/api/space/wallpaper/clear'" in picker
+    assert "resetVisibleWallpaper(visible" in picker
+    assert "post('/api/space/wallpaper/clear?" in CHOICE.read_text(encoding="utf-8")
     assert "localStorage.removeItem(WALLPAPER_KEY)" in picker
     assert "rememberDismissed" in picker and "clearDismissed" in picker
     assert "换回默认的晴窗" in picker
@@ -138,7 +140,7 @@ async def test_nijika_overwrite_keeps_previous_and_a_browser_without_local_wallp
     webp = _image("WEBP", (30, 90, 40))
     jpeg = _image("JPEG", (180, 40, 40))
     async with pool.acquire() as c:
-        nijika = await create_key(c, "agent-host-15-nijika", ["nijika"])
+        nijika = await create_key(c, "wsl-nijika", ["nijika"])
     app = server.build_app(settings.model_copy(update={"dev_owner": True}))
     auth = {"Authorization": f"Bearer {nijika}"}
     with TestClient(app, client=("127.0.0.1", 5000)) as tc:
@@ -201,7 +203,7 @@ async def test_nijika_overwrite_keeps_previous_and_a_browser_without_local_wallp
 async def test_owner_returns_to_the_default_image(pool, clean, settings):
     png = _image("PNG", (10, 20, 30))
     async with pool.acquire() as c:
-        nijika = await create_key(c, "agent-host-15-nijika-clear", ["nijika"])
+        nijika = await create_key(c, "wsl-nijika-clear", ["nijika"])
         writer = await create_key(c, "ext-clear", ["write"])
     app = server.build_app(settings.model_copy(update={"dev_owner": True}))
     auth = {"Authorization": f"Bearer {nijika}"}
@@ -215,7 +217,19 @@ async def test_owner_returns_to_the_default_image(pool, clean, settings):
         assert still.status_code == 403
         assert tc.get("/api/space/wallpaper/image").content == png
 
-        cleared = tc.post("/api/space/wallpaper/clear")
+        old = put.json()["updated_at"]
+        newer = _image("PNG", (50, 70, 90))
+        current = tc.post("/api/space/wallpaper", content=newer, headers=auth | {"Content-Type": "image/png"})
+        assert current.status_code == 200, current.text
+        malformed = tc.post("/api/space/wallpaper/clear", params={"expected": ""})
+        assert malformed.status_code == 400
+        stale = tc.post("/api/space/wallpaper/clear", params={"expected": old})
+        assert stale.status_code == 409, stale.text
+        assert tc.get("/api/space/wallpaper/image").content == newer
+        async with pool.acquire() as c:
+            assert await c.fetchval("SELECT previous_updated_at FROM space_wallpaper WHERE id = 1") == datetime.fromisoformat(old)
+
+        cleared = tc.post("/api/space/wallpaper/clear", params={"expected": current.json()["updated_at"]})
         assert cleared.status_code == 200, cleared.text
         assert cleared.json()["present"] is False and cleared.json()["url"] == ""
         meta = tc.get("/api/space/wallpaper")
@@ -232,7 +246,7 @@ async def test_non_nijika_cannot_write(pool, clean, settings):
     png = _image("PNG", (1, 2, 3))
     other = _image("PNG", (9, 9, 9))
     async with pool.acquire() as c:
-        nijika = await create_key(c, "agent-host-15-nijika-guard", ["nijika"])
+        nijika = await create_key(c, "wsl-nijika-guard", ["nijika"])
         writer = await create_key(c, "ext-agent", ["write"])
         reader = await create_key(c, "ro-only", ["read"])
     app = server.build_app(settings.model_copy(update={"dev_owner": True}))
@@ -267,7 +281,7 @@ async def test_overlapping_writes_keep_a_consistent_previous(pool, clean):
 
     async def go(raw: bytes) -> None:
         async with pool.acquire() as conn:
-            await space_wallpaper.put_image(conn, raw, actor="key:agent_host_15-nijika")
+            await space_wallpaper.put_image(conn, raw, actor="key:wsl-nijika")
 
     await asyncio.gather(go(first), go(second))
     async with pool.acquire() as conn:
@@ -280,12 +294,12 @@ async def test_overlapping_writes_keep_a_consistent_previous(pool, clean):
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_wallpaper_write_publishes_wallpaper_patch(pool, clean, settings):
-    """助手换壁纸要进 /api/space/stream 的 wallpaper_patch，开着的页面才能马上贴上（）。"""
+    """虹夏换壁纸要进 /api/space/stream 的 wallpaper_patch，开着的页面才能马上贴上（ref）。"""
     from hakoniwa import streams
 
     png = _image("PNG", (12, 34, 56))
     async with pool.acquire() as c:
-        nijika = await create_key(c, "agent-host-15-nijika-stream", ["nijika"])
+        nijika = await create_key(c, "wsl-nijika-stream", ["nijika"])
     app = server.build_app(settings.model_copy(update={"dev_owner": True}))
     auth = {"Authorization": f"Bearer {nijika}"}
     streams.clear_space_events()
@@ -297,3 +311,48 @@ async def test_wallpaper_write_publishes_wallpaper_patch(pool, clean, settings):
     data = evs[-1]["data"]
     assert data.get("url")
     assert data.get("present") is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result", ["read-timeout", "write-timeout", 502, 524])
+async def test_image_request_with_unknown_outcome_is_sent_only_once(result):
+    import httpx
+
+    requests = []
+
+    def gateway(request):
+        requests.append(request)
+        if result == "read-timeout":
+            raise httpx.ReadTimeout("response lost", request=request)
+        if result == "write-timeout":
+            raise httpx.WriteTimeout("request may be partially sent", request=request)
+        return httpx.Response(result, text="gateway lost the response")
+
+    with pytest.raises(space_wallpaper.WallpaperError):
+        await space_wallpaper.generate_image(
+            base_url="https://gateway.test/v1", api_key="", model="image",
+            prompt="a picture", size="", transport=httpx.MockTransport(gateway),
+        )
+    assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_image_request_retries_when_connection_was_never_established():
+    import httpx
+
+    calls = 0
+
+    def gateway(request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ConnectTimeout("no connection", request=request)
+        encoded = base64.b64encode(b"image-bytes").decode()
+        return httpx.Response(200, json={"data": [{"b64_json": encoded}]})
+
+    image = await space_wallpaper.generate_image(
+        base_url="https://gateway.test/v1", api_key="", model="image",
+        prompt="a picture", size="", transport=httpx.MockTransport(gateway),
+    )
+    assert image.raw == b"image-bytes"
+    assert calls == 2

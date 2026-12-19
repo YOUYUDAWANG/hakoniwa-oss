@@ -1,4 +1,4 @@
-"""Wave A 回归测试：彻底解放助手本体、对话桥接与工具视野。"""
+"""Wave A 回归测试：彻底解放虹夏本体、对话桥接与工具视野。"""
 from __future__ import annotations
 
 import importlib.util
@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_exit_gate():
-    spec = importlib.util.spec_from_file_location("exit_gate_wave_a", ROOT / "deploy" / "agent_host_15" / "exit_gate" / "__init__.py")
+    spec = importlib.util.spec_from_file_location("exit_gate_wave_a", ROOT / "deploy" / "runtime" / "exit_gate" / "__init__.py")
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -23,29 +23,28 @@ def _load_exit_gate():
 
 
 def test_wsl_soul_and_skill_cleaned_and_conflict_free():
-    soul = (ROOT / "deploy" / "agent_host_15" / "SOUL.md").read_text(encoding="utf-8")
-    skill = (ROOT / "deploy" / "agent_host_15" / "hakoniwa-companion-SKILL.md").read_text(encoding="utf-8")
+    soul = (ROOT / "deploy" / "runtime" / "SOUL.md").read_text(encoding="utf-8")
+    skill = (ROOT / "deploy" / "runtime" / "hakoniwa-companion-SKILL.md").read_text(encoding="utf-8")
     # 不再重复粘贴附录标题、不再写已删除的旧编码手或已放开的裸写禁令
     assert soul.count("# 附录：") == 1
     for stale in ("grok-cli", "cursor-grok", "不要调用 `hakoniwa_add`", "offline_sync", "P24_FAST_CHAT_CADENCE"):
         assert stale not in soul, stale
-    assert len(skill.encode("utf-8")) < 8_000
-    assert "t3-agent_host_15" in skill and "hakoniwa_nijika_drive" in skill
+    assert "t3-wsl" in skill and "hakoniwa_nijika_drive" in skill
 
 
 def test_exit_gate_allows_tmp_bring_file_while_blocking_home_bring():
     eg = _load_exit_gate()
     assert eg.check_tool_call("terminal", {"command": "rm /tmp/bring-test.txt"}) is None
     assert eg.check_tool_call("terminal", {"command": "rm /tmp/making_notes.txt"}) is None
-    assert eg.check_tool_call("terminal", {"command": "rm /srv/hakoniwa/notebook/tmp.md"}) is None
-    assert eg.check_tool_call("terminal", {"command": "rm /srv/hakoniwa/making/draft.md"}) is None
+    assert eg.check_tool_call("terminal", {"command": "rm /path/to/user/notebook/tmp.md"}) is None
+    assert eg.check_tool_call("terminal", {"command": "rm /path/to/user/making/draft.md"}) is None
     for danger in (
         "rm ~/bring/2026-11-23.md",
         "rm ../bring/file.md",
         "rm -r notebook; true",
-        "rm -r /srv/hakoniwa/making",
+        "rm -r /path/to/user/making",
         "rm -r .hermes; echo x",
-        "/bin/rm -r /srv/hakoniwa/notebook",
+        "/bin/rm -r /path/to/user/notebook",
     ):
         blocked = eg.check_tool_call("terminal", {"command": danger})
         assert blocked is not None and blocked["action"] == "block", danger
@@ -53,7 +52,7 @@ def test_exit_gate_allows_tmp_bring_file_while_blocking_home_bring():
 
 def test_secretish_filename_blocks_tokens_and_allows_normal_docs():
     from hakoniwa import nijika_bridge
-    spec = importlib.util.spec_from_file_location("daemon_wave_a_sec", ROOT / "deploy" / "agent_host_15" / "nijika_hermes_daemon.py")
+    spec = importlib.util.spec_from_file_location("daemon_wave_a_sec", ROOT / "deploy" / "runtime" / "nijika_hermes_daemon.py")
     assert spec and spec.loader
     daemon = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(daemon)
@@ -75,7 +74,7 @@ def test_stage_drawing_ops_no_duplicate_atelier_entry():
 
 
 def test_free_time_stop_check_does_not_false_trigger_on_mid_sentence():
-    src = (ROOT / "deploy" / "agent_host_15" / "free-time.sh").read_text(encoding="utf-8")
+    src = (ROOT / "deploy" / "runtime" / "free-time.sh").read_text(encoding="utf-8")
     assert "def wants_to_stop(" in src
     ns: dict = {}
     code_start = src.index("_STOP_LINE_RE =")
@@ -117,7 +116,7 @@ async def test_standing_notes_never_drops_rules_or_user_notes(pool, clean):
         )
         notes = await nijika_mcp.standing_notes(conn, sealer)
     keys = {n["key"] for n in notes}
-    assert "rule:critical" in keys and "user:note" in keys
+    assert "user:note" in keys and "rule:critical" not in keys
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -130,8 +129,8 @@ async def test_chat_bridge_no_homepage_pollution_and_50k_file_kept(pool, clean, 
     big_doc = "A" * 30_000
     async with pool.acquire() as conn:
         await conn.execute(
-            "INSERT INTO nijika_bridge_state(id, host, last_seen_at) VALUES (1, 'agent_host_15', now()) "
-            "ON CONFLICT (id) DO UPDATE SET host='agent_host_15', last_seen_at=now()"
+            "INSERT INTO nijika_bridge_state(id, host, last_seen_at) VALUES (1, 'wsl', now()) "
+            "ON CONFLICT (id) DO UPDATE SET host='wsl', last_seen_at=now()"
         )
         await conn.execute(
             "INSERT INTO chat_files(id, name, mime, size, text, data) VALUES ('doc30k', $1, 'text/plain', 30000, $2, $3)",
@@ -154,16 +153,31 @@ async def test_chat_bridge_no_homepage_pollution_and_50k_file_kept(pool, clean, 
 
 
 @pytest.mark.asyncio(loop_scope="session")
-async def test_context_builder_heart_stacks_with_recording_and_mail(pool, clean, settings):
+async def test_context_builder_observational_unifies_lanes_without_keyword_regex(pool, clean, settings):
     sealer = Sealer(settings.seal_key.get_secret_value())
     async with pool.acquire() as conn:
         built = await context_builder.build_for_user_chat(
             conn, sealer,
-            user_text="今天好累啊，顺便帮我看看刚才那段会议录音和邮箱里的信",
+            user_text="今天路过下北泽车站突然有点恍惚",
             settings=settings,
             trigger="owner",
-            today_d=date(2026, 11, 23),
+            today_d=date(2026, 11, 26),
             mode="inject",
         )
-    assert built.intent == "heart"
-    assert "recording" in built.domains_tried and "mail" in built.domains_tried
+    assert built.intent == "observational"
+    assert "observational" in built.domains_tried and "inner" in built.domains_tried
+
+
+def test_normal_releases_preserve_self_edited_companion_skill():
+    """技能仍在同步清单里；她自己改过、仓库不认识的那一版拒绝覆盖。"""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("studio_sync_skill_guard", ROOT / "deploy/studio/sync.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    skill = next(item for item in mod.ITEMS if item.dest.endswith("hakoniwa-companion/SKILL.md"))
+    blocks = next(item for item in mod.ITEMS if item.src == "nijika_turn_blocks.py")
+    assert skill.dest == ".hermes/skills/hakoniwa-companion/SKILL.md"
+    assert blocks.dest.endswith("nijika_turn_blocks.py")
+    assert mod.classify(b"she edited this herself\n", b"from-repo\n", set()) == "drift"

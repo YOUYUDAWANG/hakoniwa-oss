@@ -1,4 +1,13 @@
 // 各页面共用的小工具与设计系统原语。
+import {
+  attachFocusTrapGuard,
+  captureFocusReturn,
+  createImeTracker,
+  ensureVisualViewportSync,
+  guardDialogImeCancel,
+  registerDismissableLayer,
+} from './space/overlay-primitives.js';
+
 export const $ = (id) => document.getElementById(id);
 
 export function el(tag, attrs = {}, ...children) {
@@ -131,24 +140,31 @@ export function render(host, ...nodes) {
 const GATEWAY_STATUS = new Set([502, 503, 504, 520, 521, 522, 523, 524, 530]);
 const GATEWAY_RETRY_MS = [800, 1600, 3200, 5000];
 export const GATEWAY_WORDS = '箱庭正在更新，过几秒会自己好';
-const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+const sleep = (ms, signal) => new Promise((ok, fail) => {
+  if (signal?.aborted) { fail(Object.assign(new Error('Aborted'), { name: 'AbortError' })); return; }
+  const onAbort = () => { clearTimeout(t); fail(Object.assign(new Error('Aborted'), { name: 'AbortError' })); };
+  const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); ok(); }, ms);
+  signal?.addEventListener('abort', onAbort, { once: true });
+});
 
-export async function api(path, opts = {}) {
+export async function api(path, opts = {}, { gatewayRetryMs = GATEWAY_RETRY_MS } = {}) {
   const method = String(opts.method || 'GET').toUpperCase();
-  const retries = method === 'GET' && !opts.signal ? GATEWAY_RETRY_MS : [];
+  const signal = opts.signal;
+  const retries = method === 'GET' ? gatewayRetryMs : [];
   for (let attempt = 0; ; attempt++) {
+    if (signal?.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
     let r;
     try {
       r = await fetch(path, { credentials: 'same-origin', ...opts, headers: { Accept: 'application/json', ...(opts.headers || {}) } });
     } catch (err) {
-      if (err?.name === 'AbortError') throw err;
-      if (attempt < retries.length) { await sleep(retries[attempt]); continue; }
+      if (err?.name === 'AbortError' || signal?.aborted) throw err;
+      if (attempt < retries.length) { await sleep(retries[attempt], signal); continue; }
       const e = new Error(GATEWAY_WORDS); e.status = 0; e.gateway = true; throw e;
     }
     const j = await r.json().catch(() => ({}));
     if (r.ok) return j;
     const gateway = GATEWAY_STATUS.has(r.status) && (!j.error || j.error === 'restarting');
-    if (gateway && attempt < retries.length) { await sleep(retries[attempt]); continue; }
+    if (gateway && attempt < retries.length && !signal?.aborted) { await sleep(retries[attempt], signal); continue; }
     let detailMsg = '';
     if (Array.isArray(j.detail)) {
       detailMsg = j.detail.map((item) => (typeof item === 'string' ? item : (item?.msg || item?.message || ''))).filter(Boolean).join('；');
@@ -158,11 +174,15 @@ export async function api(path, opts = {}) {
       detailMsg = j.detail;
     }
     const rawMsg = detailMsg || (typeof j.error === 'string' ? j.error : '') || `请求未成功（${r.status}）`;
-    const cleanMsg = /UniqueViolation|IntegrityError|psycopg|asyncpg|Traceback/i.test(rawMsg)
+    const cleanMsg = /UniqueViolation|IntegrityError|ReadOnlySQLTransaction|PostgresError|InvalidTextRepresentation|UndefinedColumn|psycopg|asyncpg|Traceback/i.test(rawMsg)
       ? '数据保存冲突或服务开小差了，请稍后再试。'
       : rawMsg;
     const e = new Error(gateway ? GATEWAY_WORDS : cleanMsg);
     e.status = r.status;
+    e.code = j.error;
+    e.accepted = j.accepted;
+    e.uncertain = Boolean(j.uncertain_delivery);
+    e.conflict = j.error === 'idempotency_conflict';
     if (gateway) e.gateway = true;
     throw e;
   }
@@ -174,7 +194,7 @@ let dialogSeq = 0;
 // 提醒框：一句标题、可选一段说明、「取消」和写明结果的按钮。按 Esc 或点「取消」都算否。返回 Promise<boolean>。
 // destructive 时结果按钮是红色实心，默认焦点落在「取消」上，免得回车误删。
 function dismissSpaceSpeakBarIfOpen() {
-  // 箱庭空间说话栏开着时先收起，别和确认框 / sheet 叠两层（）
+  // 箱庭空间说话栏开着时先收起，别和确认框 / sheet 叠两层（ref）
   try {
     if (document.querySelector('.hk-space-root.is-chat-summoned')) {
       window.dispatchEvent(new CustomEvent('hakoniwa:dismiss-speak-bar'));
@@ -185,6 +205,8 @@ function dismissSpaceSpeakBarIfOpen() {
 export function confirmDialog(title, { detail = '', confirm = '确定', cancel = '取消', destructive = false } = {}) {
   return new Promise((resolve) => {
     dismissSpaceSpeakBarIfOpen();
+    ensureVisualViewportSync();
+    const restoreFocus = captureFocusReturn();
     const id = `ui-dlg-${++dialogSeq}`;
     const ok = el('button', { type: 'button', class: destructive ? 'btn danger solid' : 'btn' }, confirm);
     const no = el('button', { type: 'button', class: 'btn quiet' }, cancel);
@@ -194,9 +216,21 @@ export function confirmDialog(title, { detail = '', confirm = '确定', cancel =
         detail ? el('p', { class: 'ui-alert-detail', id: `${id}-d` }, detail) : null),
       el('div', { class: 'ui-alert-acts' }, no, ok));
     let answer = false;
+    const imeTracker = createImeTracker(dlg);
+    const unguardIme = guardDialogImeCancel(dlg, null, { imeTracker });
+    const unguardFocus = attachFocusTrapGuard(dlg, { imeTracker });
+    const unregisterLayer = registerDismissableLayer({ element: dlg, onDismiss: () => dlg.close(), imeTracker });
     ok.addEventListener('click', () => { answer = true; dlg.close(); });
     no.addEventListener('click', () => dlg.close());
-    dlg.addEventListener('close', () => { dlg.remove(); resolve(answer); });
+    dlg.addEventListener('close', () => {
+      unregisterLayer();
+      unguardFocus();
+      unguardIme();
+      imeTracker.destroy();
+      dlg.remove();
+      restoreFocus({ closedContainer: dlg, postCloseGuard: true });
+      resolve(answer);
+    });
     document.body.append(dlg);
     dlg.showModal();
     (destructive ? no : ok).focus();
@@ -206,7 +240,11 @@ export function confirmDialog(title, { detail = '', confirm = '确定', cancel =
 // 弹层：桌面居中，手机从底部弹起（带抓手，往下拖可关）。一次只开一个：再开会先关掉上一个。
 export function sheet(title, body, { actions = [], onClose } = {}) {
   dismissSpaceSpeakBarIfOpen();
-  document.querySelector('dialog.ui-sheet[open]')?.close();
+  ensureVisualViewportSync();
+  const prevSheet = document.querySelector('dialog.ui-sheet[open]');
+  const savedBeforeClose = prevSheet?._hkRestoreFocus?.savedElement;
+  if (prevSheet) prevSheet.close();
+  const restoreFocus = captureFocusReturn({ savedEl: savedBeforeClose });
   const id = `ui-dlg-${++dialogSeq}`;
   const grabber = el('div', { class: 'ui-sheet-grabber', 'aria-hidden': 'true' });
   const dlg = el('dialog', { class: 'ui-sheet', 'aria-labelledby': id },
@@ -216,6 +254,11 @@ export function sheet(title, body, { actions = [], onClose } = {}) {
       el('button', { type: 'button', class: 'ui-sheet-close', 'aria-label': '关闭', onclick: () => dlg.close() }, icon('close'))),
     el('div', { class: 'ui-sheet-body' }, body),
     actions.length ? el('div', { class: 'ui-sheet-acts' }, actions) : null);
+  dlg._hkRestoreFocus = restoreFocus;
+  const imeTracker = createImeTracker(dlg);
+  const unguardIme = guardDialogImeCancel(dlg, null, { imeTracker });
+  const unguardFocus = attachFocusTrapGuard(dlg, { imeTracker });
+  const unregisterLayer = registerDismissableLayer({ element: dlg, onDismiss: () => dlg.close(), imeTracker });
   dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });   // 点遮罩关
   let startY = null;
   grabber.addEventListener('pointerdown', (e) => { startY = e.clientY; grabber.setPointerCapture(e.pointerId); });
@@ -226,7 +269,15 @@ export function sheet(title, body, { actions = [], onClose } = {}) {
     dlg.style.translate = '';
     if (dy > 90) dlg.close();
   });
-  dlg.addEventListener('close', () => { dlg.remove(); if (onClose) onClose(); });
+  dlg.addEventListener('close', () => {
+    unregisterLayer();
+    unguardFocus();
+    unguardIme();
+    imeTracker.destroy();
+    dlg.remove();
+    restoreFocus({ closedContainer: dlg, postCloseGuard: true });
+    if (onClose) onClose();
+  });
   document.body.append(dlg);
   dlg.showModal();
   return { dialog: dlg, close: () => dlg.close() };
@@ -286,7 +337,7 @@ export function formatDateHeader(iso) {
   return `${d.getMonth() + 1}月${d.getDate()}日 · ${WEEKDAYS[d.getDay()]}`;
 }
 
-// 仅剥离明确的内部系统前缀（如 对应年轮 、hk_pulse:），不误删正常文本中的 #1/#42 等编号
+// 仅剥离明确的内部系统前缀（如 对应年轮 ref、hk_pulse:），不误删正常文本中的 #1/#42 等编号
 export function humanizeText(s) {
   if (!s) return '';
   return String(s)

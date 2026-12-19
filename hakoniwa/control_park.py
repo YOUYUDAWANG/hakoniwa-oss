@@ -1,13 +1,15 @@
 """短时寄存：页面还没连上时她下的操纵，等下一次心跳自动送出。
 
 不入库：只活十几秒（与指令 20 秒作废同量级），进程重启即丢；
-用来补「打开页面后再发一次」的缺口（）。
+用来补「打开页面后再发一次」的缺口（ref）。
 """
 from __future__ import annotations
 
 import threading
 import time
 from typing import Any
+
+from . import domain_registry
 
 _LOCK = threading.Lock()
 # (owner, surface) -> 最多一条（同页连点只留最新）
@@ -59,3 +61,6 @@ def clear_all() -> None:
     """测试用。"""
     with _LOCK:
         _PARK.clear()
+
+
+domain_registry.register_control_park(park_fn=park, claim_fn=claim)

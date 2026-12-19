@@ -6,6 +6,17 @@
 import { el, post, toast } from '../lib.js';
 import { spIcon } from './space-icons.js';
 import { matchJumpTargets } from './search-jump.js';
+import { createScopedFeed } from './async-state.js';
+import { fetchMatterHub, MATTER_ANCHOR_KINDS, renderMatterPanel } from './matter-hub.js';
+import {
+  attachFocusTrapGuard,
+  captureFocusReturn,
+  createImeTracker,
+  ensureVisualViewportSync,
+  guardDialogImeCancel,
+  isImeProtected,
+  registerDismissableLayer,
+} from './overlay-primitives.js';
 import {
   fetchCellarSheet,
   searchCellar,
@@ -32,6 +43,11 @@ const SUB_PERIODS = [
   ['week', '每周'],
   ['quarter', '每季'],
   ['year', '每年'],
+];
+const SUB_KINDS = [
+  ['fixed', '固定扣款'],
+  ['variable', '浮动月账单'],
+  ['installment', '计期分期'],
 ];
 const SHEET_MODES_ADD_LABEL = {
   tx_list: '+ 记一笔',
@@ -62,7 +78,7 @@ function buildSelect(options, current, attrs = {}) {
   return select;
 }
 
-function buildFinanceEditor({ record, isNew = false, onCancel = null, onSaved, onDeleted = null }) {
+function buildFinanceEditor({ record, isNew = false, onCancel = null, onSaved, onDeleted = null, onOpenMail = null }) {
   const collection = record?.collection || 'transactions';
   const errBox = el('p', { class: 'sp-edit-error', hidden: true });
   const form = el('form', { class: 'sp-edit-form' });
@@ -157,7 +173,115 @@ function buildFinanceEditor({ record, isNew = false, onCancel = null, onSaved, o
       return btn;
     });
 
+    if (record?.auth_stage === 'preauth') {
+      form.append(el('div', { class: 'sp-sheet-callout' }, '信用卡刷卡预授权 · 收到取消信会自动撤回，收到最终清算单会自动更新差额。'));
+    }
+    if (record?.mail_message_id && onOpenMail) {
+      form.append(el('div', { class: 'sp-sheet-toolbar' },
+        el('button', {
+          type: 'button',
+          class: 'sp-btn sp-btn-secondary sp-btn-sm',
+          onclick: () => onOpenMail(record.mail_message_id),
+        }, '查看原邮件'),
+      ));
+    }
+
+    let receiptBar = null;
+    if (isNew) {
+      const receiptInput = el('input', { type: 'file', accept: 'image/*', hidden: true });
+      const receiptStatus = el('span', { class: 'sp-receipt-status' }, '支持直接粘贴截图（⌘V）');
+      const receiptBtn = el('button', {
+        type: 'button',
+        class: 'sp-btn sp-btn-secondary sp-btn-sm',
+        onclick: () => receiptInput.click(),
+      }, '选小票 / 支付截图填表');
+
+      const applyParsedDraft = (draft) => {
+        if (draft.book && FINANCE_BOOKS.includes(draft.book)) {
+          book = draft.book;
+          bookHint.textContent = FINANCE_BOOK_HINTS[book] || '';
+          bookBtns.forEach((b, idx) => b.classList.toggle('is-active', FINANCE_BOOKS[idx] === book));
+          const dlgTitle = form.closest('dialog')?.querySelector('.sp-dialog-title');
+          if (dlgTitle && dlgTitle.textContent.startsWith('记一笔 · ')) {
+            dlgTitle.textContent = `记一笔 · ${book}`;
+          }
+        }
+        if (draft.merchant) merchantInput.value = draft.merchant;
+        if (draft.amount != null && draft.amount > 0) amountInput.value = String(draft.amount);
+        if (draft.currency && FINANCE_CURRENCIES.includes(draft.currency)) currencySelect.value = draft.currency;
+        if (draft.direction && TX_DIRECTIONS.includes(draft.direction)) dirSelect.value = draft.direction;
+        if (draft.category && TX_CATEGORIES.includes(draft.category)) catSelect.value = draft.category;
+        if (draft.on_date) dateInput.value = draft.on_date;
+        if (draft.note && !noteInput.value.trim()) noteInput.value = draft.note;
+      };
+
+      const parseFile = async (file) => {
+        if (!file || busy) return;
+        clearError();
+        receiptBtn.disabled = true;
+        receiptBtn.textContent = '识别中…';
+        receiptStatus.textContent = '正在读取单据金额与归属账本…';
+        try {
+          const dataUrl = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = () => reject(new Error('读取图片失败'));
+            reader.readAsDataURL(file);
+          });
+          const resp = await fetch('/api/finance/parse-receipt', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              image_base64: dataUrl,
+              default_book: book,
+              hint: noteInput.value.trim(),
+            }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data?.draft) {
+            throw new Error(data?.detail || data?.error || '未能识别这张单据');
+          }
+          applyParsedDraft(data.draft);
+          receiptStatus.textContent = `已填入「${data.draft.book}」草稿，核对无误点右下确认记入`;
+          toast('已识别单据并填入草稿');
+        } catch (err) {
+          showError(err?.message || '小票识别失败，可直接手填');
+          receiptStatus.textContent = '支持直接粘贴截图（⌘V）';
+        } finally {
+          receiptBtn.disabled = false;
+          receiptBtn.textContent = '选小票 / 支付截图填表';
+          receiptInput.value = '';
+        }
+      };
+
+      receiptInput.addEventListener('change', () => {
+        const f = receiptInput.files?.[0];
+        if (f) void parseFile(f);
+      });
+      form.addEventListener('paste', (ev) => {
+        const items = ev.clipboardData?.items || [];
+        for (const it of items) {
+          if (it.type && it.type.startsWith('image/')) {
+            const f = it.getAsFile();
+            if (f) {
+              ev.preventDefault();
+              void parseFile(f);
+              break;
+            }
+          }
+        }
+      });
+
+      receiptBar = el('div', { class: 'sp-receipt-parse-bar' },
+        receiptInput,
+        receiptBtn,
+        receiptStatus,
+      );
+    }
+
     form.append(
+      receiptBar,
       el('div', { class: 'sp-edit-field' },
         el('span', { class: 'sp-edit-label' }, '所属账本（点按直接改轨）'),
         el('div', { class: 'sp-edit-book-pills' }, ...bookBtns),
@@ -230,53 +354,109 @@ function buildFinanceEditor({ record, isNew = false, onCancel = null, onSaved, o
       return payload;
     };
   } else if (collection === 'manual_subscriptions') {
-    const serviceInput = el('input', { type: 'text', class: 'sp-edit-input', value: record?.service || '', placeholder: '例如：Google One、ChatGPT Team', required: true });
-    const planInput = el('input', { type: 'text', class: 'sp-edit-input', value: record?.plan || '', placeholder: '可选，如 2TB 月付' });
+    const serviceInput = el('input', { type: 'text', class: 'sp-edit-input', value: record?.service || '', placeholder: '例如：房租、So-net 网费、Paidy 分期', required: true });
+    const planInput = el('input', { type: 'text', class: 'sp-edit-input', value: record?.plan || '', placeholder: '可选，如 每月 27 日扣款、30TB 月付' });
+    const kindSelect = buildSelect(SUB_KINDS, record?.kind || 'fixed');
     const amountInput = el('input', { type: 'number', step: 'any', min: '0', inputmode: 'decimal', class: 'sp-edit-input num', value: record?.amount != null ? String(record.amount) : '', required: true });
     const currencySelect = buildSelect(SUB_CURRENCIES, record?.currency || 'JPY');
     const periodSelect = buildSelect(SUB_PERIODS, record?.period || 'month');
     const renewalInput = el('input', { type: 'date', class: 'sp-edit-input num', value: record?.next_renewal || '' });
-    const ownerSelect = buildSelect(['个人', '公司'], record?.owner || '个人');
+    const initBook = FINANCE_BOOKS.includes(record?.book) ? record.book : (record?.owner === '公司' ? '合伙卡牌' : '个人收支');
+    const bookSelect = buildSelect(FINANCE_BOOKS, initBook);
+    const catSelect = buildSelect(TX_CATEGORIES, record?.category || (initBook === '合伙卡牌' || initBook === '自营生意' ? '公司经营' : '通讯订阅'));
+    const instCurInput = el('input', { type: 'number', step: '1', min: '1', inputmode: 'numeric', class: 'sp-edit-input num', value: record?.installment_current != null ? String(record.installment_current) : '', placeholder: '如 12' });
+    const instTotInput = el('input', { type: 'number', step: '1', min: '1', inputmode: 'numeric', class: 'sp-edit-input num', value: record?.installment_total != null ? String(record.installment_total) : '', placeholder: '如 36' });
+    const instRow = el('div', { class: 'sp-edit-grid-2', hidden: kindSelect.value !== 'installment' },
+      el('label', { class: 'sp-edit-field' }, el('span', { class: 'sp-edit-label' }, '当前第几期'), instCurInput),
+      el('label', { class: 'sp-edit-field' }, el('span', { class: 'sp-edit-label' }, '总期数（扣满自动停用）'), instTotInput),
+    );
+    kindSelect.addEventListener('change', () => {
+      instRow.hidden = kindSelect.value !== 'installment';
+    });
     const noteInput = el('input', { type: 'text', class: 'sp-edit-input', value: record?.note || '', placeholder: '可选备注' });
+    const autoSettleCheck = el('input', { type: 'checkbox' });
+    let autoSettleTouched = record?.mail_billed != null;
+    autoSettleCheck.checked = record?.mail_billed != null
+      ? !record.mail_billed
+      : (kindSelect.value === 'installment' || catSelect.value === '住房');
+    autoSettleCheck.addEventListener('change', () => { autoSettleTouched = true; });
+    const syncAutoSettleDefault = () => {
+      if (kindSelect.value === 'variable') {
+        autoSettleCheck.checked = false;
+      } else if (!autoSettleTouched) {
+        autoSettleCheck.checked = (kindSelect.value === 'installment' || catSelect.value === '住房');
+      }
+    };
+    kindSelect.addEventListener('change', syncAutoSettleDefault);
+    catSelect.addEventListener('change', syncAutoSettleDefault);
     const activeCheck = el('input', { type: 'checkbox' });
     activeCheck.checked = record?.active !== false;
 
+    const linkedMid = record?.bank_notice?.message_id || record?.latest_mail_id || '';
     if (isNew && record?.replaces_key) {
-      form.append(el('div', { class: 'sp-sheet-callout' }, '保存后将以这条手记替代邮箱自动识别记录，不再重复计入；可直接修改归属、续费日、金额或周期。'));
+      form.append(el('div', { class: 'sp-sheet-callout' }, '保存后将以这条记录接管邮箱识别项，后续涨价或催款通知不会重复计入。'));
+    }
+    if (record?.bank_notice?.scheduled_on) {
+      form.append(el('div', { class: 'sp-sheet-callout' }, `已核对银行扣款预告：预计 ${record.bank_notice.scheduled_on} 扣款。`));
+    }
+    if (linkedMid && onOpenMail) {
+      form.append(el('div', { class: 'sp-sheet-toolbar' },
+        el('button', {
+          type: 'button',
+          class: 'sp-btn sp-btn-secondary sp-btn-sm',
+          onclick: () => onOpenMail(linkedMid),
+        }, '查看关联邮件'),
+      ));
     }
     form.append(
       el('div', { class: 'sp-edit-grid-2' },
-        el('label', { class: 'sp-edit-field' }, el('span', { class: 'sp-edit-label' }, '订阅服务'), serviceInput),
-        el('label', { class: 'sp-edit-field' }, el('span', { class: 'sp-edit-label' }, '方案/规格'), planInput),
+        el('label', { class: 'sp-edit-field' }, el('span', { class: 'sp-edit-label' }, '项目名称'), serviceInput),
+        el('label', { class: 'sp-edit-field' }, el('span', { class: 'sp-edit-label' }, '扣费形态'), kindSelect),
       ),
       el('div', { class: 'sp-edit-grid-3' },
-        el('label', { class: 'sp-edit-field' }, el('span', { class: 'sp-edit-label' }, '每期金额'), amountInput),
+        el('label', { class: 'sp-edit-field' }, el('span', { class: 'sp-edit-label' }, '每期/参考金额'), amountInput),
         el('label', { class: 'sp-edit-field' }, el('span', { class: 'sp-edit-label' }, '币种'), currencySelect),
         el('label', { class: 'sp-edit-field' }, el('span', { class: 'sp-edit-label' }, '计费周期'), periodSelect),
       ),
-      el('div', { class: 'sp-edit-grid-2' },
+      instRow,
+      el('div', { class: 'sp-edit-grid-3' },
         el('label', { class: 'sp-edit-field' }, el('span', { class: 'sp-edit-label' }, '下次扣费日'), renewalInput),
-        el('label', { class: 'sp-edit-field' }, el('span', { class: 'sp-edit-label' }, '归属'), ownerSelect),
+        el('label', { class: 'sp-edit-field' }, el('span', { class: 'sp-edit-label' }, '所属账本'), bookSelect),
+        el('label', { class: 'sp-edit-field' }, el('span', { class: 'sp-edit-label' }, '入账分类'), catSelect),
       ),
-      el('label', { class: 'sp-edit-field' }, el('span', { class: 'sp-edit-label' }, '备注'), noteInput),
-      el('label', { class: 'sp-edit-check' }, activeCheck, el('span', {}, '仍在订阅中（取消勾选则标记为已停订）')),
+      el('div', { class: 'sp-edit-grid-2' },
+        el('label', { class: 'sp-edit-field' }, el('span', { class: 'sp-edit-label' }, '方案/说明'), planInput),
+        el('label', { class: 'sp-edit-field' }, el('span', { class: 'sp-edit-label' }, '备注'), noteInput),
+      ),
+      el('label', { class: 'sp-edit-check' }, autoSettleCheck, el('span', {}, '无单独收据邮件，到扣费日自动记入当月支出（如房租、银行直扣分期）')),
+      el('label', { class: 'sp-edit-check' }, activeCheck, el('span', {}, '仍在执行中（取消勾选则标记为已停用）')),
     );
 
     readPayload = () => {
       const svc = serviceInput.value.trim();
-      if (!svc) throw new Error('请填写订阅服务名');
+      if (!svc) throw new Error('请填写订阅或固定消费名称');
       const amt = Number(amountInput.value);
-      if (!Number.isFinite(amt) || amt <= 0) throw new Error('请填写大于 0 的每期金额');
+      if (!Number.isFinite(amt) || amt <= 0) throw new Error('请填写大于 0 的金额');
+      const bkVal = bookSelect.value;
+      const ownerVal = bkVal === '合伙卡牌' || bkVal === '自营生意' ? '公司' : '个人';
       const payload = {
         service: svc,
         plan: planInput.value.trim(),
+        kind: kindSelect.value,
         amount: amt,
         currency: currencySelect.value,
         period: periodSelect.value,
-        owner: ownerSelect.value,
+        book: bkVal,
+        owner: ownerVal,
+        category: catSelect.value,
+        mail_billed: kindSelect.value === 'variable' ? true : !autoSettleCheck.checked,
         note: noteInput.value.trim(),
         active: activeCheck.checked,
       };
+      if (kindSelect.value === 'installment') {
+        if (instCurInput.value) payload.installment_current = Number(instCurInput.value);
+        if (instTotInput.value) payload.installment_total = Number(instTotInput.value);
+      }
       if (renewalInput.value) payload.next_renewal = renewalInput.value;
       else if (!isNew) payload.next_renewal = null;
       if (record?.replaces_key) payload.replaces_key = record.replaces_key;
@@ -440,12 +620,16 @@ export async function closeTopLayerDialog(dlg) {
   dlg.close();
 }
 
-export function mountModalDialog({ title, kicker = '', wide = false, className = '', bodyNode, footerNode = null, onClose = null, keepSpeakBar = false }) {
-  // 空间里任何弹层起来：先请壳收起说话栏，别叠两层（日历/底册/设置/工房/作品…）（）；由气泡自身触发的对话交互弹窗保留说话栏
+export function mountModalDialog({ title, kicker = '', wide = false, className = '', bodyNode, footerNode = null, onClose = null, onEscape = null, imeTracker = null, keepSpeakBar = false }) {
+  // 空间里任何弹层起来：先请壳收起说话栏，别叠两层（日历/底册/设置/工房/作品…）（ref）；由气泡自身触发的对话交互弹窗保留说话栏
   if (!keepSpeakBar) {
     try { window.dispatchEvent(new CustomEvent('hakoniwa:dismiss-speak-bar')); } catch { /* ignore */ }
   }
-  document.querySelectorAll('dialog.sp-dialog[open]').forEach((d) => d.close());
+  ensureVisualViewportSync();
+  const prevOpen = [...document.querySelectorAll('dialog.sp-dialog[open]')];
+  const savedBeforeClose = prevOpen.length ? prevOpen[0]._hkRestoreFocus?.savedElement : undefined;
+  prevOpen.forEach((d) => d.close());
+  const restoreFocus = captureFocusReturn({ savedEl: savedBeforeClose });
   const titleId = `sp-dlg-title-${Date.now()}`;
   const closeBtn = el('button', {
     type: 'button',
@@ -468,6 +652,7 @@ export function mountModalDialog({ title, kicker = '', wide = false, className =
     closedby: 'any',
     'aria-labelledby': titleId,
   }, head, content, footerNode ? el('footer', { class: 'sp-dialog-foot' }, footerNode) : null);
+  dlg._hkRestoreFocus = restoreFocus;
 
   // Fallback for browsers without <dialog closedby="any"> support (e.g. Safari)
   if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
@@ -484,13 +669,24 @@ export function mountModalDialog({ title, kicker = '', wide = false, className =
     });
   }
 
-  dlg.addEventListener('cancel', (event) => {
+  const unguardIme = guardDialogImeCancel(dlg, (event) => {
     event.preventDefault();
     closeTopLayerDialog(dlg);
+  }, { imeTracker });
+  const unguardFocus = attachFocusTrapGuard(dlg, { imeTracker });
+  const unregisterLayer = registerDismissableLayer({
+    element: dlg,
+    onDismiss: () => closeTopLayerDialog(dlg),
+    onEscape,
+    imeTracker,
   });
 
   dlg.addEventListener('close', () => {
+    unregisterLayer();
+    unguardFocus();
+    unguardIme();
     dlg.remove();
+    restoreFocus({ closedContainer: dlg, postCloseGuard: true });
     if (onClose) onClose();
   });
 
@@ -502,7 +698,7 @@ export function mountModalDialog({ title, kicker = '', wide = false, className =
 
 // onDismiss：看完没做什么就关（Esc、×、核对完毕、取消）时调；从搜索点进来的，靠它回到刚才的搜索结果，而不是全关。
 export async function openCellarSheet({ kind, id, label = '', onAskNijika = null, onDismiss = null, onChanged = null }) {
-  let acted = false;   // 拿去问助手、改了存了、删了、点进一份改动：做了事再关，不算「回到上一层」
+  let acted = false;   // 拿去问虹夏、改了存了、删了、点进一份改动：做了事再关，不算「回到上一层」
   const loadingNode = el('p', { class: 'sp-muted-note' }, '正在从封存底册调取原件…');
   const askBtn = el('button', {
     type: 'button',
@@ -526,15 +722,42 @@ export async function openCellarSheet({ kind, id, label = '', onAskNijika = null
     onclick: () => modal.close(),
   }, '核对完毕');
 
+  const workshopBtn = el('button', {
+    type: 'button',
+    class: 'sp-btn sp-btn-secondary',
+    hidden: kind !== 'project',
+    onclick: () => {
+      const projName = String(sheetData?.title || label || activeId || '').replace(/^project:/, '').trim();
+      acted = true;
+      modal.dialog.dataset.hkSwitchedPosture = '1';
+      modal.close();
+      window.dispatchEvent(new CustomEvent('hakoniwa:open-t3', {
+        detail: { project: projName },
+      }));
+    },
+  }, spIcon('code'), el('span', {}, '查看项目委托'));
+
+  const matterBtn = el('button', {
+    type: 'button',
+    class: 'sp-btn sp-btn-ghost',
+    hidden: true,
+    onclick: async () => {
+      const target = { kind: activeKind, id: activeId };
+      acted = true;
+      await modal.close();
+      openCellarSearch({ initialKind: 'matter', initialMatter: target, onAskNijika });
+    },
+  }, '查看事项脉络');
+
   let currentTitle = label || '原件档案核对';
   const modal = mountModalDialog({
     title: currentTitle,
     kicker: '底册原件核对',
     bodyNode: loadingNode,
-    footerNode: el('div', { class: 'sp-dialog-actions' }, doneBtn, askBtn),
-    // 关它是因为要开别的浮层就不回去；放到下一拍，等那一层先开出来再看
+    footerNode: el('div', { class: 'sp-dialog-actions' }, doneBtn, matterBtn, workshopBtn, askBtn),
+    // 关它是因为要开别的浮层或切走了页面就不回去；放到下一拍，等那一层先开出来再看
     onClose: () => {
-      if (!acted && onDismiss) {
+      if (!acted && !modal.dialog.dataset.hkSwitchedPosture && onDismiss) {
         setTimeout(() => { if (!document.querySelector('dialog.sp-dialog[open], dialog.ui-alert[open]')) onDismiss(); }, 0);
       }
     },
@@ -545,6 +768,17 @@ export async function openCellarSheet({ kind, id, label = '', onAskNijika = null
   let sheetData = null;
   let editingRecord = null;
   let isCreatingInSheet = false;
+  let prevNav = null;
+
+  const openLinkedMailInSheet = async (mailId) => {
+    if (!mailId) return;
+    prevNav = { kind: activeKind, id: activeId, editingRecord, isCreatingInSheet };
+    activeKind = 'mail';
+    activeId = mailId;
+    editingRecord = null;
+    isCreatingInSheet = false;
+    await reloadAndRender();
+  };
 
   const newDraftForSheet = () => {
     const mode = sheetData?.sheetMode;
@@ -591,6 +825,8 @@ export async function openCellarSheet({ kind, id, label = '', onAskNijika = null
   const renderSheetView = () => {
     if (!sheetData) return;
     currentTitle = sheetData.title || currentTitle;
+    workshopBtn.hidden = activeKind !== 'project' && sheetData.kind !== 'project';
+    matterBtn.hidden = !(activeId && MATTER_ANCHOR_KINDS.has(activeKind));
     const titleNode = modal.dialog.querySelector('.sp-dialog-title');
     const tagNode = modal.dialog.querySelector('.sp-pill-tag');
     if (titleNode) titleNode.textContent = sheetData.title;
@@ -606,6 +842,37 @@ export async function openCellarSheet({ kind, id, label = '', onAskNijika = null
     }
     if (sheetData.subtitle) {
       parts.push(el('p', { class: 'sp-sheet-sub' }, sheetData.subtitle));
+    }
+
+    if (prevNav) {
+      parts.push(el('div', { class: 'sp-sheet-sub-bar' },
+        el('button', {
+          type: 'button',
+          class: 'sp-btn sp-btn-ghost sp-btn-sm',
+          onclick: async () => {
+            const back = prevNav;
+            prevNav = null;
+            activeKind = back.kind;
+            activeId = back.id;
+            editingRecord = back.editingRecord;
+            isCreatingInSheet = back.isCreatingInSheet;
+            await reloadAndRender();
+          },
+        }, '← 返回账单'),
+        el('button', {
+          type: 'button',
+          class: 'sp-btn sp-btn-secondary sp-btn-sm',
+          onclick: async () => {
+            const mid = activeId;
+            const acct = String(sheetData?.record?.account || '').trim();
+            acted = true;
+            await modal.close();
+            window.dispatchEvent(new CustomEvent('hakoniwa:open-page', {
+              detail: { page: 'mail', messageId: mid, ...(acct ? { account: acct } : {}), userGesture: true },
+            }));
+          },
+        }, '去邮箱打开'),
+      ));
     }
 
     if (activeEdit && !directEdit) {
@@ -624,6 +891,7 @@ export async function openCellarSheet({ kind, id, label = '', onAskNijika = null
       parts.push(buildFinanceEditor({
         record: activeEdit,
         isNew: isCreatingInSheet,
+        onOpenMail: openLinkedMailInSheet,
         onCancel: () => {
           editingRecord = null;
           isCreatingInSheet = false;
@@ -669,6 +937,7 @@ export async function openCellarSheet({ kind, id, label = '', onAskNijika = null
       parts.push(buildFinanceEditor({
         record: activeEdit,
         isNew: false,
+        onOpenMail: openLinkedMailInSheet,
         onCancel: () => modal.close(),
         onSaved: async () => {
           acted = true;
@@ -698,7 +967,7 @@ export async function openCellarSheet({ kind, id, label = '', onAskNijika = null
     }
     if (Array.isArray(sheetData.deliverables) && sheetData.deliverables.length) {
       parts.push(el('div', { class: 'sp-sheet-deliv-wrap' },
-        el('h3', { class: 'sp-sheet-subhead' }, '近期工坊改动（点开看对比与实时预览）'),
+        el('h3', { class: 'sp-sheet-subhead' }, '近期成果 · 对比与实时预览'),
         el('div', { class: 'sp-sheet-list' },
           ...sheetData.deliverables.map((d) => el('button', {
             type: 'button',
@@ -732,7 +1001,7 @@ export async function openCellarSheet({ kind, id, label = '', onAskNijika = null
               type: 'button',
               class: 'sp-btn sp-btn-ghost sp-btn-xs',
               onclick: () => {
-                editingRecord = { ...it.overrideDraft };
+                editingRecord = { ...it.overrideDraft, latest_mail_id: it.mailMessageId || '' };
                 isCreatingInSheet = true;
                 renderSheetView();
               },
@@ -792,8 +1061,18 @@ export async function openCellarSheet({ kind, id, label = '', onAskNijika = null
             );
           }
 
-          const rowTag = it.record ? 'button' : 'div';
-          const rowClass = `sp-sheet-row${it.record ? ' is-clickable' : ''}${it.active === false ? ' is-muted' : ''}`;
+          const DRILLABLE_KINDS = new Set([
+            'mail', 'person', 'dossier', 'butler_item', 'decision', 'journal', 'life_event',
+            'brief', 'project', 'mercari', 'mercari_tx', 'personal_finance', 'company_finance',
+            'daigou', 'book_daigou', 'book_partner', 'book_own', 'subscription',
+          ]);
+          const canDrill = !it.record
+            && Boolean(it.id != null && String(it.id).trim())
+            && DRILLABLE_KINDS.has(String(it.kind || '').toLowerCase())
+            && !(String(it.kind || '') === String(sheetData.kind || '') && String(it.id) === String(sheetData.id));
+          const isInteractive = Boolean(it.record || canDrill);
+          const rowTag = isInteractive ? 'button' : 'div';
+          const rowClass = `sp-sheet-row${isInteractive ? ' is-clickable' : ''}${it.active === false ? ' is-muted' : ''}`;
           const rowProps = it.record
             ? {
                 type: 'button',
@@ -805,7 +1084,16 @@ export async function openCellarSheet({ kind, id, label = '', onAskNijika = null
                   renderSheetView();
                 },
               }
-            : { class: rowClass };
+            : (canDrill
+              ? {
+                  type: 'button',
+                  class: rowClass,
+                  onclick: () => {
+                    modal.close();
+                    openCellarSheet({ kind: it.kind, id: String(it.id), label: it.title || '', onAskNijika });
+                  },
+                }
+              : { class: rowClass });
           const titleNode = it.sourceLabel
             ? el('div', { class: 'sp-sheet-row-title' },
                 el('strong', {}, it.title),
@@ -840,7 +1128,7 @@ export async function openCellarSheet({ kind, id, label = '', onAskNijika = null
   return modal;
 }
 
-export function openFinanceCreateDialog({ book = '个人收支' } = {}) {
+export function openFinanceCreateDialog({ book = '个人收支', seed = null, onSaved = null } = {}) {
   const normalizedBook = FINANCE_BOOKS.includes(book) ? book : '个人收支';
   const bodyWrap = el('div');
   const modal = mountModalDialog({
@@ -853,18 +1141,19 @@ export function openFinanceCreateDialog({ book = '个人收支' } = {}) {
     record: {
       collection: 'transactions',
       book: normalizedBook,
-      merchant: '',
-      amount: '',
-      currency: 'JPY',
-      direction: '支出',
-      category: normalizedBook === '合伙卡牌' || normalizedBook === '自营生意' ? '公司经营' : '其他',
-      on_date: tokyoTodayISO(),
+      merchant: seed?.merchant || '',
+      amount: seed?.amount != null ? seed.amount : '',
+      currency: seed?.currency || 'JPY',
+      direction: seed?.direction || '支出',
+      category: seed?.category || (normalizedBook === '合伙卡牌' || normalizedBook === '自营生意' ? '公司经营' : '其他'),
+      on_date: seed?.on_date || tokyoTodayISO(),
       void_reason: '',
-      note: '',
+      note: seed?.note || '',
     },
     isNew: true,
     onCancel: () => modal.close(),
-    onSaved: async () => {
+    onSaved: async (saved, payload) => {
+      onSaved?.(saved, payload);
       await modal.close();
     },
   }));
@@ -873,6 +1162,7 @@ export function openFinanceCreateDialog({ book = '个人收支' } = {}) {
 
 const SEARCH_FILTERS = [
   ['all', '全部'],
+  ['matter', '事项脉络'],
   ['chat', '对话'],
   ['calendar', '日程'],
   ['life', '日记与经历'],
@@ -885,6 +1175,8 @@ const SEARCH_FILTERS = [
 
 export { matchJumpTargets };
 
+let searchListSeq = 0;
+
 // onOpenHit(item)：对话、日程这类不在原件弹层里看的，交给外壳去对应的页（返回 true 表示接了）
 // todayItems()：什么都没输、分类在「全部」时先列出来的「今天的事」（台面上摆着的那几件），每条 { title, tag, onOpen }。
 // 原来这时列的是最新几条底册，线上一打开是三封 Google 安全提醒（2026-11-22）。别的分类没输字时照旧列那一类最新的。
@@ -892,43 +1184,107 @@ export { matchJumpTargets };
 export function openCellarSearch({
   initialQuery = '',
   initialKind = 'all',
+  initialMatter = null,
   onAskNijika = null,
   onOpenHit = null,
   todayItems = null,
   quickActions = null,
   jumpTargets = null,
 } = {}) {
-  let activeKind = initialKind;
+  let activeKind = initialMatter ? 'matter' : initialKind;
+  let matterAnchor = initialMatter && initialMatter.kind && initialMatter.id ? { kind: initialMatter.kind, id: String(initialMatter.id) } : null;
+  let matterTrack = 'all';
+  let prevSearchKind = initialKind === 'matter' ? 'all' : initialKind;
   let timer = null;
+  const searchFeed = createScopedFeed();
+  const listId = `sp-search-list-${++searchListSeq}`;
 
   const input = el('input', {
     type: 'search',
     class: 'sp-search-input',
-    placeholder: '搜事、直达页面，或回车问她',
+    role: 'combobox',
+    'aria-autocomplete': 'list',
+    'aria-expanded': 'false',
+    'aria-controls': listId,
+    autofocus: true,
+    placeholder: '搜事或直达页面',
     value: initialQuery,
     'aria-label': '搜索底册档案',
   });
+  const ime = createImeTracker(input);
 
   const filterBar = el('div', { class: 'sp-filter-pills', role: 'tablist', 'aria-label': '底册分类筛选' });
-  const localSection = el('div', { class: 'sp-search-section is-local', hidden: true });
-  const remoteSection = el('div', { class: 'sp-search-section is-remote', hidden: true });
-  const resultsBox = el('div', { class: 'sp-search-results' }, localSection, remoteSection);
+  const matterBack = el('button', {
+    type: 'button', class: 'sp-btn sp-btn-ghost sp-btn-xs',
+    onclick: (event) => {
+      matterAnchor = null;
+      activeKind = prevSearchKind || 'all';
+      syncFilterTabs();
+      if (event.detail === 0) input.focus({ preventScroll: true });
+      runQuery();
+    },
+  }, '← 返回搜索列表');
+  const matterNavigation = el('div', { class: 'sp-matter-bar' }, matterBack);
+  const quickRowHost = el('div', { class: 'sp-search-quick-host', hidden: true });
+  const localLabelId = `${listId}-local-lbl`;
+  const remoteLabelId = `${listId}-remote-lbl`;
+  const localSection = el('div', { class: 'sp-search-section is-local', role: 'group', 'aria-labelledby': localLabelId, hidden: true });
+  const remoteSection = el('div', { class: 'sp-search-section is-remote', role: 'group', 'aria-labelledby': remoteLabelId, hidden: true });
+  const listboxEl = el('div', { id: listId, class: 'sp-search-listbox', role: 'listbox', 'aria-label': '搜索结果', hidden: true }, localSection, remoteSection);
+  const statusBox = el('div', { class: 'sp-search-status', role: 'status', 'aria-live': 'polite', hidden: true });
+  const resultsBox = el('div', { class: 'sp-search-results' }, quickRowHost, listboxEl, statusBox);
   let activeIdx = -1;
   let localJumpCount = 0;
 
-  const getHits = () => [...resultsBox.querySelectorAll('.sp-search-hit')];
+  const getHits = () => [...listboxEl.querySelectorAll('.sp-search-hit')];
+  function syncListboxA11y() {
+    const hits = getHits();
+    if (activeIdx >= hits.length) activeIdx = -1;
+    hits.forEach((btn, i) => {
+      if (!btn.id) btn.id = `${listId}-opt-${i}`;
+      btn.setAttribute('role', 'option');
+      btn.setAttribute('tabindex', '-1');
+      btn.setAttribute('aria-selected', String(i === activeIdx));
+      btn.classList.toggle('is-kb-active', i === activeIdx);
+    });
+    listboxEl.hidden = hits.length === 0;
+    input.setAttribute('aria-expanded', String(!listboxEl.hidden));
+    if (activeIdx >= 0 && hits[activeIdx]) {
+      input.setAttribute('aria-activedescendant', hits[activeIdx].id);
+    } else {
+      input.removeAttribute('aria-activedescendant');
+    }
+  }
   function setActiveHit(nextIdx) {
     const hits = getHits();
     if (!hits.length) {
       activeIdx = -1;
+      syncListboxA11y();
       return;
     }
     activeIdx = Math.max(-1, Math.min(hits.length - 1, nextIdx));
     hits.forEach((btn, i) => {
       const on = i === activeIdx;
       btn.classList.toggle('is-kb-active', on);
-      if (on) btn.scrollIntoView({ block: 'nearest' });
+      if (on) {
+        // 三段式锚定滚动：首项露顶、尾项贴底、中段保留 25% 视口余白（interactivity-17）
+        if (i === 0) {
+          resultsBox.scrollTop = 0;
+        } else if (i === hits.length - 1) {
+          btn.scrollIntoView({ block: 'end' });
+        } else {
+          const boxRect = resultsBox.getBoundingClientRect();
+          const btnRect = btn.getBoundingClientRect();
+          const pad = Math.max(24, boxRect.height * 0.2);
+          if (btnRect.top < boxRect.top + pad) {
+            resultsBox.scrollTop -= (boxRect.top + pad - btnRect.top);
+          } else if (btnRect.bottom > boxRect.bottom - pad) {
+            resultsBox.scrollTop += (btnRect.bottom - (boxRect.bottom - pad));
+          }
+        }
+      }
     });
+    syncListboxA11y();
   }
 
   function readQuickActions() {
@@ -948,20 +1304,24 @@ export function openCellarSearch({
   function renderLocalSection(q) {
     if (activeKind !== 'all') {
       localJumpCount = 0;
+      quickRowHost.hidden = true;
+      quickRowHost.replaceChildren();
       localSection.hidden = true;
       localSection.replaceChildren();
       return 0;
     }
     if (!q) {
       localJumpCount = 0;
+      localSection.hidden = true;
+      localSection.replaceChildren();
       const actions = readQuickActions();
       if (!actions.length) {
-        localSection.hidden = true;
-        localSection.replaceChildren();
+        quickRowHost.hidden = true;
+        quickRowHost.replaceChildren();
         return 0;
       }
-      localSection.hidden = false;
-      localSection.replaceChildren(
+      quickRowHost.hidden = false;
+      quickRowHost.replaceChildren(
         el('div', { class: 'sp-search-quick-row', role: 'group', 'aria-label': '快捷动作' },
           ...actions.map((act) => el('button', {
             type: 'button',
@@ -976,6 +1336,8 @@ export function openCellarSearch({
       );
       return 0;
     }
+    quickRowHost.hidden = true;
+    quickRowHost.replaceChildren();
     const matched = matchJumpTargets(q, readJumpTargets());
     localJumpCount = matched.length;
     if (!matched.length) {
@@ -985,9 +1347,12 @@ export function openCellarSearch({
     }
     localSection.hidden = false;
     localSection.replaceChildren(
-      el('p', { class: 'sp-search-label' }, '直达'),
+      el('p', { id: localLabelId, class: 'sp-search-label', role: 'presentation' }, '直达'),
       ...matched.map((item) => el('button', {
         type: 'button',
+        role: 'option',
+        tabindex: '-1',
+        'aria-selected': 'false',
         class: 'sp-search-hit is-jump',
         'data-jump-id': item.id || '',
         onclick: () => {
@@ -1003,20 +1368,26 @@ export function openCellarSearch({
         el('span', { class: 'sp-hit-kind' }, item.kindLabel || (item.group === 'action' ? '快捷动作' : '页面')),
       )),
     );
+    syncListboxA11y();
     return matched.length;
   }
 
   function renderEmptyAll() {
     activeIdx = -1;
+    statusBox.hidden = true;
+    statusBox.replaceChildren();
     renderLocalSection('');
     let today = [];
     try { today = (todayItems ? todayItems() : []) || []; } catch { today = []; }
     if (today.length) {
       remoteSection.hidden = false;
       remoteSection.replaceChildren(
-        el('p', { class: 'sp-search-label' }, '今天的事'),
+        el('p', { id: remoteLabelId, class: 'sp-search-label', role: 'presentation' }, '今天的事'),
         ...today.map((t) => el('button', {
           type: 'button',
+          role: 'option',
+          tabindex: '-1',
+          'aria-selected': 'false',
           class: 'sp-search-hit is-today',
           onclick: () => { modal.close(); t.onOpen?.(); },
         },
@@ -1028,61 +1399,163 @@ export function openCellarSearch({
       remoteSection.hidden = true;
       remoteSection.replaceChildren();
     }
+    syncListboxA11y();
+  }
+
+  const filterTabs = new Map(SEARCH_FILTERS.map(([kind, label]) => [kind, el('button', {
+    type: 'button', role: 'tab', class: 'sp-chip-btn',
+    onclick: () => selectFilter(kind),
+    onkeydown: (e) => {
+      if (e.key === 'ArrowRight') { e.preventDefault(); stepFilter(1, true); }
+      else if (e.key === 'ArrowLeft') { e.preventDefault(); stepFilter(-1, true); }
+      else if (e.key === 'Home' || e.key === 'End') {
+        e.preventDefault(); selectFilter((e.key === 'Home' ? SEARCH_FILTERS[0] : SEARCH_FILTERS.at(-1))[0], true);
+      } else if (e.key === 'ArrowDown') { e.preventDefault(); input.focus(); setActiveHit(0); }
+    },
+  }, label)]));
+  filterBar.append(...filterTabs.values());
+
+  function syncFilterTabs() {
+    for (const [kind, tab] of filterTabs) {
+      const selected = kind === activeKind;
+      tab.classList.toggle('is-active', selected);
+      tab.setAttribute('aria-selected', String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+    }
+  }
+
+  function selectFilter(kind, focusTab = false) {
+    if (kind !== 'matter') {
+      prevSearchKind = kind;
+      matterAnchor = null;
+    }
+    activeKind = kind;
+    syncFilterTabs();
+    if (focusTab) filterTabs.get(kind)?.focus();
+    runQuery();
   }
 
   function stepFilter(delta, focusTab = false) {
     const cur = SEARCH_FILTERS.findIndex(([k]) => k === activeKind);
     const next = (cur + delta + SEARCH_FILTERS.length) % SEARCH_FILTERS.length;
-    activeKind = SEARCH_FILTERS[next][0];
-    renderFilters();
-    if (focusTab) filterBar.querySelector('.sp-chip-btn.is-active')?.focus();
+    selectFilter(SEARCH_FILTERS[next][0], focusTab);
+  }
+
+  let activeReqKey = '';
+  function cancelQuery() {
+    clearTimeout(timer);
+    activeReqKey = '';
+    searchFeed.cancel();
+  }
+
+  function openMatterFor(it, restoreKeyboard = false) {
+    if (!it?.kind || !it?.id) return;
+    if (activeKind !== 'matter') prevSearchKind = activeKind;
+    matterAnchor = { kind: it.kind, id: String(it.id) };
+    activeKind = 'matter';
+    syncFilterTabs();
     runQuery();
+    if (restoreKeyboard) matterBack.focus({ preventScroll: true });
   }
 
-  function renderFilters() {
-    filterBar.replaceChildren(...SEARCH_FILTERS.map(([k, label]) => el('button', {
-      type: 'button',
-      role: 'tab',
-      class: `sp-chip-btn${activeKind === k ? ' is-active' : ''}`,
-      'aria-selected': String(activeKind === k),
-      tabindex: activeKind === k ? '0' : '-1',
-      onclick: () => {
-        activeKind = k;
-        renderFilters();
-        runQuery();
-      },
-      onkeydown: (e) => {
-        if (e.key === 'ArrowRight') { e.preventDefault(); stepFilter(1, true); }
-        else if (e.key === 'ArrowLeft') { e.preventDefault(); stepFilter(-1, true); }
-        else if (e.key === 'ArrowDown') { e.preventDefault(); input.focus(); setActiveHit(0); }
-      },
-    }, label)));
+  function openAnyHit(it) {
+    if (onOpenHit && onOpenHit(it)) { modal.close(); return; }
+    const back = { initialQuery: input.value, initialKind: activeKind, initialMatter: matterAnchor, onAskNijika, onOpenHit, todayItems, quickActions, jumpTargets };
+    openCellarSheet({ kind: it.kind, id: it.id, label: it.title, onAskNijika, onDismiss: () => openCellarSearch(back) });
   }
 
-  let seq = 0;
-  async function runRemoteQuery(q, mine) {
-    const got = await searchCellar(q, activeKind);
-    if (mine !== seq) return;   // 等结果的时候他又改了字或分类：这一份过时了
-    // 读不到 ≠ 没找到：接口失败时照实说（backend-standard 规范 1）
-    if (got?.unavailable) {
+  async function runRemoteQuery(q, kind) {
+    if (!modal.dialog.open) return;
+    const isMatter = kind === 'matter';
+    const reqKey = isMatter
+      ? `matter:${matterAnchor ? `${matterAnchor.kind}:${matterAnchor.id}` : ''}:${matterTrack}:${q}`
+      : `cellar:${kind}:${q}`;
+    activeReqKey = reqKey;
+    const loading = setTimeout(() => {
+      if (activeReqKey !== reqKey || !modal.dialog.open) return;
+      statusBox.hidden = false;
+      statusBox.replaceChildren(el('p', { class: 'sp-search-label' }, isMatter ? '正在聚合跨模块事项脉络…' : '正在搜索底册…'));
+    }, 300);
+    const res = await searchFeed.run(reqKey, ({ signal }) => (
+      isMatter
+        ? fetchMatterHub({ kind: matterAnchor?.kind || '', id: matterAnchor?.id || '', q, financeTrack: matterTrack, signal })
+        : searchCellar(q, kind, signal)
+    ));
+    clearTimeout(loading);
+    if (activeReqKey === reqKey) activeReqKey = '';
+    if (res.stale || !modal.dialog.open) return;
+    const got = res.ok ? res.data : { unavailable: true, items: [] };
+    if (isMatter) {
+      if (got?.unavailable) {
+        remoteSection.hidden = true;
+        remoteSection.replaceChildren();
+        statusBox.hidden = false;
+        statusBox.replaceChildren(el('div', { class: 'sp-empty-inline' }, el('p', {}, '事项脉络暂时读不到，稍后再试。'), el('button', { type: 'button', class: 'sp-btn', onclick: retryFromStatus }, '再试一次')));
+        syncListboxA11y();
+        return;
+      }
+      if (!got?.anchor && !(got?.verified_links?.length) && !(got?.text_mentions?.length)) {
+        remoteSection.hidden = true;
+        remoteSection.replaceChildren();
+        statusBox.hidden = false;
+        statusBox.replaceChildren(el('div', { class: 'sp-empty-inline' }, el('p', {}, q ? `未找到「${q}」相关的事项脉络。` : '输入关键词或从搜索结果点「脉络」展开跨模块真实关联。')));
+        syncListboxA11y();
+        return;
+      }
+      statusBox.hidden = true;
+      statusBox.replaceChildren();
       remoteSection.hidden = false;
-      remoteSection.replaceChildren(
-        el('div', { class: 'sp-empty-inline', role: 'status' },
+      remoteSection.replaceChildren(renderMatterPanel(got, {
+        query: q,
+        financeTrack: matterTrack,
+        onSelectTrack: (tk) => { matterTrack = tk; runQuery(); },
+        onOpenItem: openAnyHit,
+        onPivotMatter: (it, event) => openMatterFor(it, event.detail === 0),
+        onAskNijika: onAskNijika ? (ctx) => { modal.close(); onAskNijika(ctx); } : null,
+      }));
+      if (activeIdx >= getHits().length) setActiveHit(-1);
+      else syncListboxA11y();
+      return;
+    }
+    // 读不到 ≠ 没找到：接口失败时照实说（backend-standard 规范 1）；失败/空态置入独立 statusBox，不污染 listbox
+    if (got?.unavailable) {
+      remoteSection.hidden = true;
+      remoteSection.replaceChildren();
+      statusBox.hidden = false;
+      statusBox.replaceChildren(
+        el('div', { class: 'sp-empty-inline' },
           el('p', {}, '底册暂时读不到，稍后再试。'),
-          el('button', { type: 'button', class: 'sp-btn', onclick: () => runQuery() }, '再试一次'),
+          el('button', { type: 'button', class: 'sp-btn', onclick: retryFromStatus }, '再试一次'),
         ),
       );
+      syncListboxA11y();
       return;
     }
     const list = Array.isArray(got?.items) ? got.items : (Array.isArray(got) ? got : []);
+    const partialUnavail = Array.isArray(got?.unavailableSources) ? got.unavailableSources : [];
+    const nenrinDown = partialUnavail.includes('nenrin');
     if (!list.length) {
-      if (localJumpCount > 0) {
-        remoteSection.hidden = true;
-        remoteSection.replaceChildren();
+      remoteSection.hidden = true;
+      remoteSection.replaceChildren();
+      if (nenrinDown) {
+        statusBox.hidden = false;
+        statusBox.replaceChildren(
+          el('div', { class: 'sp-empty-inline' },
+            el('p', {}, '年轮暂时连不上，这部分记录读不到。'),
+            el('button', { type: 'button', class: 'sp-btn', onclick: retryFromStatus }, '再试一次'),
+          ),
+        );
+        syncListboxA11y();
         return;
       }
-      remoteSection.hidden = false;
-      remoteSection.replaceChildren(
+      if (localJumpCount > 0) {
+        statusBox.hidden = true;
+        statusBox.replaceChildren();
+        syncListboxA11y();
+        return;
+      }
+      statusBox.hidden = false;
+      statusBox.replaceChildren(
         el('div', { class: 'sp-empty-inline' },
           el('p', {}, q ? `没找到「${q}」。` : '这一类还没有东西。'),
           q && onAskNijika ? el('button', {
@@ -1095,66 +1568,107 @@ export function openCellarSearch({
           }, spIcon('chat'), el('span', {}, '问她')) : null,
         ),
       );
+      syncListboxA11y();
       return;
+    }
+    if (nenrinDown) {
+      statusBox.hidden = false;
+      statusBox.replaceChildren(el('p', { class: 'sp-search-label' }, '年轮暂时连不上，以下结果暂不含年轮决定'));
+    } else {
+      statusBox.hidden = true;
+      statusBox.replaceChildren();
     }
     remoteSection.hidden = false;
     remoteSection.replaceChildren(
-      ...(localJumpCount > 0 ? [el('p', { class: 'sp-search-label' }, '底册')] : []),
-      ...list.map((it) => el('button', {
-        type: 'button',
-        class: 'sp-search-hit',
-        onclick: () => {
-          // 看完原件按 Esc 回到这一页结果（同一个词、同一个分类），不用再输一遍（docs/ux-ledger.md U40）
-          if (onOpenHit && onOpenHit(it)) { modal.close(); return; }
-          const back = { initialQuery: input.value, initialKind: activeKind, onAskNijika, onOpenHit, todayItems, quickActions, jumpTargets };
-          openCellarSheet({ kind: it.kind, id: it.id, label: it.title, onAskNijika, onDismiss: () => openCellarSearch(back) });
+      ...(localJumpCount > 0 ? [el('p', { id: remoteLabelId, class: 'sp-search-label', role: 'presentation' }, '底册')] : []),
+      ...list.map((it) => {
+        const hitBtn = el('button', {
+          type: 'button',
+          role: 'option',
+          tabindex: '-1',
+          'aria-selected': 'false',
+          class: 'sp-search-hit',
+          onclick: () => openAnyHit(it),
         },
-      },
-        el('span', { class: 'sp-hit-kind' }, it.kindLabel || '档案'),
-        el('div', { class: 'sp-hit-body' },
-          el('strong', {}, it.title),
-          it.subtitle ? el('span', {}, it.subtitle) : null,
-        ),
-        it.at ? el('small', { class: 'num sp-hit-time' }, formatWhen(it.at)) : null,
-        spIcon('chevronRight', 'sp-hit-arrow'),
-      )),
+          el('span', { class: 'sp-hit-kind' }, it.kindLabel || '档案'),
+          el('div', { class: 'sp-hit-body' },
+            el('strong', {}, it.title),
+            it.subtitle ? el('span', {}, it.subtitle) : null,
+          ),
+          it.at ? el('small', { class: 'num sp-hit-time' }, formatWhen(it.at)) : null,
+          spIcon('chevronRight', 'sp-hit-arrow'),
+        );
+        if (!MATTER_ANCHOR_KINDS.has(it.kind)) return hitBtn;
+        return el('div', { class: 'sp-search-hit-row' },
+          hitBtn,
+          el('button', {
+            type: 'button',
+            class: 'sp-btn sp-btn-ghost sp-btn-xs sp-hit-matter-btn',
+            'aria-label': `查看「${it.title}」事项脉络`,
+            onclick: (e) => { e.stopPropagation(); openMatterFor(it, e.detail === 0); },
+          }, '脉络'),
+        );
+      }),
     );
     if (activeIdx >= getHits().length) setActiveHit(-1);
+    else syncListboxA11y();
   }
 
-  function runQuery() {
-    clearTimeout(timer);
-    const q = input.value.trim();
-    const mine = ++seq;
+  function retryFromStatus(event) {
+    if (event.detail === 0) input.focus({ preventScroll: true });
+    runQuery();
+  }
+
+  function runQuery({ debounce = false } = {}) {
+    const q = input.value.trim(), kind = activeKind;
+    if (kind === 'matter' && matterAnchor) {
+      if (!matterNavigation.parentNode) resultsBox.prepend(matterNavigation);
+    } else matterNavigation.remove();
+    const reqKey = kind === 'matter'
+      ? `matter:${matterAnchor ? `${matterAnchor.kind}:${matterAnchor.id}` : ''}:${matterTrack}:${q}`
+      : `cellar:${kind}:${q}`;
+    if (activeReqKey && activeReqKey === reqKey) return;
+    cancelQuery();
     activeIdx = -1;
-    if (!q && activeKind === 'all') {
+    statusBox.hidden = true;
+    statusBox.replaceChildren();
+    if (!q && kind === 'all') {
       renderEmptyAll();
       return;
     }
-    renderLocalSection(q);
-    remoteSection.hidden = true;
-    remoteSection.replaceChildren();
-    void runRemoteQuery(q, mine);
-  }
-
-  input.addEventListener('input', () => {
-    clearTimeout(timer);
-    const q = input.value.trim();
-    const mine = ++seq;
-    activeIdx = -1;
-    if (!q && activeKind === 'all') {
-      renderEmptyAll();
+    if (kind === 'matter' && !q && !matterAnchor) {
+      renderLocalSection('');
+      remoteSection.hidden = true;
+      remoteSection.replaceChildren();
+      statusBox.hidden = false;
+      statusBox.replaceChildren(el('p', { class: 'sp-search-label' }, '输入关键词或从搜索结果点「脉络」，查看跨模块真实关联'));
+      syncListboxA11y();
       return;
     }
-    // 0ms 本地即时渲染「直达」页面与快捷动作，底册接口 150ms 防抖后补到下方
+    // 直达结果即时出现；只有远程部分防抖，Enter 可以提前发起尚未开始的一次查询。
     renderLocalSection(q);
     remoteSection.hidden = true;
     remoteSection.replaceChildren();
-    timer = setTimeout(() => { void runRemoteQuery(q, mine); }, 150);
+    syncListboxA11y();
+    if (debounce) timer = setTimeout(() => { void runRemoteQuery(q, kind); }, 150);
+    else void runRemoteQuery(q, kind);
+  }
+
+  const scheduleQuery = () => runQuery({ debounce: true });
+  input.addEventListener('compositionstart', () => { cancelQuery(); statusBox.hidden = true; });
+  input.addEventListener('compositionend', scheduleQuery);
+  input.addEventListener('input', (e) => {
+    if (!e.isComposing && !ime.isComposing()) scheduleQuery();
   });
 
   input.addEventListener('keydown', (e) => {
-    if (e.isComposing || e.keyCode === 229) return;
+    if (isImeProtected(e, ime)) {
+      if (e.key === 'Escape' || e.key === 'Enter') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+      return;
+    }
     if (e.key === 'ArrowDown') {
       const hits = getHits();
       if (!hits.length) return;
@@ -1174,31 +1688,39 @@ export function openCellarSearch({
       stepFilter(e.key === 'ArrowRight' ? 1 : -1);
       return;
     }
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && !isImeProtected(e, ime)) {
       const hits = getHits();
       if (activeIdx >= 0 && hits[activeIdx]) {
         e.preventDefault();
         hits[activeIdx].click();
         return;
       }
-      if (input.value.trim() && onAskNijika) {
+      if (input.value.trim()) {
         e.preventDefault();
-        const q = input.value.trim();
-        modal.close();
-        onAskNijika({ area: '底册查证', title: q, prompt: q, autoSend: true });
+        runQuery();
       }
     }
   });
 
-  renderFilters();
+  syncFilterTabs();
   const modal = mountModalDialog({
     title: '搜索',   // 和顶栏右上的名字一样（docs/ux-ledger.md U16）
     wide: true,
     className: 'sp-search-dialog',
     bodyNode: el('div', { class: 'sp-search-wrap' }, input, filterBar, resultsBox),
+    imeTracker: ime,
+    onClose: () => { cancelQuery(); searchFeed.dispose(); ime.destroy(); },
+    onEscape: (e) => {
+      if (isImeProtected(e, ime)) return 'pass';
+      if (input.value) {
+        input.value = '';
+        input.focus({ preventScroll: true });
+        runQuery();
+        return true;
+      }
+      return false;
+    },
   });
-
-  setTimeout(() => input.focus(), 40);
   runQuery();
   return modal;
 }

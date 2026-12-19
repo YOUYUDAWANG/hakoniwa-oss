@@ -69,9 +69,30 @@ for (const curatedBy of ['nijika', 'system']) {
   draw({ curatedBy, reasonNote: '今晚只这一件', leadCompass: lead, curatedCards: [], workshopItems: [], shieldWhisper: { text: '' } });
 }
 
-// 每张卡都能「做完了 / 收起」；最上面那句话也能收起
-const full = draw({ curatedBy: 'nijika', reasonNote: '今晚只这一件', leadCompass: lead, curatedCards: [card], workshopItems: [handoff], shieldWhisper: { text: '' } });
-assert.ok(full.all.includes('[title=做完了]') && full.all.includes('[title=收起，先不看]') && full.all.includes('[title=收起这句话]'), full.all);
+// 每张卡都能「做完了 / 收起」；排布备注统一折进「台面记录」<details>，不再以绿点横条顶在首屏主卡上方
+const hasClass = (node, cls) => {
+  if (!node || typeof node !== 'object') return false;
+  if (String(node.attrs?.class || '').split(/\s+/).includes(cls)) return true;
+  return (node.kids || []).some((k) => hasClass(k, cls));
+};
+const findByClass = (node, cls) => {
+  if (!node || typeof node !== 'object') return null;
+  if (String(node.attrs?.class || '').split(/\s+/).includes(cls)) return node;
+  for (const k of node.kids || []) {
+    const hit = findByClass(k, cls);
+    if (hit) return hit;
+  }
+  return null;
+};
+const full = draw({ curatedBy: 'nijika', reasonNote: '晚上七点半。他五点就到家了，研究室那趟放副卡，不拿来催。', leadCompass: lead, curatedCards: [card], workshopItems: [handoff], shieldWhisper: { text: '' } });
+assert.ok(full.all.includes('[title=做完了]') && full.all.includes('[title=收起，先不看]') && full.all.includes('[title=台面记录]'), full.all);
+assert.equal(hasClass(full.view.root, 'sp-desk-whisper-bar'), false, '排布备注不应再以顶部横条压在主卡上方');
+const histNode = findByClass(full.view.root, 'sp-desk-history');
+assert.ok(histNode && histNode.tag === 'details' && !histNode.attrs.open, '台面记录默认折叠在 details 里');
+assert.ok(texts(histNode).join(' | ').includes('研究室那趟放副卡'), '排布备注保留在可展开的台面记录中');
+// 空备注时不造「自动整理的台面 / 手动整理的台面」套话，也不画空的台面记录
+const emptyNote = draw({ curatedBy: 'nijika', reasonNote: '', canRollback: false, leadCompass: lead, curatedCards: [], workshopItems: [], shieldWhisper: { text: '' } });
+assert.ok(!emptyNote.all.includes('自动整理的台面') && !emptyNote.all.includes('手动整理的台面') && !emptyNote.all.includes('[title=台面记录]'), emptyNote.all);
 
 // 「做完了」带字（只有一个 ✓ 看不出点了会怎样）；折叠栏写明是她做的，不和「做完了」撞意思
 assert.ok(full.all.includes('做完了 |') && full.all.includes('已提前准备') && !full.all.includes('我已经做了的'), full.all);
@@ -131,7 +152,7 @@ const codeNamed = draw({ curatedBy: 'system', leadCompass: lead, curatedCards: [
   workshopItems: [{ ...handoff, taskTitle: 'non-retryable rejection exits done', title: 'non-retryable rejection exits done' }] });
 assert.ok(codeNamed.all.includes('箱庭的一处改动') && !codeNamed.all.includes('non-retryable'), codeNamed.all);
 
-// 照着逐行改动写的两三句人话：卡片上最多放两条，这时不再贴它自己的那句说明；助手自己写了话就放她的
+// 照着逐行改动写的两三句人话：卡片上最多放两条，这时不再贴它自己的那句说明；虹夏自己写了话就放她的
 const withNotes = draw({ curatedBy: 'system', leadCompass: lead, curatedCards: [], shieldWhisper: { text: '' },
   workshopItems: [{ ...handoff, summary: longSaid, changeNotes: { changed: ['原来回的永远是一句写死的话，现在显示她真的回的话。', '第二条。', '第三条。'], notice: '打开新空间说一句话。' } }] });
 assert.ok(withNotes.all.includes('原来回的永远是一句写死的话，现在显示她真的回的话。') && withNotes.all.includes('第二条。'), withNotes.all);
@@ -143,20 +164,33 @@ assert.ok(herNote.all.includes('这份建议采纳。') && !herNote.all.includes
 // 有卡片时不标纯享：主位、精选、交付、护盾都还在，暗纱留给样式层
 const occupied = draw({ curatedBy: 'nijika', reasonNote: '今晚只这一件', leadCompass: lead, curatedCards: [card], workshopItems: [], shieldWhisper: { text: '已静默挡下 2 条打扰' }, sanctuaryPeek: { title: '待看电影刮刮卡', slug: 'movie', unseenCount: 0 } });
 assert.ok(!occupied.view.root.classList.contains('is-pure-wallpaper') && !occupied.view.root.classList.contains('is-empty-desk'), occupied.view.root.attrs.class);
-assert.ok(occupied.all.includes('把立牌寄掉') && occupied.all.includes('认证来电') && occupied.all.includes('已静默挡下 2 条打扰') && occupied.all.includes('自留地 · 待看电影刮刮卡'), occupied.all);
+assert.ok(occupied.all.includes('把立牌寄掉') && occupied.all.includes('认证来电') && occupied.all.includes('已静默挡下 2 条打扰') && !occupied.all.includes('自留地 · 待看电影刮刮卡'), occupied.all);
 assert.ok(!String(occupied.view.root.kids[0].attrs.class).includes('is-pure-wallpaper'), occupied.view.root.kids[0].attrs.class);
 
 // 只有程序塞的占位主卡（「现在没有等你定的事」）算空台面，不把这句话画出来
-const placeholder = draw({ curatedBy: 'system', leadCompass: { id: 'empty', kicker: '台面是空的', title: '现在没有等你定的事', whyNow: '', nextLabel: '跟助手说说话' }, curatedCards: [], workshopItems: [], shieldWhisper: { text: '' } });
+const placeholder = draw({ curatedBy: 'system', leadCompass: { id: 'empty', kicker: '台面是空的', title: '现在没有等你定的事', whyNow: '', nextLabel: '跟虹夏说说话' }, curatedCards: [], workshopItems: [], shieldWhisper: { text: '' } });
 assert.ok(placeholder.view.root.classList.contains('is-pure-wallpaper'), placeholder.view.root.attrs.class);
-assert.ok(!placeholder.all.includes('现在没有等你定的事') && !placeholder.all.includes('跟助手说说话') && !placeholder.all.includes('助手还没摆台面'), placeholder.all);
+assert.ok(!placeholder.all.includes('现在没有等你定的事') && !placeholder.all.includes('跟虹夏说说话') && !placeholder.all.includes('虹夏还没摆台面'), placeholder.all);
 const calm = draw({ curatedBy: 'system', leadCompass: { id: 'calm-desk', title: '现在没有等你定的事', whyNow: '' }, curatedCards: [], workshopItems: [] });
 assert.ok(calm.view.root.classList.contains('is-empty-desk') && !calm.all.includes('现在没有等你定的事'), calm.all);
 
-// 占位主卡旁边还有精选卡或交付卡：不算纯享，占位句和卡都留着，好让暗纱继续保证可读
-const beside = draw({ curatedBy: 'system', leadCompass: { id: 'empty', title: '现在没有等你定的事', whyNow: '' }, curatedCards: [card], workshopItems: [], shieldWhisper: { text: '' } });
+// 占位主卡旁边还有精选卡或实时工坊会话卡：不算纯享（暗纱继续保证可读），但绝不把「台面是空的 · 现在没有等你定的事」画成一张带收起按钮的主卡，直接展开真实卡片
+const beside = draw({ curatedBy: 'system', leadCompass: { id: 'empty', kicker: '台面是空的', title: '现在没有等你定的事', whyNow: '' }, curatedCards: [card], workshopItems: [], shieldWhisper: { text: '' } });
 assert.ok(!beside.view.root.classList.contains('is-pure-wallpaper'), beside.view.root.attrs.class);
-assert.ok(beside.all.includes('现在没有等你定的事') && beside.all.includes('认证来电'), beside.all);
+assert.ok(!beside.all.includes('现在没有等你定的事') && !beside.all.includes('台面是空的') && beside.all.includes('认证来电'), beside.all);
+assert.equal(beside.view.getTalkContext().title, '台面', '占位主卡标题不得污染台面对话上下文');
+const besideCardNode = findByClass(beside.view.root, 'sp-desk-row');
+assert.ok(besideCardNode && !besideCardNode.classList.contains('is-folded'), '无真实主卡时第一张真实卡片应默认展开');
+
+const liveThread = { id: 't3:71660d1b:thread-1', kind: 't3_thread', deliverableId: null, t3ThreadId: 'thread-1', environmentId: 'env-mac', environmentLabel: 'MacBook', project: '箱庭', title: '实机诊断会话', state: 'failed', stateShort: '出错了', stateWords: '出错了', summary: '连接已断开' };
+const besideLive = draw({ curatedBy: 'system', leadCompass: { id: 'empty', kicker: '台面是空的', title: '现在没有等你定的事', whyNow: '' }, curatedCards: [], workshopItems: [liveThread], shieldWhisper: { text: '' } });
+assert.ok(!besideLive.view.root.classList.contains('is-pure-wallpaper'), besideLive.view.root.attrs.class);
+assert.ok(!besideLive.all.includes('现在没有等你定的事') && besideLive.all.includes('实机诊断会话'), besideLive.all);
+const liveMarkBtn = findByClass(besideLive.view.root, 'sp-mark-btn');
+assert.ok(liveMarkBtn && typeof liveMarkBtn.attrs.onclick === 'function', '实时工坊会话卡应保留收起按钮');
+liveMarkBtn.attrs.onclick({ stopPropagation() {} });
+assert.deepEqual(besideLive.marked, [['t3:71660d1b:thread-1', 'hide']], '收起实时工坊会话卡应传出 t3:... 标识');
+
 const hanging = draw({ curatedBy: 'nijika', cleared: true, reasonNote: '今晚只这一件', leadCompass: null, curatedCards: [], workshopItems: [handoff], shieldWhisper: { text: '' } });
 assert.ok(!hanging.view.root.classList.contains('is-pure-wallpaper') && hanging.all.includes('修复新空间底部对话丢真回复'), hanging.all);
 assert.ok(!hanging.all.includes('这一版台面上的事你都处理了。'), hanging.all);
@@ -200,7 +234,7 @@ assert.ok(!/\[data-posture="observatory"\]:has\(\.is-pure-wallpaper\)/.test(css)
 console.log('ok');
 
 
-// 2026-11-15 需求说明：「点击拍板是去是留竟然是对话 我觉得这种就完全没有智能」
+// 2026-11-15 需求：「点击拍板是去是留竟然是对话 我觉得这种就完全没有智能」
 // 主卡关联了还在等你定的提案：选项就在卡上，「先做了的」写她查过的事；进对话的按钮写明会进对话，不再挂她起的「拍板……」
 const linkedLead = { ...lead, title: 'ChatGPT 团队订阅明天到期，看你要不要留', nextLabel: '拍板留还是停', halfStep: '查过现有账号余量了。',
   actionPayload: { kind: 'butler_item', item_id: 264 } };
@@ -229,4 +263,14 @@ assert.ok(plain.includes('到对话里聊这件事') && !plain.includes('看这�
 // 精选小卡关联了提案：一样就地给选项
 const curatedDecide = drawWith(deskOf(lead, [{ ...card, id: 'item:264', kind: 'decision', itemId: 264, actionLabel: '去定夺' }]), (id) => (String(id) === '264' ? pending : null));
 assert.ok(curatedDecide.includes('到期不续，改用现有个人号') && !curatedDecide.includes('去定夺'), curatedDecide);
+// 无预设选项的提问卡（action.type === 'inquire', options: []）：依然嵌入定事卡（卡内自带就地输入框），不再退回纯文本卡
+const openAskLead = { ...lead, id: 'item:432', title: '演示站的咨询表单，要不要真的发信', actionPayload: { kind: 'butler_item', item_id: 432 } };
+const openAskItem = { id: 432, kind: '叩问', title: '演示站的咨询表单，要不要真的发信', did: '已核对演示站表单。', options: [], action: { type: 'inquire', options: [] } };
+const openAskDeciding = drawWith(deskOf(openAskLead), (id) => (String(id) === '432' ? openAskItem : null));
+assert.ok(openAskDeciding.includes('已提前准备') && openAskDeciding.includes('已核对演示站表单'), `无选项叩问应嵌入台面就地回答：${openAskDeciding}`);
+// 聊天确认弹窗：/reply 传 answer 字段，且「以后再说」不被误路由到 /reply
+const chatModalSrc = readFileSync(new URL('../hakoniwa/static/space/chat-interact-modal.js', import.meta.url), 'utf8');
+assert.match(chatModalSrc,
+  /opt\.does\s*===\s*'answer'\s*\?\s*await post\([^\n]*\/reply`,\s*\{\s*answer:\s*opt\.label,\s*\.\.\.\(detail\.revision\s*\?\s*\{\s*expected_revision:\s*detail\.revision\s*\}\s*:\s*\{\}\)\s*\}\)\s*:\s*await post\([^\n]*\/decide`,\s*\{\s*decision:\s*opt\.does\s*\}\)/,
+  '只将 answer 送到 /reply；later 等任何决定由 /decide 接收');
 console.log('deskview scope + decide ok');

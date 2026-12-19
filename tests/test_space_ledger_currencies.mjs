@@ -39,6 +39,17 @@ function installDom() {
     replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
     addEventListener(type, fn) { (this._listeners[type] ||= []).push(fn); }
     remove() {}
+    get classList() {
+      const read = () => new Set(this.className.split(/\s+/).filter(Boolean));
+      const write = (set) => { this.className = [...set].join(' '); };
+      return {
+        add: (...names) => { const set = read(); names.forEach((x) => set.add(x)); write(set); },
+        remove: (...names) => { const set = read(); names.forEach((x) => set.delete(x)); write(set); },
+        contains: (name) => read().has(name),
+        toggle: (name, force) => { const set = read(); const on = force ?? !set.has(name); if (on) set.add(name); else set.delete(name); write(set); return on; },
+      };
+    }
+    contains(n) { return n === this || this.children.some((c) => c.contains(n)); }
     get textContent() {
       if (this.nodeType === 3) return this._text || '';
       return this.children.map((c) => c.textContent).join('');
@@ -1106,4 +1117,22 @@ test('没写下次扣款的订阅不进已排期日元总额', async () => {
   assert.ok(text.includes('¥611'));
   assert.ok(text.includes('¥73,440'));
   assert.ok(!text.includes('97,540'));
+});
+
+test('经济页合伙卡牌/自营生意KPI钻取按账本查orders-30d，且手机端流水明细列不溢出遮挡金额', async () => {
+  const { readFileSync } = await import('node:fs');
+  const obsSrc = readFileSync(new URL('../hakoniwa/static/space/observatory-view.js', import.meta.url), 'utf8');
+  const bizStart = obsSrc.indexOf('function renderBusinessBook(');
+  const bizEnd = obsSrc.indexOf('function renderMercariBoard(', bizStart);
+  assert.ok(bizStart > 0 && bizEnd > bizStart, '应找到 renderBusinessBook 定义');
+  const bizFn = obsSrc.slice(bizStart, bizEnd);
+  assert.ok(bizFn.includes("openCellarSheet({ kind, id: 'orders-30d'"), '业务账本 KPI 应按当前账本 kind 钻取 orders-30d');
+  assert.ok(!bizFn.includes("id: 'settled-30d'"), 'renderBusinessBook 不应再把合伙卡牌与自营生意混跳到旧 mercari settled-30d');
+
+  const css = readFileSync(new URL('../hakoniwa/static/space/space.css', import.meta.url), 'utf8');
+  const mobileBlockMatch = css.match(/@media\s*\(max-width:\s*640px\)\s*\{[^}]*\.sp-edit-grid-2[\s\S]*?\.sp-tx-main\s*\{([\s\S]*?)\}/);
+  assert.ok(mobileBlockMatch, 'space.css 应包含 <=640px 下的 .sp-tx-main 规则');
+  assert.match(mobileBlockMatch[1], /align-items:\s*stretch\s*;/, '手机端 .sp-tx-main 切竖排时必须 align-items: stretch，防止长备注横穿右侧金额');
+  const maxWidthMatch = css.match(/\.sp-tx-title,\s*\.sp-tx-meta\s*\{([\s\S]*?)\}/);
+  assert.ok(maxWidthMatch && /max-width:\s*100%\s*;/.test(maxWidthMatch[1]), '手机端 .sp-tx-title 与 .sp-tx-meta 须限制 max-width: 100%');
 });

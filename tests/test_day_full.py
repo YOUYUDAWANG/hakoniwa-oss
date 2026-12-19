@@ -34,6 +34,9 @@ async def test_day_full_has_the_whole_day(pool, clean):
         for text in ("组会改时间了吗", "【验收】这句不是他说的"):
             await c.execute("INSERT INTO chat_messages(thread_id, role, speaker, parts, status, created_at) VALUES ($1, 'user', 'user', $2, 'done', $3)",
                             tid, plain_chat._seal_parts(sealer, [{"type": "text", "text": text}]), noon)
+        role_tid = await c.fetchval("INSERT INTO chat_threads DEFAULT VALUES RETURNING id")
+        await c.execute("INSERT INTO persona_cards(id,card_sealed,thread_id) VALUES ($1,$2,$3)", 'card_'+'8'*24,sealer.seal('{}'),role_tid)
+        await c.execute("INSERT INTO chat_messages(thread_id,role,speaker,parts,status,created_at) VALUES ($1,'user','user',$2,'done',$3)",role_tid,plain_chat._seal_parts(sealer,[{'type':'text','text':'角色私密蓝书签'}]),noon)
     brain = SimpleNamespace(now_fn=lambda: datetime(2026, 11, 16, 12, tzinfo=TZ), today_fn=lambda: date(2026, 11, 16),
                             settings=SimpleNamespace(timezone="Asia/Tokyo"))
     st = SimpleNamespace(pool=pool, sealer=sealer, brain=brain, settings=brain.settings)
@@ -52,7 +55,7 @@ async def test_day_full_has_the_whole_day(pool, clean):
 async def test_context_says_which_data_is_old(pool, clean):
     """计划阶段 3.6：上下文带 freshness，旧了的、一条都没有的数据源列出来。"""
     async with pool.acquire() as c:
-        await c.execute("INSERT INTO machine_samples(node_id, sampled_at, cpu_pct) VALUES ('cloud_server', now() - interval '3 hours', 5)")
+        await c.execute("INSERT INTO machine_samples(node_id, sampled_at, cpu_pct) VALUES ('oci', now() - interval '3 hours', 5)")
     brain = SimpleNamespace(now_fn=lambda: datetime.now(TZ), today_fn=lambda: date.today(), settings=SimpleNamespace(timezone="Asia/Tokyo"))
     st = SimpleNamespace(pool=pool, sealer=Sealer(new_key()), brain=brain, settings=brain.settings)
     out = await nijika_mcp.nijika_context_op(st, Principal("key", "her", frozenset({"read", "sealed", "nijika"})))

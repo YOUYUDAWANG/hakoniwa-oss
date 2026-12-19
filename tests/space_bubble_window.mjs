@@ -1,4 +1,4 @@
-// 气泡是这段对话的小窗（2026-11-22，需求说明：「气泡和这个对话界面还是有点割裂」，看过方案后「就这样吧 开始做」）。
+// 气泡是这段对话的小窗（2026-11-22，需求：「气泡和这个对话界面还是有点割裂」，看过方案后「就这样吧 开始做」）。
 // 真浏览器里走一遍：
 // - 她先开口挂在左下角的那一句点「看看」：在气泡里展开、能直接回，不跳去整页对话；
 // - 呼出气泡接的是「当前这一段」（GET /api/chat/current），不是最近更新的那段；
@@ -43,7 +43,7 @@ const TYPES = { '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; char
 const text = (t) => [{ type: 'text', text: t }];
 const ago = (min) => new Date(Date.now() - min * 60_000).toISOString();
 
-// 两段对话：71 是他刚说过话的（当前这一段），64 是「助手找你」（她后来先开口写了两条，更新得更晚、标着未读）
+// 两段对话：71 是他刚说过话的（当前这一段），64 是「虹夏找你」（她后来先开口写了两条，更新得更晚、标着未读）
 const TRIP = '周六去镰仓的话，我看了一下：上午晴，下午三点以后转阴，海边风有点大。\n\n建议上午先去长谷寺和大佛，中午在小町通吃饭，下午回程前去鹤冈八幡宫。这样走不用折返。\n\n江之电周末人多，长谷那一站尽量十点前到。回来可以从镰仓站坐横须贺线，一趟到品川。\n\n要带的：一件薄外套、充电宝。相机可以带，寺里大多能拍。\n\n我把这几处按顺序放进周六的日历了，你看一眼时间合不合适。';
 const threads = new Map([
   [71, { id: 71, title: '周末去镰仓', updated_at: ago(2), unread: false, pin: null, archived: false, messages: [
@@ -56,7 +56,7 @@ const threads = new Map([
       { type: 'widget', id: 'w1', prompt: '坐哪一班？', state: 'open', options: [
         { value: 'shonan-0912', label: '9:12 湘南新宿线', style: 'primary' }, { value: 'yokosuka-0940', label: '9:40 横须贺线' }] }] },
   ] }],
-  [64, { id: 64, title: '助手找你', updated_at: ago(1), unread: true, pin: null, archived: false, messages: [
+  [64, { id: 64, title: '虹夏找你', updated_at: ago(1), unread: true, pin: null, archived: false, messages: [
     { id: 641, parent_id: null, role: 'user', status: 'done', parts: text('昨天那封信回了吗') },
     { id: 642, parent_id: 641, role: 'assistant', status: 'done', parts: text('回了，对方说周三前给答复。') },
     { id: 643, parent_id: 642, role: 'assistant', status: 'done', parts: text('演示站那四件我看过了，有三件得你点。') },
@@ -65,9 +65,10 @@ const threads = new Map([
   ] }],
 ]);
 const info = (t) => ({ id: t.id, title: t.title, model: '', archived: false, updated_at: t.updated_at, preview: '', unread: t.unread, pin: t.pin });
-const seen = { bubble: [], widget: [], opened: [], current: 0 };
+const seen = { bubble: [], widget: [], opened: [], current: 0, events: [], stopped: [] };
 let nextId = 900;
 let offerGiven = false;
+const liveStreams = new Map();   // assistantId -> { reply, threadId }
 
 function sse(res, events, gap = 260) {
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
@@ -135,8 +136,90 @@ const server = http.createServer(async (req, res) => {
     const t = threads.get(body.thread_id) || threads.get(71);
     const parent = t.messages[t.messages.length - 1].id;
     t.messages.forEach((m) => { if (m.role === 'user') m.at = m.at || ago(2); });
+    if (body.text === '长流式防闪烁测试') {
+      const user = { id: nextId++, parent_id: parent, role: 'user', status: 'done', parts: text(body.text), at: new Date().toISOString() };
+      const fullReply = '第一句已经记好了，下面我把今天要做的三件小事顺手排一下，保证流式吐字时气泡完全不闪烁。';
+      const her = { id: nextId++, parent_id: user.id, role: 'assistant', status: 'streaming', parts: [] };
+      t.messages.push(user, her);
+      t.updated_at = new Date().toISOString();
+      liveStreams.set(her.id, { reply: fullReply, threadId: t.id, her });
+      const parts = [
+        '第一句', '第一句已经记好了，', '第一句已经记好了，下面我把今天',
+        '第一句已经记好了，下面我把今天要做的三件小事',
+        '第一句已经记好了，下面我把今天要做的三件小事顺手排一下，',
+        fullReply,
+      ];
+      const writing = state => ['nijika', { message_id: her.id, text: '', status: '正在核对下一条…', steps: [],
+        ops: [{type: 'items', items: [{id: 5, state, title: '十点散步'}, {id: 6, state: 'ask', title: '待决定'}]}] }];
+      const evs = [
+        ['start', { thread: info(t), user, assistant: { id: her.id } }],
+        ['nijika', { message_id: her.id, text: '', said: '', status: '正在查记录…', steps: [], ops: [] }],
+        writing('done'), writing('done'), writing('undone'), writing('withdrawn'),
+        ...parts.map((p) => ['nijika', { message_id: her.id, text: p, said: '', status: '', steps: [], ops: [] }]),
+        ['done', { message: { ...her, status: 'done', parts: text(fullReply) } }],
+      ];
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
+      let i = 0;
+      const tick = () => {
+        if (i >= evs.length) { her.status = 'done'; her.parts = text(fullReply); res.end(); return; }
+        const [name, data] = evs[i++];
+        if (name === 'done') { her.status = 'done'; her.parts = text(fullReply); }
+        res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
+        setTimeout(tick, 70);
+      };
+      tick();
+      return;
+    }
+    if (body.text === '半路去整页测试') {
+      const user = { id: nextId++, parent_id: parent, role: 'user', status: 'done', parts: text(body.text), at: new Date().toISOString() };
+      const fullReply = '这一句在气泡里发出去，切到整页后完整接住啦。';
+      const her = { id: nextId++, parent_id: user.id, role: 'assistant', status: 'streaming', parts: text('这一句在气泡里') };
+      t.messages.push(user, her);
+      t.updated_at = new Date().toISOString();
+      liveStreams.set(her.id, { reply: fullReply, threadId: t.id, her });
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
+      res.write(`event: start\ndata: ${JSON.stringify({ thread: info(t), user, assistant: { id: her.id } })}\n\n`);
+      res.write(`event: nijika\ndata: ${JSON.stringify({ message_id: her.id, text: '这一句在气泡里', said: '', status: '', steps: [], ops: [] })}\n\n`);
+      const timer = setTimeout(() => {
+        her.status = 'done';
+        her.parts = text(fullReply);
+        if (!res.writableEnded) {
+          res.write(`event: done\ndata: ${JSON.stringify({ message: her })}\n\n`);
+          res.end();
+        }
+      }, 2500);
+      req.on('close', () => clearTimeout(timer));
+      return;
+    }
     turn(res, t, parent, body.text, '好，周六早上七点半我叫你。', [{ type: 'mention', page: 'calendar', label: '日历' }]);
     t.messages[t.messages.length - 2].at = new Date().toISOString();
+    return;
+  }
+  const evm = url.pathname.match(/^\/api\/chat\/messages\/(\d+)\/events$/);
+  if (evm && req.method === 'GET') {
+    const mid = Number(evm[1]);
+    seen.events.push(mid);
+    const live = liveStreams.get(mid);
+    if (!live) { json({ detail: '没有这条流' }, 404); return; }
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
+    const t1 = setTimeout(() => {
+      if (!res.writableEnded) res.write(`event: nijika\ndata: ${JSON.stringify({ message_id: mid, text: live.reply.slice(0, 12), said: '', status: '', steps: [], ops: [] })}\n\n`);
+    }, 80);
+    const t2 = setTimeout(() => {
+      live.her.status = 'done';
+      live.her.parts = text(live.reply);
+      if (!res.writableEnded) {
+        res.write(`event: done\ndata: ${JSON.stringify({ message: live.her })}\n\n`);
+        res.end();
+      }
+    }, 180);
+    req.on('close', () => { clearTimeout(t1); clearTimeout(t2); });
+    return;
+  }
+  const stopm = url.pathname.match(/^\/api\/chat\/messages\/(\d+)\/stop$/);
+  if (stopm && req.method === 'POST') {
+    seen.stopped.push(Number(stopm[1]));
+    json({ ok: true });
     return;
   }
   const wid = url.pathname.match(/^\/api\/chat\/messages\/(\d+)\/widget$/);
@@ -160,8 +243,8 @@ const server = http.createServer(async (req, res) => {
         lead_compass: {
           id: 'lead-rent',
           kicker: '眼下先盯一件',
-          title: '下周三示例大学发表的消融实验三列对照表',
-          why_now: '示例联系人干事刚确认你是第 3 顺位，15 分钟发表加 5 分钟提问，先把三列实验数字补齐，周二晚上好排练一遍。',
+          title: '下周三及川研发表的消融实验三列对照表',
+          why_now: '佐藤干事刚确认你是第 3 顺位，15 分钟发表加 5 分钟提问，先把三列实验数字补齐，周二晚上好排练一遍。',
           half_step: '已经把模板和已有两组指标放进手稿夹。',
         },
         curated_cards: [
@@ -185,7 +268,7 @@ const server = http.createServer(async (req, res) => {
   }
   if (url.pathname === '/api/music') {
     const albums = Array.from({ length: 6 }, (_, i) => ({
-      id: `alb-${i + 1}`, name: `夜航专辑 ${i + 1}`, artist: '示例乐队', year: 2024, songCount: 10,
+      id: `alb-${i + 1}`, name: `夜航专辑 ${i + 1}`, artist: '结束乐队', year: 2024, songCount: 10,
     }));
     const playlists = Array.from({ length: 6 }, (_, i) => ({
       id: `pl-${i + 1}`, name: `夜间歌单 ${i + 1}`, songCount: 12 + i,
@@ -196,7 +279,7 @@ const server = http.createServer(async (req, res) => {
         recent: albums,
         newest: albums,
         frequent: albums,
-        starred_songs: [{ id: 's1', title: '星座になれたら', artist: '示例乐队', duration: 258 }],
+        starred_songs: [{ id: 's1', title: '星座になれたら', artist: '結束バンド', duration: 258 }],
         playlists,
       },
     });
@@ -206,7 +289,7 @@ const server = http.createServer(async (req, res) => {
     json({
       style: 'balanced',
       styles: [{ id: 'balanced', label: '平衡', hint: '熟歌与新歌混着放' }],
-      daily: { songs: [{ id: 's1', title: '星座になれたら', artist: '示例乐队', duration: 258, why: '今天适合听点轻快的' }] },
+      daily: { songs: [{ id: 's1', title: '星座になれたら', artist: '結束バンド', duration: 258, why: '今天适合听点轻快的' }] },
       fresh: { songs: [] },
     });
     return;
@@ -248,20 +331,20 @@ try {
   await page.locator('.sp-her-line-btn.is-primary').click();
   await page.waitForSelector('.sp-chat-bubble:not([hidden]) .sp-turn', { timeout: 5000 });
   assert.equal(await posture(page), 'desk', '点「看看」不离开台面');
-  assert.ok(seen.opened.includes(64), '取了「助手找你」那一段（服务端顺手记成看过）');
+  assert.ok(seen.opened.includes(64), '取了「虹夏找你」那一段（服务端顺手记成看过）');
   const her = await turnsShown(page);
   assert.deepEqual(her, ['她:幻惑的绮星那三张，黑猫写', '她:郭子豪请你进他的工作空间'], `她连着先开口的只摆最后两条：${her}`);
-  assert.match(await page.locator('.sp-chat-thread-label').textContent(), /助手找你/);
+  assert.match(await page.locator('.sp-chat-thread-label').textContent(), /虹夏找你/);
   assert.match(await page.locator('.sp-chat-thread-earlier').textContent(), /前面 3 句/);
   assert.ok(await page.evaluate(() => document.activeElement?.classList.contains('sp-omni-input')), '光标在输入框里，直接能回');
-  await page.waitForFunction(() => !document.querySelector('.sp-tab-dot'), null, { timeout: 5000 }).catch(() => assert.fail('看过以后顶栏的未读点还在'));
+  await page.waitForFunction(() => !document.querySelector('.sp-tab-dot:not([hidden])'), null, { timeout: 5000 }).catch(() => assert.fail('看过以后顶栏的未读点还在'));
   await shot(page, '2-her-line-open-in-bubble.png');
   await page.keyboard.press('Escape');
   await page.keyboard.press('Escape');
   await wait(200);
   assert.ok(!(await page.evaluate(() => document.querySelector('.hk-space-root').classList.contains('is-chat-summoned'))), '两下 Esc 收起气泡');
 
-  // —— 呼出气泡：接的是「当前这一段」（他最后说过话的那段），不是更新得更晚的「助手找你」 ——
+  // —— 呼出气泡：接的是「当前这一段」（他最后说过话的那段），不是更新得更晚的「虹夏找你」 ——
   // 上一步点「看看」后的一分钟里气泡认的是那一段；这里新开一页，等于他隔了一会儿再呼出
   const page2 = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
   page2.on('pageerror', (e) => errors.push(String(e)));
@@ -324,9 +407,11 @@ try {
   assert.equal(await page2.locator('.ask-input').getAttribute('placeholder'), '说点什么…');
   await shot(page2, '9-full-page-same-thread.png');
 
-  // —— 按返回：回到台面，气泡还摆着这一段 ——
-  await page2.keyboard.press('Escape');   // 第一下离开输入框
-  await page2.keyboard.press('Escape');   // 第二下回到进来之前的那一页
+  // —— 按返回：回到台面，气泡还摆着这一段（48af6b90 取消自动抢焦点后，若未聚焦输入框则一下 Esc 直接回台面） ——
+  if (await page2.evaluate(() => document.activeElement?.classList?.contains('ask-input'))) {
+    await page2.keyboard.press('Escape');   // 第一下离开输入框
+  }
+  await page2.keyboard.press('Escape');     // 回到进来之前的那一页
   await page2.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'desk', null, { timeout: 5000 });
   await page2.waitForSelector('.sp-chat-bubble:not([hidden]) .sp-turn', { timeout: 5000 });
   const back = await turnsShown(page2);
@@ -340,8 +425,8 @@ try {
   await boot(page3, '#/space/talk');
   await page3.waitForFunction(() => /七点半我叫你/.test(document.querySelector('.ask-col')?.textContent || ''), null, { timeout: 15000 })
     .catch(() => assert.fail('整页对话没有落在他最后说过话的那一段'));
-  // 他自己后点开的不被抢走：点开「助手找你」，切走再回来还是它
-  await page3.locator('.ask-row-title', { hasText: /^助手找你$/ }).click();
+  // 他自己后点开的不被抢走：点开「虹夏找你」，切走再回来还是它
+  await page3.locator('.ask-row-title', { hasText: /^虹夏找你$/ }).click();
   await page3.waitForFunction(() => /工作空间/.test(document.querySelector('.ask-col')?.textContent || ''), null, { timeout: 5000 });
   await page3.evaluate(() => { location.hash = '#/space/desk'; });
   await page3.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'desk');
@@ -401,13 +486,13 @@ try {
   assert.ok(parseFloat(zoom.dur) <= 0.25, `过渡太长（要短、不拖）：${zoom.dur}`);
   assert.ok(!zoom.stillMarked && zoom.settled === 'none' && !zoom.sideways, `过渡走完没收干净：${JSON.stringify(zoom)}`);
   // 之后在列表里换一段对话：不再跟着动
-  await moving.locator('.ask-row-title', { hasText: /^助手找你$/ }).click();
+  await moving.locator('.ask-row-title', { hasText: /^虹夏找你$/ }).click();
   await wait(400);
   assert.equal(await moving.evaluate(() => window.__zoom.started), 1, '换一段对话也放了一遍放大的过渡');
   await shot(moving, '14-zoom-settled.png');
 
-  // —— 仅呼出说话栏（is-chat-summoned 且 drawerOpen=false）：被输入栏或 .sp-omni-idle-hint 压到的舞台块必须退让，播放条不误藏，收起恢复 ——
-  async function checkSummonedRecede(label, viewport, setupMode) {
+  // —— 呼出说话栏（is-chat-summoned 且 drawerOpen=false）：不再用 .is-under-bubble 隐藏舞台块；听歌页播放条通过 --sp-dock-lift 避让不压住播控 ——
+  async function checkSummonedNonIntrusive(label, viewport, setupMode) {
     const p = await browser.newPage({ viewport, reducedMotion: 'reduce' });
     p.on('pageerror', (e) => errors.push(`${label}: ${e}`));
     if (setupMode === 'music-library') {
@@ -420,42 +505,14 @@ try {
 
     if (setupMode === 'desk') {
       await p.waitForSelector('.sp-desk-foot', { timeout: 8000 });
-      // 确保底部静音摘要正好落在说话栏和提示行的纵坐标带上，模拟真实叠压场景
-      await p.evaluate(() => {
-        const foot = document.querySelector('.sp-desk-foot');
-        const col = document.querySelector('.sp-desk-column');
-        if (col && foot) {
-          const need = Math.max(0, (window.innerHeight - 110) - foot.getBoundingClientRect().top);
-          if (need > 0) foot.style.marginTop = `${Math.round(need)}px`;
-        }
-      });
     } else if (setupMode === 'music-library') {
-      await p.waitForSelector('.spm-root[data-mode="library"] .spm-bar', { timeout: 8000 });
+      await p.waitForSelector('.spm-root[data-mode="library"] .sp-vinyl-pod', { timeout: 8000 });
       await p.waitForSelector('.spm-sect h2', { timeout: 8000 });
-      // 把「最近在听」和左栏「喜欢的歌」滚到说话栏 / 提示行会压到的位置
-      await p.evaluate(() => {
-        const dockBottom = window.innerWidth <= 720 ? 146 : 82;
-        const targetY = window.innerHeight - dockBottom - 95;
-        const recent = [...document.querySelectorAll('.spm-sect')].find((s) => /最近在听/.test(s.textContent || ''));
-        const pageEl = document.querySelector('.spm-page');
-        if (recent && pageEl) {
-          const cur = recent.getBoundingClientRect().top;
-          if (cur < targetY) recent.style.marginTop = `${Math.round(targetY - cur)}px`;
-        }
-        if (window.innerWidth > 720) {
-          const liked = [...document.querySelectorAll('.spm-side .spm-nav')].find((b) => /喜欢的歌/.test(b.textContent || ''));
-          if (liked) {
-            const cur = liked.getBoundingClientRect().top;
-            if (cur < targetY) liked.style.marginTop = `${Math.round(targetY - cur)}px`;
-          }
-        }
-      });
     } else if (setupMode === 'music-clean') {
       await p.waitForSelector('.spm-root[data-mode="clean"] .sp-vinyl-pod', { timeout: 8000 });
     }
     await wait(120);
 
-    // 通过顶栏「打开对话」按钮呼出说话栏（仅呼出，不展开回复气泡）
     await p.locator('.sp-chat-toggle').click();
     await p.waitForFunction(() => document.querySelector('.hk-space-root')?.classList.contains('is-chat-summoned'), null, { timeout: 5000 });
     await p.waitForFunction(() => /接着「周末去镰仓」/.test(document.querySelector('.sp-omni-idle-hint')?.textContent || ''), null, { timeout: 5000 });
@@ -465,13 +522,12 @@ try {
       const root = document.querySelector('.hk-space-root');
       const bubble = document.querySelector('.sp-chat-bubble');
       const bar = document.querySelector('.sp-omni-bar');
-      const hint = document.querySelector('.sp-omni-idle-hint');
       const rectOf = (el) => {
         if (!el) return null;
         const r = el.getBoundingClientRect();
         return { top: Math.round(r.top), bottom: Math.round(r.bottom), left: Math.round(r.left), right: Math.round(r.right), w: Math.round(r.width), h: Math.round(r.height) };
       };
-      const hiddenInfo = (el) => {
+      const visibleInfo = (el) => {
         if (!el) return null;
         const c = getComputedStyle(el);
         return {
@@ -486,19 +542,16 @@ try {
         bubbleOpen: root.classList.contains('is-bubble-open'),
         bubbleHidden: Boolean(bubble?.hidden),
         bar: rectOf(bar),
-        hint: hint && !hint.hidden ? rectOf(hint) : null,
         underCount: document.querySelectorAll('.is-under-bubble').length,
       };
       if (mode === 'desk') {
-        out.foot = hiddenInfo(document.querySelector('.sp-desk-foot'));
+        out.foot = visibleInfo(document.querySelector('.sp-desk-foot'));
       } else if (mode === 'music-library') {
         const recent = [...document.querySelectorAll('.spm-sect')].find((s) => /最近在听/.test(s.textContent || ''));
-        const liked = [...document.querySelectorAll('.spm-side .spm-nav')].find((b) => /喜欢的歌/.test(b.textContent || ''));
-        out.recent = hiddenInfo(recent);
-        out.liked = hiddenInfo(liked);
-        out.playerBar = hiddenInfo(document.querySelector('.spm-bar'));
+        out.recent = visibleInfo(recent);
+        out.playerBar = visibleInfo(document.querySelector('.sp-vinyl-pod'));
       } else if (mode === 'music-clean') {
-        out.vinylPod = hiddenInfo(document.querySelector('.sp-vinyl-pod'));
+        out.vinylPod = visibleInfo(document.querySelector('.sp-vinyl-pod'));
       }
       return out;
     }, setupMode);
@@ -506,56 +559,37 @@ try {
     assert.equal(state.summoned, true, `${label}: 说话栏未呼出`);
     assert.equal(state.bubbleOpen, false, `${label}: 回复气泡不应展开`);
     assert.equal(state.bubbleHidden, true, `${label}: 回复气泡节点应保持 hidden`);
+    assert.equal(state.underCount, 0, `${label}: 不应再用 .is-under-bubble 隐藏舞台内容：${JSON.stringify(state)}`);
 
     if (setupMode === 'desk') {
-      assert.ok(state.foot?.marked && state.foot.opacity === '0' && state.foot.pointerEvents === 'none',
-        `${label}: 底部静音摘要被压住却未退让：${JSON.stringify(state)}`);
+      assert.ok(state.foot && !state.foot.marked && state.foot.opacity === '1' && state.foot.pointerEvents !== 'none',
+        `${label}: 底部静音摘要不应被隐藏或禁用：${JSON.stringify(state)}`);
     } else if (setupMode === 'music-library') {
-      assert.ok(state.recent?.marked && state.recent.opacity === '0',
-        `${label}: 「最近在听」被压住却未退让：${JSON.stringify(state)}`);
-      if (viewport.width > 720) {
-        assert.ok(state.liked?.marked && state.liked.opacity === '0',
-          `${label}: 左栏「喜欢的歌」被压住却未退让：${JSON.stringify(state)}`);
-      }
+      assert.ok(state.recent && !state.recent.marked && state.recent.opacity === '1',
+        `${label}: 「最近在听」不应被隐藏：${JSON.stringify(state)}`);
       assert.ok(state.playerBar && !state.playerBar.marked && state.playerBar.opacity === '1' && state.playerBar.pointerEvents !== 'none',
-        `${label}: 底部播放条被误隐藏了：${JSON.stringify(state)}`);
-      // 确认播放条在真实点击路径上仍然可点
-      const barTop = state.playerBar.rect.top;
-      assert.ok(barTop >= state.bar.bottom - 1, `${label}: 说话栏压到了播放条上：bar=${JSON.stringify(state.bar)} player=${JSON.stringify(state.playerBar.rect)}`);
+        `${label}: 底部播放条不应被隐藏：${JSON.stringify(state)}`);
+      assert.ok(state.playerBar.rect.top >= state.bar.bottom - 1,
+        `${label}: 说话栏压到了播放条上：bar=${JSON.stringify(state.bar)} player=${JSON.stringify(state.playerBar.rect)}`);
     } else if (setupMode === 'music-clean') {
       assert.ok(state.vinylPod && !state.vinylPod.marked && state.vinylPod.opacity === '1' && state.vinylPod.pointerEvents !== 'none',
-        `${label}: 清爽模式唱机舱被误隐藏了：${JSON.stringify(state)}`);
+        `${label}: 清爽模式唱机舱不应被隐藏：${JSON.stringify(state)}`);
     }
     await shot(p, `summoned-${label}.png`);
 
-    // 收起说话栏：避让态必须全部清除，底层块恢复可见
     await p.keyboard.press('Escape');
     await p.waitForFunction(() => !document.querySelector('.hk-space-root')?.classList.contains('is-chat-summoned'), null, { timeout: 5000 });
-    await wait(120);
-    const after = await p.evaluate((mode) => {
-      const target = mode === 'desk'
-        ? document.querySelector('.sp-desk-foot')
-        : mode === 'music-library'
-          ? [...document.querySelectorAll('.spm-sect')].find((s) => /最近在听/.test(s.textContent || ''))
-          : document.querySelector('.sp-vinyl-pod');
-      return {
-        underCount: document.querySelectorAll('.is-under-bubble').length,
-        opacity: target ? getComputedStyle(target).opacity : null,
-      };
-    }, setupMode);
-    assert.equal(after.underCount, 0, `${label}: 收起说话栏后仍残留 .is-under-bubble：${JSON.stringify(after)}`);
-    assert.equal(after.opacity, '1', `${label}: 收起说话栏后底层块未恢复可见：${JSON.stringify(after)}`);
     await p.close();
   }
 
-  await checkSummonedRecede('desk-1280', { width: 1280, height: 800 }, 'desk');
-  await checkSummonedRecede('desk-390', { width: 390, height: 844 }, 'desk');
-  await checkSummonedRecede('music-lib-1280', { width: 1280, height: 800 }, 'music-library');
-  await checkSummonedRecede('music-lib-390', { width: 390, height: 844 }, 'music-library');
-  await checkSummonedRecede('music-clean-1280', { width: 1280, height: 800 }, 'music-clean');
-  await checkSummonedRecede('music-clean-390', { width: 390, height: 844 }, 'music-clean');
+  await checkSummonedNonIntrusive('desk-1280', { width: 1280, height: 800 }, 'desk');
+  await checkSummonedNonIntrusive('desk-390', { width: 390, height: 844 }, 'desk');
+  await checkSummonedNonIntrusive('music-lib-1280', { width: 1280, height: 800 }, 'music-library');
+  await checkSummonedNonIntrusive('music-lib-390', { width: 390, height: 844 }, 'music-library');
+  await checkSummonedNonIntrusive('music-clean-1280', { width: 1280, height: 800 }, 'music-clean');
+  await checkSummonedNonIntrusive('music-clean-390', { width: 390, height: 844 }, 'music-clean');
 
-  // —— 说话栏开着时（drawerOpen=false）滚动、窗口改尺寸、带非空 .sp-talk-tray、切页：退让随动，收起归零 ——
+  // —— 说话栏开着时滚动、窗口改尺寸、切页：零 .is-under-bubble 隐藏，听歌播放条始终不被压住 ——
   {
     const dyn = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' });
     dyn.on('pageerror', (e) => errors.push(`dyn: ${e}`));
@@ -566,78 +600,231 @@ try {
     await dyn.waitForFunction(() => /接着「周末去镰仓」/.test(document.querySelector('.sp-omni-idle-hint')?.textContent || ''), null, { timeout: 5000 });
     await wait(120);
 
-    // 1) 滚动曲库主区：把「新入库」滚进说话栏覆盖区，它要退让；「最近在听」滚到上面后恢复可见
     await dyn.evaluate(() => {
       const p = document.querySelector('.spm-page');
       if (p) p.scrollTop = 320;
     });
-    await wait(180);
-    const afterScroll = await dyn.evaluate(() => {
-      const boxTop = document.querySelector('.sp-omni-idle-hint')?.getBoundingClientRect().top ?? 9999;
-      const barBot = document.querySelector('.sp-omni-bar')?.getBoundingClientRect().bottom ?? 0;
-      const sects = [...document.querySelectorAll('.spm-sect')].map((s) => {
-        const r = s.getBoundingClientRect();
-        return {
-          title: s.querySelector('h2')?.textContent?.trim() || '',
-          overlaps: r.bottom > boxTop - 10 && r.top < barBot,
-          marked: s.classList.contains('is-under-bubble'),
-        };
-      });
-      const playerMarked = Boolean(document.querySelector('.spm-bar')?.classList.contains('is-under-bubble'));
-      return { sects, playerMarked };
-    });
-    assert.equal(afterScroll.playerMarked, false, `滚动后播放条被误藏：${JSON.stringify(afterScroll)}`);
-    for (const s of afterScroll.sects) {
-      if (s.overlaps) assert.equal(s.marked, true, `滚动后被压到的「${s.title}」没退让：${JSON.stringify(afterScroll)}`);
-    }
-
-    // 2) 非空 .sp-talk-tray：把托盘撑高后，上方新被压到的块也要退让
-    const trayProbe = await dyn.evaluate(async () => {
-      const tray = document.querySelector('.sp-omni-dock > .sp-talk-tray');
-      const stage = document.querySelector('.spm-page');
-      const probe = document.createElement('div');
-      probe.className = 'spm-tray-probe';
-      probe.textContent = 'tray-probe';
-      probe.style.cssText = 'position:fixed;left:40px;width:200px;height:28px;';
-      // 先插在说话栏和提示行正上方 28px 处（空托盘时不被压到）
-      const hintTop = document.querySelector('.sp-omni-idle-hint').getBoundingClientRect().top;
-      probe.style.top = `${Math.round(hintTop - 42)}px`;
-      stage.append(probe);
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-      const before = probe.classList.contains('is-under-bubble');
-      const chip = document.createElement('span');
-      chip.className = 'sp-talk-file';
-      chip.style.height = '44px';
-      chip.textContent = '小票.png';
-      tray.append(chip);
-      window.dispatchEvent(new Event('resize'));
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-      const after = probe.classList.contains('is-under-bubble');
-      chip.remove();
-      probe.remove();
-      return { before, after };
-    });
-    assert.equal(trayProbe.before, false, `空托盘时不该提前藏上方块：${JSON.stringify(trayProbe)}`);
-    assert.equal(trayProbe.after, true, `非空 .sp-talk-tray 压到上方块时未退让：${JSON.stringify(trayProbe)}`);
-
-    // 3) 窗口缩放：变矮后顶部靠下的块被压到并退让，播放条仍不误藏
+    await wait(160);
     await dyn.setViewportSize({ width: 1280, height: 640 });
     await wait(160);
     const resized = await dyn.evaluate(() => ({
       under: document.querySelectorAll('.is-under-bubble').length,
-      playerMarked: Boolean(document.querySelector('.spm-bar')?.classList.contains('is-under-bubble')),
+      playerTop: Math.round(document.querySelector('.sp-vinyl-pod')?.getBoundingClientRect().top ?? 0),
+      barBottom: Math.round(document.querySelector('.sp-omni-bar')?.getBoundingClientRect().bottom ?? 9999),
     }));
-    assert.ok(resized.under > 0 && !resized.playerMarked, `缩放后退让异常：${JSON.stringify(resized)}`);
+    assert.equal(resized.under, 0, `滚动/缩放后出现了 .is-under-bubble：${JSON.stringify(resized)}`);
+    assert.ok(resized.playerTop >= resized.barBottom - 1, `缩放后说话栏压到了播放条：${JSON.stringify(resized)}`);
 
-    // 4) 切页到台面并收起说话栏：切页后退让仍在生效，收起后全部清零
     await dyn.evaluate(() => { location.hash = '#/space/desk'; });
     await dyn.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'desk', null, { timeout: 5000 });
-    await wait(150);
+    await wait(120);
     await dyn.keyboard.press('Escape');
     await dyn.waitForFunction(() => !document.querySelector('.hk-space-root')?.classList.contains('is-chat-summoned'), null, { timeout: 5000 });
-    await wait(100);
-    assert.equal(await dyn.evaluate(() => document.querySelectorAll('.is-under-bubble').length), 0, '切页收起后残留 .is-under-bubble');
     await dyn.close();
+  }
+
+  // —— 2026-12-01 回归 1：正常动画下多 chunk 流式回复零闪烁（spTurnIn 只播首次入场，不重建 .sp-turn） ——
+  {
+    const smooth = await browser.newPage({ viewport: { width: 1440, height: 900 } });   // 开启完整动画
+    smooth.on('pageerror', (e) => errors.push(`smooth: ${e}`));
+    await boot(smooth, '#/space/desk');
+    await smooth.evaluate(() => {
+      window.__streamStats = { anims: 0, added: 0, receipts: [] };
+      document.addEventListener('animationstart', (e) => {
+        if (e.animationName === 'spTurnIn') window.__streamStats.anims += 1;
+      }, true);
+      const stream = document.querySelector('.sp-chat-stream');
+      new MutationObserver((muts) => {
+        for (const m of muts) window.__streamStats.added += m.addedNodes.length;
+      }).observe(stream, { childList: true });
+      new MutationObserver(() => {
+        const turn = stream.querySelector('.sp-turn.is-nijika.is-pending');
+        if (!turn) return;
+        const text = [...turn.querySelectorAll('.sp-turn-record')].map(n => n.innerText).join('|');
+        const seen = window.__streamStats.receipts;
+        if (seen.at(-1) !== text) seen.push(text);
+      }).observe(stream, { childList: true, subtree: true });
+    });
+    await smooth.keyboard.press('Meta+k');
+    await smooth.waitForFunction(() => /接着「周末去镰仓」/.test(document.querySelector('.sp-omni-idle-hint')?.textContent || ''), null, { timeout: 5000 });
+    await smooth.locator('.sp-omni-input').fill('长流式防闪烁测试');
+    await smooth.keyboard.press('Enter');
+    await smooth.waitForFunction(() => /保证流式吐字时气泡完全不闪烁/.test(document.querySelector('.sp-chat-bubble')?.textContent || ''), null, { timeout: 8000 });
+    await wait(250);
+    const st = await smooth.evaluate(() => window.__streamStats);
+    assert.deepEqual(st.receipts, ['', '已记下：十点散步', '已撤销：十点散步', ''], '仅显示已落地的事项；重复、撤销、失效按整份快照替换');
+    assert.ok(st.anims <= 2 && st.added === 2, `流式回复仍触发了节点重建或重复入场闪烁：${JSON.stringify(st)}`);
+    await smooth.close();
+  }
+
+  // —— 2026-12-01 回归 2：气泡流式回复中途点「整页」，气泡静默放手（不发 /stop），整页无缝接住实时流 ——
+  {
+    const mid = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
+    mid.on('pageerror', (e) => errors.push(`mid: ${e}`));
+    await boot(mid, '#/space/desk');
+    await mid.keyboard.press('Meta+k');
+    await mid.waitForFunction(() => /接着「周末去镰仓」/.test(document.querySelector('.sp-omni-idle-hint')?.textContent || ''), null, { timeout: 5000 });
+    const stoppedBefore = seen.stopped.length;
+    await mid.locator('.sp-omni-input').fill('半路去整页测试');
+    await mid.keyboard.press('Enter');
+    await mid.waitForFunction(() => /这一句在气泡里/.test(document.querySelector('.sp-chat-bubble')?.textContent || ''), null, { timeout: 5000 });
+    await mid.locator('.sp-omni-hist-btn').click();
+    await mid.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'talk', null, { timeout: 5000 });
+    await mid.waitForFunction(() => /切到整页后完整接住啦/.test(document.querySelector('.ask-col')?.textContent || ''), null, { timeout: 10000 });
+    assert.equal(seen.stopped.length, stoppedBefore, '交接给整页时误向服务端发了 /stop');
+
+    // —— 2026-12-01 回归 3：在整页切到「虹夏找你」（64），离开后有正在 streaming 的回复，切去台面呼出气泡自动接住同一段并续接实时流 ——
+    await mid.locator('.ask-row-title', { hasText: /^虹夏找你$/ }).click();
+    await mid.waitForFunction(() => /工作空间/.test(document.querySelector('.ask-col')?.textContent || ''), null, { timeout: 5000 });
+    const t64 = threads.get(64);
+    const last64 = t64.messages[t64.messages.length - 1];
+    const u64 = { id: nextId++, parent_id: last64.id, role: 'user', status: 'done', parts: text('帮我再核一眼'), at: new Date().toISOString() };
+    const a64 = { id: nextId++, parent_id: u64.id, role: 'assistant', status: 'streaming', parts: [] };
+    const full64 = '全屏切回台面气泡也接住了，正在实时把结果发给你。';
+    t64.messages.push(u64, a64);
+    t64.updated_at = new Date().toISOString();
+    liveStreams.set(a64.id, { reply: full64, threadId: 64, her: a64 });
+
+    // 点顶栏切回台面（非 Esc 返回，走 syncFromPage 同步）再按 ⌘K 呼出气泡：直接跟到整页刚才看的 64，并自动接听流式回复直到完成
+    await mid.locator('.sp-posture-tab[data-posture-tab="desk"]').click();
+    await mid.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'desk', null, { timeout: 5000 });
+    await mid.keyboard.press('Meta+k');
+    await mid.waitForFunction(() => /全屏切回台面气泡也接住了/.test(document.querySelector('.sp-chat-bubble')?.textContent || ''), null, { timeout: 8000 });
+    assert.match(await mid.locator('.sp-chat-thread-label').textContent(), /虹夏找你/);
+    await mid.close();
+  }
+
+  // 工坊答卡回执未知，两个网页入口都保留禁用态，只有读回 open 才重新给出按钮。
+  {
+    const t = threads.get(71);
+    const card = { type: 'widget', id: 't3-receipt', prompt: '核对工坊回执',
+      state: 'open', dismiss_on_move_on: false, allow_custom: false,
+      t3_target: { thread_id: 'local-fixture', request_id: 'fixture-question' },
+      options: [{ value: 'continue', label: '继续工坊' }] };
+    const message = { id: nextId++, parent_id: t.messages.at(-1).id,
+      role: 'assistant', status: 'done', parts: [...text('工坊等你答复。'), card] };
+    t.messages.push(message);
+
+    const bubble = await browser.newPage({ reducedMotion: 'reduce' });
+    await boot(bubble, '#/space');
+    await bubble.keyboard.press('Meta+k');
+    await bubble.locator('.sp-omni-idle-hint').click();
+    const submitURL = `**/api/chat/messages/${message.id}/widget`;
+    await bubble.route(submitURL, (route) => route.abort('connectionreset'));
+    await bubble.getByRole('button', { name: '继续工坊' }).click();
+    await bubble.getByText('暂时无法确认回答是否送达，请刷新对话或到工坊核验。').waitFor();
+    assert.equal(await bubble.getByRole('button', { name: '继续工坊' }).count(), 0);
+    await shot(bubble, '15-bubble-workshop-receipt.png');
+    await bubble.close();
+
+    const ask = await browser.newPage({ reducedMotion: 'reduce' });
+    await boot(ask, '#/space/talk');
+    // 直达整页对话默认打开新话题，先明确进入包含这张答卡的会话。
+    const thread = ask.locator('.ask-row').filter({ hasText: '周末去镰仓' }).first();
+    await thread.click();
+    const button = ask.getByRole('button', { name: '继续工坊' });
+    await button.waitFor();
+    let answer = 'offline';
+    let reads = 0;
+    await ask.route('**/api/chat/threads/71?*', async (route) => {
+      reads += 1;
+      if (answer === 'offline') return route.abort('connectionreset');
+      card.state = answer;
+      return route.continue();
+    });
+    await ask.route(submitURL, (route) => route.fulfill({
+      status: 502, json: { error: 'uncertain_delivery', detail: '请到工坊核验' },
+    }));
+    await button.click();
+    await ask.getByText('暂时无法核对提交结果，请刷新对话或到工坊查看', { exact: false }).waitFor();
+    assert.ok(reads > 0, '失败后要主动对账');
+    assert.equal(await button.count(), 0);
+
+    answer = 'open';
+    await ask.reload();
+    await button.waitFor();
+    answer = 'submitting';
+    await button.click();
+    await ask.getByText('没能确认选项提交：请到工坊核验').waitFor();
+    await ask.locator('.ask [data-state="submitting"]', { hasText: '核对工坊回执' }).waitFor();
+    assert.equal(await button.count(), 0);
+    await shot(ask, '16-page-workshop-receipt.png');
+    answer = 'open';
+    await ask.reload();
+    await button.waitFor();
+    await ask.close();
+  }
+
+  // 合成日程走正式壳、气泡和整页。非空草稿的文字与原话题是一个整体，不能只保护文字。
+  for (const removeTopic of [false, true]) {
+    const cal = await browser.newPage({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce' });
+    cal.on('pageerror', e => errors.push(String(e)));
+    const posts = [];
+    cal.on('request', r => { if (r.method() === 'POST' && r.url().includes('/api/chat/')) posts.push(r.url()); });
+    await cal.route('**/api/say/her', r => r.fulfill({json:{offer:null}}));
+    await cal.route('**/api/space/calendar*', r => {
+      const date = new URL(r.request().url()).searchParams.get('selected') === '2026-12-10' ? '2026-12-10' : '2026-12-09';
+      const cells = [9, 10].map(day => ({date: '2026-12-' + (day === 9 ? '09' : '10'), day, in_month: true, events: [], markers: []}));
+      const events = Array.from({length: 9}, (_, i) => ({id:String(i+1), title:'排练' + i, all_day:true, date}));
+      const markers = ['代码', '备份'].map(subtitle => ({kind:'subscription', title:'甲牌续费', subtitle, amount_text:'¥890'}));
+      return r.fulfill({json:{today:'2026-12-10', month:'2026-12', year:2026, month_num:12, cells, selected_date:date,
+        selected_detail:{date, weekday_label: date.endsWith('09') ? '周三' : '周四', events, markers, finance:{}, traces:{}}, sync:{google:{connected:true, stale:true}}}});
+    });
+    const ask = cal.getByRole('button', { name:'聊聊这天' });
+    const bubble = cal.locator('.sp-omni-input'), whole = cal.locator('.ask-input');
+    const saved = () => cal.evaluate(() => new Map(JSON.parse(localStorage.getItem('hk.ask.drafts') || '[]')).get('t71'));
+    const close = async () => {
+      await cal.keyboard.press('Escape');
+      if (await bubble.isVisible()) await cal.keyboard.press('Escape');
+      await bubble.waitFor({state:'hidden'});
+    };
+    const pick = async dd => {
+      await cal.locator('[data-cal-date="2026-12-' + dd + '"]').click();
+      await cal.locator('[data-cal-open-review="2026-12-' + dd + '"]').waitFor({state:'attached'});
+      await ask.click();
+      await bubble.waitFor();
+    };
+    await boot(cal, '#/space/talk?thread=71');
+    await cal.locator('.ask-answer').first().waitFor();
+    await whole.fill('整页原有的草稿');
+    await cal.waitForFunction(() => new Map(JSON.parse(localStorage.getItem('hk.ask.drafts') || '[]')).get('t71') === '整页原有的草稿');
+    await cal.evaluate(() => { location.hash = '#/space/calendar'; });
+    await ask.click();
+    assert.match(await bubble.inputValue(), /甲牌续费（代码）；甲牌续费（备份）/);
+    await close();
+    await pick('10');
+    assert.match(await bubble.inputValue(), /12月10日/, '原样模板可换日期');
+    await bubble.fill('只聊十日的安排');
+    if (removeTopic) await cal.locator('.sp-omni-topic-chip').click();
+    await close();
+    await pick('09');
+    assert.equal(await bubble.inputValue(), '只聊十日的安排');
+    if (removeTopic) assert.equal(await cal.locator('.sp-omni-topic-chip').isVisible(), false);
+    else assert.match(await cal.locator('.sp-omni-topic-chip').textContent(), /12月10日/);
+    await cal.locator('.sp-omni-hist-btn').click();
+    await whole.waitFor();
+    await cal.getByText(/整页已有草稿/).first().waitFor();
+    assert.equal(await whole.inputValue(), '整页原有的草稿');
+    assert.equal(await saved(), '整页原有的草稿');
+    assert.equal(await cal.locator('.ask-topic').count(), 0, '整页旧草稿没有挂上日历');
+    if (await cal.evaluate(() => document.activeElement?.classList.contains('ask-input'))) await cal.keyboard.press('Escape');
+    await cal.keyboard.press('Escape');
+    await bubble.waitFor();
+    assert.equal(await bubble.inputValue(), '只聊十日的安排');
+    assert.equal(await saved(), '整页原有的草稿');
+    assert.deepEqual(posts, [], '未点击发送，不应产生聊天请求');
+    // 用户明确点击后的合成请求仅在浏览器内截取，不交给工作执行器。
+    await cal.route('**/api/chat/bubble', r => r.fulfill({status:503, json:{detail:'隔离演练'}}));
+    const outgoing = cal.waitForRequest('**/api/chat/bubble');
+    await cal.locator('.sp-omni-send-btn').click();
+    const body = (await outgoing).postDataJSON();
+    assert.equal(body.text, '只聊十日的安排');
+    if (removeTopic) {
+      assert.equal(body.scope, undefined);
+      assert.equal(body.focus, undefined);
+    } else assert.equal(body.scope.object, 'date:2026-12-10');
+    assert.equal(body.thread_id, 71);
+    await cal.close();
   }
 
   assert.deepEqual(errors, [], `页面报错：${errors.join('\n')}`);

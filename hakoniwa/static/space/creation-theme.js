@@ -1,9 +1,13 @@
-// Low-specificity defaults aligned with borderless space: wallpaper shows through.
-export const creationTheme = `<style data-hakoniwa-creation-theme>
-:root{color-scheme:dark;--hk-text:#fff8ee;--hk-muted:#d8d0c4;--hk-accent:#f5cd73;--hk-on-accent:#211f1b;--hk-surface:rgba(18,17,16,.28);--hk-field:rgba(18,17,16,.36);--hk-line:rgba(255,248,238,.18)}
+// Low-specificity defaults aligned with borderless space: wallpaper or warm-paper shows through.
+export function getCreationThemeCss(mode = 'dark') {
+  const isLight = mode === 'light';
+  const rootVars = isLight
+    ? 'color-scheme:light;--hk-text:#1c1b19;--hk-muted:#57514a;--hk-accent:#9e4708;--hk-on-accent:#ffffff;--hk-surface:rgba(28,27,25,.06);--hk-field:#ffffff;--hk-line:rgba(28,27,25,.14)'
+    : 'color-scheme:dark;--hk-text:#fff8ee;--hk-muted:#d8d0c4;--hk-accent:#f5cd73;--hk-on-accent:#211f1b;--hk-surface:rgba(18,17,16,.28);--hk-field:rgba(18,17,16,.36);--hk-line:rgba(255,248,238,.18)';
+  return `:root{${rootVars}}
 :where(*){box-sizing:border-box}
 :where(html,body){margin:0;min-width:0;background:transparent;color:var(--hk-text);font:15px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;overflow-wrap:anywhere}
-:where(body){padding:12px 14px;text-shadow:0 1px 3px rgba(0,0,0,.55),0 0 14px rgba(0,0,0,.28)}
+:where(body){padding:12px 14px}
 :where(main,section,form,div){min-width:0;max-width:100%}
 :where(h1,h2,h3){line-height:1.3;font-weight:650;text-wrap:balance;margin:0 0 12px;letter-spacing:-.02em}
 :where(h1){font-size:22px}:where(h2){font-size:18px}
@@ -22,5 +26,20 @@ export const creationTheme = `<style data-hakoniwa-creation-theme>
 :where(.hk-muted,small){color:var(--hk-muted)}
 :where(.hk-actions){display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
 :where(img,svg,canvas){max-width:100%;height:auto}
-@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
-</style>`;
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}`;
+}
+
+const CREATION_THEME_SYNC_SCRIPT = `<script data-hakoniwa-creation-theme-sync>
+window.addEventListener('message',function(e){
+  if(e.source!==window.parent||!e.data||e.data.type!=='hk-creation-theme')return;
+  var s=document.querySelector('style[data-hakoniwa-creation-theme]');
+  if(s&&typeof e.data.css==='string')s.textContent=e.data.css;
+});
+</script>`;
+
+function buildCreationTheme(mode = 'dark') {
+  return `<style data-hakoniwa-creation-theme>\n${getCreationThemeCss(mode)}\n</style>${CREATION_THEME_SYNC_SCRIPT}`;
+}
+
+export const creationTheme = buildCreationTheme('dark');
+export const getCreationTheme = (mode) => buildCreationTheme(mode);

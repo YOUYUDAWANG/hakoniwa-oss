@@ -2,9 +2,9 @@
 /**
  * 手机端（<=760px）整页对话「上下文」右侧抽屉回归测试：
  * - 390x844（host.herSide 开启）：顶栏 .ask-bar 左侧「对话列表」、中间标题居中不挤爆、右侧「新开话题」+「打开上下文面板」对齐清晰且在视口内；
- * - 点击「打开上下文面板」从右侧滑出不透字抽屉，完整展示 HerSidePanel（这段对话带着 / 后台动态 / 聊到哪了 / 相关记忆 / 挂在心上 / 远程主机 / 最近动态），无横向溢出（scrollWidth <= 390）；
+ * - 点击「打开上下文面板」从右侧滑出不透字抽屉，完整展示 HerSidePanel（这段对话带着 / 后台动态 / 聊到哪了 / 相关记忆 / 挂在心上 / 最近动态），无横向溢出（scrollWidth <= 390）；
  * - 点击「聊到哪了」条目后抽屉自动关闭并触发对应消息定位（.is-anchor-hit）；
- * - 点击「前往远程屏幕」或「最近动态」作品后抽屉自动关闭并触发对应回调；
+ * - 点击「最近动态」作品后抽屉自动关闭并触发对应回调；
  * - 点击关闭按钮、点击遮罩、按 Esc 均可正常关闭；
  * - 抽屉打开时切回 1280x800 宽屏自动关闭抽屉，桌面端原三栏与收起/重开按钮零退化；
  * - host.herSide 关闭时手机端顶栏不出现「打开上下文面板」按钮。
@@ -39,7 +39,7 @@ function pageHtml() {
   window.__hostEvents = { screen: 0, creations: [] };
   try {
     const { mountAsk } = await import('/static/agent-ui/ask.js');
-    mountAsk(document.getElementById('host'), {
+    window.chat = mountAsk(document.getElementById('host'), {
       herSide,
       pins: true,
       toast() {},
@@ -71,7 +71,7 @@ for (let i = 0; i < 16; i += 1) {
     parent_id: uid,
     role: 'assistant',
     status: 'done',
-    model: '助手',
+    model: '虹夏',
     parts: [{ type: 'text', text: `第 ${i + 1} 轮回复：这里整理了具体的推进清单和下一步建议，确保内容足够长以便测试长对话滚动定位。` }],
     created_at: `2026-11-25T0${Math.min(9, 1 + Math.floor(i / 2))}:01:00Z`,
   });
@@ -98,7 +98,7 @@ const SIDE_PAYLOAD = {
   tasks: [
     {
       id: 't1', kind: 'deliverable', kind_label: '改动交付',
-      title: '[自进化] 手机端上下文抽屉',
+      title: '手机端上下文抽屉',
       phase: 'running', status_text: '正在处理',
       detail: 'branch: evolve/hakoniwa-20261125-043944-hakoniwa-long-token-check',
       progress: 0.65, progress_label: '65%',
@@ -149,7 +149,11 @@ try {
   if (SHOTS_DIR) fs.mkdirSync(SHOTS_DIR, { recursive: true });
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
   page.on('pageerror', (e) => pageErrors.push(String(e)));
+  let lookupFailure = '', pendingFollowup = false;
   page.on('console', (msg) => {
+    // 仅排除本节主动在这一句注入的两种 Chrome 网络诊断，仍检查全部页面异常。
+    if (lookupFailure && msg.location().url === 'http://127.0.0.1:' + port + '/api/chat/threads/1/messages/54/progress' &&
+        /^Failed to load resource: (net::ERR_INTERNET_DISCONNECTED|the server responded with a status of 404\b)/.test(msg.text())) return;
     if (msg.type() === 'error') consoleErrors.push(msg.text());
   });
 
@@ -159,19 +163,23 @@ try {
     if (reqPath === '/api/chat/side') return route.fulfill(json(SIDE_PAYLOAD));
     if (reqPath === '/api/chat/threads') {
       return route.fulfill(json({
-        pinned: [{ id: 1, pin: 'main', title: '助手', updated_at: '2026-11-25T04:30:00Z' }],
+        pinned: [{ id: 1, pin: 'main', title: '虹夏', updated_at: '2026-11-25T04:30:00Z' }],
         threads: [{ id: 2, title: LONG_TITLE, updated_at: '2026-11-25T03:00:00Z' }],
         more: false,
       }));
     }
-    if (reqPath === '/api/chat/current') return route.fulfill(json({ thread: { id: 1, pin: 'main', title: '助手' }, spoken_at: '2026-11-25T04:30:00Z', fresh: false }));
+    if (reqPath === '/api/chat/current') return route.fulfill(json({ thread: { id: 1, pin: 'main', title: '虹夏' }, spoken_at: '2026-11-25T04:30:00Z', fresh: false }));
     if (reqPath === '/api/chat/threads/1') {
-      return route.fulfill(json({ thread: { id: 1, title: '助手', pin: 'main' }, messages: MESSAGES, has_more: false }));
+      return route.fulfill(json({ thread: { id: 1, title: '虹夏', pin: 'main' }, messages: MESSAGES, has_more: false, pending_followup: pendingFollowup }));
+    }
+    if (reqPath === '/api/chat/threads/3') {
+      return route.fulfill(json({ thread: {id: 3, title: '短诗', persona_id: 'card_test', persona_name: '葵'},
+        messages: MESSAGES.slice(0, 2), has_more: false }));
     }
     if (reqPath === '/api/chat/threads/2') {
       return route.fulfill(json({ thread: { id: 2, title: LONG_TITLE }, messages: MESSAGES.slice(0, 2), has_more: false }));
     }
-    if (reqPath === '/api/chat/models') return route.fulfill(json({ models: ['助手'], default: '助手' }));
+    if (reqPath === '/api/chat/models') return route.fulfill(json({ models: ['虹夏'], default: '虹夏' }));
     if (reqPath === '/api/chat/her') return route.fulfill(json({ online: true, ever: true, last_seen_at: null, line: '' }));
     if (reqPath.startsWith('/api/nijika/screen')) {
       return route.fulfill(json({ configured: true, reachable: true, running: true, sampled_at: new Date().toISOString() }));
@@ -218,7 +226,7 @@ try {
   assert.ok(barInfo.ctxBtn.left >= 0 && barInfo.ctxBtn.right <= 390, `上下文按钮超出视口：${JSON.stringify(barInfo.ctxBtn)}`);
   assert.ok(barInfo.newBtn && barInfo.newBtn.right <= barInfo.ctxBtn.left + 1, '新开话题应在上下文按钮左侧且不重叠');
   assert.ok(Math.abs(barInfo.newBtn.top - barInfo.ctxBtn.top) <= 1, '新开话题与上下文按钮应水平对齐');
-  assert.equal(barInfo.titleText, '助手');
+  assert.equal(barInfo.titleText, '虹夏');
   const barMid = (barInfo.bar.left + barInfo.bar.right) / 2;
   const titleMid = (barInfo.title.left + barInfo.title.right) / 2;
   assert.ok(Math.abs(barMid - titleMid) <= 2, `短标题应居中（barMid=${barMid}, titleMid=${titleMid}）`);
@@ -257,11 +265,10 @@ try {
       title: dlg?.querySelector('.ask-her-title')?.textContent || '',
       hasCloseBtn: Boolean(closeBtn),
       hasTopic: text.includes('这段对话带着') && text.includes('日历'),
-      hasTasks: text.includes('后台动态') && text.includes('手机端上下文抽屉') && text.includes('昨日已上线巡检修复'),
+      hasTasks: text.includes('后台动态') && text.includes('手机端上下文抽屉') && !text.includes('昨日已上线巡检修复'),
       hasOutline: text.includes('聊到哪了') && text.includes('先帮我梳理一下这周要推进的事情'),
       hasMemories: text.includes('相关记忆') && text.includes('用户偏好手机端简洁直达'),
       hasRemembers: text.includes('挂在心上') && text.includes('中期发表的幻灯片'),
-      hasScreen: text.includes('远程主机'),
       hasMade: text.includes('最近动态') && text.includes('本周推进看板'),
     };
   });
@@ -273,8 +280,8 @@ try {
   assert.ok(drawerInfo.dlgScrollW <= 390 && drawerInfo.dlgScrollW <= drawerInfo.dlgClientW + 1, `抽屉存在横向溢出：scrollW=${drawerInfo.dlgScrollW}, clientW=${drawerInfo.dlgClientW}`);
   assert.ok(drawerInfo.herScrollW <= drawerInfo.herClientW + 1, `面板内部存在横向溢出：scrollW=${drawerInfo.herScrollW}, clientW=${drawerInfo.herClientW}`);
   assert.ok(drawerInfo.docScrollW <= 390, `抽屉打开后整页横向溢出：${drawerInfo.docScrollW}`);
-  assert.match(drawerInfo.bg, /rgb\(22,\s*19,\s*17\)|rgba\(22,\s*19,\s*17,\s*1\)/, `抽屉底色应完全不透字：${drawerInfo.bg}`);
-  assert.ok(drawerInfo.hasTopic && drawerInfo.hasTasks && drawerInfo.hasOutline && drawerInfo.hasMemories && drawerInfo.hasRemembers && drawerInfo.hasScreen && drawerInfo.hasMade, `抽屉模块缺失：${JSON.stringify(drawerInfo)}`);
+  assert.match(drawerInfo.bg, /^(?:rgb\(\d+,\s*\d+,\s*\d+\)|rgba\(\d+,\s*\d+,\s*\d+,\s*1\))$/, `抽屉底色应完全不透字：${drawerInfo.bg}`);
+  assert.ok(drawerInfo.hasTopic && drawerInfo.hasTasks && drawerInfo.hasOutline && drawerInfo.hasMemories && drawerInfo.hasRemembers && drawerInfo.hasMade, `抽屉模块缺失：${JSON.stringify(drawerInfo)}`);
 
   if (SHOTS_DIR) await page.screenshot({ path: path.join(SHOTS_DIR, '390-talk-drawer.png') });
 
@@ -288,14 +295,7 @@ try {
   await page.waitForFunction(() => !document.querySelector('dialog.ask-drawer.is-right[open]'), null, { timeout: 4000 });
   await page.waitForFunction(() => document.querySelector('.ask-viewport [data-msg-id="100"]')?.classList.contains('is-anchor-hit'), null, { timeout: 4000 });
 
-  // 5. 点击「前往远程屏幕」：自动收起抽屉 + 触发 openScreen
-  await page.locator('.ask-bar button[aria-label="打开上下文面板"]').click();
-  await page.waitForSelector('dialog.ask-drawer.is-right[open]', { timeout: 4000 });
-  await page.locator('dialog.ask-drawer.is-right[open] button[aria-label="前往远程屏幕"]').click();
-  await page.waitForFunction(() => !document.querySelector('dialog.ask-drawer.is-right[open]'), null, { timeout: 4000 });
-  assert.equal(await page.evaluate(() => window.__hostEvents.screen), 1, '前往远程屏幕未触发回调');
-
-  // 6. 点击「最近动态」作品：自动收起抽屉 + 触发 openCreation
+  // 5. 点击「最近动态」作品：自动收起抽屉 + 触发 openCreation
   await page.locator('.ask-bar button[aria-label="打开上下文面板"]').click();
   await page.waitForSelector('dialog.ask-drawer.is-right[open]', { timeout: 4000 });
   await page.locator('dialog.ask-drawer.is-right[open] section[aria-label="最近动态"] button').first().click();
@@ -325,6 +325,7 @@ try {
   await page.waitForSelector('dialog.ask-drawer:not(.is-right)[open]', { timeout: 4000 });
   await page.locator('dialog.ask-drawer:not(.is-right)[open] button', { hasText: LONG_TITLE }).click();
   await page.waitForFunction((want) => document.querySelector('.ask-bar-title')?.textContent === want, LONG_TITLE, { timeout: 4000 });
+  await page.waitForSelector('.ask-bar button[aria-label="打开上下文面板"]');
   const longBar = await page.evaluate(() => {
     const bar = document.querySelector('.ask-bar');
     const list = bar.querySelector('button[aria-label="对话列表"]').getBoundingClientRect();
@@ -373,11 +374,173 @@ try {
   await page.locator('button.ask-her-open[aria-label="打开上下文面板"]').click();
   await page.waitForFunction(() => Boolean(document.querySelector('.ask > .ask-her')), null, { timeout: 4000 });
 
+  await page.evaluate(() => window.chat.openThread(3));
+  await page.waitForFunction(() => document.querySelector('.ask-answer .ask-meta')?.textContent === '葵');
+  assert.equal(await page.locator('.ask-her,button[aria-label="打开上下文面板"]').count(), 0);
+  await page.evaluate(() => window.chat.openThread(1));
+  await page.waitForSelector('.ask > .ask-her');
+
   // 12. host.herSide 关闭时，390x844 不显示上下文入口
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`http://127.0.0.1:${port}/talk?herSide=0`, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => document.documentElement.dataset.booted === '1' && document.querySelector('.ask-bar'), { timeout: 8000 });
   assert.equal(await page.locator('.ask-bar button[aria-label="打开上下文面板"]').count(), 0, 'herSide 关闭时不该显示上下文按钮');
+
+  // 13. 边读历史边输入，迟到的回执不拉走输入或滚动；只有点引用，才按同一话题的消息号查窗口外原话。
+  await page.evaluate(() => window.chat.openThread(1));
+  await page.locator('[data-msg-id="131"]').waitFor();
+  const ta = page.locator('.ask-input');
+  await ta.fill('还在输入的草稿');
+  await ta.evaluate(el => el.setSelectionRange(2, 5));
+  const viewport = page.locator('.ask-viewport');
+  await viewport.evaluate(el => { el.scrollTop = 240; });
+  await page.locator('.ask-latest:enabled').waitFor();
+  const position = await viewport.evaluate(el => el.scrollTop);
+  const queries = [], progress = [];
+  let heldLookup;
+  await page.route('**/api/chat/threads/1/messages/*/progress', route => {
+    progress.push([route.request().method(), new URL(route.request().url()).pathname]);
+    if (lookupFailure === 'held') { heldLookup = route; return; }
+    if (lookupFailure === 'offline') return route.abort('internetdisconnected');
+    if (lookupFailure === 'missing') return route.fulfill({status: 404, json: {detail: '内部拒绝信息'}});
+    return route.fulfill(json({line: '改口没赶上，这次交回的还是旧版。', files: []}));
+  });
+  await page.route('**/api/chat/threads/1?*before_id=*', route => {
+    queries.push(new URL(route.request().url()).search);
+    const origin = { ...MESSAGES[0], id: 54, parts: [{type: 'text', text: '原话全文：只核对编号'}] };
+    const neighbor = { ...origin, id: 52, parts: [{type: 'text', text: '不是这句'}] };
+    return route.fulfill(json({thread: {id: 1}, messages: queries.length === 1 ? [neighbor, origin] : [neighbor]}));
+  });
+  MESSAGES.push({ id: 132, parent_id: 131, role: 'assistant', status: 'done', parts: [
+    { type: 'text', text: '只缺第四份' }, { type: 'reply_to', message_id: 54, text: '原话…' },
+  ] });
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('hakoniwa:resource-changed', {detail: {collection: 'chat'}})));
+  const quote = page.locator('[data-msg-id="132"] .ask-reply-to');
+  await quote.waitFor({state: 'attached'});
+  assert.deepEqual(await ta.evaluate(el => [document.activeElement === el, el.selectionStart, el.selectionEnd]), [true, 2, 5]);
+  assert.equal(await viewport.evaluate(el => el.scrollTop), position);
+  assert.deepEqual(queries, []);
+  await page.locator('.ask-latest').click();
+  await quote.click();
+  const original = page.getByRole('dialog', {name: '当时的原话'});
+  await original.getByText('原话全文：只核对编号').waitFor({timeout: 3000});
+  assert.deepEqual(queries, ['?limit=20&before_id=55']);
+  assert.doesNotMatch(await original.innerText(), /不是这句/);
+  assert.deepEqual(progress, []); // 只打开引用不查进展
+  await original.getByRole('button', {name: '查这句话的进展'}).click();
+  await original.getByText(/改口没赶上/).waitFor({timeout: 3000});
+  assert.deepEqual(progress, [['GET', '/api/chat/threads/1/messages/54/progress']]);
+  // 回执到时原话窗仍开着；同名但不同原话不能触发核查。只读刷新时保留旧文案。
+  const arrival = async (id, origin) => {
+    MESSAGES.push({id, parent_id: id-1, role: 'assistant', status: 'done', parts: [
+      {type: 'text', text: '回执内容不能冒充核验结果'}, ...(origin ? [{type: 'reply_to', message_id: origin, text: '原话…'}] : []),
+    ]});
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent('hakoniwa:resource-changed', {detail: {collection: 'chat'}})));
+    await page.locator('[data-msg-id="' + id + '"]').waitFor({state: 'attached', timeout: 5000});
+  };
+  await arrival(133, 52);
+  assert.equal(progress.length, 1);
+  lookupFailure = 'held';
+  await arrival(134, 54);
+  const awaitHeld = async () => {
+    for (let i = 0; i < 70 && !heldLookup; i++) await page.waitForTimeout(35);
+    assert.ok(heldLookup);
+    const req = heldLookup; heldLookup = null; return req;
+  };
+  const late = await awaitHeld();
+  assert.match(await original.innerText(), /改口没赶上/);
+  assert.equal(progress.length, 2);
+  await arrival(135, 54);
+  await (await awaitHeld()).fulfill(json({line: '已核实的回执', files: [{name: '第三版.txt', url: '/api/chat/files/third'}]}));
+  await original.getByRole('link', {name: '第三版.txt'}).waitFor({timeout: 3000});
+  await late.fulfill(json({line: '不应再出现的旧回执', files: []})).catch(() => {});
+  assert.match(await original.innerText(), /已核实的回执/);
+  assert.doesNotMatch(await original.innerText(), /不应再出现|冒充核验结果/);
+  lookupFailure = 'missing';
+  await arrival(136, 54);
+  await original.getByText(/暂时查不到进展/).waitFor({timeout: 3000});
+  assert.equal(await original.getByRole('link').count(), 0);
+  assert.doesNotMatch(await original.innerText(), /已核实|内部拒绝信息/);
+  // 同一句话原地重查：断网不是失权；权限错误也不能直接显示服务端细节。
+  const recheck = original.getByRole('button', {name: '重新核对'});
+  lookupFailure = 'offline';
+  await recheck.click();
+  await original.getByText(/网络断了，没连上箱庭/).waitFor({timeout: 6000});
+  assert.doesNotMatch(await original.innerText(), /仍然可见|改口没赶上/);
+  lookupFailure = 'missing';
+  await recheck.click();
+  await original.getByText(/暂时查不到进展/).waitFor({timeout: 3000});
+  assert.doesNotMatch(await original.innerText(), /网络断了|内部拒绝信息/);
+  lookupFailure = '';
+  await recheck.click();
+  await original.getByText(/改口没赶上/).waitFor({timeout: 3000});
+  assert.ok(progress.every(([method, url]) => method === 'GET' && url === '/api/chat/threads/1/messages/54/progress'));
+  await page.keyboard.press('Escape');
+  await quote.click();
+  await original.getByText(/暂时看不到这句原话/).waitFor({timeout: 3000});
+  assert.doesNotMatch(await original.innerText(), /不是这句|只核对编号/);
+  await original.getByRole('button', {name: '关闭'}).click();
+  assert.equal(await ta.inputValue(), '还在输入的草稿');
+
+  // 切走后不因迟来的读取结果弹回原话。
+  let pending;
+  await page.route('**/api/chat/threads/1?*before_id=*', route => { pending = route; }, {times: 1});
+  const loading = page.waitForRequest(req => req.url().includes('before_id=55'), {timeout: 3000});
+  await quote.click();
+  await loading;
+  await original.getByText(/正在找原话/).waitFor();
+  await page.evaluate(() => window.chat.setActive(false));
+  await original.waitFor({state: 'hidden', timeout: 3000});
+  await pending.fulfill(json({thread: {id: 1}, messages: [{...MESSAGES[0], id: 54}]})).catch(() => {});
+  await page.evaluate(() => window.chat.setActive(true));
+  await quote.waitFor();
+  assert.equal(await original.count(), 0);
+
+  // 中间没再说话，实际回执不带 reply_to。只在后台结束时重核当前打开的最后一句。
+  pendingFollowup = true;
+  MESSAGES.push({...MESSAGES[0], id: 137, parent_id: 136});
+  await arrival(138);
+  const latest = page.locator('[data-msg-id="137"]');
+  const exact = [];
+  await page.route('**/api/chat/threads/1/messages/137/progress', route => {
+    exact.push(route.request().method());
+    return route.fulfill(json({line: pendingFollowup ? '已接手，还没收到结果。' : '已收到原件。', files: []}));
+  });
+  await latest.hover();
+  await latest.getByRole('button', {name: '查这句话的进展'}).click();
+  const detail = page.getByRole('dialog', {name: '这件事后来呢'});
+  await detail.getByText(/已接手/).waitFor({timeout: 3000});
+  pendingFollowup = false;
+  await arrival(139);
+  await detail.getByText('已收到原件。').waitFor({timeout: 3000});
+  assert.deepEqual(exact, ['GET','GET']);
+  await page.keyboard.press('Escape');
+  assert.equal(await ta.inputValue(), '还在输入的草稿');
+
+  // 同一段的上一件还没完，最新一句已经有了不带引文的回执。
+  // 后台标志不会翻转；只能重核最新一句，别用同段消息替代结果。
+  pendingFollowup = true;
+  MESSAGES.push({...MESSAGES[0], id: 140, parent_id: 139});
+  await arrival(141);
+  let received = false;
+  const checks = [];
+  await page.route('**/api/chat/threads/1/messages/140/progress', route => {
+    checks.push(route.request().method());
+    return route.fulfill(json({line: received ? '原话乙收到了成果。' : '乙正在查办。', files: []}));
+  });
+  const newest = page.locator('[data-msg-id="140"]');
+  await newest.hover();
+  await newest.getByRole('button', {name: '查这句话的进展'}).click();
+  await detail.getByText('乙正在查办。').waitFor({timeout: 3000});
+  await arrival(142, 137);
+  assert.deepEqual(checks, ['GET']);
+  received = true;
+  await arrival(143);
+  await detail.getByText('原话乙收到了成果。').waitFor({timeout: 3000});
+  assert.doesNotMatch(await detail.innerText(), /冒充核验结果/);
+  assert.deepEqual(checks, ['GET', 'GET']);
+  await page.keyboard.press('Escape');
+  assert.equal(await ta.inputValue(), '还在输入的草稿');
 
   assert.deepEqual(pageErrors, [], `pageerror: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `console.error: ${consoleErrors.join('; ')}`);

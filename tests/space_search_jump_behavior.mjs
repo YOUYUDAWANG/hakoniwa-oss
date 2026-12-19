@@ -124,7 +124,7 @@ async function checkQuickRowLayout(page, label) {
       docOverflow: document.documentElement.scrollWidth - window.innerWidth,
     };
   });
-  assert.deepEqual(m.labels, ['记一笔', '记日程', '写信', '换壁纸'], `${label}: 应显示 4 个快捷动作胶囊`);
+  assert.deepEqual(m.labels, ['记一笔', '记日程', '换壁纸'], `${label}: 应显示 3 个核心快捷动作胶囊`);
   const topSet = new Set(m.rects.map((r) => Math.round(r.top / 2)));
   assert.equal(topSet.size, 1, `${label}: 快捷胶囊应单行排布不折行: ${JSON.stringify(m.rects)}`);
   assert.ok(m.rowScrollWidth <= m.rowClientWidth + 1, `${label}: 快捷胶囊行不应横向溢出 (${m.rowScrollWidth} > ${m.rowClientWidth})`);
@@ -147,32 +147,32 @@ try {
   await checkQuickRowLayout(page, 'desktop-desk');
   if (SAVE_SHOTS) await page.screenshot({ path: '/tmp/hakoniwa-search-empty-desktop.png' });
 
-  // 2) 切到听歌页点「记一笔」：原地拉起记账弹层，路由与姿态不变；Esc 关后仍留在听歌页
+  // 2) 切到复盘页点「记一笔」：原地拉起记账弹层，路由与姿态不变；Esc 关后仍留在复盘页
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => !document.querySelector('dialog.sp-search-dialog[open]'), null, { timeout: 5000 });
-  await page.evaluate(() => { location.hash = '#/space/music'; });
-  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'music', null, { timeout: 10000 });
+  await page.evaluate(() => { location.hash = '#/space/review'; });
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'review', null, { timeout: 10000 });
 
   await openSearch(page, false);
-  await checkQuickRowLayout(page, 'desktop-music');
-  await page.locator('dialog.sp-search-dialog .sp-search-quick-btn', { hasText: '记一笔' }).click();
+  await checkQuickRowLayout(page, 'desktop-review');
+  await page.locator('dialog.sp-search-dialog[open] .sp-search-quick-btn', { hasText: '记一笔' }).click();
   await page.waitForFunction(() => {
     const dlg = document.querySelector('dialog.sp-dialog[open]');
     return Boolean(dlg && !dlg.classList.contains('sp-search-dialog') && /记一笔/.test(dlg.textContent));
   }, null, { timeout: 5000 });
-  assert.equal(await page.evaluate(() => document.querySelector('.hk-space-root')?.dataset.posture), 'music', '点「记一笔」不应切走听歌页');
-  assert.equal(await page.evaluate(() => location.hash), '#/space/music', '点「记一笔」不应改变路由');
+  assert.equal(await page.evaluate(() => document.querySelector('.hk-space-root')?.dataset.posture), 'review', '点「记一笔」不应切走复盘页');
+  assert.equal(await page.evaluate(() => location.hash), '#/space/review', '点「记一笔」不应改变路由');
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => !document.querySelector('dialog.sp-dialog[open]'), null, { timeout: 5000 });
-  assert.equal(await page.evaluate(() => document.querySelector('.hk-space-root')?.dataset.posture), 'music', '关闭记账框后仍留在听歌页');
-  assert.equal(await page.evaluate(() => location.hash), '#/space/music');
+  assert.equal(await page.evaluate(() => document.querySelector('.hk-space-root')?.dataset.posture), 'review', '关闭记账框后仍留在复盘页');
+  assert.equal(await page.evaluate(() => location.hash), '#/space/review');
 
   // 3) 0ms 本地即时匹配「日历」并支持 ArrowDown + Enter 跳转（即使后端接口延迟 500ms）
   cellarDelayMs = 500;
   await openSearch(page, true);
-  await page.locator('dialog.sp-search-dialog .sp-search-input').fill('日历');
+  await page.locator('dialog.sp-search-dialog[open] .sp-search-input').fill('日历');
   const calJump = await page.evaluate(() => {
-    const sec = document.querySelector('dialog.sp-search-dialog .sp-search-section.is-local');
+    const sec = document.querySelector('dialog.sp-search-dialog[open] .sp-search-section.is-local');
     return {
       hidden: sec?.hidden ?? true,
       label: sec?.querySelector('.sp-search-label')?.textContent?.trim() || '',
@@ -184,67 +184,70 @@ try {
   assert.equal(calJump.hits[0], '日历', `「日历」应排在直达首位，实测 ${JSON.stringify(calJump.hits)}`);
   if (SAVE_SHOTS) await page.screenshot({ path: '/tmp/hakoniwa-search-jump-desktop.png' });
   await page.keyboard.press('ArrowDown');
-  assert.equal(await page.evaluate(() => document.querySelector('dialog.sp-search-dialog .sp-search-hit.is-kb-active strong')?.textContent?.trim()), '日历');
+  assert.equal(await page.evaluate(() => document.querySelector('dialog.sp-search-dialog[open] .sp-search-hit.is-kb-active strong')?.textContent?.trim()), '日历');
   await page.keyboard.press('Enter');
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'calendar', null, { timeout: 10000 });
   assert.equal(await page.evaluate(() => !document.querySelector('dialog.sp-search-dialog[open]')), true);
 
-  // 4) 英文/拼音别名命中验证：mail / econ / zhangdan / fupan / fangying / kantu / shezhi / 记一笔
+  // 4) 英文/拼音别名命中验证：econ / zhangdan / fupan / huazhuo / bizhi / shezhi / 记一笔（5 个消费 App 不再出现在直达目录）
   cellarDelayMs = 0;
   await openSearch(page, true);
   for (const [q, expectedTop] of [
-    ['mail', '邮箱'],
-    ['youxiang', '邮箱'],
     ['econ', '经济'],
     ['zhangdan', '经济'],
     ['fupan', '复盘'],
-    ['fangying', '放映厅'],
-    ['kantu', '看图'],
+    ['huazhuo', '画桌'],
+    ['bizhi', '换壁纸'],
     ['shezhi', '设置'],
     ['记一笔', '记一笔'],
   ]) {
-    await page.locator('dialog.sp-search-dialog .sp-search-input').fill(q);
-    const first = await page.evaluate(() => document.querySelector('dialog.sp-search-dialog .sp-search-section.is-local .sp-search-hit.is-jump strong')?.textContent?.trim() || '');
+    await page.locator('dialog.sp-search-dialog[open] .sp-search-input').fill(q);
+    const first = await page.evaluate(() => document.querySelector('dialog.sp-search-dialog[open] .sp-search-section.is-local .sp-search-hit.is-jump strong')?.textContent?.trim() || '');
     assert.equal(first, expectedTop, `输入「${q}」首位直达应为「${expectedTop}」，实测「${first}」`);
   }
-  // 输入 mail 后 ArrowDown + Enter 跳到邮箱
-  await page.locator('dialog.sp-search-dialog .sp-search-input').fill('mail');
+  // 输入 huazhuo 后 ArrowDown + Enter 跳到画桌
+  await page.locator('dialog.sp-search-dialog[open] .sp-search-input').fill('huazhuo');
   await page.keyboard.press('ArrowDown');
   await page.keyboard.press('Enter');
-  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'mail', null, { timeout: 10000 });
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'atelier', null, { timeout: 10000 });
 
-  // 5) 快捷动作：记日程 -> 切到日历并打开新建日程表单；写信 -> 切到邮箱并打开写信视图；换壁纸 -> 直达看图
+  // 5) 快捷动作：记日程 -> 切到日历并打开新建日程表单；换壁纸 -> 打开独立壁纸选择器（绝不误伤换壁纸）
   await page.evaluate(() => { location.hash = '#/space/desk'; });
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'desk', null, { timeout: 10000 });
 
   await openSearch(page, false);
-  await page.locator('dialog.sp-search-dialog .sp-search-quick-btn', { hasText: '记日程' }).click();
+  await page.locator('dialog.sp-search-dialog[open] .sp-search-quick-btn', { hasText: '记日程' }).click();
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'calendar', null, { timeout: 10000 });
   await page.waitForSelector('dialog.sp-cal-dialog[open] #sp-cal-event-form', { timeout: 5000 });
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => !document.querySelector('dialog.sp-dialog[open]'), null, { timeout: 5000 });
 
   await openSearch(page, false);
-  await page.locator('dialog.sp-search-dialog .sp-search-quick-btn', { hasText: '写信' }).click();
-  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'mail', null, { timeout: 10000 });
-  await page.waitForSelector('.sp-mail-compose', { timeout: 5000 });
-  // 等邮箱列表异步加载完，确认写信视图不被冲掉
-  await page.waitForTimeout(250);
-  assert.equal(await page.locator('.sp-mail-compose').count(), 1, '邮箱首次加载完成后写信表单应保持打开');
-
-  await openSearch(page, false);
-  await page.locator('dialog.sp-search-dialog .sp-search-quick-btn', { hasText: '换壁纸' }).click();
+  await page.locator('dialog.sp-search-dialog[open] .sp-search-quick-btn', { hasText: '换壁纸' }).click();
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'gallery', null, { timeout: 10000 });
+  const wallTab=page.getByRole('tab',{name:'壁纸',exact:true});
+  assert.equal(await wallTab.getAttribute('aria-selected'),'true','换壁纸 goes to the wallpaper category');
+  // 直接访问已退役的 #/space/gallery 优雅回退至 desk
+  await page.evaluate(()=>{location.hash='#/space/gallery';});
+  await page.waitForFunction(()=>document.querySelector('.hk-space-root')?.dataset.posture==='desk');
+  await openSearch(page);
+  await page.locator('dialog.sp-search-dialog[open] .sp-search-quick-btn',{hasText:'换壁纸'}).click();
+  await page.waitForFunction(()=>[...document.querySelectorAll('[role="tab"]')].some(el=>el.textContent==='壁纸'&&el.getAttribute('aria-selected')==='true'));
 
-  // 6) 输入无匹配普通问题且未选中结果时按 Enter 仍触发问助手
-  await page.evaluate(() => { location.hash = '#/space/desk'; });
+  // 6) 无选中结果时 Enter 只搜索；点「问她」才交给虹夏
+  await page.locator('[data-posture-tab="desk"]').click();
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'desk', null, { timeout: 10000 });
   const beforeAskCount = askedPrompts.length;
   await openSearch(page, true);
-  await page.locator('dialog.sp-search-dialog .sp-search-input').fill('今天晚饭吃什么呀');
+  await page.locator('dialog.sp-search-dialog[open] .sp-search-input').fill('今天晚饭吃什么呀');
   await page.waitForTimeout(250);
-  assert.equal(await page.evaluate(() => document.querySelectorAll('dialog.sp-search-dialog .sp-search-hit.is-kb-active').length), 0);
+  assert.equal(await page.evaluate(() => document.querySelectorAll('dialog.sp-search-dialog[open] .sp-search-hit.is-kb-active').length), 0);
   await page.keyboard.press('Enter');
+  const dlg = page.locator('dialog.sp-search-dialog[open]');
+  await dlg.getByRole('button', { name: '问她' }).waitFor();
+  assert.equal(askedPrompts.length, beforeAskCount, '未选中结果的回车不能发送消息');
+  assert.equal(await page.locator('.hk-space-root.is-chat-summoned').count(), 0);
+  await dlg.getByRole('button', { name: '问她' }).click();
   await page.waitForFunction(() => !document.querySelector('dialog.sp-search-dialog[open]'), null, { timeout: 5000 });
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.classList.contains('is-chat-summoned'), null, { timeout: 5000 });
   await page.waitForFunction((prompt) => {
@@ -256,14 +259,14 @@ try {
   assert.ok(
     askedPrompts.length > beforeAskCount
       || await page.evaluate(() => (document.querySelector('.sp-omni-dock')?.textContent || '').includes('今天晚饭吃什么呀')),
-    '未选中结果按 Enter 应发送给助手',
+    '点「问她」才发送给虹夏',
   );
-  // 收起说话栏
-  await page.locator('.sp-topbar .sp-chat-toggle').click();
+  // 桌面端 .sp-chat-toggle 已隐去，按 Ctrl+K 收起说话栏
+  await page.keyboard.press('Control+k');
   await page.waitForFunction(() => !document.querySelector('.hk-space-root')?.classList.contains('is-chat-summoned'), null, { timeout: 5000 });
 
-  // 7) 启动台打开状态下触发 hashchange / switchPosture 自动关闭，无遮罩残留
-  await page.locator('.sp-more-nav-btn').click();
+  // 7) 启动台打开状态下触发 hashchange / switchPosture 自动关闭，无遮罩残留（桌面按 0 呼出启动台）
+  await page.keyboard.press('0');
   await page.waitForSelector('.sp-launchpad.is-open:not([hidden])', { timeout: 5000 });
   await page.evaluate(() => { location.hash = '#/space/review'; });
   await page.waitForFunction(() => {
@@ -271,7 +274,7 @@ try {
     return document.querySelector('.hk-space-root')?.dataset.posture === 'review' && Boolean(lp?.hidden) && !lp?.classList.contains('is-open');
   }, null, { timeout: 10000 });
 
-  await page.locator('.sp-more-nav-btn').click();
+  await page.keyboard.press('0');
   await page.waitForSelector('.sp-launchpad.is-open:not([hidden])', { timeout: 5000 });
   await page.evaluate(() => {
     window.dispatchEvent(new CustomEvent('hakoniwa:open-page', { detail: { page: 'economy' } }));
@@ -297,8 +300,8 @@ try {
   if (SAVE_SHOTS) await mobile.screenshot({ path: '/tmp/hakoniwa-search-empty-mobile.png' });
 
   // 手机搜索输入「记一笔」原地弹出记账框，Esc 关后仍留在台面
-  await mobile.locator('dialog.sp-search-dialog .sp-search-input').fill('记一笔');
-  await mobile.locator('dialog.sp-search-dialog .sp-search-hit.is-jump', { hasText: '记一笔' }).click();
+  await mobile.locator('dialog.sp-search-dialog[open] .sp-search-input').fill('记一笔');
+  await mobile.locator('dialog.sp-search-dialog[open] .sp-search-hit.is-jump', { hasText: '记一笔' }).click();
   await mobile.waitForFunction(() => {
     const dlg = document.querySelector('dialog.sp-dialog[open]');
     return Boolean(dlg && !dlg.classList.contains('sp-search-dialog') && /记一笔/.test(dlg.textContent));
@@ -310,14 +313,14 @@ try {
   // 手机打开启动台后触发 hashchange 自动关闭
   await mobile.locator('.sp-more-nav-btn').click();
   await mobile.waitForSelector('.sp-launchpad.is-open:not([hidden])', { timeout: 5000 });
-  await mobile.evaluate(() => { location.hash = '#/space/music'; });
+  await mobile.evaluate(() => { location.hash = '#/space/review'; });
   await mobile.waitForFunction(() => {
     const lp = document.querySelector('.sp-launchpad');
-    return document.querySelector('.hk-space-root')?.dataset.posture === 'music' && Boolean(lp?.hidden) && !lp?.classList.contains('is-open');
+    return document.querySelector('.hk-space-root')?.dataset.posture === 'review' && Boolean(lp?.hidden) && !lp?.classList.contains('is-open');
   }, null, { timeout: 10000 });
 
   await openSearch(mobile, false);
-  await checkQuickRowLayout(mobile, 'mobile-music');
+  await checkQuickRowLayout(mobile, 'mobile-review');
   await mobile.close();
 
   assert.deepEqual(errors, []);

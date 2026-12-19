@@ -85,13 +85,26 @@ def agui_events(prev: dict[str, Any] | None, cur: dict[str, Any], state: dict[st
         state["started"] = True
         out.append({"type": "RUN_STARTED", "threadId": thread, "runId": run_id})
     msg = lambda: f"run-{run_id}-{state.get('msg', 0)}"   # noqa: E731
-    tool_id = lambda d: f"run{run_id}-{d.get('step') or 0}-{d.get('name') or 'tool'}"   # noqa: E731
-    open_tools: set[str] = state.setdefault("tools", set())
+    tool_base = lambda d: f"run{run_id}-{d.get('step') or 0}-{d.get('name') or 'tool'}"   # noqa: E731
+    open_tools: list[str] = state.setdefault("tools_open", [])
+    seen_tool_counts: dict[str, int] = state.setdefault("tools_seen", {})
 
     def close_text() -> None:
         if state.get("open"):
             out.append({"type": "TEXT_MESSAGE_END", "messageId": msg()})
             state["open"] = False
+
+    def close_open_tools() -> None:
+        while open_tools:
+            tid = open_tools.pop(0)
+            out.append({"type": "TOOL_CALL_END", "toolCallId": tid})
+            out.append({
+                "type": "TOOL_CALL_RESULT",
+                "messageId": f"{tid}-result",
+                "toolCallId": tid,
+                "role": "tool",
+                "content": json.dumps({"ok": False, "aborted": True}, ensure_ascii=False),
+            })
 
     for name, data in diff_events(prev, cur):
         if name == "delta":
@@ -105,16 +118,25 @@ def agui_events(prev: dict[str, Any] | None, cur: dict[str, Any], state: dict[st
                     state["open"] = True
                 out.append({"type": "TEXT_MESSAGE_CONTENT", "messageId": msg(), "delta": text})
         elif name == "tool":
-            tid = tool_id(data)
+            base_id = tool_base(data)
             meta = {"label": data.get("label"), "step": data.get("step")}
             if not data.get("done"):
+                idx = seen_tool_counts.get(base_id, 0)
+                tid = base_id if idx == 0 else f"{base_id}-{idx}"
                 if tid not in open_tools:
-                    open_tools.add(tid)
+                    seen_tool_counts[base_id] = idx + 1
+                    open_tools.append(tid)
                     out.append({"type": "TOOL_CALL_START", "toolCallId": tid, "toolCallName": str(data.get("name") or "tool"), "rawEvent": meta})
             else:
-                if tid not in open_tools:
+                matched = next((t for t in open_tools if t == base_id or t.startswith(f"{base_id}-")), None)
+                if matched is not None:
+                    tid = matched
+                    open_tools.remove(matched)
+                else:
+                    idx = seen_tool_counts.get(base_id, 0)
+                    tid = base_id if idx == 0 else f"{base_id}-{idx}"
+                    seen_tool_counts[base_id] = idx + 1
                     out.append({"type": "TOOL_CALL_START", "toolCallId": tid, "toolCallName": str(data.get("name") or "tool"), "rawEvent": meta})
-                open_tools.discard(tid)
                 out.append({"type": "TOOL_CALL_END", "toolCallId": tid})
                 out.append({"type": "TOOL_CALL_RESULT", "messageId": f"{tid}-result", "toolCallId": tid, "role": "tool",
                             "content": json.dumps({"ok": bool(data.get("ok", True)), **{k: v for k, v in meta.items() if v is not None}}, ensure_ascii=False)})
@@ -122,6 +144,7 @@ def agui_events(prev: dict[str, Any] | None, cur: dict[str, Any], state: dict[st
             out.append({"type": "CUSTOM", "name": name, "value": data})
         elif name == "done":
             close_text()
+            close_open_tools()
             if data.get("status") == "failed":
                 out.append({"type": "RUN_ERROR", "message": str(data.get("error") or "这一轮没跑通")})
             else:

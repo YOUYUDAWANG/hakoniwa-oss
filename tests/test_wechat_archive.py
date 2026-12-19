@@ -38,7 +38,7 @@ def _make_sample_chats() -> list[dict]:
             "display_name": "合成课题群",
             "remark": "",
             "messages": [
-                {"server_id": "10", "create_time": int((t0 + timedelta(days=5)).timestamp()), "is_send": False, "sender_name": "示例联系人", "msg_type": 1, "content": "合成消息：周五组会改到三号楼204。"},
+                {"server_id": "10", "create_time": int((t0 + timedelta(days=5)).timestamp()), "is_send": False, "sender_name": "佐藤", "msg_type": 1, "content": "合成消息：周五组会改到三号楼204。"},
                 {"server_id": "11", "create_time": int((t0 + timedelta(days=5, minutes=2)).timestamp()), "is_send": True, "sender_name": "我", "msg_type": 1, "content": "好的，收到。"},
             ],
         },
@@ -136,7 +136,7 @@ async def test_import_idempotent_encrypted_and_undo(pool, clean, settings):
         raw_rows = await c.fetch("SELECT display_name, remark FROM wechat_chats")
         assert all("小林" not in r["display_name"] and "毕业论文" not in r["remark"] for r in raw_rows)
         raw_texts = await c.fetch("SELECT speakers, transcript FROM wechat_sessions")
-        assert all("开题报告" not in r["transcript"] and "示例联系人" not in r["speakers"] for r in raw_texts)
+        assert all("开题报告" not in r["transcript"] and "佐藤" not in r["speakers"] for r in raw_texts)
 
         listed = await wechat_archive.list_chats(c, sealer)
         assert len(listed) == 2
@@ -361,4 +361,93 @@ async def test_link_chat_to_person_feeds_digest_and_dossier(pool, clean, setting
         assert (await domains.person_dossier(c, None, sealer, (await domains.create(c, domains.COLLECTIONS["people"], {"name": "合成路人"}, sealer, "test", "api"))["id"]))["wechat"] is None
         out = await wechat_archive.link_people(c, {"wxid_synth_advisor": None})
         assert out["unlinked"] == 1
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_wechat_blind_index_search_incremental_and_trigger(pool, clean, settings):
+    """微信封存对话块接入零明文 GIN 盲索引：重建、AND/OR/空命中/单字回退、增量导入与撤回、链接人物不误清、旁路 SQL 清水位。"""
+    from hakoniwa import domains, search_index
+
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    t0 = datetime(2025, 6, 15, 1, 0, tzinfo=timezone.utc)
+    chats = _make_sample_chats()
+
+    async with pool.acquire() as c:
+        await wechat_archive.import_chats(c, sealer, chats, batch="b-idx")
+        assert await search_index.is_kind_ready(c, wechat_archive.SEARCH_ENTITY_KIND, "wechat_sessions") is False
+        st0 = await wechat_archive.get_status(c)
+        assert st0["search_indexed"] is False
+
+        # HTTP /api/wechat/reindex 权限闸门与重建
+        weak_key = await create_key(c, "wx-reindex-weak", ["read", "write"])
+        full_key = await create_key(c, "wx-reindex-full", ["read", "write", "sealed"])
+
+    with TestClient(server.build_app(settings)) as tc:
+        assert tc.post("/api/wechat/reindex", headers={"Authorization": f"Bearer {weak_key}"}, json={}).status_code == 403
+        r_re = tc.post("/api/wechat/reindex", headers={"Authorization": f"Bearer {full_key}"}, json={"batch": 100})
+        assert r_re.status_code == 200
+        re_data = r_re.json()
+        assert re_data["ok"] is True and re_data["indexed"] == 4
+
+        r_st = tc.get("/api/wechat/status", headers={"Authorization": f"Bearer {full_key}"})
+        assert r_st.status_code == 200 and r_st.json()["search_indexed"] is True
+
+    async with pool.acquire() as c:
+        # 1) 库内零明文且仅写 is_sealed=TRUE
+        idx_rows = await c.fetch(
+            "SELECT entity_id, is_sealed, tokens FROM search_tokens_index WHERE entity_kind=$1",
+            wechat_archive.SEARCH_ENTITY_KIND,
+        )
+        assert len(idx_rows) == 4
+        assert all(r["is_sealed"] is True for r in idx_rows)
+        all_toks = " ".join(t for r in idx_rows for t in r["tokens"])
+        assert "京都" not in all_toks and "小林" not in all_toks and "实验误差" not in all_toks
+
+        # 2) AND 检索走盲索引，仅扫命中行
+        hit_and = await wechat_archive.search_sessions(c, sealer, "京都 差旅表", limit=5)
+        assert hit_and["search_indexed"] is True and hit_and["scanned"] == 1 and len(hit_and["hits"]) == 1
+        assert "差旅表" in hit_and["hits"][0]["excerpt"]
+
+        # 3) OR 检索走盲索引，合并多分支
+        hit_or = await wechat_archive.search_sessions(c, sealer, "差旅表|三号楼", limit=5)
+        assert hit_or["search_indexed"] is True and len(hit_or["hits"]) == 2
+
+        # 4) 未命中时 empty_corpus=False（语料库非空）
+        miss = await wechat_archive.search_sessions(c, sealer, "火星殖民计划", limit=5)
+        assert miss["search_indexed"] is True and miss["scanned"] == 0 and miss["hits"] == [] and miss["empty_corpus"] is False
+
+        # 5) 单字检索安全回退全表扫描（零漏召回）
+        hit_one = await wechat_archive.search_sessions(c, sealer, "表", limit=5)
+        assert hit_one["search_indexed"] is False and len(hit_one["hits"]) >= 1
+
+        # 6) 增量导入新会话与改群名同步维护盲索引，不破坏水位
+        extra = {
+            "talker_id": "wxid_synth_new",
+            "chat_type": "dm",
+            "display_name": "新同事山田",
+            "remark": "",
+            "messages": [{"server_id": "99", "create_time": int((t0 + timedelta(days=10)).timestamp()), "is_send": False, "sender_name": "新同事山田", "msg_type": 1, "content": "合成消息：周五下午一起核对报销凭证。"}],
+        }
+        await wechat_archive.import_chats(c, sealer, [extra], batch="b-idx-2")
+        assert await search_index.is_kind_ready(c, wechat_archive.SEARCH_ENTITY_KIND, "wechat_sessions") is True
+        hit_new = await wechat_archive.search_sessions(c, sealer, "报销凭证", limit=5)
+        assert hit_new["search_indexed"] is True and len(hit_new["hits"]) == 1
+
+        # 7) 绑定人物（只改 person_id）不误清盲索引水位
+        prof = await domains.create(c, domains.COLLECTIONS["people"], {"name": "合成小林"}, sealer, "test", "api")
+        await wechat_archive.link_people(c, {"wxid_synth_advisor": prof["id"]})
+        assert await search_index.is_kind_ready(c, wechat_archive.SEARCH_ENTITY_KIND, "wechat_sessions") is True
+
+        # 8) undo 同步清理盲索引且不破坏水位
+        await wechat_archive.undo(c, talker_id="wxid_synth_new")
+        assert await search_index.is_kind_ready(c, wechat_archive.SEARCH_ENTITY_KIND, "wechat_sessions") is True
+        miss_after_undo = await wechat_archive.search_sessions(c, sealer, "报销凭证", limit=5)
+        assert miss_after_undo["search_indexed"] is True and miss_after_undo["hits"] == []
+
+        # 9) 旁路直接 SQL 修改 wechat_sessions 触发器自动失效水位并安全回退扫描
+        await c.execute("UPDATE wechat_sessions SET updated_at = now() WHERE talker_id = '10086@chatroom'")
+        assert await search_index.is_kind_ready(c, wechat_archive.SEARCH_ENTITY_KIND, "wechat_sessions") is False
+        hit_fb = await wechat_archive.search_sessions(c, sealer, "三号楼", limit=5)
+        assert hit_fb["search_indexed"] is False and len(hit_fb["hits"]) == 1
+
 

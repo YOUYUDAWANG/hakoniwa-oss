@@ -1,4 +1,4 @@
-"""生图模型：设置里读写 model_image 且不回传 Key；助手用已存网关画壁纸。"""
+"""生图模型：设置里读写 model_image 且不回传 Key；虹夏用已存网关画壁纸。"""
 
 from __future__ import annotations
 
@@ -141,7 +141,7 @@ async def test_model_image_roundtrip_hides_the_key_and_wallpaper_uses_it(pool, c
     monkeypatch.setattr(server, "NenrinClient", lambda s: real(s, transport=httpx.MockTransport(fake.handler)))
     monkeypatch.setattr(server.state, "llm_transport", httpx.MockTransport(gw.handler), raising=False)
     async with pool.acquire() as conn:
-        nijika = await create_key(conn, "agent-host-15-nijika-image", ["nijika"])
+        nijika = await create_key(conn, "wsl-nijika-image", ["nijika"])
     h = {"Origin": settings.origin}
     with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True})), client=("127.0.0.1", 5000)) as tc:
         saved = tc.post("/api/butler/config", json={

@@ -71,8 +71,8 @@ async def test_sync_creates_mail_concern_and_no_synthetic_sleep_concern(pool, se
     assert out["added"] >= 1
     assert out["sources"]["mail"]["ok"] is True
     assert out["sources"]["mail"]["n"] >= 1
-    # W3-3：短睡眠不再按硬阈值造伪心事
-    assert out["sources"]["health"]["n"] == 0
+    # Stage 1：不再对未计算的 health 伪造 ok=True，只保留真实工作的 mail 源
+    assert "health" not in out["sources"]
 
     async with pool.acquire() as conn:
         assert await conn.fetchrow("SELECT key FROM concerns WHERE key=$1", f"life:sleep:{today.isoformat()}") is None
@@ -271,7 +271,7 @@ async def test_manual_close_not_reopened_and_pack_helpers(pool, sealer):
 
     today = date(2026, 11, 26)
     now = datetime(2026, 11, 26, 10, 0, tzinfo=timezone.utc)
-    # 1) 助手 think 手动结案的挂念，下一轮 sense_sync 不得捞回
+    # 1) 虹夏 think 手动结案的挂念，下一轮 sense_sync 不得捞回
     async with pool.acquire() as conn:
         key = await _insert_mail_todo(conn, sealer, "ss-m10", "lab-sync10.example.jp", "work", "手动结案测试", now)
     await sense_sync.sync_once(pool, sealer, today, now)

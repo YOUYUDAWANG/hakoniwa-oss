@@ -17,7 +17,7 @@ from typing import Any
 import anyio
 import asyncpg
 
-from . import domains
+from . import domains, life_state
 from .seal import Sealer
 
 log = logging.getLogger("hakoniwa.daylog")
@@ -124,6 +124,9 @@ async def ingest(conn: asyncpg.Connection, sealer: Sealer, payload: dict[str, An
                 v["client_id"], v["arrived_at"], v["departed_at"], v["on_date"],
                 sealer.seal(v["name"]) if v["name"] else "", sealer.seal(v["area"]) if v["area"] else "", actor)
             out["visits_inserted" if fresh else "visits_updated"] += 1
+        dirty_days = {r["on_date"] for r in recs} | {v["on_date"] for v in visits}
+        if dirty_days:
+            await life_state.mark_dirty(conn, dirty_days, reason="daylog")
     return out
 
 

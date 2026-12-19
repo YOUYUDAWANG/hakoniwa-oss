@@ -11,6 +11,7 @@ export function connectMusicSession(engine, post, open, onChange = () => {}) {
   let enabled = readEnabled();
   let busy = false;
   let disposed = false;
+  let authPaused = false;
   const handled = new Set();
   const receipts = new Map();
 
@@ -32,6 +33,7 @@ export function connectMusicSession(engine, post, open, onChange = () => {}) {
       // 服务端只看正在放的这首和播放状态：整条队列不带（队列不设上限，几千首每次都传会撑爆这一下）
       const state = readMeta();
       const response = await post(`/api/music/sessions/${id}`, { state, enabled });
+      authPaused = false;
       for (const c of response.commands || []) {
         if (handled.has(c.id)) continue;
         handled.add(c.id);
@@ -57,7 +59,7 @@ export function connectMusicSession(engine, post, open, onChange = () => {}) {
         receipts.set(c.id, receipt);
         await post(`/api/music/sessions/${id}/commands/${c.id}`, receipt);
         receipts.delete(c.id);
-        // 与看图/放映厅对齐：操纵落成后通知壳层粘住「她在听歌…」（整体性  / ）
+        // 与看图/放映厅对齐：操纵落成后通知壳层粘住「她在听歌…」（整体性 ref / ref）
         if (receipt.status === 'applied') {
           const song = result.state?.song || engine.current?.() || {};
           window.dispatchEvent(new CustomEvent('hk-space-nijika-control', {
@@ -68,13 +70,16 @@ export function connectMusicSession(engine, post, open, onChange = () => {}) {
             },
           }));
         } else if (wasDisabled) {
-          // 关了动手时别静默吞指令（）
+          // 关了动手时别静默吞指令（ref）
           window.dispatchEvent(new CustomEvent('hk-space-nijika-control', {
             detail: { surface: 'music', action: c.action, blocked: true, state: {} },
           }));
         }
       }
-    } catch { /* lease expires when disconnected; never claim execution */ }
+    } catch (err) {
+      if (err?.status === 401 || err?.status === 403) authPaused = true;
+      /* lease expires when disconnected; never claim execution */
+    }
     finally { busy = false; }
   }
 
@@ -86,9 +91,10 @@ export function connectMusicSession(engine, post, open, onChange = () => {}) {
   let boostUntil = 0;
   let timer = null;
   const nextDelay = () => (document.hidden ? HIDDEN : (Date.now() < boostUntil ? FAST : IDLE));
-  const loop = async () => { await tick(); if (!disposed) timer = setTimeout(loop, nextDelay()); };
+  const loop = async () => { await tick(); if (!disposed && !authPaused) timer = setTimeout(loop, nextDelay()); };
   const kick = (ms = 0) => {
     if (disposed) return;
+    authPaused = false;
     if (ms > 0) boostUntil = Math.max(boostUntil, Date.now() + ms);
     clearTimeout(timer);
     loop();
@@ -96,13 +102,14 @@ export function connectMusicSession(engine, post, open, onChange = () => {}) {
   const onRun = (e) => { boostUntil = e.detail?.running ? Infinity : Date.now() + 10000; kick(); };
   let handoffTimer = null;
   let lastHandoffKey = '';
+  let hasPlayedInTab = false;
   const buildHandoffPayload = () => {
     const snap = engine.snapshot();
     if (!snap || !snap.song || !snap.song.id) return null;
     const queue = Array.isArray(snap.queue) ? snap.queue : [];
     const queueIndex = Number.isInteger(snap.index) && snap.index >= 0 && snap.index < queue.length ? snap.index : 0;
     return {
-      device: 'desktop',
+      device: 'web',
       song: snap.song,
       queue,
       queue_index: queueIndex,
@@ -113,7 +120,7 @@ export function connectMusicSession(engine, post, open, onChange = () => {}) {
     };
   };
   const sendHandoff = (keepalive = false) => {
-    if (disposed) return;
+    if (disposed || !hasPlayedInTab) return;
     clearTimeout(handoffTimer);
     handoffTimer = null;
     const payload = buildHandoffPayload();
@@ -138,6 +145,8 @@ export function connectMusicSession(engine, post, open, onChange = () => {}) {
     if (disposed) return;
     const snap = readMeta();
     if (!snap || !snap.song || !snap.song.id) return;
+    if (snap.status === 'playing') hasPlayedInTab = true;
+    if (!hasPlayedInTab) return;
     const st = snap.status === 'playing' ? 'playing' : (snap.status === 'paused' ? 'paused' : '');
     if (!st) return;
     const qLen = snap.queueLength ?? (Array.isArray(snap.queue) ? snap.queue.length : 0);
@@ -148,10 +157,10 @@ export function connectMusicSession(engine, post, open, onChange = () => {}) {
   };
   const onPageHide = () => sendHandoff(true);
   const onVisible = () => { if (!document.hidden) kick(); else sendHandoff(true); };
-  // 操纵未命中刚打开听歌：立刻心跳一次，好把短时寄存的指令取走（）
+  // 操纵未命中刚打开听歌：立刻心跳一次，好把短时寄存的指令取走（ref）
   const onMissKick = () => kick(10000);
   window.addEventListener('hk-space-control-miss-kick', onMissKick);
-  // 仅在换歌、播/停切换或队列版本/长度变更时立刻心跳（调音量、seek、循环模式不击穿节拍）（）
+  // 仅在换歌、播/停切换或队列版本/长度变更时立刻心跳（调音量、seek、循环模式不击穿节拍）（ref）
   const onMusicChange = () => {
     const s = readMeta();
     const qLen = s?.queueLength ?? (Array.isArray(s?.queue) ? s.queue.length : 0);
@@ -165,7 +174,7 @@ export function connectMusicSession(engine, post, open, onChange = () => {}) {
   window.addEventListener('nijika-music-change', onMusicChange);
   window.addEventListener('pagehide', onPageHide);
 
-  // 默认只动听歌键：听歌页「聊天里点歌」不该顺手关看图/放映厅（）。
+  // 默认只动听歌键：听歌页「聊天里点歌」不该顺手关看图/放映厅（ref）。
   // 设置「页面里让她动手」会自己写两把键并派事件，这里 syncSpace 仅给显式联调用。
   function setEnabled(next, { syncSpace = false } = {}) {
     enabled = Boolean(next);
@@ -187,7 +196,7 @@ export function connectMusicSession(engine, post, open, onChange = () => {}) {
     return enabled;
   }
 
-  // 设置「页面里让她动手」与看图会话同一把开关（）
+  // 设置「页面里让她动手」与看图会话同一把开关（ref）
   const onControlPref = (e) => {
     if (typeof e.detail?.enabled === 'boolean') setEnabled(e.detail.enabled, { syncSpace: false });
     else setEnabled(readEnabled(), { syncSpace: false });

@@ -1,0 +1,14 @@
+foliate-js — 上游原样引入，不做修改（MIT，见 LICENSE）
+仓库：https://github.com/johnfactotum/foliate-js
+commit：78914aef4466eb960965702401634c2cb348e9b1
+提交时间：2026-05-01T19:24:25Z
+引入日期：2026-12-07
+
+收录文件（与上游逐字节一致）：
+  view.js epub.js epubcfi.js progress.js overlayer.js text-walker.js paginator.js
+  fixed-layout.js comic-book.js mobi.js fb2.js search.js tts.js footnotes.js
+  vendor/zip.js vendor/fflate.js
+
+未收录：pdf.js 与 vendor/pdfjs（13MB，PDF 先走「下载原文件」）、reader.js/ui/（上游示例界面）、opds.js、dict.js、quote-image.js。
+升级：重新拉取上游同名文件整体覆盖、更新本文件 commit，跑 tests/test_ebooks.py 与真实 EPUB 渲染实测。
+同一份目录在箱庭 iOS 端 WKWebView 离线阅读器中复用，保证两端 CFI 一致。

@@ -3,9 +3,11 @@
 // 地址如果没写姿态，保持眼前这一页，不要因为重画掉回当下台面。
 // 「说说这首」仍是她在听歌页里说一句（主干已上线），不从这里改道进对话。
 
-export const SPACE_POSTURES = ['desk', 'economy', 'mercari', 'ledger', 'rhythm', 'projects', 'fleet', 'music', 'sanctuary', 'talk', 'calendar', 'mail', 'gallery', 'atelier', 'cinema', 'review', 'growth'];
-// 旧链接还写着全景视界。这里只负责认出来，换成哪一个入口由壳层的 resolvePosture 决定。
-const HASH_POSTURES = new Set([...SPACE_POSTURES, 'observatory']);
+import { POSTURES, RETIRED_CONSUMER_POSTURES, RETIRED_SHOWCASE_POSTURES } from './space-postures.js';
+
+export const SPACE_POSTURES = [...POSTURES.map(([id]) => id), 'mercari', 'ledger', 'rhythm'];
+// 旧链接还写着全景视界、t3 或已收起的消费/展示页；这里只负责认出来，换成哪一个入口由壳层的 resolvePosture 决定。
+const HASH_POSTURES = new Set([...SPACE_POSTURES, 'observatory', 't3', ...RETIRED_CONSUMER_POSTURES, ...RETIRED_SHOWCASE_POSTURES]);
 
 export function postureInHash(hash) {
   const raw = String(hash || '');
@@ -13,14 +15,29 @@ export function postureInHash(hash) {
   const q = raw.includes('?') ? raw.split('?')[1] : '';
   const named = (new URLSearchParams(q).get('posture') || '').toLowerCase();
   if (HASH_POSTURES.has(named)) return named;
-  const sub = raw.match(/^#\/space\/([a-z0-9_-]+)/i);
+  const base = raw.split('?')[0];
+  if (base === '#/space' || base === '#/space/') return q ? '' : 'desk';
+  const sub = base.match(/^#\/space\/([a-z0-9_-]+)/i);
   const fromPath = sub ? sub[1].toLowerCase() : '';
   return HASH_POSTURES.has(fromPath) ? fromPath : '';
 }
 
-/** 已经在新空间里、地址仍是 #/space：不要拆掉重画。重画时地址没写姿态会掉回当下台面。 */
+/** 识别设置深链（#/space/settings 或旧链接 #/settings），保留分页与邮箱 OAuth 回调参数。 */
+export function parseSettingsHash(hash) {
+  const raw = String(hash || '');
+  const m = raw.match(/^#\/(?:space\/)?settings(?:\?(.*))?$/i);
+  if (!m) return null;
+  const params = new URLSearchParams(m[1] || '');
+  const mail = (params.get('mail') || '').trim();
+  const mailError = (params.get('mail_error') || '').trim();
+  const tab = (params.get('tab') || '').trim() || ((mail || mailError) ? 'connections' : '');
+  return { tab, mail, mailError };
+}
+
+/** 已经在新空间里、地址仍是 #/space 或设置深链：不要拆掉重画。重画时地址没写姿态会掉回当下台面。 */
 export function keepSpaceMounted(hash, { inSpace = false, hasRoot = false } = {}) {
-  return Boolean(inSpace && hasRoot && String(hash || '').startsWith('#/space'));
+  const raw = String(hash || '');
+  return Boolean(inSpace && hasRoot && (raw.startsWith('#/space') || parseSettingsHash(raw)));
 }
 
 /** 地址里写了姿态就跟着走；没写就留在当前页，不要当成当下台面。 */
@@ -58,6 +75,19 @@ export function createPostureTrail(homeId = 'desk') {
     },
     depth() { return stack.length; },
   };
+}
+
+// An explicitly requested draft may still save after leaving; opening it needs the same visit.
+export async function continueGalleryWork({ src, title, item, generation }, { isCurrent, loadAtelier, open, onSaved }) {
+  if (item?.kind === 'atelier') {
+    if (isCurrent(generation)) open({ workId: item.workId, versionId: item.versionId });
+    return;
+  }
+  const atelier = await loadAtelier();
+  const workId = await atelier.startFromImage(src, title);
+  const openWork = () => open({ workId });
+  if (isCurrent(generation)) openWork();
+  else onSaved(openWork);
 }
 
 /** 「跟她聊这首」和顶栏、侧面、⌘K 用同一条对话。autoSend 才把这句话送出去。 */

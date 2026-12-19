@@ -129,8 +129,8 @@ function buildSnapshot() {
         paid_month_by_currency: { JPY: 6400 },
         back_by_currency: { JPY: 6400 },
         items: [
-          { id: 21, date: '11/24', full_date: '2026-11-24', merchant: 'Animate 限定立牌', person: '示例联系人', direction: '支出', amount: 6400, currency: 'JPY' },
-          { id: 22, date: '11/22', full_date: '2026-11-22', merchant: '回款转账', person: '示例联系人', direction: '收入', amount: 6400, currency: 'JPY' },
+          { id: 21, date: '11/24', full_date: '2026-11-24', merchant: 'Animate 限定立牌', person: '小王', direction: '支出', amount: 6400, currency: 'JPY' },
+          { id: 22, date: '11/22', full_date: '2026-11-22', merchant: '回款转账', person: '小王', direction: '收入', amount: 6400, currency: 'JPY' },
         ],
       },
       partner: {
@@ -467,6 +467,43 @@ try {
 
     if (SHOT_DIR && t.label === '个人收支') {
       await desktop.screenshot({ path: path.join(SHOT_DIR, 'desktop-个人收支.png'), fullPage: false });
+    }
+  }
+  await desktop.locator('.sp-econ-tracks .sp-econ-track',{hasText:'个人收支'}).click();
+  await desktop.locator('.sp-obs-side-card .sp-bar-name').first().waitFor({timeout:1500});
+
+  assert.deepEqual(errors, [], `页面报错: ${errors.join('; ')}`);
+  const probe = async (forcedBackground, selector) => {
+    const stress=forcedBackground&&await desktop.addStyleTag({content:
+      '.sp-backdrop {background: #fff!important} .sp-bg-img{visibility:hidden!important}'
+    });
+    const data=await desktop.locator(selector).evaluateAll(nodes=>nodes.slice(0,18).map(el=>{
+      const range=document.createRange();range.selectNodeContents(el);const b=range.getBoundingClientRect(); const cs=getComputedStyle(el), c=document.createElement('canvas').getContext('2d',{willReadFrequently:true});
+      c.canvas.width=1;c.canvas.height=1;c.fillStyle=cs.color;c.fillRect(0,0,1,1);
+      return {label:el.textContent,fg:Array.from(c.getImageData(0,0,1,1).data),opacity:Number(cs.opacity),xy:[Math.floor(b.x+b.width/2),Math.floor(b.y+b.height/2)]};
+    }));
+    const image=(await desktop.screenshot({style:selector+'{visibility:hidden!important}'})).toString('base64');
+    const samples=await desktop.evaluate(async ({image,data})=>{
+      const img=new Image();img.src='data:image/png;base64,'+image;await img.decode();
+      const c=document.createElement('canvas').getContext('2d');c.canvas.width=img.width;c.canvas.height=img.height;c.drawImage(img,0,0);
+      const l=color=>color.slice(0,3).map(n=>n/255).map(n=>n<=.04045?n/12.92:((n+.055)/1.055)**2.4).reduce((s,n,i)=>s+n*[.2126,.7152,.0722][i],0);
+      return data.map(({fg,opacity,xy,label})=>{
+        const bg=Array.from(c.getImageData(...xy,1,1).data), alpha=opacity*fg[3]/255;
+        const f=l(fg.slice(0,3).map((n,i)=>n*alpha+bg[i]*(1-alpha))), b=l(bg);
+        return {label,ratio:Number(((Math.max(f,b)+.05)/(Math.min(f,b)+.05)).toFixed(2)),bg:bg.slice(0,3),fg};
+      });
+    },{image,data});
+    if(stress)await stress.evaluate(el=>el.remove());
+    assert.ok(samples.length > 0, selector);
+    return Math.min(...samples.map(({ratio})=>ratio));
+  };
+
+
+  for (const lightMode of [false,true]) {
+    await desktop.locator('.hk-space-root').evaluate((el,on)=>el.toggleAttribute('data-light-stage',on),lightMode);
+    for (const selector of ['.sp-curve-xticks span','.sp-obs-side-card .sp-card-caption']) {
+      const ratio=await probe(true,selector);
+      assert.ok(ratio>=4.5,`${selector}: ${lightMode?'light':'dark'} theme, white backdrop contrast ${ratio}`);
     }
   }
   await desktop.close();

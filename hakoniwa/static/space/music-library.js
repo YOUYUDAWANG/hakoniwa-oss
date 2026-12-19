@@ -1,13 +1,14 @@
-// 新空间听歌页的曲库（2026-11-12）：左栏导航 + 中间一页。页面：现在听、专辑、歌单、歌手、喜欢的歌、助手带来的、搜索、助手接着放。
+// 新空间听歌页的曲库（2026-11-12）：顶部搜索与分类 + 曲库内容。页面：现在听、专辑、歌单、歌手、喜欢的歌、虹夏带来的、搜索、虹夏接着放。
 // 数据都来自 /api/music/*（和旧桌面的音乐同一套接口）。全部专辑、歌手、歌曲一页一页取；歌单能新建、改名、删除、加歌、移出。
 
 import { el, api, post, toast, confirmDialog } from '../lib.js';
-import { SONG_SORTS, songSort, songListQuery, applySongPage, songListSubtitle, songListFoot, newSongSeed } from './music-library-list.js';
+import { SONG_SORTS, songSort, songListQuery, applySongPage, songListSubtitle, songListFoot, newSongSeed, isNonSongTrack } from './music-library-list.js';
 import { spIcon } from './space-icons.js';
 import { formatChord, getBinding } from './space-shortcuts.js';
-import { musicPlayer, musicAuto, musicSession, mmss } from '../views/os-music.js';
-import { cleanName, iconBtn, chip, coverImg, toggleStar, openSongMenu } from './music-parts.js';
+import { musicPlayer, musicAuto, musicRadio, musicSession, mmss, reportRecPresented } from '../views/os-music.js';
+import { cleanName, iconBtn, chip, coverImg, toggleStar, openSongMenu, artistLinkNodes, albumLinkNode, filterPlayableList, songRowKeyboard } from './music-parts.js';
 import { createIngestController, ingestWorkbenchPage } from './music-ingest.js';
+import { buildHomeRecStage, buildRadioCockpitPage, syncHomeRadioStage } from './music-radio-view.js';
 import {
   cloudHomePage, cloudFmPage, cloudPlaylistsPage, cloudDailyPage,
   cloudPlaylistDetailPage, cloudAlbumDetailPage, unifiedSearchPage,
@@ -15,36 +16,92 @@ import {
 } from './music-online.js';
 import { createSearchTrigger } from './music-online-model.js';
 import { artistPage } from './music-artist.js';
+import { songArtGalleryPage, buildAlbumArtSeriesBar, closeSongArtGalleryViewer } from './music-art-gallery.js';
 
 const hours = (sec) => {
   const m = Math.round((sec || 0) / 60);
   return m >= 60 ? `${Math.floor(m / 60)} 小时 ${m % 60} 分` : `${m} 分钟`;
 };
 
-export function createLibrary({ onAskNijika = null, offerHost = null, openQueue = () => {}, onPush = () => {}, onBack = (go) => go() } = {}) {
+export function createLibrary({ onAskNijika = null, offerHost = null, openQueue = () => {}, onToClean = null, onPush = () => {}, onBack = (go) => go() } = {}) {
   let view = 'home', arg = null, seq = 0, nowId = '', radioKey = '';
   const stack = [];
   let home = null, homeFailed = false, brought = null, radioCard = null;
   // 「为你」：今日一批（她每天挑的）和新发现（各家推荐里没听过的）。取一次留着，隔一阵或换一批后再取
-  let forYou = null, forYouAt = 0, forYouAsking = null;
-  // 改名 / 新建歌单正在打字：她或别处触发的 navigate/render 先寄存，别冲掉草稿（）
+  let homeRequest = null, likedRequest = null, liked = null, likedAt = 0;
+  let forYou = null, forYouAt = 0, forYouAsking = null, dailyFallback = null;
+  // 改名 / 新建歌单正在打字：她或别处触发的 navigate/render 先寄存，别冲掉草稿（ref）
   let draftHold = null; // { kind, input, box?, original }
   let waitPoll = 0;      // 歌单里有在等入库的歌时，隔一会儿再问一次
   const WAIT_POLL_MS = 30000;
   let pendingNavigate = null; // { next, nextArg, push }
   let pendingRender = false;
+  const tuneDraft = { value: '', edits: 0, pending: false };
 
   const searchState = { src: 'all', merge: true };
   let ingestBadgeCount = 0;
   const ingestCtrl = createIngestController({ onBadgeChange: (n) => { if (n !== ingestBadgeCount) { ingestBadgeCount = n; renderNav(); } } });
   const libCache = createTtlCache(90_000, 40);
-  const onStarChange = () => { libCache.invalidate(); home = null; };
+  const invalidateStackDom = () => { for (const item of stack) item.nodes = null; };
+  const tracksByList = new WeakMap();
+  const applyHeartSync = (rootEl, ids, starred) => {
+    if (!rootEl?.querySelectorAll) return;
+    // 列表外的行重新挂载时也要读到新红心，包含退栈后恢复的曲目。
+    const lists = rootEl.matches?.('.spm-tracks') ? [rootEl] : rootEl.querySelectorAll('.spm-tracks');
+    for (const list of lists) {
+      for (const song of tracksByList.get(list) || []) if (ids.includes(song.id)) song.starred = starred;
+    }
+    for (const id of ids) {
+      for (const hb of rootEl.querySelectorAll(`.spm-tr[data-song-id="${CSS.escape(id)}"] .spm-heart`)) {
+        hb.classList.toggle('is-on', starred);
+        const label = starred ? '取消喜欢' : '喜欢';
+        hb.title = label; hb.setAttribute('aria-label', label);
+      }
+    }
+  };
+  const onStarChange = (e) => {
+    libCache.invalidate();
+    liked = likedRequest = null;
+    for (const entry of stack) if (entry.view === 'liked') entry.nodes = null;
+    const d = e?.detail;
+    const ids = [d?.id, d?.onlineId].filter(Boolean);
+    if (ids.length) {
+      const starred = Boolean(d.starred);
+      applyHeartSync(page, ids, starred);
+      for (const item of stack) {
+        if (item.nodes) {
+          for (const n of item.nodes) applyHeartSync(n, ids, starred);
+        }
+      }
+    }
+  };
+  const onResourceChanged = (e) => {
+    const d = e?.detail;
+    if (d?.collection === 'music_playlist') {
+      libCache.invalidate();
+      invalidateStackDom();
+      void loadHome(true);
+      if (view === 'playlist' && (!d.playlist_id || d.playlist_id === arg)) void render();
+    } else if (d?.collection === 'music_star') {
+      libCache.invalidate();
+      liked = likedRequest = null;
+      for (const entry of stack) if (entry.view === 'liked') entry.nodes = null;
+      if (view === 'liked') void render({ keepPosition: true });
+      else renderNav();
+    }
+  };
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('hk-music-star-change', onStarChange);
+    window.addEventListener('hakoniwa:resource-changed', onResourceChanged);
   }
   const pageObservers = [];
+  const resumePage = new WeakMap();
+  let paintedSeq = 0;
   const trackObserver = (io) => { if (io) pageObservers.push(io); return io; };
-  const clearPageObservers = () => { while (pageObservers.length) { try { pageObservers.pop().disconnect(); } catch { /* ignore */ } } };
+  const clearPageObservers = () => {
+    clearTimeout(waitPoll);
+    while (pageObservers.length) { try { pageObservers.pop().disconnect(); } catch { /* ignore */ } }
+  };
   const RECENT_SEARCH_KEY = 'hk.music.recent_searches.v1';
   const readRecentSearches = () => {
     try {
@@ -68,8 +125,8 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
   };
 
   const page = el('div', { class: 'spm-page' });
-  const main = el('main', { class: 'sp-glass-card spm-main' }, offerHost, page);
-  const searchInput = el('input', { type: 'search', placeholder: '搜曲库与全网音乐', 'aria-label': '搜索曲库与全网音乐' });
+  const main = el('main', { class: 'spm-main' }, offerHost, page);
+  const searchInput = el('input', { type: 'search', placeholder: '搜歌名、歌手或专辑', 'aria-label': '搜索曲库与全网音乐' });
   const recentBox = el('div', { class: 'spm-recent-searches', hidden: true, 'aria-label': '最近搜索' });
   // 角标跟快捷键设置：改「本页速查」后这里立刻换成新键（看图 Spotlight 同一约定）
   const searchKbd = el('kbd', { class: 'spm-search-kbd' }, formatChord(getBinding('global.search') || '/'));
@@ -80,9 +137,37 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
   };
   syncSearchChord();
   window.addEventListener('hk-shortcuts-change', syncSearchChord);
-  const navHost = el('div', { style: 'display:contents' });
-  const side = el('nav', { class: 'sp-glass-card spm-side', 'aria-label': '音乐导航' },
-    el('label', { class: 'spm-search' }, spIcon('search'), searchInput, searchKbd), recentBox, navHost);
+  const navHost = el('div', { class: 'spm-categories' });
+  const moreNav = iconBtn('chevronDown', '更多分类', () => expandNav(!navHost.classList.contains('is-expanded')), 'spm-more-nav');
+  function expandNav(open) {
+    if (open === navHost.classList.contains('is-expanded')) return;
+    navHost.classList.toggle('is-expanded', open);
+    moreNav.setAttribute('aria-expanded', String(open));
+    if (open || !navHost.querySelector('.is-active')) navHost.scrollLeft = 0;
+  }
+  moreNav.setAttribute('aria-expanded', 'false');
+  const libraryTitle = el('strong', {}, '曲库');
+  const toCleanBtn = onToClean
+    ? el('button', {
+      type: 'button',
+      class: 'sp-chip-btn spm-to-clean',
+      'aria-label': '回到歌词舞台',
+      title: '回到歌词舞台',
+      onclick: onToClean,
+    }, spIcon('lyrics'), el('span', {}, '歌词'))
+    : null;
+  const side = el('nav', { class: 'spm-side', 'aria-label': '音乐导航' },
+    el('div', { class: 'spm-library-head' }, libraryTitle,
+      el('label', { class: 'spm-search' }, spIcon('search'), searchInput, searchKbd), toCleanBtn, recentBox),
+    el('div', { class: 'spm-nav-line' }, navHost, moreNav));
+  side.addEventListener('focusout', e => {
+    if (e.relatedTarget && !side.contains(e.relatedTarget)) expandNav(false);
+  });
+  function closeNav(restoreFocus = false) {
+    if (!navHost.classList.contains('is-expanded')) return;
+    expandNav(false);
+    if (restoreFocus) moreNav.focus();
+  }
 
   function paintRecents() {
     const items = readRecentSearches();
@@ -122,11 +207,11 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
 
   // 停手才搜；输入法还在组字（拼音、假名没选字）时不搜，选完字再搜——不然每敲一下都发一次全网搜索，很快被网关限流
   const searchTrigger = createSearchTrigger({
-    delay: 400,
+    delay: 120,
     onSearch: (q) => {
       if (q) {
         rememberSearch(q);
-        if (view !== 'search' || arg !== q) navigate('search', q, { push: view !== 'search' });
+        if (view !== 'search' || arg !== q) navigate('search', q, { push: view !== 'search', typing: true });
       } else if (view === 'search') {
         back();
       }
@@ -138,7 +223,7 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
   searchInput.addEventListener('compositionend', () => searchTrigger.compositionEnd(searchInput.value));
   searchInput.addEventListener('input', (e) => { paintRecents(); searchTrigger.input(searchInput.value, Boolean(e.isComposing)); });
   searchInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.isComposing && searchInput.value.trim()) {
+    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && searchInput.value.trim()) {
       const q = searchInput.value.trim();
       searchTrigger.cancel();
       rememberSearch(q);
@@ -154,7 +239,7 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
       paintRecents();
     }
   });
-  // 离开搜框：补做她寄存的切页（，对齐放映厅 ）
+  // 离开搜框：补做她寄存的切页（ref，对齐放映厅 ref）
   searchInput.addEventListener('blur', () => {
     queueMicrotask(() => {
       paintRecents();
@@ -167,23 +252,68 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
   // ---------- 数据 ----------
   async function loadHome(force = false) {
     if (home && !homeFailed && !force) return home;
-    try { home = await api('/api/music'); homeFailed = false; } catch { homeFailed = true; }
-    renderNav();
-    return home;
+    if (homeRequest && !force) return homeRequest;
+    const request = api('/api/music?view=library').then(result => {
+      if (request === homeRequest) { home = result; homeFailed = false; }
+      return result;
+    }).catch(() => {
+      if (request === homeRequest) homeFailed = true;
+      return null;
+    }).finally(() => {
+      if (request === homeRequest) { homeRequest = null; renderNav(); }
+    });
+    return homeRequest = request;
   }
-  async function loadForYou(force = false) {
-    if (forYou && !force && Date.now() - forYouAt < 10 * 60 * 1000) return forYou;
-    const r = await api('/api/music/foryou').catch(() => null);
-    if (r) { forYou = r; forYouAt = Date.now(); }
+  async function loadLiked() {
+    if (liked && Date.now() - likedAt < 90_000) return liked;
+    if (likedRequest) return likedRequest;
+    const request = api('/api/music?view=liked').then(result => {
+      const rows = result?.home?.starred_songs;
+      if (!Array.isArray(rows)) throw new Error('Missing favorite songs');
+      if (request === likedRequest) {
+        liked = rows;
+        likedAt = Date.now();
+        renderNav();
+      }
+      return rows;
+    }).finally(() => { if (request === likedRequest) likedRequest = null; });
+    return likedRequest = request;
+  }
+  function localDayKey() {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+  async function loadForYou(force = false, refresh = false) {
+    const sameDay = !forYou?.day || forYou.day === localDayKey();
+    if (forYou && sameDay && !force && !refresh && Date.now() - forYouAt < 10 * 60 * 1000) return forYou;
+    const url = refresh ? '/api/music/foryou?refresh=1' : '/api/music/foryou';
+    const r = await api(url).catch(() => null);
+    if (r) {
+      if (r.day && forYou?.day && r.day !== forYou.day) dailyFallback = null;
+      forYou = r;
+      forYouAt = Date.now();
+    }
     return forYou;
   }
-  // 今天这一批还没有：请她挑一次（要等一分钟左右）。同一时间只请一次；again 是点了「换一批」
-  function askDaily(again = false) {
+  // 今日精选：默认走多源引擎秒出（fast=true），告别干等一分钟
+  function askDaily(again = false, fast = true) {
     if (forYouAsking) return forYouAsking;
-    forYouAsking = post('/api/music/foryou/daily', { again }).then((r) => {
-      if (r?.daily) { forYou = { ...(forYou || {}), daily: r.daily }; forYouAt = Date.now(); }
+    forYouAsking = post('/api/music/foryou/daily', { again, fast }).then((r) => {
+      if (r?.daily?.songs?.length) {
+        forYou = { ...(forYou || {}), daily: r.daily };
+        forYouAt = Date.now();
+        dailyFallback = null;
+      } else {
+        dailyFallback = {
+          forceRefresh: Boolean(r?.daily || forYou?.daily),
+          message: r?.reason || (r?.daily ? '这会儿还没有可播放的今日精选。' : '暂时没取到今日精选。'),
+        };
+      }
       return r;
-    }).catch(() => null).finally(() => { forYouAsking = null; });
+    }).catch(() => {
+      dailyFallback = { forceRefresh: Boolean(forYou?.daily), message: '暂时没取到今日精选。' };
+      return null;
+    }).finally(() => { forYouAsking = null; });
     return forYouAsking;
   }
   async function loadBrought(force = false) {
@@ -204,7 +334,7 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
 
   // ---------- 歌单 ----------
   const isAuto = (p) => String(p?.name || '').startsWith('🟠');                       // 曲库按播放自动编的合辑：会被重新生成，不让改
-  const editable = (p) => Boolean(p) && !isAuto(p) && p.name !== '助手带来的';
+  const editable = (p) => Boolean(p) && !isAuto(p) && p.name !== '虹夏带来的';
   const fail = (e) => toast(e?.message || '没做成，稍后再试', 'error');
   const isOnlineSong = (song) => String(song?.id || '').startsWith('online:');
   // 网上搜到的歌在曲库里的那一首（合并的搜索结果里可能带着曲库版本，或者后端认出了同名同歌手）
@@ -232,6 +362,7 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
         if (isOnlineSong(song)) { await addOnline(pid, song); return; }
         const r = await post(`/api/music/playlist/${encodeURIComponent(pid)}`, { add: [song.id] });
         toast(r.added ? `《${song.title || '这首'}》加进歌单了` : '这首已经在歌单里了');
+        invalidateStackDom();
         await loadHome(true);
         if (view === 'playlist' && arg === pid) render();
       } catch (e) { fail(e); }
@@ -241,6 +372,7 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
         const online = song && isOnlineSong(song) && !libraryIdOf(song);
         const first = song && !online ? [libraryIdOf(song) || song.id] : [];
         const r = await post('/api/music/playlists', { name, song_ids: first });
+        invalidateStackDom();
         await loadHome(true);
         if (online && r.playlist?.id) await addOnline(r.playlist.id, song);
         else toast(song ? `建了歌单「${r.playlist?.name || name}」，《${song.title || '这首'}》在里面了` : `建了歌单「${r.playlist?.name || name}」`);
@@ -249,11 +381,9 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
       } catch (e) { fail(e); return null; }
     },
   };
-  // 从这首起让助手接：放这一首，她顺着往后接（接着放关着的话顺手打开）
+  // 从这首起无限流电台：立即开播并顺着这首歌的同频圈层无限续流
   async function radioFrom(song) {
-    await musicPlayer.play([song], 0);
-    if (!musicAuto.state().on) await musicAuto.setOn(true);
-    toast(`从《${song.title || '这首'}》起，她会接着放`);
+    await musicRadio.startFromSong(song);
   }
   // 以后少放这首：不动曲库，只是她接歌时不再排它
   async function setAvoid(song, on) {
@@ -280,12 +410,12 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
     return document.activeElement === inp || Boolean(inp.value.trim());
   }
 
-  /** 曲库搜框有焦点：她切页先寄存，别冲正在打的字（） */
+  /** 曲库搜框有焦点：她切页先寄存，别冲正在打的字（ref） */
   function holdingSearchFocus() {
     return typeof document !== 'undefined' && document.activeElement === searchInput;
   }
 
-  /** 页内筛框（歌手名、入库链接或元数据编辑框）有焦点：切页/重绘会冲掉输入，先寄存（） */
+  /** 页内筛框（歌手名、入库链接或元数据编辑框）有焦点：切页/重绘会冲掉输入，先寄存（ref） */
   function holdingPageFilter() {
     const ae = typeof document !== 'undefined' ? document.activeElement : null;
     if (!ae || ae === searchInput) return false;
@@ -324,7 +454,7 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
     draftHold = null;
   }
 
-  /** 离开搜框：flush 则补做她寄存的切页；说话栏 hush 传 flush:false（） */
+  /** 离开搜框：flush 则补做她寄存的切页；说话栏 hush 传 flush:false（ref） */
   function leaveSearchFocus({ flush = true } = {}) {
     if (document.activeElement === searchInput) searchInput.blur();
     if (flush) flushPendingNav();
@@ -358,7 +488,7 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
     }
   }
 
-  /** 松手改名/新建：flush 则补做她寄存的切页；说话栏 hush 传 flush:false（） */
+  /** 松手改名/新建：flush 则补做她寄存的切页；说话栏 hush 传 flush:false（ref） */
   function releaseLibraryDraft({ flush = true } = {}) {
     if (draftHold?.kind === 'rename' && draftHold.box) draftHold.box.hidden = true;
     if (draftHold?.input && document.activeElement === draftHold.input) draftHold.input.blur();
@@ -375,7 +505,7 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
   }
 
   // ---------- 导航 ----------
-  function navigate(next, nextArg = null, { push = true, user = false } = {}) {
+  function navigate(next, nextArg = null, { push = true, user = false, typing = false } = {}) {
     if (user) {
       clearDraftHold();
       pendingNavigate = null;
@@ -387,7 +517,7 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
         searchInput.blur?.();
       }
     }
-    // 改名/新建打字中：她或后台触发的切页先寄存，别冲草稿（）
+    // 改名/新建打字中：她或后台触发的切页先寄存，别冲草稿（ref）
     if (!user && holdingRenameDraft()) {
       pendingNavigate = { next, nextArg, push };
       if (typeof window !== 'undefined' && window.__hkForceSpaceStream) {
@@ -395,7 +525,7 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
       }
       return false;
     }
-    // 搜框有焦点：允许继续搜（next===search），别的后台切页先寄存（）
+    // 搜框有焦点：允许继续搜（next===search），别的后台切页先寄存（ref）
     if (!user && holdingSearchFocus() && next !== 'search') {
       pendingNavigate = { next, nextArg, push };
       if (typeof window !== 'undefined' && window.__hkForceSpaceStream) {
@@ -403,7 +533,7 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
       }
       return false;
     }
-    // 页内筛框有焦点：后台切页先寄存，别冲筛词（）
+    // 页内筛框有焦点：后台切页先寄存，别冲筛词（ref）
     if (!user && holdingPageFilter()) {
       pendingNavigate = { next, nextArg, push };
       if (typeof window !== 'undefined' && window.__hkForceSpaceStream) {
@@ -411,9 +541,21 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
       }
       return false;
     }
-    if (push && (next !== view || nextArg !== arg)) { stack.push([view, arg]); onPush(); }
+    if (user || next !== 'search') searchTrigger.cancel();
+    if (push && (next !== view || nextArg !== arg)) {
+      stack.push({
+        view,
+        arg,
+        scrollTop: page.scrollTop || 0,
+        nodes: paintedSeq === seq && page.childNodes.length ? [...page.childNodes] : null,
+      });
+      onPush();
+    }
     if (view === 'search' && next !== 'search') abortActiveSearch();
+    if (view === 'art-gallery' && next !== 'art-gallery') closeSongArtGalleryViewer();
+    expandNav(false);
     view = next; arg = nextArg;
+    searchState.typing = typing;
     if (next !== 'search' && searchInput.value) searchInput.value = '';
     render();
     return true;
@@ -432,7 +574,7 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
       }
       return false;
     }
-    // 搜框有字且仍焦点：后退也先寄存；清空搜词后的 back 放行（）
+    // 搜框有字且仍焦点：后退也先寄存；清空搜词后的 back 放行（ref）
     if (!user && holdingSearchFocus() && searchInput.value.trim()) {
       pendingNavigate = { back: true };
       if (typeof window !== 'undefined' && window.__hkForceSpaceStream) {
@@ -440,7 +582,7 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
       }
       return false;
     }
-    // 页内筛框有焦点：后退也先寄存（）
+    // 页内筛框有焦点：后退也先寄存（ref）
     if (!user && holdingPageFilter()) {
       pendingNavigate = { back: true };
       if (typeof window !== 'undefined' && window.__hkForceSpaceStream) {
@@ -448,44 +590,80 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
       }
       return false;
     }
-    const [v, a] = stack.pop() || ['home', null];
+    searchTrigger.cancel();
+    const popped = stack.pop() || { view: 'home', arg: null, scrollTop: 0, nodes: null };
+    const v = popped.view, a = popped.arg;
     if (view === 'search' && v !== 'search') abortActiveSearch();
+    if (view === 'art-gallery' && v !== 'art-gallery') closeSongArtGalleryViewer();
     view = v; arg = a;
     if (view !== 'search') searchInput.value = '';
+    if (popped.nodes?.length) {
+      seq++;
+      clearPageObservers();
+      if (view !== 'ingest') ingestCtrl.stopPoll();
+      radioCard = null;
+      renderNav();
+      main.classList.remove('is-loading');
+      page.removeAttribute('aria-busy');
+      page.replaceChildren(...popped.nodes);
+      if (view === 'home') syncHomeRadioStage(page);
+      page.scrollTop = popped.scrollTop || 0;
+      paintedSeq = seq;
+      for (const node of popped.nodes) resumePage.get(node)?.();
+      for (const list of page.querySelectorAll('.spm-tracks')) {
+        if (list.parentElement !== page) resumePage.get(list)?.();
+      }
+      for (const row of page.querySelectorAll('.spm-tr[data-song-id]')) {
+        row.classList.toggle('is-now', row.getAttribute('data-song-id') === nowId);
+      }
+      radioKey = '';
+      return true;
+    }
     render();
     return true;
   }
 
   function renderNav() {
+    libraryTitle.textContent = view === 'liked' ? '喜欢的歌' : '曲库';
+    side.dataset.view = view;
+    const focused = document.activeElement;
+    const focusKey = navHost.contains(focused) ? focused.dataset.musicNavKey : '';
     const h = home?.home || {};
-    const item = (id, ico, label, count, itemArg = null) => el('button', {
+    const item = (id, label, count, itemArg = null) => el('button', {
       type: 'button', class: `spm-nav${view === id && (itemArg == null || itemArg === arg) ? ' is-active' : ''}`,
+      'aria-label': label,
+      'data-music-nav-key': `${id}:${itemArg ?? ''}`,
       onclick: () => navigate(id, itemArg, { user: true }),
-    }, spIcon(ico), el('span', {}, label), count != null ? el('em', { class: 'num' }, String(count)) : null);
+    }, el('span', {}, id === 'liked' ? ['喜欢', el('span', { class: 'spm-long' }, '的歌')]
+      : id === 'playlists' ? [el('span', { class: 'spm-long' }, '全部'), '歌单'] : label), count != null ? el('em', { class: 'num' }, String(count)) : null);
     const lists = h.playlists || [];
     navHost.replaceChildren(
-      el('h6', {}, '听'),
-      item('home', 'home', '现在听'),
-      item('foryou', 'sun', '为你'),
-      item('radio', 'sparkles', '自动续播'),
-      el('h6', {}, '云端'),
-      item('cloud', 'cloud', '云端发现'),
-      item('cloud-fm', 'radio', '电台'),
-      item('cloud-lists', 'globe', '云端歌单'),
-      el('h6', {}, '曲库'),
-      item('albums', 'disc', '专辑'),
-      item('artists', 'artist', '歌手'),
-      item('songs', 'music', '歌曲'),
-      el('h6', {}, '我的'),
-      item('liked', 'heart', '喜欢的歌', h.starred_songs ? h.starred_songs.length : null),
-      item('history', 'clock', '听歌足迹'),
-      item('brought', 'sparkles', '每日推荐', brought?.ok ? brought.songs.length : null),
-      item('ingest', 'download', '入库任务', ingestBadgeCount || null),
-      el('h6', {}, '歌单'),
-      item('playlists', 'list', '全部歌单', lists.length || null),
-      // 「助手带来的」在曲库里也是一个歌单，上面「我的」里已经有了，这里不重复列
-      ...lists.filter((p) => p.name !== '助手带来的').slice(0, 8).map((p) => item('playlist', 'list', cleanName(p.name), p.songCount, p.id)),
+      el('div', { class: 'spm-primary-nav' },
+        item('home', '现在听'),
+        item('songs', '歌曲'),
+        item('liked', '喜欢的歌', liked?.length),
+        item('albums', '专辑'),
+        item('artists', '歌手'),
+        item('playlists', '全部歌单', lists.length || null),
+        item('radio', '电台')),
+      item('cloud', '云端发现'),
+      item('cloud-lists', '云端歌单'),
+      item('art-gallery', '曲绘画册'),
+      item('history', '听歌足迹'),
+      item('brought', '库外新歌', brought?.ok ? brought.songs.length : null),
+      item('ingest', '入库任务', ingestBadgeCount || null),
+      // 「虹夏带来的」在曲库里也是一个歌单，上面「我的」里已经有了，这里不重复列
+      ...lists.filter((p) => p.name !== '虹夏带来的').slice(0, 8).map((p) => item('playlist', cleanName(p.name), p.songCount, p.id)),
     );
+    if (!focusKey && !navHost.classList.contains('is-expanded')) {
+      const current = navHost.querySelector('.is-active');
+      if (!current || current.closest('.spm-primary-nav')) navHost.scrollLeft = 0;
+      else current.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+    if (focusKey && document.activeElement === document.body) {
+      const restored = navHost.querySelector(`[data-music-nav-key="${CSS.escape(focusKey)}"]`);
+      (restored || navHost.querySelector('[data-music-nav-key="playlists:"]'))?.focus({ preventScroll: true });
+    }
   }
 
   // ---------- 小件 ----------
@@ -494,8 +672,41 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
     actions.length ? el('div', { class: 'spm-row' }, ...actions) : null);
   const backBtn = () => (stack.length ? el('div', { class: 'spm-row', style: 'margin-bottom:14px' }, chip('返回', 'back', () => onBack(() => back({ user: true })))) : null);
   const note = (text) => el('p', { class: 'spm-note' }, text);
-  const playAll = (songs) => chip('播放', 'play', () => musicPlayer.play(songs, 0), 'spm-chip-primary');
-  const shuffleAll = (songs) => chip('随机', 'shuffle', () => musicPlayer.shuffle(songs));
+  // Songs and albums keep the same keyboard target when the next page needs a retry.
+  function pageFooter(label, more) {
+    const status = el('p', { class: 'spm-note', role: 'status', tabindex: '-1' });
+    const button = chip(label, null, () => more(true));
+    const root = el('div', { class: 'spm-row spm-more' }, status, button);
+    let failed = false;
+    function paint({ error = '', done = '' } = {}) {
+      failed = Boolean(error);
+      const hadFocus = document.activeElement === button;
+      status.textContent = error || done;
+      status.hidden = !status.textContent;
+      const action = failed ? '重试' : label;
+      button.firstElementChild.textContent = action;
+      button.setAttribute('aria-label', action);
+      button.title = action;
+      button.hidden = Boolean(done);
+      if (button.hidden && hadFocus) status.focus({ preventScroll: true });
+    }
+    paint();
+    return {
+      root, paint,
+      allows: (manual) => manual || !failed,
+      busy: (active) => active ? button.setAttribute('aria-disabled', 'true') : button.removeAttribute('aria-disabled'),
+    };
+  }
+  function observePageFooter(root, more) {
+    if (typeof IntersectionObserver === 'undefined') return;
+    trackObserver(new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) more();
+    }, { root: page, rootMargin: '400px' })).observe(root);
+  }
+
+  const playAll = (songs, source) => chip('播放', 'play', () => musicPlayer.play(filterPlayableList(songs).list, 0, source), 'spm-chip-primary');
+  const playAlbum = (songs, source) => chip('播放', 'play', () => musicPlayer.play(filterPlayableList(songs, -1, { keepTalk: true }).list, 0, source), 'spm-chip-primary');
+  const shuffleAll = (songs, source) => chip('随机', 'shuffle', () => musicPlayer.shuffle(songs, source));
 
   const albumCard = (a) => el('button', { type: 'button', class: 'spm-card', title: a.name || '', onclick: () => navigate('album', a.id, { user: true }) },
     el('span', { class: 'spm-cover' }, coverImg(a, 300, '', a.name || '专辑')),
@@ -505,72 +716,72 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
   const shelf = (title, albums, oneRow = true) => (albums?.length ? el('section', { class: 'spm-sect' },
     title ? el('h2', {}, title) : null,
     el('div', { class: `spm-shelf${oneRow ? ' is-one-row' : ''}` }, ...(oneRow ? albums.slice(0, ONE_ROW_CAP) : albums).map(albumCard))) : null);
+  function recentShelf(albums) {
+    if (!albums?.length) return null;
+    const rail = el('div', { class: 'spm-shelf spm-recent-albums' }, ...albums.map(albumCard));
+    const step = direction => {
+      const stride = rail.children[1].offsetLeft - rail.children[0].offsetLeft;
+      rail.scrollBy({ left: direction * stride * Math.max(1, Math.floor((rail.clientWidth + 16) / stride)) });
+    };
+    return el('section', { class: 'spm-sect' },
+      el('div', { class: 'spm-section-line' }, el('h2', {}, '最近在听'),
+        albums.length > 1 ? el('div', {}, iconBtn('chevronLeft', '上一组专辑', () => step(-1)),
+          iconBtn('chevronRight', '下一组专辑', () => step(1))) : null), rail);
+  }
+
+  // 首页只展示队列的一段。点选跳到原队列对应位置，不能用这几行替换整个列表。
+  function continueListening(recent) {
+    const area = el('section', { class: 'spm-sect spm-continue' });
+    const historyButton = chip('听歌足迹', 'clock', () => navigate('history', null, { user: true }));
+    const heading = el('div', { class: 'spm-section-line' }, el('h2', {}, '接着听'), historyButton);
+    let lastQueue, start = 0, albumSongs = [];
+    function paint() {
+      const queue = musicPlayer.queue();
+      const index = musicPlayer.index();
+      if (queue === lastQueue && (!queue.length || (index >= start && index < start + 8))) return;
+      lastQueue = queue;
+      start = Math.max(0, Math.min(index, queue.length - 8));
+      if (queue.length) {
+        const offset = start;
+        area.replaceChildren(heading, tracks(queue.slice(offset, offset + 8), {
+          onPlay: i => {
+            if (queue !== musicPlayer.queue()) { paint(); return; }
+            if (offset + i !== musicPlayer.index()) musicPlayer.jump(offset + i);
+            else if (!musicPlayer.playing()) musicPlayer.toggle();
+          },
+        }));
+      } else if (albumSongs.length) {
+        area.replaceChildren(heading, tracks(albumSongs.slice(0, 8), { onPlay: i => musicPlayer.playList(albumSongs, i, { source: 'album' }) }));
+      } else area.replaceChildren(historyButton);
+    }
+    paint();
+    if (!lastQueue.length && recent?.id) {
+      void loadAlbum(recent.id).then(r => {
+        albumSongs = filterPlayableList(r.songs || []).list;
+        if (!musicPlayer.has()) { lastQueue = null; paint(); }
+      }).catch(() => {}); // 专辑暂不可用时仍能直接打开足迹
+    }
+    resumePage.set(area, paint);
+    return area;
+  }
+
+  async function loadAlbum(id) {
+    const key = 'album:' + id;
+    const cached = libCache.get(key);
+    if (cached !== undefined) return cached;
+    const data = await api('/api/music/album/' + encodeURIComponent(id));
+    if (data) libCache.set(key, data);
+    return data;
+  }
   const mixTile = (p, i) => el('button', { type: 'button', class: `spm-mix c${i % 5}`, onclick: () => navigate('playlist', p.id, { user: true }) },
     el('strong', {}, cleanName(p.name)), el('span', { class: 'num' }, `${p.songCount ?? 0} 首`));
 
-  // 推荐风格的切换：熟悉 / 平衡 / 探索。她接的歌、让她挑着放、新发现都跟着它；今天已经挑好的那一批要点「换一批」才重挑
-  function styleSwitch() {
-    const wrap = el('div', { class: 'spm-style' });
-    const paint = () => {
-      const list = forYou?.styles || [], cur = forYou?.style;
-      if (!list.length) { wrap.hidden = true; return; }
-      wrap.hidden = false;
-      wrap.replaceChildren(
-        el('small', {}, (list.find((x) => x.id === cur) || {}).hint || ''),
-        el('div', { class: 'sp-seg', role: 'group', 'aria-label': '推荐风格' }, ...list.map((x) => el('button', {
-          type: 'button', class: `sp-seg-btn${x.id === cur ? ' is-active' : ''}`, 'aria-pressed': String(x.id === cur),
-          onclick: async () => {
-            if (x.id === forYou.style) return;
-            try { await post('/api/music/rec-style', { style: x.id }); } catch { toast('没改成，稍后再试', 'error'); return; }
-            forYou = { ...forYou, style: x.id, fresh: null };
-            paint();
-            toast(`续播改按「${x.label}」选歌`);
-            if (musicAuto.state().pending) musicAuto.act('music.repick');      // 队尾她已经接好的那几首按新风格换掉
-            await loadForYou(true);
-            if (view === 'home' || view === 'foryou') render();
-          },
-        }, x.label))));
-    };
-    paint();
-    return { node: wrap, paint };
-  }
   // 四张封面拼成一张：歌单没有自己的封面，用里面头几首的
   const mosaic = (songs, size = 150) => {
     const four = (songs || []).slice(0, 4);
     return el('span', { class: `spm-cover${four.length >= 4 ? ' spm-mosaic' : ''}` },
       ...(four.length >= 4 ? four : four.slice(0, 1)).map((x) => coverImg(x, four.length >= 4 ? size : size * 2, '', '')));
   };
-  const listCard = (title, sub, songs, onclick) => el('button', { type: 'button', class: 'spm-card', title, onclick },
-    mosaic(songs), el('strong', {}, title), el('small', {}, sub));
-  const songCard = (x, i, songs) => el('button', { type: 'button', class: 'spm-card', title: `播放《${x.title || ''}》`, onclick: () => musicPlayer.play(songs, i) },
-    el('span', { class: 'spm-cover' }, coverImg(x, 300, '', x.title || '歌曲')),
-    el('strong', {}, x.title || '未知曲目'),
-    el('small', {}, x.artist || ''));
-  // 首页的「为你」：两张歌单卡，后面直接摆今天这一批的头几首。数据晚到，先占位，到了再填
-  function buildForYou() {
-    const shelfEl = el('div', { class: 'spm-shelf is-one-row' });
-    const sw = styleSwitch();
-    const sect = el('section', { class: 'spm-sect', hidden: true }, el('div', { class: 'spm-sect-head' }, el('h2', {}, '为你'), sw.node), shelfEl);
-    const paint = (fy) => {
-      const daily = fy?.daily?.songs || [], fresh = fy?.fresh?.songs || [];
-      if (!daily.length && !fresh.length && !forYouAsking) { sect.hidden = true; return; }
-      sect.hidden = false;
-      sw.paint();
-      shelfEl.replaceChildren(...[
-        daily.length ? listCard('今日一批', `${daily.length} 首 · 每日精选`, daily, () => navigate('foryou', 'daily', { user: true }))
-          // 当天还没有：封面留空。不拿旁边「新发现」的歌来拼，那是另一张单子
-          : listCard('今日一批', forYouAsking ? '选曲中…' : '尚未生成', [], () => navigate('foryou', 'daily', { user: true })),
-        fresh.length ? listCard('新发现', `${fresh.length} 首 · 你没听过的`, fresh.slice(4).concat(fresh.slice(0, 4)), () => navigate('foryou', 'fresh', { user: true })) : null,
-        ...daily.slice(0, 8).map((x, i) => songCard(x, i, daily)),
-      ].filter(Boolean));
-    };
-    loadForYou().then((fy) => {
-      if (fy && !fy.daily && !forYouAsking) askDaily();
-      if (forYouAsking) forYouAsking.then(() => paint(forYou));       // 她挑好了：把「她在挑…」换成这一批
-      paint(fy);
-    });
-    return sect;
-  }
 
   const artistCard = (a) => el('button', { type: 'button', class: 'spm-card is-round', title: a.name || '', onclick: () => navigate('artist', a.id, { user: true }) },
     el('span', { class: 'spm-cover' }, coverImg(a, 300, '', a.name || '歌手')),
@@ -579,104 +790,87 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
 
   // menuExtra(song, index)：这一页自己要加进歌曲菜单的项。songs 必须是播放用的那一整列（翻页往同一数组里 push），index 是它在这一列里的位置。
   // rest：分页取的长单子（曲库全部歌曲），点哪首放都从那首起，后面没取到的页接着取进队列（musicPlayer.playList）
-  function trackRow(s, i, songs, { thumbs = true, menuExtra = null, rest = null } = {}) {
+  // source：这一列歌是从哪儿点开的（library 曲库 / album 专辑 / playlist 歌单）；推荐来的歌不用给，按歌上带回来的来处算
+  function trackRow(s, i, songs, { thumbs = true, menuExtra = null, rest = null, preserveOrder = false, source = '', onPlay = null } = {}) {
     const heart = iconBtn('heart', s.starred ? '取消喜欢' : '喜欢', async (e) => {
       e.stopPropagation();
       heart.classList.toggle('is-on', await toggleStar(s));
     }, `spm-heart${s.starred ? ' is-on' : ''}`);
+    const play = () => {
+      if (onPlay) return onPlay(i);
+      const { list, index } = filterPlayableList(songs, i, { keepTalk: preserveOrder });
+      musicPlayer.playList(list, index, { rest: rest?.(), source });
+    };
     return el('div', {
       class: `spm-tr${s.id === nowId ? ' is-now' : ''}`, role: 'button', tabindex: '0', 'data-song-id': s.id, title: '播放',
-      onclick: () => musicPlayer.playList(songs, i, { rest: rest?.() }),
-      onkeydown: (e) => { if (e.key === 'Enter' && e.target === e.currentTarget) musicPlayer.playList(songs, i, { rest: rest?.() }); },
+      onclick: play,
+      ...songRowKeyboard(play),
       oncontextmenu: (e) => { e.preventDefault(); openSongMenu({ x: e.clientX, y: e.clientY }, s, menuContext(menuExtra ? menuExtra(s, i) : [])); },
     },
       thumbs ? coverImg(s, 80, 'spm-thumb') : el('span', { class: 'spm-n num' }, String(s.track || i + 1)),
       el('span', { class: 'spm-t' }, el('span', {}, s.title || '未知曲目')),
-      el('span', { class: 'spm-a' }, ...(view === 'artist' ? [s.album || ''] : artistLinks(s))),
+      el('span', { class: 'spm-a' }, ...(view === 'artist' ? [albumLinkNode(s, navigate, s.album || '') || ''] : artistLinkNodes(s, navigate))),
       heart,
       el('span', { class: 'spm-d num' }, mmss(s.duration || 0)),
       // 单击一行是马上放（一般的音乐软件都这样，用户 2026-11-12：「没有问题」）；不想打断正在放的，点这个排到下一首
-      iconBtn('playNext', '下一首播放', async (e) => { e.stopPropagation(); await musicPlayer.playNext(s); toast(`下一首放《${s.title || '这首'}》`); }, 'spm-next-btn'),
+      iconBtn('playNext', '下一首播放', async (e) => { e.stopPropagation(); await musicPlayer.playNext(s, source); toast(`下一首放《${s.title || '这首'}》`); }, 'spm-next-btn'),
       iconBtn('more', '更多操作', (e) => { e.stopPropagation(); openSongMenu(e.currentTarget, s, menuContext(menuExtra ? menuExtra(s, i) : [])); }),
       s.why ? el('span', { class: 'spm-why' }, `推荐语：${s.why}`) : null,
       s.note ? el('span', { class: 'spm-why' }, s.note) : null);
   }
-  const TRACK_BATCH = 120;
-  function tracks(songs, opts = {}) {
-    if (!songs.length) return note('这里还没有歌。');
-    const { thumbs = true } = opts;
-    const box = el('div', { class: 'spm-tracks' },
-      el('div', { class: 'spm-tr spm-thead' }, el('span', { class: 'spm-n' }, thumbs ? '' : '#'), el('span', {}, '歌名'), el('span', { class: 'spm-a' }, '歌手'), el('span'), el('span', { class: 'spm-d' }, '时长'), el('span'), el('span')));
+  // 保留完整曲目与顺序，只挂载视口附近的固定高度行。含推荐语、备注的行高度不定，沿用自然排版。
+  function trackList(songs, opts = {}) {
+    const box = el('div', { class: 'spm-tracks spm-library-rows' },
+      el('div', { class: 'spm-tr spm-thead' }, el('span', { class: 'spm-n' }, opts.thumbs === false ? '#' : ''),
+        el('span', {}, '歌名'), el('span', { class: 'spm-a' }, '歌手'), el('span'), el('span', { class: 'spm-d' }, '时长'), el('span'), el('span')));
+    tracksByList.set(box, songs);
+    const windowed = typeof IntersectionObserver !== 'undefined' &&
+      (opts.rest || songs.length > 120) && !songs.some(song => song.why || song.note);
     let rendered = 0;
-    let sentinel = null;
-    let io = null;
-    const appendChunk = () => {
-      if (rendered >= songs.length) return;
-      const end = Math.min(songs.length, rendered + TRACK_BATCH);
-      const frag = document.createDocumentFragment();
-      for (let i = rendered; i < end; i++) frag.append(trackRow(songs[i], i, songs, opts));
-      rendered = end;
-      if (sentinel) {
-        box.insertBefore(frag, sentinel);
-        if (rendered >= songs.length) { io?.disconnect(); sentinel.remove(); sentinel = null; }
-      } else {
-        box.append(frag);
+    const mount = (group) => {
+      if (group.childElementCount) return;
+      const start = Number(group.dataset.start);
+      const end = start + Number(group.dataset.rows);
+      const fragment = document.createDocumentFragment();
+      for (let i = start; i < end; i++) fragment.append(trackRow(songs[i], i, songs, opts));
+      group.append(fragment);
+    };
+    const io = windowed && new IntersectionObserver(entries => {
+      for (const { target, isIntersecting } of entries) {
+        if (isIntersecting) mount(target);
+        else if (!target.contains(document.activeElement)) target.replaceChildren();
+      }
+    }, { root: page, rootMargin: '900px 0px' });
+    if (io) {
+      trackObserver(io);
+      resumePage.set(box, () => {
+        trackObserver(io);
+        for (const group of box.querySelectorAll('.spm-song-group')) io.observe(group);
+      });
+    }
+    const append = () => {
+      if (!io) {
+        while (rendered < songs.length) {
+          box.append(trackRow(songs[rendered], rendered, songs, opts));
+          rendered++;
+        }
+        return;
+      }
+      while (rendered < songs.length) {
+        const count = Math.min(opts.rest ? 100 : 50, songs.length - rendered);
+        const group = el('div', { class: 'spm-song-group', 'data-start': String(rendered),
+          'data-rows': String(count), style: `--song-rows:${count}` });
+        if (!rendered) mount(group);
+        box.append(group);
+        io.observe(group);
+        rendered += count;
       }
     };
-    appendChunk();
-    if (rendered < songs.length) {
-      sentinel = el('div', { class: 'spm-row spm-more' },
-        chip(`显示更多（还有 ${songs.length - rendered} 首）`, null, () => {
-          appendChunk();
-          if (sentinel) sentinel.firstChild.lastChild.textContent = `显示更多（还有 ${songs.length - rendered} 首）`;
-        }));
-      box.append(sentinel);
-      if (typeof IntersectionObserver !== 'undefined') {
-        io = trackObserver(new IntersectionObserver((es) => {
-          if (es.some((x) => x.isIntersecting)) {
-            appendChunk();
-            if (sentinel) sentinel.firstChild.lastChild.textContent = `显示更多（还有 ${songs.length - rendered} 首）`;
-          }
-        }, { root: page, rootMargin: '400px' }));
-        io.observe(sentinel);
-      }
-    }
-    return box;
+    append();
+    return { box, append };
   }
-
-  function switchRow(title, sub, get, set) {
-    const tog = el('button', { type: 'button', class: 'spm-tog', 'aria-pressed': String(Boolean(get())), 'aria-label': title,
-      onclick: async () => {
-        tog.disabled = true;
-        try { await set(!get()); } catch { toast('没改成，稍后再试', 'error'); }
-        tog.disabled = false;
-        tog.setAttribute('aria-pressed', String(Boolean(get())));
-      } });
-    return el('div', { class: 'spm-switch' }, el('div', {}, el('strong', {}, title), el('small', {}, sub)), tog);
-  }
-
-  // 她接着放的状态：只写程序知道的事实（开没开、后面有几首、是不是在挑）；她的话在上面的提议条里
-  function radioText(a) {
-    const bits = ['自动续播', a.on ? '开着' : '关着'];
-    if (a.on && a.pending) bits.push(`待播推荐 ${a.pending} 首`);
-    if (a.on && a.busy) bits.push('正在选曲');
-    return bits.join(' · ');
-  }
-  function buildRadioCard() {
-    const a = musicAuto.state();
-    const label = el('span', {}, radioText(a));
-    const actions = el('div', { class: 'spm-row' });
-    const card = el('div', { class: 'spm-radio' }, el('span', { class: 'spm-eyebrow' }, spIcon('sparkles'), label), actions);
-    // replaceChildren 会把 null 画成「null」四个字，先滤掉
-    const paintActions = (st) => actions.replaceChildren(...[
-      musicPlayer.has() ? null : chip(st.busy ? '选曲中…' : '开启智能漫游', 'play', () => musicAuto.startRadio(), 'spm-chip-primary'),
-      chip('看接下来', 'queue', openQueue, musicPlayer.has() ? 'spm-chip-primary' : ''),
-      st.pending ? chip('换一批', null, () => musicAuto.act('music.repick')) : null,
-      chip(st.on ? '关闭自动续播' : '开启自动续播', null, () => musicAuto.setOn(!st.on)),
-    ].filter(Boolean));
-    paintActions(a);
-    radioCard = { label, paintActions };
-    return card;
+  function tracks(songs, opts = {}) {
+    return songs.length ? trackList(songs, opts).box : note('这里还没有歌。');
   }
 
   // 音乐人页（music-artist.js）要的东西
@@ -687,17 +881,6 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
     trackObserver,
     scrollRoot: page,
   });
-  // 歌手名可以点：曲库里的歌有歌手编号就直接去；合唱、网上的歌按名字找（曲库里有就去曲库那位）
-  function artistLinks(s) {
-    const names = String(s.artist || '').split(/\s*(?:、|，|,|\/|／|&|＆|;|×|\bfeat\.?|\bft\.?)\s*/i).map((x) => x.trim()).filter(Boolean);
-    if (!names.length) return [];
-    const go = (e, n, i) => {
-      e.stopPropagation();
-      if (names.length === 1 && s.artistId && !String(s.id || '').startsWith('online:')) navigate('artist', s.artistId, { user: true });
-      else navigate('artist-name', n, { user: true });
-    };
-    return names.flatMap((n, i) => [i ? '、' : null, el('button', { type: 'button', class: 'spm-artist-link', title: `去「${n}」的歌手页`, onclick: (e) => go(e, n, i) }, n)]).filter(Boolean);
-  }
 
   const onlineCtx = () => ({
     nowId,
@@ -714,19 +897,38 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
   // ---------- 各页 ----------
   const PAGES = {
     async home() {
-      const h = (await loadHome())?.home;
-      if (homeFailed || !home) return [head('现在听'), note('曲库这会儿连不上。'), el('div', { class: 'spm-row', style: 'margin-top:10px' }, chip('重试', null, () => { loadHome(true).then(render); }))];
-      if (home.configured === false || !h) return [head('现在听'), note('还没连上曲库。到经典桌面的音乐里连接一次，这里就能用。')];
+      const library = loadHome();
+      const recommendations = Promise.all([musicRadio.loadStations(), loadForYou()]);
+      const hRes = await library;
+      const h = hRes?.home;
+      if (!hRes) return [head('现在听'), note('曲库这会儿连不上。'), el('div', { class: 'spm-row' }, chip('重试', null, render))];
+      if (hRes.configured === false || !h) return [head('现在听'), note('还没连上曲库。')];
+      // 推荐只能补进本次打开的首页，晚到时不替换歌曲架、不改变滚动位置。
+      const stage = el('div', { class: 'spm-home-recs', 'aria-busy': 'true' });
+      void recommendations.then(([stData, fy]) => {
+        const paint = () => {
+          stage.replaceChildren(...buildHomeRecStage({
+            stationsData: stData, forYou,
+            askDaily: (again, fast) => askDaily(again || Boolean(dailyFallback?.forceRefresh), fast),
+            loadForYou, navigate, rerender: paint,
+          }));
+          stage.removeAttribute('aria-busy');
+        };
+        paint();
+        if (view === 'home' && fy && !fy.daily?.songs?.length && !dailyFallback) {
+          void askDaily(false, true).then(r => { if (r?.daily?.songs?.length) paint(); });
+        }
+      });
       const mixes = (h.playlists || []).filter((p) => String(p.name).startsWith('🟠'));
       return [
         head('现在听'),
-        buildRadioCard(),
-        buildForYou(),
-        shelf('最近在听', h.recent),
+        recentShelf(h.recent),
+        continueListening(h.recent?.[0]),
         mixes.length ? el('section', { class: 'spm-sect' }, el('h2', {}, '每日合辑', el('small', {}, '曲库按你的播放自动编的')),
           el('div', { class: 'spm-mixes' }, ...mixes.slice(0, 5).map(mixTile))) : null,
         shelf('新入库', h.newest),
         shelf('常听', h.frequent),
+        stage,
       ];
     },
     async foryou(which) {
@@ -735,54 +937,72 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
       if (!fy) return [backBtn(), head('为你'), note('这会儿没取到，稍后再试。'), el('div', { class: 'spm-row', style: 'margin-top:10px' }, chip('重试', null, () => { loadForYou(true).then(render); }))];
       const tabs = el('div', { class: 'spm-sect-head', style: 'margin-bottom:16px' },
         el('div', { class: 'spm-row' },
-          chip('今日一批', null, () => navigate('foryou', 'daily', { push: false, user: true }), fresh ? '' : 'spm-chip-primary'),
-          chip('新发现', null, () => navigate('foryou', 'fresh', { push: false, user: true }), fresh ? 'spm-chip-primary' : '')),
-        styleSwitch().node);
+          chip('今日精选', null, () => navigate('foryou', 'daily', { push: false, user: true }), fresh ? '' : 'spm-chip-primary'),
+          chip('新发现', null, () => navigate('foryou', 'fresh', { push: false, user: true }), fresh ? 'spm-chip-primary' : '')));
+      // 今日精选、新发现 2026-12-06 起是 YouTube Music 的「毎日のおすすめ」「ニューリリースミックス」，熟悉 / 探索那几档管不到，不摆
       if (fresh) {
         const songs = (fy.fresh?.songs || []).map((x) => ({ ...x, why: '' }));
+        if (songs.length) reportRecPresented(songs);
         return [backBtn(), tabs,
           el('div', { class: 'spm-hero' }, mosaic(songs, 300),
             el('div', {},
-              el('span', { class: 'spm-kicker' }, '为你'),
+              el('span', { class: 'spm-kicker' }, '推荐'),
               el('h1', {}, '新发现'),
-              el('p', { class: 'spm-meta' }, songs.length ? `${songs.length} 首你没听过的 · 从各家的推荐和曲库里合出来` : '这会儿没有合适的'),
+              el('p', { class: 'spm-meta' }, songs.length ? `${songs.length} 首` : '这会儿没有合适的'),
               songs.length ? el('div', { class: 'spm-row' }, playAll(songs), shuffleAll(songs),
-                chip('换一批', null, async () => { await loadForYou(true); render(); })) : null)),
-          songs.length ? tracks(songs) : note('各家这会儿推的你都听过了，过一阵再来看。')];
+                chip('换一批', 'refresh', async () => { toast('正在换一批新发现…'); await loadForYou(true, true); render(); })) : null)),
+          songs.length ? tracks(songs) : note('这会儿没取到，过一阵再来看。')];
       }
       const d = fy.daily;
       if (!d?.songs?.length) {
-        const asked = askDaily();
-        asked.then((r) => { if (view === 'foryou' && arg !== 'fresh') { if (r && !r.daily && r.reason) toast(`她这会儿没挑成：${r.reason}`, 'error'); if (r?.daily) render(); } });
-        return [backBtn(), tabs, head('今日一批'), note('她在挑今天这一批，要等一分钟左右。挑好了这里会自己出来。')];
+        const isDaily = () => view === 'foryou' && arg !== 'fresh';
+        if (dailyFallback && !forYouAsking) {
+          const retry = chip('重试今日精选', 'refresh', async () => {
+            if (forYouAsking) return;
+            retry.setAttribute('aria-disabled', 'true');
+            retry.lastChild.textContent = '正在重试…';
+            await askDaily(dailyFallback.forceRefresh, true);
+            if (!isDaily()) return;
+            const keepFocus = document.activeElement === retry;
+            await render();
+            if (keepFocus && document.activeElement === document.body) {
+              const next = page.querySelector('[data-daily-retry], .spm-hero h1');
+              if (next?.matches('h1')) next.tabIndex = -1;
+              next?.focus({ preventScroll: true });
+            }
+          });
+          retry.dataset.dailyRetry = '';
+          return [backBtn(), tabs, head('今日精选'),
+            el('p', { class: 'spm-note', role: 'status' }, dailyFallback.message),
+            el('div', { class: 'spm-row' }, retry)];
+        }
+        void askDaily(false, true).then(() => { if (isDaily()) void render(); });
+        return [backBtn(), tabs, head('今日精选'), el('p', { class: 'spm-note', role: 'status' }, '正在取今日精选…')];
       }
-      const songs = d.songs.map((x) => ({ ...x, note: '' }));
+      const songs = d.songs.map((x) => ({ ...x, note: x.reasonTag || '' }));
+      if (songs.length) reportRecPresented(songs);
       const total = songs.reduce((n, x) => n + (x.duration || 0), 0);
-      const again = chip('换一批', null, async () => {
-        again.disabled = true; again.lastChild.textContent = '她在挑…';
-        const r = await askDaily(true);
+      const again = chip('换一批', 'refresh', async () => {
+        again.disabled = true; again.lastChild.textContent = '换曲中…';
+        const r = await askDaily(true, true);
         if (r && r.reason) toast(`没换成：${r.reason}`, 'error');
         if (view === 'foryou') render();
       });
       return [backBtn(), tabs,
         el('div', { class: 'spm-hero' }, mosaic(songs, 300),
           el('div', {},
-            el('span', { class: 'spm-kicker' }, '为你'),
-            el('h1', {}, '今日一批'),
-            el('p', { class: 'spm-meta' }, [`${songs.length} 首`, hours(total), '每日精选'].filter(Boolean).join(' · ')),
+            el('span', { class: 'spm-kicker' }, '推荐'),
+            el('h1', {}, '今日精选'),
+            el('p', { class: 'spm-meta' }, [`${songs.length} 首`, hours(total)].filter(Boolean).join(' · ')),
             d.line ? el('p', { class: 'spm-line' }, d.line) : null,
             el('div', { class: 'spm-row' }, playAll(songs), shuffleAll(songs), again))),
         tracks(songs)];
     },
     async album(id) {
-      const cacheKey = `album:${id}`;
-      let r = libCache.get(cacheKey);
-      if (r === undefined) {
-        r = await api(`/api/music/album/${encodeURIComponent(id)}`);
-        if (r) libCache.set(cacheKey, r);
-      }
+      const r = await loadAlbum(id);
       const a = r.album || {}, songs = r.songs || [];
       const total = songs.reduce((n, s) => n + (s.duration || 0), 0);
+      const artSeriesBar = buildAlbumArtSeriesBar({ album: a, songs });
       return [backBtn(),
         el('div', { class: 'spm-hero' },
           el('span', { class: 'spm-cover' }, coverImg(a, 600, '', a.name || '专辑')),
@@ -790,34 +1010,42 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
             el('span', { class: 'spm-kicker' }, '专辑'),
             el('h1', {}, a.name || '未命名专辑'),
             el('p', { class: 'spm-meta' }, [a.artist, a.year, `${songs.length} 首`, hours(total)].filter(Boolean).join(' · ')),
-            el('div', { class: 'spm-row' }, playAll(songs), shuffleAll(songs),
-              a.artistId ? chip('去这位歌手', 'artist', () => navigate('artist', a.artistId)) : null))),
-        tracks(songs, { thumbs: false })];
+            el('div', { class: 'spm-row' }, playAlbum(songs, 'album'), shuffleAll(songs, 'album'),
+              a.artistId ? chip('去这位歌手', 'artist', () => navigate('artist', a.artistId)) : null),
+            artSeriesBar)),
+        tracks(songs, { thumbs: false, preserveOrder: true, source: 'album' })];
     },
+    'art-gallery': () => songArtGalleryPage({ navigate }),
     async albums(sort) {
       const by = sort || 'recent';
       const SORTS = [['recent', '最近在听'], ['newest', '新入库'], ['frequent', '常听'], ['name', '按名字'], ['year', '按年份']];
       const grid = el('div', { class: 'spm-shelf' });
-      const moreHost = el('div', { class: 'spm-row spm-more' });
-      const mine = seq;
+      const footer = pageFooter('再来一些', more);
+      let mine = seq;
       let next = 0, loading = false;
-      async function more() {
-        if (next == null || loading || mine !== seq) return;
+      async function more(manual = false) {
+        if (next == null || loading || mine !== seq || !footer.allows(manual)) return;
         loading = true;
+        footer.busy(true);
         try {
           const r = await api(`/api/music/albums?sort=${encodeURIComponent(by)}&offset=${next}&size=48`);
           if (mine !== seq) return;
-          grid.append(...(r.albums || []).map(albumCard));
+          if (!Array.isArray(r.albums)) throw new Error('Invalid album page');
+          grid.append(...r.albums.map(albumCard));
           next = r.next;
-          moreHost.replaceChildren(next != null ? chip('再来一些', null, more) : note(grid.children.length ? `就这些，${grid.children.length} 张` : '曲库里还没有专辑。'));
+          footer.paint({ done: next != null ? '' : (grid.children.length ? `就这些，${grid.children.length} 张` : '曲库里还没有专辑。') });
         } catch {
-          moreHost.replaceChildren(note('这一页没取到。'), chip('重试', null, more));
-        } finally { loading = false; }
+          if (mine === seq) footer.paint({ error: '这一页没取到。' });
+        } finally { loading = false; footer.busy(false); }
       }
       await more();
       // 滚到底自动接着取（切页时统一 disconnect）
-      if (typeof IntersectionObserver !== 'undefined') trackObserver(new IntersectionObserver((es) => { if (es.some((x) => x.isIntersecting)) more(); }, { root: page, rootMargin: '400px' })).observe(moreHost);
-      return [head('专辑', null, ...SORTS.map(([id, label]) => chip(label, null, () => navigate('albums', id, { push: false, user: true }), id === by ? 'is-active' : ''))), grid, moreHost];
+      if (mine === seq) observePageFooter(footer.root, more);
+      resumePage.set(footer.root, () => {
+        mine = seq;
+        observePageFooter(footer.root, more);
+      });
+      return [head('专辑', null, ...SORTS.map(([id, label]) => chip(label, null, () => navigate('albums', id, { push: false, user: true }), id === by ? 'is-active' : ''))), grid, footer.root];
     },
     async artists() {
       let r = libCache.get('artists');
@@ -838,7 +1066,7 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
         moreHost.replaceChildren(...(shown < list.length ? [chip(`再来一些（还有 ${list.length - shown} 位）`, null, () => fill(false))] : (list.length ? [] : [note('没有这个名字的歌手。')])));
       }
       filter.addEventListener('input', () => { const q = filter.value.trim().toLowerCase(); list = q ? all.filter((a) => String(a.name || '').toLowerCase().includes(q)) : all; fill(true); });
-      // 离开筛框：补做她寄存的切页（，对齐顶栏搜 ）
+      // 离开筛框：补做她寄存的切页（ref，对齐顶栏搜 ref）
       filter.addEventListener('blur', () => {
         queueMicrotask(() => {
           if (holdingPageFilter()) return;
@@ -860,50 +1088,45 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
       const seed = newSongSeed();
       const songs = [];
       const host = el('div');
-      const moreHost = el('div', { class: 'spm-row spm-more' });
+      const footer = pageFooter('再往下', more);
       const sub = el('p', {});
-      const mine = seq;
+      let mine = seq;
       let next = 0, loading = false, total = null;
       // 点了一首：从页面已取到的往后，同一粒种子、同一种排法接着取，整个曲库都排进队列（不设上限）
       const rest = () => {
         let off = next;
         const seen = new Set(songs.map((s) => s.id));
         return async () => {
-          if (off == null) return [];
-          const r = await api(songListQuery({ sort: by, offset: off, size: 200, seed }));
-          const fresh = (r.songs || []).filter((s) => !seen.has(s.id));
-          fresh.forEach((s) => seen.add(s.id));
-          off = fresh.length && r.next != null ? r.next : null;
-          return fresh;
+          while (off != null) {
+            const r = await api(songListQuery({ sort: by, offset: off, size: 200, seed }));
+            const fresh = (r.songs || []).filter((s) => !seen.has(s.id));
+            fresh.forEach((s) => seen.add(s.id));
+            off = fresh.length && r.next != null ? r.next : null;
+            const playable = filterPlayableList(fresh).list.filter((s) => !isNonSongTrack(s));
+            if (playable.length) return playable;
+            if (!fresh.length) break;
+          }
+          return [];
         };
       };
       const paintSub = () => { sub.textContent = songListSubtitle({ total, shown: songs.length, sort: by }); };
+      let list;
       function paintTracks() {
-        if (!songs.length) { host.replaceChildren(note('这里还没有歌。')); return; }
-        let box = host.querySelector('.spm-tracks');
-        if (!box) {
-          box = el('div', { class: 'spm-tracks' },
-            el('div', { class: 'spm-tr spm-thead' }, el('span', { class: 'spm-n' }, ''), el('span', {}, '歌名'), el('span', { class: 'spm-a' }, '歌手'), el('span'), el('span', { class: 'spm-d' }, '时长'), el('span'), el('span')));
-          host.replaceChildren(box);
+        if (!songs.length) return;
+        if (list) list.append();
+        else {
+          list = trackList(songs, { rest, source: 'library' });
+          host.replaceChildren(list.box);
         }
-        const have = box.querySelectorAll('.spm-tr[data-song-id]').length;
-        if (have >= songs.length) return;
-        const frag = document.createDocumentFragment();
-        for (let i = have; i < songs.length; i++) frag.append(trackRow(songs[i], i, songs, { rest }));
-        box.append(frag);
       }
-      function paintFoot(failed) {
-        if (failed) { moreHost.replaceChildren(note('这一页没取到。'), chip('重试', null, more)); return; }
-        if (next != null) { moreHost.replaceChildren(chip('再往下', null, more)); return; }
-        const foot = songs.length ? songListFoot({ total, shown: songs.length, sort: by, next }) : '';
-        moreHost.replaceChildren(...(foot ? [note(foot)] : []));
-      }
-      async function more() {
-        if (next == null || loading || mine !== seq) return;
+      async function more(manual = false) {
+        if (next == null || loading || mine !== seq || !footer.allows(manual)) return;
         loading = true;
+        footer.busy(true);
         try {
           const r = await api(songListQuery({ sort: by, offset: next, size: 100, seed }));
           if (mine !== seq) return;
+          if (!Array.isArray(r.songs)) throw new Error('Invalid song page');
           if (typeof r.total === 'number') total = r.total;
           const merged = applySongPage(songs, r.songs, r.next);
           songs.length = 0;
@@ -911,24 +1134,29 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
           next = merged.next;
           paintSub();
           paintTracks();
-          paintFoot(false);
+          footer.paint({ done: songListFoot({ total, shown: songs.length, sort: by, next }) });
         } catch {
-          if (mine === seq) paintFoot(true);
-        } finally { loading = false; }
+          if (mine === seq) footer.paint({ error: '这一页没取到。' });
+        } finally { loading = false; footer.busy(false); }
       }
       await more();
-      if (typeof IntersectionObserver !== 'undefined') {
-        trackObserver(new IntersectionObserver((es) => { if (es.some((x) => x.isIntersecting)) more(); }, { root: page, rootMargin: '400px' })).observe(moreHost);
-      }
+      if (mine === seq) observePageFooter(footer.root, more);
+      resumePage.set(footer.root, () => {
+        mine = seq;
+        observePageFooter(footer.root, more);
+      });
       const chips = SONG_SORTS.map(([id, label]) => chip(label, null, () => navigate('songs', id, { push: false, user: true }), id === by ? 'is-active' : ''));
       return [
         el('div', { class: 'spm-head' }, el('div', {}, el('h1', {}, '歌曲'), sub)),
         el('div', { class: 'spm-row', style: 'margin-bottom:14px' }, ...chips, chip('换一批', 'shuffle', () => navigate('songs', 'random', { push: false, user: true }))),
-        host, moreHost,
+        host, footer.root,
       ];
     },
     async playlist(id) {
-      const r = await api(`/api/music/playlist/${encodeURIComponent(id)}`);
+      const visit = seq;
+      const url = `/api/music/playlist/${encodeURIComponent(id)}`;
+      const r = await api(url);
+      if (visit !== seq) return [];
       const p = r.playlist || {}, songs = r.songs || [];
       const total = songs.reduce((n, s) => n + (s.duration || 0), 0);
       const mine = editable(p);
@@ -944,10 +1172,11 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
         try {
           await post(`/api/music/playlist/${encodeURIComponent(id)}`, { name });
           toast('改好了');
-          // 保存成功：清 hold 再刷；她寄存的切页一并补做（）
+          // 保存成功：清 hold 再刷；她寄存的切页一并补做（ref）
           clearDraftHold();
           nameInput.blur();      // 同新建歌单：焦点留在框里会被当成页内筛框，下面的重绘就一直寄存
           renameBox.hidden = true;
+          invalidateStackDom();
           await loadHome(true);
           if (pendingNavigate || pendingRender) flushPendingNav();
           else render();
@@ -961,12 +1190,13 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
       const remove = async () => {
         const yes = await confirmDialog(`删掉歌单「${p.name}」？`, { detail: `里面的 ${songs.length} 首歌还在曲库里，只是这张歌单没了。删了找不回来。`, confirm: '删掉', destructive: true });
         if (!yes) return;
-        try { await api(`/api/music/playlist/${encodeURIComponent(id)}`, { method: 'DELETE' }); toast(`歌单「${p.name}」删掉了`); await loadHome(true); stack.length = 0; navigate('playlists', null, { push: false }); } catch (err) { fail(err); }
+        try { await api(`/api/music/playlist/${encodeURIComponent(id)}`, { method: 'DELETE' }); toast(`歌单「${p.name}」删掉了`); invalidateStackDom(); await loadHome(true); stack.length = 0; navigate('playlists', null, { push: false }); } catch (err) { fail(err); }
       };
       const takeOut = (s, i) => [['ban', '从这张歌单移出', async () => {
         try {
           const out = await post(`/api/music/playlist/${encodeURIComponent(id)}`, { remove: { index: i, song_id: s.id } });
           toast(out.removed ? `《${s.title || '这首'}》移出去了` : '歌单在别处被改过，先刷新一下');
+          invalidateStackDom();
           await loadHome(true); render();
         } catch (err) { fail(err); }
       }]];
@@ -982,24 +1212,29 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
         })));
       const waitSect = waits.length ? el('section', { class: 'spm-sect spm-waits', 'aria-label': '等入库' },
         el('h2', {}, '等入库', el('small', {}, `${waits.length} 首`)), ...waitRows) : null;
-      // 还有在等的：隔一会儿再问一次，有入好的（或状态变了）才重画，不打断翻看
-      clearTimeout(waitPoll);
+      // 轮询只归当前显示的这一轮；从返回栈取回原节点时重新接上。
       if (waits.some((w) => w.status === 'waiting')) {
-        const sig = JSON.stringify(waits.map((w) => [w.id, w.status, w.message]));
-        const recheck = async () => {
-          if (view !== 'playlist' || arg !== id) return;
-          if (document.visibilityState === 'visible') {
-            const again = await api(`/api/music/playlist/${encodeURIComponent(id)}`).catch(() => null);
-            if (view !== 'playlist' || arg !== id) return;
-            if (again && JSON.stringify((again.waiting || []).map((w) => [w.id, w.status, w.message])) !== sig) { render(); return; }
-          }
+        const signature = (rows) => JSON.stringify(rows.map((w) => [w.id, w.status, w.message]));
+        const sig = signature(waits);
+        const resumeWait = () => {
+          const owner = seq;
+          const recheck = async () => {
+            if (owner !== seq) return;
+            if (document.visibilityState === 'visible') {
+              const again = await api(url).catch(() => null);
+              if (owner !== seq) return;
+              if (Array.isArray(again?.waiting) && signature(again.waiting) !== sig) { render(); return; }
+            }
+            waitPoll = setTimeout(recheck, WAIT_POLL_MS);
+          };
           waitPoll = setTimeout(recheck, WAIT_POLL_MS);
         };
-        waitPoll = setTimeout(recheck, WAIT_POLL_MS);
+        resumePage.set(waitSect, resumeWait);
+        resumeWait();
       }
       return [backBtn(),
         head(cleanName(p.name) || '歌单', [`${songs.length} 首`, waits.length ? `${waits.length} 首在等入库` : '', hours(total), isAuto(p) ? '曲库自动编的，会定期重排' : p.comment].filter(Boolean).join(' · '),
-          songs.length ? playAll(songs) : null, songs.length ? shuffleAll(songs) : null,
+          songs.length ? playAll(songs, 'playlist') : null, songs.length ? shuffleAll(songs, 'playlist') : null,
           mine ? chip('改名', null, () => {
             renameBox.hidden = false;
             nameInput.focus();
@@ -1008,7 +1243,7 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
           }) : null,
           mine ? chip('删除', null, remove) : null),
         renameBox,
-        songs.length ? tracks(songs, { menuExtra: mine ? takeOut : null }) : waits.length ? null : note(mine ? '这张歌单还是空的。在任何一首歌的「⋯」里点「加入歌单…」就能加进来，网上搜到的也行。' : '这张歌单是空的。'),
+        songs.length ? tracks(songs, { menuExtra: mine ? takeOut : null, source: 'playlist' }) : waits.length ? null : note(mine ? '这张歌单还是空的。在任何一首歌的「⋯」里点「加入歌单…」就能加进来，网上搜到的也行。' : '这张歌单是空的。'),
         waitSect];
     },
     artist: (id) => artistPage({ library: id }, artistCtx()),
@@ -1034,16 +1269,16 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
       ];
     },
     async liked() {
-      const songs = (await loadHome(true))?.home?.starred_songs || [];
+      const songs = await loadLiked();
       const total = songs.reduce((n, s) => n + (s.duration || 0), 0);
       return [
-        head('喜欢的歌', songs.length ? `${songs.length} 首 · ${hours(total)}` : '0 首', songs.length ? playAll(songs) : null, songs.length ? shuffleAll(songs) : null),
-        songs.length ? tracks(songs) : note('还没有标喜欢的歌。点歌曲右边的 ♡ 就会收在这里。'),
+        head('喜欢的歌', songs.length ? `${songs.length} 首 · ${hours(total)}` : '0 首', songs.length ? playAll(songs, 'library') : null, songs.length ? shuffleAll(songs, 'library') : null),
+        songs.length ? tracks(songs, { source: 'library' }) : note('还没有标喜欢的歌。点歌曲右边的 ♡ 就会收在这里。'),
       ];
     },
     async brought() {
       const b = await loadBrought(true);
-      if (!b.ok) return [head('每日推荐'), note('推荐记录暂时无法读取。')];
+      if (!b.ok) return [head('库外新歌'), note('推荐记录暂时无法读取。')];
       const label = { failed: '未入库', withdrawn: '已撤回', asked: '待确认入库', submitted: '正在入库', refused: '已跳过' };
       const actBrought = async (act, body, okMsg) => {
         try {
@@ -1058,7 +1293,7 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
       };
       const withdrawSong = async (s) => {
         const yes = await confirmDialog(`撤回《${s.title || '这首'}》？`, {
-          detail: '会从「助手带来的」歌单和曲库中移除。',
+          detail: '会从「虹夏带来的」歌单和曲库中移除。',
           confirm: '撤回',
           destructive: true,
         });
@@ -1068,7 +1303,7 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
       const asked = b.others.filter((s) => s.status === 'asked');
       const restOthers = b.others.filter((s) => s.status !== 'asked');
       return [
-        head('每日推荐', '每天自动从曲库外找最多 5 首加进来；可随时撤回或决定待确认曲目。', b.songs.length ? playAll(b.songs) : null),
+        head('库外新歌', '每天自动从曲库外找最多 5 首加进来；可随时撤回或决定待确认曲目。', b.songs.length ? playAll(b.songs, 'library') : null),
         asked.length ? el('section', { class: 'spm-sect' },
           el('h2', {}, '待确认下载', el('small', {}, `${asked.length} 首`)),
           el('div', { class: 'spm-jobs' }, ...asked.map((s) => el('div', { class: 'spm-job' },
@@ -1090,7 +1325,7 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
     async playlists() {
       const all = (await loadHome())?.home?.playlists || [];
       const nameInput = el('input', { type: 'text', class: 'sp-search-input is-compact', placeholder: '新歌单的名字', maxlength: '60', 'aria-label': '新歌单的名字', style: 'width:200px' });
-      // 新建歌单打字中也 hold 切页/刷新（）
+      // 新建歌单打字中也 hold 切页/刷新（ref）
       nameInput.addEventListener('focus', () => {
         draftHold = { kind: 'create', input: nameInput, original: '' };
       });
@@ -1127,42 +1362,21 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
     'cloud-shelf': (spec) => cloudShelfPage(spec, onlineCtx()),
     ingest: () => ingestWorkbenchPage({ controller: ingestCtrl, navigate, isActiveView: () => view === 'ingest' }),
     async radio() {
-      let cached = libCache.get('radio:data');
-      if (cached === undefined) {
-        const [taste, avoidRes] = await Promise.all([
-          api('/api/music/taste').catch(() => null),
-          api('/api/music/avoid').catch(() => null),
-        ]);
-        cached = { taste, avoided: avoidRes?.songs || [] };
-        if (taste || avoidRes) libCache.set('radio:data', cached);
-      }
-      const { taste, avoided } = cached;
-      const p = taste?.nijika_picks || {};
-      const a = musicAuto.state();
-      return [
-        head('自动续播', '你排的歌播完后接着放推荐的，不打乱你排的顺序。'),
-        buildRadioCard(),
-        p.plays ? el('section', { class: 'spm-sect' }, el('h2', {}, '推荐统计', el('small', {}, `最近 ${taste.days || 30} 天，只算箱庭里放的`)),
-          el('div', { class: 'spm-stats' },
-            el('div', {}, el('b', { class: 'num' }, String(p.plays)), el('small', {}, '播放')),
-            el('div', {}, el('b', { class: 'num' }, `${Math.round((p.finished / p.plays) * 100)}%`), el('small', {}, '完播率')),
-            el('div', {}, el('b', { class: 'num' }, String(p.skipped || 0)), el('small', {}, '首跳过')))) : null,
-        el('section', { class: 'spm-sect' }, el('h2', {}, '续播与协同', el('small', {}, '全局生效')),
-          switchRow('播完自动续播', '队列剩余不足两首时自动追加 5 首', () => musicAuto.state().on, (v) => musicAuto.setOn(v)),
-          switchRow('对话点歌', '让她能替你放歌、排歌；看图和放映厅的在设置里开关', () => musicSession.enabled(), (v) => musicSession.setEnabled(v)),
-          a.bringAvailable ? switchRow('每日从曲库外发现新歌', '每天最多 5 首，收进「每日推荐」', () => musicAuto.state().bringOn, (v) => musicAuto.setBring(v)) : null),
-        el('section', { class: 'spm-sect' }, el('h2', {}, '少放的歌', el('small', {}, '在歌曲「⋯」里点「以后少放这首」加进来，续播会跳过')),
-          avoided.length ? el('div', { class: 'spm-tracks' }, ...avoided.map((s) => el('div', { class: 'spm-avoid' },
-            el('span', { class: 'spm-t' }, el('span', {}, s.title || '未知曲目')), el('span', { class: 'spm-a' }, s.artist || ''),
-            el('button', { type: 'button', class: 'spm-link', onclick: () => setAvoid(s, false) }, '取消')))) : note('还没有。')),
-      ];
+      return buildRadioCockpitPage({
+        navigate,
+        rerender: () => void render(),
+        openQueue,
+        setAvoid,
+        tuneDraft,
+        onTuneBlur: () => { if (pendingNavigate || pendingRender) flushPendingNav(); },
+      });
     },
   };
 
-  async function render() {
-    // 改名/新建打字中：整页重绘会冲掉草稿，先记下稍后再刷（）
-    // 页内筛框有焦点：重绘会冲掉筛词与焦点（）
-    // 搜框焦点不挡 render：还要刷搜索结果（）
+  async function render({ keepPosition = false } = {}) {
+    // 改名/新建打字中：整页重绘会冲掉草稿，先记下稍后再刷（ref）
+    // 页内筛框有焦点：重绘会冲掉筛词与焦点（ref）
+    // 搜框焦点不挡 render：还要刷搜索结果（ref）
     if (holdingRenameDraft() || holdingPageFilter()) {
       pendingRender = true;
       if (typeof window !== 'undefined' && window.__hkForceSpaceStream) {
@@ -1184,32 +1398,68 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
     if (my !== seq) return;
     main.classList.remove('is-loading');
     page.removeAttribute('aria-busy');
+    if (view === 'radio' && page.contains(document.activeElement) && document.activeElement?.matches('.spm-tune-input')) {
+      pendingRender = true;
+      return;
+    }
+    // Queue ticks are updates to the radio cockpit, not a new visit.
+    // Capture at paint time so a user who scrolls or tabs while loading wins.
+    const keepRadio = view === 'radio' && page.firstElementChild?.classList.contains('spm-cockpit');
+    const scrollTop = keepRadio || keepPosition ? page.scrollTop : 0;
+    const focus = keepRadio ? document.activeElement : null;
+    const tuneActionFocused = focus?.matches('.spm-tune-submit') && page.contains(focus);
+    const control = focus?.closest('.spm-radio-up-play, .spm-radio-up > .sp-icon-btn');
+    const row = control?.closest('.spm-radio-up');
+    const focusKey = row && page.contains(row) ? row.dataset.songId : '';
+    const focusIndex = focusKey ? Array.from(row.parentElement.children).indexOf(row) : -1;
+    const focusSelector = focusKey && control.matches('.spm-radio-up-play') ? '.spm-radio-up-play' : '.sp-icon-btn';
     page.replaceChildren(...(Array.isArray(nodes) ? nodes : [nodes]).flat().filter(Boolean));
-    page.scrollTop = 0;
+    paintedSeq = my;
+    page.scrollTop = scrollTop;
+    if (focusKey) {
+      const rows = Array.from(page.querySelectorAll('.spm-radio-up'));
+      const target = rows.find((item) => item.dataset.songId === focusKey) || rows[Math.min(focusIndex, rows.length - 1)];
+      target?.querySelector(focusSelector)?.focus({ preventScroll: true });
+    } else if (tuneActionFocused) {
+      page.querySelector('.spm-tune-submit')?.focus({ preventScroll: true });
+    }
     radioKey = '';
   }
 
-  /** 播放状态变了：标出正在放的那一行，更新「接着放」那张卡。 */
+  /** 播放状态变了：标出正在放的那一行；在电台驾驶舱页时自动同步当前曲目与待播队列。 */
   function sync(c) {
     const id = c.song?.id || '';
+    const rs = musicRadio.state();
+    const nextRadioKey = `${rs.active}|${rs.station?.id || ''}|${rs.style}|${rs.busy}|${id}|${c.playing}|${view === 'home' ? musicPlayer.meta().status : ''}|${c.snap?.queueVersion ?? ''}`;
+    if (view === 'home' && nextRadioKey !== radioKey) {
+      resumePage.get(page.querySelector('.spm-continue'))?.();
+    }
     if (id !== nowId) {
       nowId = id;
       for (const row of page.querySelectorAll('.spm-tr[data-song-id]')) row.classList.toggle('is-now', row.getAttribute('data-song-id') === id);
     }
-    if (radioCard) {
-      const key = `${c.auto.on}|${c.auto.pending}|${c.auto.busy}`;
-      if (key !== radioKey) { radioKey = key; radioCard.label.textContent = radioText(c.auto); radioCard.paintActions(c.auto); }
+    if (view === 'radio' && nextRadioKey !== radioKey) {
+      if (holdingLibraryDraft()) {
+        if (document.activeElement?.matches('.spm-tune-input')) pendingRender = true;
+        return;
+      }
+      radioKey = nextRadioKey;
+      void render();
+    } else if (view !== 'radio') {
+      if (view === 'home' && nextRadioKey !== radioKey) syncHomeRadioStage(page, rs);
+      radioKey = nextRadioKey;
     }
   }
 
   let shown = false;
   return {
-    side, main, navigate, sync, menuContext, back, depth: () => stack.length,
+    side, main, navigate, sync, menuContext, back, closeNav, navOpen: () => navHost.classList.contains('is-expanded'), depth: () => stack.length,
     /** 正在放的是网上的歌：播放条「…」里也给「加入曲库」「核对标签入库…」（和搜索结果那一行一样） */
     trackExtras: (s) => trackMenuExtras(s, { navigate, refreshBadge: () => ingestCtrl.refreshSummary() }),
     reveal() { if (!shown) { shown = true; render(); loadBrought(); ingestCtrl.refreshSummary(); } },
     focusSearch() { searchInput.focus(); },
-    /** 说话栏起来：改名/搜框/页内筛开着只丢掉切页寄存（ /  / ，说话栏应被挡住）；否则合上改名草稿不 flush（） */
+    cancelPendingSearch() { searchTrigger.cancel(); },
+    /** 说话栏起来：改名/搜框/页内筛开着只丢掉切页寄存（ref / ref / ref，说话栏应被挡住）；否则合上改名草稿不 flush（ref） */
     hushForConverse() {
       if (!holdingLibraryDraft() && !pendingNavigate && !pendingRender) return false;
       if (holdingLibraryDraft()) {
@@ -1225,8 +1475,9 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
       return true;
     },
     dispose() {
+      searchTrigger.cancel();
+      seq++;
       clearDraftHold();
-      clearTimeout(waitPoll);
       clearPageObservers();
       abortActiveSearch();
       ingestCtrl.dispose();
@@ -1234,6 +1485,7 @@ export function createLibrary({ onAskNijika = null, offerHost = null, openQueue 
       pendingRender = false;
       window.removeEventListener('hk-shortcuts-change', syncSearchChord);
       window.removeEventListener('hk-music-star-change', onStarChange);
+      window.removeEventListener('hakoniwa:resource-changed', onResourceChanged);
     },
   };
 }

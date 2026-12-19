@@ -1,6 +1,6 @@
 """影音相关机器的安全只读操作面（2026-11-16）。
 
-让助手能回答：哪些影音机器/服务在跑、读数是否新鲜、下载/入库相关状态如何。
+让虹夏能回答：哪些影音机器/服务在跑、读数是否新鲜、下载/入库相关状态如何。
 复用已有出处，不另开采集、不跑任意 shell、不重启/部署：
 
 - 清单：`inventory.snapshot`（只筛影音相关条目，不带密钥）
@@ -8,7 +8,7 @@
 - 读数是否过期：`status.machine_state`（与观测台同一口径）
 - 周期任务：`jobs_registry.health` 里 inventory / music_webm
 - 故障表：`ops_health.list_open`（已登记并真有信号的）
-- 下载/入库：`cinema_media_jobs`、`music_brought`，以及 Alice `offline_status`（失败则标明读不到）
+- 下载/入库：`cinema_media_jobs`、经 `domain_registry` 可选接入的音乐入库队列，以及 Alice `offline_status`（失败则标明读不到）
 
 挂在 `hakoniwa_nijika_cinema` 的 `op=ops|machines`，不新增第二套 MCP 工具。
 """
@@ -21,16 +21,16 @@ from typing import Any
 
 import asyncpg
 
-from . import inventory, jobs_registry, live, ops_health, status
+from . import cinema_media, domain_registry, inventory, jobs_registry, live, ops_health, status
 
 # 清单 30 分钟一轮；漏约三轮算过期（与 jobs_registry inventory 阈值接近）
 INVENTORY_STALE = timedelta(minutes=95)
 
 # 影音栈相关机器（清单 source）与 Beszel 显示名
-MEDIA_SOURCES = ("cloud_server", "workstation_4")
+MEDIA_SOURCES = ("oci", "macmini")
 BESZEL_MEDIA_NAMES = {
-    "cloud_server Tokyo A1": "cloud_server",
-    "workstation_3": "workstation_4",
+    "OCI Tokyo A1": "oci",
+    "Mac mini": "macmini",
 }
 # 名称/key 命中才进 services 摘要（容器、服务、域名、launchd）
 MEDIA_NAME_RX = re.compile(
@@ -210,7 +210,7 @@ async def beszel_machines(live_reader: Any | None, now: datetime) -> dict[str, A
     if not wanted and not err:
         # Beszel 有机器但没有影音相关两台：仍给全部 brief，并标明不是影音筛选命中
         wanted = [_beszel_machine_row(s, now) for s in systems if isinstance(s, dict)]
-        err = "Beszel 里没有 cloud_server / workstation_3 的标准名，已回全部机器" if wanted else "Beszel 里没有机器"
+        err = "Beszel 里没有 OCI / Mac mini 的标准名，已回全部机器" if wanted else "Beszel 里没有机器"
     return {
         "machines": wanted,
         "error": err,
@@ -240,34 +240,34 @@ def media_jobs_from_health(health: dict[str, Any]) -> list[dict[str, Any]]:
 async def download_queues(
     conn: asyncpg.Connection,
     owner: str,
-    client: Any = None,
+    client: cinema_media.Client | None,
     *,
     limit: int = 12,
 ) -> dict[str, Any]:
-    """影音与音乐任务状态汇总。"""
-    del client
-    music_rows = await conn.fetch(
-        """SELECT id, ref, title, artist, status, message, library_id, day, updated_at
-           FROM music_brought WHERE owner = $1
-           ORDER BY id DESC LIMIT $2""",
-        owner, max(1, min(int(limit), 30)),
-    )
-    music = [
-        {
-            "id": r["id"], "ref": r["ref"], "title": r["title"], "artist": r["artist"],
-            "status": r["status"], "message": r["message"] or "",
-            "library_id": r["library_id"], "day": r["day"].isoformat() if r["day"] else None,
-            "updated_at": _iso(r["updated_at"]),
-        }
-        for r in music_rows
-    ]
+    """点播任务、音乐入库、115 离线任务（后一项走 Alice，失败标明）。"""
+    jobs = await cinema_media.list_jobs(conn, owner, limit=limit)
+    subs = await cinema_media.list_subscriptions(conn, owner, limit=limit)
+    music_loader = domain_registry.get_queue_provider("music_brought")
+    music = await music_loader(conn, owner, max(1, min(int(limit), 30))) if music_loader is not None else []
+    offline: dict[str, Any] = {"tasks": [], "error": ""}
+    if client is not None:
+        try:
+            offline = await client.offline_status(limit=limit)
+            if offline.get("error"):
+                offline = {"tasks": offline.get("tasks") or [], "error": offline["error"]}
+        except cinema_media.CinemaMediaOff as exc:
+            offline = {"tasks": [], "error": str(exc), "unavailable": True}
+        except cinema_media.CinemaMediaError as exc:
+            offline = {"tasks": [], "error": str(exc)}
+    else:
+        offline = {"tasks": [], "error": "没接上 Alice 传输层", "unavailable": True}
     return {
-        "cinema_jobs": [],
-        "cinema_subscriptions": [],
+        "cinema_jobs": jobs,
+        "cinema_subscriptions": subs,
         "music_brought": music,
-        "offline_tasks": [],
-        "offline_error": "未启用外部点播插件",
-        "offline_unavailable": True,
+        "offline_tasks": offline.get("tasks") or [],
+        "offline_error": offline.get("error") or "",
+        "offline_unavailable": bool(offline.get("unavailable")),
     }
 
 
@@ -276,7 +276,7 @@ async def snapshot(
     st: Any,
     *,
     owner: str,
-    client: Any = None,
+    client: cinema_media.Client | None = None,
     now: datetime | None = None,
     limit: int = 12,
     include_offline: bool = True,

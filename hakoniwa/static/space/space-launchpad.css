@@ -3,7 +3,9 @@
 .sp-launchpad {
   position: fixed; inset: 0; z-index: 96; display: flex; justify-content: center; overflow-y: auto; overscroll-behavior: contain;
   padding: max(72px, env(safe-area-inset-top)) 24px max(48px, env(safe-area-inset-bottom));
-  background: rgba(14, 13, 12, 0.5);
+  /* Leave the wallpaper visible without depending on it to make small type legible. */
+  --spl-muted: rgba(255, 248, 235, 0.91);
+  background: rgba(14, 13, 12, 0.77);
   -webkit-backdrop-filter: blur(30px) saturate(1.15); backdrop-filter: blur(30px) saturate(1.15);
   color: #fffdf8; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
   opacity: 0; transition: opacity var(--dur-2, 220ms) var(--ease-out);
@@ -11,7 +13,7 @@
 .sp-launchpad[hidden] { display: none; }
 .sp-launchpad.is-open { opacity: 1; }
 .sp-launch-inner {
-  width: min(100%, 46rem); margin: auto 0; display: flex; flex-direction: column; gap: 34px;
+  width: min(100%, 46rem); margin: min(12vh, 96px) 0 auto; display: flex; flex-direction: column; gap: 34px;
   transform: scale(1.03); transition: transform var(--dur-2, 220ms) var(--ease-out);
 }
 .sp-launchpad.is-open .sp-launch-inner { transform: none; }
@@ -19,15 +21,15 @@
   align-self: center; width: min(100%, 15rem); height: 34px; padding: 0 14px; border: 0; border-radius: 999px;
   background: rgba(255, 255, 255, 0.1); color: inherit; font: inherit; font-size: 14px; text-align: center; outline: none;
 }
-.sp-launch-search::placeholder { color: rgba(255, 248, 235, 0.5); }
+.sp-launch-search::placeholder { color: var(--spl-muted); opacity: 1; }
 .sp-launchpad .sp-launch-search:focus-visible { background: rgba(255, 255, 255, 0.16); outline: none; }
 .sp-launch-body { display: flex; flex-direction: column; gap: 30px; }
 .sp-launch-group[hidden] { display: none; }
-.sp-launch-head { margin: 0 0 14px; font-size: 12px; font-weight: 600; letter-spacing: 0.1em; color: rgba(255, 248, 235, 0.56); text-align: center; }
+.sp-launch-head { margin: 0 0 14px; font-size: 12px; font-weight: 600; letter-spacing: 0.1em; color: var(--spl-muted); text-align: center; }
 .sp-launch-grid { display: flex; flex-wrap: wrap; justify-content: center; gap: 22px 18px; }
 .sp-launch-tile {
   display: flex; flex-direction: column; align-items: center; gap: 9px; width: 92px; padding: 6px 0; border: 0; border-radius: 16px;
-  background: none; color: inherit; font: inherit; text-shadow: inherit; cursor: pointer;
+  background: none; color: inherit; font: inherit; text-shadow: inherit; 
 }
 .sp-launch-tile[hidden] { display: none; }
 .sp-launch-ico {
@@ -42,8 +44,38 @@
 .sp-launch-tile:focus-visible .sp-launch-ico { box-shadow: 0 0 0 2px #ffe8a3; }
 .sp-launch-tile.is-current .sp-launch-ico { color: var(--sp-accent, oklch(0.77 0.135 70)); }
 .sp-launch-tile.is-current .sp-launch-name { color: #fffdf8; font-weight: 600; }
-.sp-launch-empty { margin: 0; text-align: center; color: rgba(255, 248, 235, 0.56); }
+.sp-launch-empty { margin: 0; text-align: center; color: var(--spl-muted); }
 .sp-launch-empty[hidden] { display: none; }
+
+.hk-space-root[data-appearance="light"] .sp-launchpad,
+html[data-space-appearance="light"] .sp-launchpad {
+  --spl-muted: #534C43;
+  background: rgba(246, 244, 240, 0.92);
+  color: #1C1B19;
+  text-shadow: none;
+}
+.hk-space-root[data-appearance="light"] .sp-launch-search,
+html[data-space-appearance="light"] .sp-launch-search {
+  background: rgba(28, 27, 25, 0.06);
+  color: #1C1B19;
+}
+.hk-space-root[data-appearance="light"] .sp-launchpad .sp-launch-search:focus-visible,
+html[data-space-appearance="light"] .sp-launchpad .sp-launch-search:focus-visible { background: rgba(28, 27, 25, 0.11); }
+.hk-space-root[data-appearance="light"] .sp-launch-ico,
+html[data-space-appearance="light"] .sp-launch-ico { background: rgba(28, 27, 25, 0.06); }
+.hk-space-root[data-appearance="light"] .sp-launch-tile:hover .sp-launch-ico,
+.hk-space-root[data-appearance="light"] .sp-launch-tile:focus-visible .sp-launch-ico,
+html[data-space-appearance="light"] .sp-launch-tile:hover .sp-launch-ico,
+html[data-space-appearance="light"] .sp-launch-tile:focus-visible .sp-launch-ico { background: rgba(28, 27, 25, 0.12); }
+.hk-space-root[data-appearance="light"] .sp-launch-tile:focus-visible .sp-launch-ico,
+html[data-space-appearance="light"] .sp-launch-tile:focus-visible .sp-launch-ico { box-shadow: 0 0 0 2px #B45309; }
+.hk-space-root[data-appearance="light"] .sp-launch-name,
+html[data-space-appearance="light"] .sp-launch-name { color: #1C1B19; }
+.hk-space-root[data-appearance="light"] .sp-launch-tile.is-current .sp-launch-ico,
+html[data-space-appearance="light"] .sp-launch-tile.is-current .sp-launch-ico { color: #B45309; }
+.hk-space-root[data-appearance="light"] .sp-launch-tile.is-current .sp-launch-name,
+html[data-space-appearance="light"] .sp-launch-tile.is-current .sp-launch-name { color: #1C1B19; font-weight: 650; }
+
 @media (max-width: 520px) {
   .sp-launch-tile { width: 76px; }
   .sp-launch-ico { width: 54px; height: 54px; }

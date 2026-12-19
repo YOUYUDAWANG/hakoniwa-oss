@@ -2,8 +2,8 @@
 
 - 每一期（一天、一周、一个月）只跑成一次；服务重启不重跑。
 - 错过了（服务当时没开、模型网关挂了）在这一期的补跑窗口里补；失败或被取消了隔半小时再试，一期最多三次（RETRY、MAX_ATTEMPTS）。
-  交给助手跑（桥接）和旧大脑自己跑是同一个规矩、记在同一行 butler_schedule 上；试满还没成的这一期在今天页列为「没跑成」（missed）。
-- 早报跑完，开了「早报推送」就经中台推一句给各通道（外部代理私聊等）。
+  交给虹夏跑（桥接）和旧大脑自己跑是同一个规矩、记在同一行 butler_schedule 上；试满还没成的这一期在今天页列为「没跑成」（missed）。
+- 早报跑完，开了「早报推送」就经中台推一句给各通道（爱丽丝私聊等）。
 - 每天顺手清掉 30 天前的对话全文（只留结果）。
 """
 
@@ -11,17 +11,19 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime, time, timedelta
 from typing import Any
 
 import anyio
 
+from .. import cinema_runtime_adapter
 from ..db import heartbeat
 import asyncpg
 
 from zoneinfo import ZoneInfo
 
-from .. import day_page, daytalk, hands
+from .. import bridge_lease, cluster_epoch, day_page, day_techo, daytalk, hands, proactivity_policy, qqtalk
 from .. import loop as looping
 from ..chat_bridge_runtime import Brain, ButlerOff, JOBS, SCHEDULED, get_prefs
 from .. import confirm_cards as butler_items
@@ -52,15 +54,15 @@ def slot(job: str, now: datetime) -> str | None:
     d, t = now.date(), now.time()
     if job == "morning":
         return d.isoformat() if time(8, 0) <= t < time(13, 0) else None
-    if job == "hands":   # 助手调度：上午、下午各一轮
+    if job == "hands":   # 虹夏调度：上午、下午各一轮
         if time(10, 0) <= t < time(14, 0):
             return f"{d.isoformat()}-am"
         if time(15, 0) <= t < time(21, 0):
             return f"{d.isoformat()}-pm"
         return None
-    if job == "pm":        # 项目总管巡检：每天一次，清早跑好（早上起来项目页就是新的），错过了下午两点补；避开早报和助手调度的时段，不抢模型名额
+    if job == "pm":        # 项目总管巡检：每天一次，清早跑好（早上起来项目页就是新的），错过了下午两点补；避开早报和虹夏调度的时段，不抢模型名额
         return d.isoformat() if time(6, 30) <= t < time(8, 0) or time(14, 0) <= t < time(15, 0) else None
-    if job == "desk":      # 助手摆台面：上午、下午、晚上各一次（2026-11-12）；错开早报（8 点）和她找你聊（21:30）
+    if job == "desk":      # 虹夏摆台面：上午、下午、晚上各一次（2026-11-12）；错开早报（8 点）和她找你聊（21:30）
         if time(8, 40) <= t < time(12, 0):
             return f"{d.isoformat()}-am"
         if time(14, 0) <= t < time(18, 0):
@@ -78,7 +80,7 @@ def slot(job: str, now: datetime) -> str | None:
     if job == "monthly":
         return f"{d:%Y-%m}" if (d.day == 1 and t >= time(9, 0)) or 2 <= d.day <= 3 else None
     if job == "yearly":
-        return f"{d.year}" if d.month == 1 and 1 <= d.day <= 5 and t >= time(10, 0) else None
+        return f"{d.year}" if d.month == 1 and ((d.day == 1 and t >= time(10, 0)) or 2 <= d.day <= 5) else None
     return None
 
 
@@ -128,12 +130,38 @@ DAY_CLOSE_RECHECK = timedelta(minutes=10)
 _day_close_next: tuple[str, datetime] | None = None   # （哪一期，什么时候再看）
 
 
+async def _epoch_active(brain: Brain, conn: asyncpg.Connection | None = None) -> bool:
+    """核对当前主节点代际号、node_id 主权与只读/备库状态；已过期或非主节点立即拒绝执行任何调度副作用。"""
+    cfg = getattr(brain, "settings", None)
+    if cluster_epoch.is_read_only_config(cfg):
+        return False
+    pinned = cluster_epoch.resolve_pinned_epoch(brain)
+    nid = cluster_epoch.resolve_node_id(brain)
+    if pinned is None and not nid:
+        return True
+    if conn is not None:
+        active = await cluster_epoch.is_writer_active(conn, pinned, node_id=nid)
+    else:
+        async with brain.pool.acquire() as c:
+            active = await cluster_epoch.is_writer_active(c, pinned, node_id=nid)
+    if not active:
+        log.warning("butler schedule fenced by stale_epoch (pinned=%s, node_id=%s); skipping execution", pinned, nid)
+    return active
+
+
 async def tick(brain: Brain, now: datetime, *, retire_legacy: bool = False) -> list[tuple[str, str, int | None]]:
     # Held through model execution; the retry timer cannot admit a second live run.
     async with brain.pool.acquire() as lock:
+        if not await _epoch_active(brain, lock):
+            return []
         if not await lock.fetchval("SELECT pg_try_advisory_lock(hashtext('alife.schedule'))"):
             return []
         try:
+            if qqtalk.enabled(brain.settings):   # 用户在 QQ 群里自己说的话：每分钟顺手采一轮，坏了不连累定时任务
+                try:
+                    await qqtalk.collect(brain.pool, brain.sealer, brain.settings)
+                except Exception:  # noqa: BLE001
+                    log.warning("qq talk collect failed", exc_info=True)
             try:   # 日页定稿：纯程序，不叫模型。和「定时任务」开关无关，坏了也不连累定时任务
                 await day_page.sweep(brain.pool, brain.sealer, brain.settings, now, nenrin=brain.nenrin)
             except Exception:  # noqa: BLE001
@@ -152,18 +180,22 @@ async def _enqueue_bridge_scheduled_job(
     *,
     now: datetime | None = None,
     budgeted: bool = True,
+    before_enqueue: Callable[[asyncpg.Connection], Awaitable[bool]] | None = None,
+    on_enqueued: Callable[[asyncpg.Connection, int, int], Awaitable[None]] | None = None,
 ) -> tuple[int, int] | None:
-    """把这一期交给助手：向 `nijika_inbox` 入队一条 `scheduled_job`。入了队返回 (任务号, 这一轮编号)，不该排返回 None。
+    """把这一期交给虹夏：向 `nijika_inbox` 入队一条 `scheduled_job`。入了队返回 (任务号, 这一轮编号)，不该排返回 None。
 
     同一期（job + slot）跑成了、还在排队或正在跑，都不重复入队。上一次失败或被取消了，和旧大脑那条路同一个规矩（_claim）：
     离上一次开始满 RETRY 再试，一期最多 MAX_ATTEMPTS 次，每入队一次 butler_schedule.attempts 加一。
     2026-11-15 之前这里只认 pending / claimed / done：失败或取消后下一拍（60 秒）就重排，也不记次数。
-    2026-11-14 上午的助手调度 75 分钟里排了 43 次，每次新开一轮，今天页还看不到「没跑成」。
+    2026-11-14 上午的虹夏调度 75 分钟里排了 43 次，每次新开一轮，今天页还看不到「没跑成」。
 
     budgeted=False 只给核实派活用：它的一期是一件派活（item-N），butler_schedule 一个任务只有一行，记不了每件各试了几次；
     它隔多久再试由派活自己的核验租约管（action_lifecycle.VERIFY_LEASE_MINUTES）。"""
     from .. import nijika_bridge
     async with brain.pool.acquire() as conn, conn.transaction():
+        if not await _epoch_active(brain, conn):
+            return None
         already_done = await conn.fetchval(
             "SELECT 1 FROM butler_schedule WHERE job = $1 AND last_slot = $2",
             job,
@@ -185,6 +217,8 @@ async def _enqueue_bridge_scheduled_job(
             return None
         if budgeted and not await _claim(conn, job, slot_name, now or brain.now_fn()):
             return None   # 在等重试，或这一期已经试满
+        if before_enqueue is not None and not await before_enqueue(conn):
+            return None
         run_id = await conn.fetchval(
             """INSERT INTO butler_runs(job, trigger, model, status, input, request_context)
                VALUES ($1, 'schedule', 'hermes-nijika', 'running', $2, $3) RETURNING id""",
@@ -214,13 +248,15 @@ async def _enqueue_bridge_scheduled_job(
                 job,
                 slot_name,
             )
+        if on_enqueued is not None:
+            await on_enqueued(conn, int(task_id), int(run_id))
     brain.live_runs[run_id] = {"phase": "thinking", "steps": 0, "active_tool": None, "tool_log": [], "partial_text": ""}
     nijika_bridge.notify_inbox_wakeup()
     return int(task_id), int(run_id)
 
 
 async def _tick_locked(brain: Brain, now: datetime, *, retire_legacy: bool = False) -> list[tuple[str, str, int | None]]:
-    """看一遍该跑的，交给 agent_host_15 助手主脑（不再走已退役的云端旧大脑）。返回 [(任务, 这一期, 这一轮编号或 None)]。"""
+    """看一遍该跑的，交给 WSL 虹夏主脑（不再走已退役的云端旧大脑）。返回 [(任务, 这一期, 这一轮编号或 None)]。"""
     from .. import nijika_bridge, routines
     ran: list[tuple[str, str, int | None]] = []
     async with brain.pool.acquire() as conn:
@@ -249,7 +285,7 @@ async def _tick_locked(brain: Brain, now: datetime, *, retire_legacy: bool = Fal
             async with brain.pool.acquire() as conn:
                 if await conn.fetchval("SELECT 1 FROM butler_schedule WHERE job = $1 AND last_slot = $2", job, s):
                     continue
-                pack = await day_page.close_pack(conn, brain.sealer, brain.settings, date.fromisoformat(s), now=now, nenrin=brain.nenrin)
+                pack = await day_techo.close_pack(conn, brain.sealer, brain.settings, date.fromisoformat(s), now=now, nenrin=brain.nenrin)
             if pack is None:
                 continue
             material = "\n\n这一天的材料：\n" + json.dumps(pack, ensure_ascii=False)
@@ -269,9 +305,11 @@ async def _tick_locked(brain: Brain, now: datetime, *, retire_legacy: bool = Fal
 
 
 async def auto_verify(brain: Brain, per_tick: int = 1, *, wsl_grace: bool | None = None) -> list[tuple[str, str, int | None]]:
-    """悬着的派活交由 agent_host_15 助手主脑自动核实。"""
+    """悬着的派活交由 WSL 虹夏主脑自动核实。"""
     from .. import action_lifecycle, nijika_bridge
     async with brain.pool.acquire() as conn:
+        if not await _epoch_active(brain, conn):
+            return []
         if wsl_grace is None:
             wsl_grace = await nijika_bridge.bridge_within_schedule_grace(conn)
         if not wsl_grace:
@@ -279,24 +317,47 @@ async def auto_verify(brain: Brain, per_tick: int = 1, *, wsl_grace: bool | None
         todo = await butler_items.needs_verify(conn, brain.env(), limit=per_tick)
     out: list[tuple[str, str, int | None]] = []
     for it in todo:
-        slot_key = f"item-{it['id']}"
+        item_id = int(it["id"])
+        slot_key = f"item-{item_id}"
+        attempt_id = action_lifecycle.new_attempt_id()
+
+        async def _lock_unverified(conn: asyncpg.Connection, iid: int = item_id) -> bool:
+            row = await conn.fetchrow(
+                """SELECT id FROM butler_items
+                   WHERE id=$1 AND status='accepted'
+                     AND coalesce(exec->>'verified_by','') = ''
+                     AND coalesce(exec->>'verify_phase','') <> 'verifying'
+                   FOR UPDATE""",
+                iid,
+            )
+            return row is not None
+
+        async def _bind_verify_lease(
+            conn: asyncpg.Connection,
+            task_id: int,
+            _run_id: int,
+            iid: int = item_id,
+            att: str = attempt_id,
+        ) -> None:
+            patch = action_lifecycle.begin_verify_patch(attempt_id=att, inbox_id=task_id)
+            await conn.execute(
+                "UPDATE butler_items SET exec=exec || $2::jsonb WHERE id=$1 AND coalesce(exec->>'verified_by','') = ''",
+                iid,
+                patch,
+            )
+
         enq = await _enqueue_bridge_scheduled_job(
             brain,
             "verify",
             slot_key,
             butler_items.verify_text(it),
-            extra_ctx={"item_id": it["id"]},
+            extra_ctx={"item_id": item_id, "verify_attempt_id": attempt_id},
             budgeted=False,
+            before_enqueue=_lock_unverified,
+            on_enqueued=_bind_verify_lease,
         )
         if enq is None:
             continue
-        patch = action_lifecycle.begin_verify_patch(inbox_id=enq[0])
-        async with brain.pool.acquire() as conn:
-            await conn.execute(
-                "UPDATE butler_items SET exec=exec || $2::jsonb WHERE id=$1 AND coalesce(exec->>'verified_by','') = ''",
-                it["id"],
-                patch,
-            )
         out.append(("verify", slot_key, enq[1]))
     return out
 
@@ -351,6 +412,8 @@ async def tell_brief(brain: Brain, kind: str, s: str) -> dict[str, Any] | None:
     if brain.loop is None or not brain.settings.loop_source_key.get_secret_value():
         return None
     async with brain.pool.acquire() as conn:
+        if await proactivity_policy.is_dnd_active_now(conn):
+            return None
         r = await conn.fetchrow("SELECT id, title, body, waiting FROM briefs WHERE kind=$1 AND on_date=$2", kind, brain.today_fn())
     if r is None:
         return None
@@ -387,16 +450,32 @@ WISH_RADAR_LAST_KEY = "wish_radar.last_run_at"
 
 
 async def business_sync(brain: Brain) -> dict[str, Any]:
-    """常态化财务归集（business-sync）：幂等将 mail_since 之后的有效 charges 同步进 transactions，清理作废账单。"""
-    from .. import finance
+    """常态化财务归集（business-sync）：幂等将 mail_since 之后的有效 charges 同步进 transactions，清理作废账单，并同步雅虎邮件完结实收账本。"""
+    from .. import finance, yahoo_mail_ledger
     async with brain.pool.acquire() as conn:
-        return await finance.sync_charges(conn, brain.sealer, "business-sync")
+        if not await _epoch_active(brain, conn):
+            return {"skipped": "stale_epoch"}
+        out = await finance.sync_charges(conn, brain.sealer, "business-sync")
+        try:
+            ym_res = await yahoo_mail_ledger.sync_yahoo_mail_ledger(conn, brain.sealer)
+            if isinstance(out, dict):
+                out["yahoo_mail_ledger"] = {
+                    "sales_parsed": ym_res.get("sales_parsed", 0),
+                    "inserted": ym_res.get("inserted", 0),
+                    "updated": ym_res.get("updated", 0),
+                    "matched_existing": ym_res.get("matched_existing", 0),
+                }
+        except Exception:  # noqa: BLE001
+            log.warning("yahoo_mail_ledger sync in business_sync failed", exc_info=True)
+        return out
 
 
 async def wish_radar_sync(brain: Brain, *, limit: int = 10, fetcher: Any = None) -> dict[str, Any]:
     """低频心愿与打折雷达巡检：查 watching 心愿公开页现价，命中好价时单事务标 hit 并生成提醒卡。"""
     from .. import wish_radar
     async with brain.pool.acquire() as conn:
+        if not await _epoch_active(brain, conn):
+            return {"skipped": "stale_epoch"}
         return await wish_radar.check_due_wishes(conn, brain.env(), limit=limit, fetcher=fetcher)
 
 
@@ -439,7 +518,7 @@ async def maybe_run_wish_radar(
 
 
 # ---------- 她的跟进（2026-11-15，计划 docs/plans/one-agent-20261115.md 阶段 1.1） ----------
-# 设计说明（）：「它得有足够的智能 不能什么事情都是我提醒它之后 它才去主动去做」。
+# 设计约定（ref）：「它得有足够的智能 不能什么事情都是我提醒它之后 它才去主动去做」。
 # 她答应「明天再看一眼」时在心事上设回看时间（hakoniwa_nijika_concern 的 next_look）；到点这里把那件事交给她跑一轮后台。
 # 程序只管到点叫她：看什么、怎么处理、要不要告诉他，都是她在那一轮里定。这不是心跳：没有定时空转，只有她自己定下的时间点。
 # 叫她之前先把回看时间清掉：她这一轮要再等就自己重新设，不会因为她没处理就每分钟叫一次。
@@ -472,7 +551,8 @@ def follow_up_prompt(concern: dict[str, Any], due: datetime) -> str:
         f"- 还得再等：hakoniwa_nijika_concern(op='upsert', concern_id={concern['id']}, next_look='…') 定下一次；",
         "- 要他拿主意：写成等他定的事（hakoniwa_nijika_action 的 suggest 或 inquire）。",
         "你这一轮最后的回复会原样发到他的对话里、并推到他手机上：要告诉他就只写给他看的那一两句，像平时说话，先说结果；"
-        f"没有值得打扰他的，就只回复「{SILENT_REPLY}」。",
+        "如果情况和上次一样、没有对用户有意义的新进展，不要重复播报当前状态，"
+        f"直接只回复「{SILENT_REPLY}」。",
     ]
     return "\n".join(lines)
 
@@ -481,25 +561,65 @@ async def follow_ups(brain: Brain, now: datetime) -> list[tuple[int, int]]:
     """到点的跟进交给她：返回 [(心事编号, 这一轮编号)]。她不在线就先放着，回来后下一拍再叫（计划 2.4：定时顺延到她回来）。"""
     from .. import heart, nijika_bridge
     async with brain.pool.acquire() as conn:
+        if not await _epoch_active(brain, conn):
+            return []
         if not await nijika_bridge.bridge_is_online(conn):
             return []
+        policy = await proactivity_policy.load_policy(conn, now=now)
+        auto_allowed = bool(policy.get("allow_autonomous_followup", True))
+        silent_window = proactivity_policy.is_silent_delivery_for(now, policy)
+        if not auto_allowed:
+            # 长期关闭自主回看时，跳过并清除到期自主挂念的 next_look，避免重新开启后积压集中轰炸（本人委托 origin='user' 绝不碰）
+            due_auto = await conn.fetch(
+                """SELECT id, log, updated_at, next_look FROM concerns
+                   WHERE next_look IS NOT NULL AND next_look <= $1 AND status IN ('open', 'waiting')
+                     AND user_mark <> 'mute' AND origin <> 'user'
+                   ORDER BY next_look, id LIMIT 20""",
+                now,
+            )
+            for ar in due_auto:
+                await conn.execute(
+                    """UPDATE concerns SET next_look = NULL, log = $2, updated_at = now()
+                       WHERE id = $1 AND next_look = $3 AND updated_at = $4 AND origin <> 'user'""",
+                    ar["id"],
+                    heart._log_add(brain.sealer, ar["log"], "follow_up", "自主回看已暂停，跳过本次到期回看", now),  # noqa: SLF001
+                    ar["next_look"],
+                    ar["updated_at"],
+                )
         recent = int(await conn.fetchval(
             "SELECT count(*) FROM butler_runs WHERE job='follow_up' AND started_at > now() - interval '1 hour'") or 0)
+        only_owner = (not auto_allowed) or silent_window
         rows = await conn.fetch(
             """SELECT * FROM concerns WHERE next_look IS NOT NULL AND next_look <= $1 AND status IN ('open', 'waiting')
-               AND user_mark <> 'mute' ORDER BY next_look, id LIMIT $2""", now, max(0, min(FOLLOW_UP_PER_TICK, FOLLOW_UP_PER_HOUR - recent)))
+               AND user_mark <> 'mute' AND ($3::boolean = false OR origin = 'user')
+               ORDER BY next_look, id LIMIT $2""",
+            now,
+            max(0, min(FOLLOW_UP_PER_TICK, FOLLOW_UP_PER_HOUR - recent)),
+            only_owner,
+        )
     out: list[tuple[int, int]] = []
     for r in rows:
         due = r["next_look"].astimezone(now.tzinfo) if now.tzinfo else r["next_look"]
         concern = heart._open(brain.sealer, r)  # noqa: SLF001
-        enq = await _enqueue_bridge_scheduled_job(
-            brain, "follow_up", f"concern-{r['id']}-{int(r['next_look'].timestamp())}", follow_up_prompt(concern, due),
-            {"concern_id": int(r["id"]), "tell": True, "tell_thread": r["tell_thread"]}, now=now, budgeted=False)
-        async with brain.pool.acquire() as conn:   # 入了队（或这一期早就入过）都清掉；只清这一个时间点，她刚改过的不动
-            await conn.execute(
-                "UPDATE concerns SET next_look=NULL, log=$3, updated_at=now() WHERE id=$1 AND next_look=$2",
+        slot = f"concern-{r['id']}-{int(r['next_look'].timestamp())}"
+
+        async def consume_current(conn: asyncpg.Connection) -> bool:
+            # Revalidate and consume in the queue transaction. A change after
+            # the initial scan must not produce a job for the old appointment.
+            return bool(await conn.fetchval(
+                """UPDATE concerns SET next_look=NULL, log=$3, updated_at=now()
+                   WHERE id=$1 AND next_look=$2 AND updated_at=$4
+                     AND status IN ('open','waiting') AND user_mark <> 'mute'
+                   RETURNING id""",
                 r["id"], r["next_look"],
-                heart._log_add(brain.sealer, r["log"], "follow_up", f"到点回来看（约好的 {due:%m-%d %H:%M}）", now))  # noqa: SLF001
+                heart._log_add(brain.sealer, r["log"], "follow_up", f"到点回来看（约好的 {due:%m-%d %H:%M}）", now),  # noqa: SLF001
+                r["updated_at"],
+            ))
+
+        enq = await _enqueue_bridge_scheduled_job(
+            brain, "follow_up", slot, follow_up_prompt(concern, due),
+            {"concern_id": int(r["id"]), "tell": True, "tell_thread": r["tell_thread"]},
+            now=now, budgeted=False, before_enqueue=consume_current)
         if enq is not None:
             out.append((int(r["id"]), enq[1]))
     return out
@@ -512,7 +632,15 @@ async def run_schedule(brain: Brain, interval: float = 60.0) -> None:
     last_wish_radar = None
     while True:
         try:
+            if not await _epoch_active(brain):
+                await anyio.sleep(interval)
+                continue
             now = brain.now_fn()
+            cinema_runtime_adapter.dispatch_cinema_discovery(brain)
+            try:
+                await bridge_lease.reap_expired_tasks(brain.pool, brain.sealer, brain, startup_orphan_cleanup=False)
+            except Exception:  # noqa: BLE001
+                log.warning("bridge lease reaper in schedule failed", exc_info=True)
             await tick(brain, now, retire_legacy=True)
             try:   # 她自己定的回看时间：和定时任务分开（「定时任务」开关只管早报这些，不管她答应他的事）
                 await follow_ups(brain, now)

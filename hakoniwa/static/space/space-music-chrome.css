@@ -1,0 +1,344 @@
+/* 新空间全局音乐顶栏控件与悬浮小组件（2026-11-12 / 11-22，从 space-music.css 拆出以随首屏常驻）。
+   加载顺序：位于 space.css 与 os-music.css 之后、space-clear.css 之前，确保在非听歌姿态（台面/对话/日历等）
+   有歌在放或点开左上小组件时零闪屏、零样式缺失。 */
+
+/* ---------- 顶栏的音乐胶囊（在别的界面里） ---------- */
+.spm-capsule { display: inline-flex; align-items: center; gap: 1px; padding-right: 6px; margin-right: 4px; border-right: 1px solid var(--sp-border); }
+.hk-space-root[data-posture="music"] .spm-capsule, .spm-capsule[hidden] { display: none; }
+.spm-capsule .sp-icon-btn { width: 28px; height: 28px; }
+/* 窄屏也留播放/下一首：顶栏歌词条 ≤1080 已藏，再藏胶囊就只能先进听歌页才能停（2026-11-16 手机主路径） */
+@media (max-width: 860px) {
+  .spm-capsule { padding-right: 2px; margin-right: 0; border-right: 0; }
+  .spm-capsule .sp-icon-btn { width: 32px; height: 32px; }
+}
+
+/* 顶栏左上角的一小条歌词：封面 + 歌名（小字）+ 正在唱的那一句。没有玻璃底，字直接浮在画上。
+   绝对定位，不参与顶栏高度：放歌时两行歌词会把顶栏撑高，一切进听歌页（这里藏掉）整排图标就往上跳几个像素（2026-11-16）。 */
+.spm-topline {
+  position: absolute;
+  left: max(12px, env(safe-area-inset-left, 0px));
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 1;
+  appearance: none; border: 0; background: none; font: inherit; color: var(--sp-ink-1);
+  display: inline-flex; align-items: center; gap: 10px;
+  /* 不伸进入口那排：入口居中时左边只剩半屏减半排（约 300px），右上按钮挤得入口左移时再少一截（docs/ux-ledger.md U36） */
+  min-width: 0; max-width: min(42vw, 440px, calc(50vw - 312px), calc(100vw - 910px));
+  padding: 4px 12px 4px 4px; border-radius: 13px; text-align: left;
+  /* 只要一层紧贴的暗晕托字；原先 12px 外晕在亮壁纸上像第二层字（2026-11-16 放映厅顶栏「Ditto」重影） */
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.72);
+  transition: background-color var(--dur-1) var(--ease-out);
+}
+.hk-space-root[data-posture="music"][data-music-lyrics] .spm-topline,
+.spm-topline[hidden],
+.hk-space-root[data-posture="music"][data-music-mode="clean"] .spm-topline { display: none; }      /* 清爽界面里整页歌词就在画上 */
+.spm-topline:hover { background: var(--spm-raise-soft, rgba(255, 255, 255, 0.1)); }
+.spm-topline:focus { outline: none; }
+.spm-topline:focus-visible {
+  outline: none;
+  background: var(--spm-raise-soft, rgba(255, 255, 255, 0.1));
+}
+.spm-topline img { width: 30px; height: 30px; border-radius: 8px; object-fit: cover; flex: none; box-shadow: 0 4px 12px -4px rgba(0, 0, 0, 0.6); }
+.spm-tl-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.spm-tl-title { font-size: 12.5px; font-weight: 600; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: font-size 200ms ease, opacity 200ms ease; /* motion-keep */ }
+.spm-tl-line { display: none; position: relative; align-self: flex-start; max-width: 100%; font-size: 13.5px; font-weight: 650; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: rgba(255, 253, 248, 0.5); }
+.spm-topline.has-line .spm-tl-line { display: block; }
+.spm-topline.has-line .spm-tl-title { font-size: 10.5px; font-weight: 500; opacity: 0.78; }
+/* 亮的那一层按 --p（这一行唱到了多少）从左盖过来；两次播放位置之间靠过渡补平 */
+.spm-tl-line::after {
+  content: attr(data-t);
+  position: absolute; inset: 0;
+  color: #ffffff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  clip-path: inset(0 calc((1 - var(--p, 1)) * 100%) 0 0);
+  transition: clip-path 300ms linear; /* motion-keep */
+}
+.spm-tl-line.is-swap::after { transition: none; }
+.spm-tl-line.is-in { animation: spmTlIn var(--dur-3) var(--ease-out); }
+@keyframes spmTlIn { from { opacity: 0; transform: translateY(7px); } }
+@media (max-width: 1080px) { .spm-topline { display: none; } }
+
+/* 左上角那一块：歌名 + 悬停才出来的播放、下一首（2026-11-22）。
+   入列顶栏第 1 栏并锁死 36px 高度：既不因两行歌词撑高顶栏，也自动按中心高频入口栏的剩余左宽收束，绝不撞上中间图标。 */
+.sp-top-left {
+  grid-column: 1;
+  grid-row: 1;
+  justify-self: start;
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  height: 36px;
+  min-width: 0;
+  max-width: min(400px, calc(100% - 10px));
+  border-radius: 13px;
+  transition: background-color var(--dur-1) var(--ease-out);
+}
+.sp-top-left:has(.spm-topline[hidden]),
+.hk-space-root[data-posture="music"][data-music-lyrics] .sp-top-left,
+.hk-space-root[data-posture="music"][data-music-mode="clean"] .sp-top-left { display: none; }
+@media (max-width: 1080px) { .sp-top-left { display: none; } }
+.sp-top-left .spm-topline { position: static; transform: none; flex: 0 1 auto; max-width: 100%; }
+.spm-capsule-inline, .spm-capsule-inline[hidden] { display: none; }
+@media (min-width: 1081px) and (hover: hover) {
+  .hk-space-root .sp-topbar .spm-capsule { display: none; }      /* 右上角那一份让位 */
+  .spm-capsule-inline:not([hidden]) {
+    display: inline-flex; align-items: center; flex: none;
+    width: 0; opacity: 0; overflow: hidden;
+    transition: width var(--dur-1) var(--ease-out), opacity var(--dur-1) var(--ease-out);
+  }
+  .sp-top-left:hover .spm-capsule-inline:not([hidden]),
+  .sp-top-left:focus-within .spm-capsule-inline:not([hidden]) { width: 62px; opacity: 1; }
+  .spm-capsule-inline .sp-icon-btn { width: 28px; height: 28px; flex: none; }
+  .sp-top-left:hover, .sp-top-left:focus-within { background: var(--spm-raise-soft, rgba(255, 255, 255, 0.1)); }
+  .sp-top-left .spm-topline:hover { background: none; }
+  .hk-space-root[data-posture="music"] .spm-capsule-inline { display: none; }      /* 听歌页有完整的播控 */
+}
+@media (prefers-reduced-motion: reduce) { .spm-capsule-inline:not([hidden]) { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .spm-tl-line.is-in { animation: none; } .spm-tl-line::after { transition: none; } }
+
+/* 新空间左上角悬浮音乐小组件
+   复用 .os-music-popover 结构；视觉对齐二级浮层（ref ref ref）：
+   一整块透气暗纱、无毛玻璃、字晕保可读；强调色用空间琥珀。 */
+.hk-space-root .os-music-popover {
+  --bg: transparent;
+  --bg-elevated: rgba(255, 255, 255, 0.10);
+  --bg-grouped: rgba(255, 255, 255, 0.08);
+  --label: #fffdf8;
+  --label-2: rgba(255, 248, 235, 0.84);
+  --label-3: rgba(255, 248, 235, 0.58);
+  --separator: rgba(255, 248, 235, 0.14);
+  --separator-opaque: rgba(255, 248, 235, 0.18);
+  --accent: #e8a45a;
+  --accent-hover: #f0b571;
+  --on-accent: #1c1612;
+  --accent-soft: rgba(232, 164, 90, 0.18);
+  --on-accent-soft: #f0b571;
+  --focus-ring: #e8a45a;
+  --glass-fill: transparent;
+  --glass-edge: transparent;
+  --glass-blur: none;
+  inset-block-start: 52px;
+  inset-inline-start: 16px;
+  z-index: 80;
+  border: 0;
+  border-radius: 20px;
+  /* 无遮罩底的小浮层：别的姿态字/壁纸会透上来，暗纱要够挡（用户 2026-11-15：放其他界面看不清）；仍无毛玻璃 */
+  background:
+    radial-gradient(120% 100% at 50% 38%, rgba(16, 12, 10, 0.88) 0%, rgba(12, 10, 9, 0.94) 100%);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: none;
+  isolation: isolate;
+  color: var(--label);
+  text-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.9),
+    0 0 22px rgba(0, 0, 0, 0.55),
+    0 0 3px rgba(0, 0, 0, 0.75);
+}
+
+.hk-space-root .os-music-popover .omp-art {
+  border-radius: 10px;
+  box-shadow: 0 8px 18px -10px rgba(0, 0, 0, 0.7);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.hk-space-root .os-music-popover .omp-title {
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.hk-space-root .os-music-popover .omp-icon-btn {
+  color: rgba(255, 253, 248, 0.88);
+  text-shadow: none;
+}
+
+.hk-space-root .os-music-popover .omp-icon-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.10);
+}
+
+.hk-space-root .os-music-popover .omp-icon-btn.is-on:not(.omp-heart) {
+  color: #f0b571;
+  background: rgba(232, 164, 90, 0.16);
+}
+
+.hk-space-root .os-music-popover .omp-icon-btn.is-play {
+  background: #e8a45a;
+  color: #1c1612;
+  box-shadow: none;
+}
+
+.hk-space-root .os-music-popover .omp-icon-btn.is-play:hover:not(:disabled) {
+  background: #f0b571;
+}
+
+.hk-space-root .os-music-popover .omp-unwant,
+.hk-space-root .os-music-popover .omp-pill-btn {
+  border: 0;
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(247, 243, 236, 0.88);
+  border-radius: 999px;
+}
+
+.hk-space-root .os-music-popover .omp-unwant:hover,
+.hk-space-root .os-music-popover .omp-pill-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fffdf8;
+}
+
+.hk-space-root .os-music-popover .omp-tabs.ui-segmented {
+  border: 0;
+  background: rgba(255, 255, 255, 0.08);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: none;
+}
+
+.hk-space-root .os-music-popover .omp-tabs.ui-segmented > button {
+  color: rgba(255, 248, 235, 0.72);
+  background: transparent;
+}
+
+.hk-space-root .os-music-popover .omp-tabs.ui-segmented > button[aria-selected="true"] {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fffdf8;
+  font-weight: 700;
+  box-shadow: none;
+}
+
+.hk-space-root .os-music-popover .omp-queue-row.is-now {
+  background: rgba(232, 164, 90, 0.16);
+}
+
+.hk-space-root .os-music-popover .omp-queue-jump:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.hk-space-root .os-music-popover .omp-foot {
+  border-block-start-color: rgba(255, 248, 235, 0.10);
+}
+
+.hk-space-root .os-music-popover .omp-open-lib {
+  color: #f0b571;
+  text-shadow: none;
+}
+
+.hk-space-root .os-music-popover .omp-open-lib:hover {
+  color: #f7c88a;
+}
+
+.hk-space-root .os-music-popover .om-slider {
+  background: rgba(255, 255, 255, 0.22);
+  accent-color: #e8a45a;
+}
+
+.hk-space-root .os-music-popover .om-slider::-webkit-slider-thumb {
+  background: #e8a45a;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+
+.hk-space-root .os-music-popover .om-slider::-moz-range-thumb {
+  background: #e8a45a;
+  border: 0;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+
+.hk-space-root .os-music-popover .om-lyrics-note,
+.hk-space-root .os-music-popover .om-lyrics-follow,
+.hk-space-root .os-music-popover .om-lyrics-retry {
+  background: rgba(255, 255, 255, 0.08);
+  border: 0;
+  color: rgba(255, 248, 235, 0.86);
+  text-shadow: none;
+}
+
+.hk-space-root .os-music-popover .om-lyric-line {
+  color: rgba(255, 248, 235, 0.42);
+  background: transparent;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.55);
+}
+
+.hk-space-root .os-music-popover .om-lyric-line:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(255, 253, 248, 0.88);
+}
+
+.hk-space-root .os-music-popover .om-lyric-line.is-current {
+  color: #fffdf8;
+  font-weight: 700;
+  background: transparent; /* 不要琥珀软底：透底时会和背后内容缠在一起 */
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .hk-space-root .os-music-popover {
+    background: rgba(14, 11, 10, 0.98);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+/* 其他浅色页面顶栏左上角的悬浮歌词条与音乐小组件 */
+.hk-space-root[data-light-stage] .spm-topline { text-shadow: none; }
+.hk-space-root[data-light-stage] .spm-topline:hover,
+.hk-space-root[data-light-stage] .spm-topline:focus-visible,
+.hk-space-root[data-light-stage] .sp-top-left:hover,
+.hk-space-root[data-light-stage] .sp-top-left:focus-within {
+  background: rgba(28, 27, 25, 0.055);
+}
+.hk-space-root[data-light-stage] .sp-top-left .spm-topline:hover,
+.hk-space-root[data-light-stage] .sp-top-left .spm-topline:focus-visible {
+  background: none;
+}
+.hk-space-root[data-light-stage] .spm-topline img { box-shadow: 0 4px 10px -4px rgba(28, 24, 18, 0.24); }
+.hk-space-root[data-light-stage] .spm-tl-line { color: rgba(28, 27, 25, 0.40); }
+.hk-space-root[data-light-stage] .spm-tl-line::after { color: #1C1B19; }
+
+.hk-space-root[data-light-stage] .os-music-popover {
+  --bg-elevated: rgba(28, 27, 25, 0.055);
+  --bg-grouped: rgba(28, 27, 25, 0.05);
+  --label: #1C1B19;
+  --label-2: #4A453E;
+  --label-3: #6E675F;
+  --separator: rgba(28, 27, 25, 0.09);
+  --separator-opaque: rgba(28, 27, 25, 0.12);
+  --accent: #B45309;
+  --accent-hover: #9A4406;
+  --on-accent: #FFFFFF;
+  --accent-soft: rgba(180, 83, 9, 0.11);
+  --on-accent-soft: #9A4406;
+  --focus-ring: #B45309;
+  background: #FAF8F5;
+  border: 1px solid rgba(28, 27, 25, 0.10);
+  box-shadow: 0 20px 50px -18px rgba(28, 24, 18, 0.20);
+  text-shadow: none;
+}
+.hk-space-root[data-light-stage] .os-music-popover .omp-art { box-shadow: 0 8px 18px -10px rgba(28, 24, 18, 0.25); background: rgba(28, 27, 25, 0.06); }
+.hk-space-root[data-light-stage] .os-music-popover .omp-icon-btn { color: #4A453E; }
+.hk-space-root[data-light-stage] .os-music-popover .omp-icon-btn:hover:not(:disabled) { background: rgba(28, 27, 25, 0.07); color: #1C1B19; }
+.hk-space-root[data-light-stage] .os-music-popover .omp-icon-btn.is-play { background: #B45309; color: #FFFFFF; }
+.hk-space-root[data-light-stage] .os-music-popover .omp-icon-btn.is-play:hover:not(:disabled) { background: #9A4406; }
+.hk-space-root[data-light-stage] .os-music-popover .omp-unwant,
+.hk-space-root[data-light-stage] .os-music-popover .omp-pill-btn,
+.hk-space-root[data-light-stage] .os-music-popover .om-lyrics-note,
+.hk-space-root[data-light-stage] .os-music-popover .om-lyrics-follow,
+.hk-space-root[data-light-stage] .os-music-popover .om-lyrics-retry { background: rgba(28, 27, 25, 0.06); color: #4A453E; }
+.hk-space-root[data-light-stage] .os-music-popover .omp-unwant:hover,
+.hk-space-root[data-light-stage] .os-music-popover .omp-pill-btn:hover { background: rgba(28, 27, 25, 0.11); color: #1C1B19; }
+.hk-space-root[data-light-stage] .os-music-popover .omp-tabs.ui-segmented { background: rgba(28, 27, 25, 0.06); }
+.hk-space-root[data-light-stage] .os-music-popover .omp-tabs.ui-segmented > button { color: #4A453E; }
+.hk-space-root[data-light-stage] .os-music-popover .omp-tabs.ui-segmented > button[aria-selected="true"] {
+  background: #FFFFFF;
+  color: #1C1B19;
+  box-shadow: 0 1px 2px rgba(28, 24, 18, 0.08);
+}
+.hk-space-root[data-light-stage] .os-music-popover .omp-queue-row.is-now { background: rgba(180, 83, 9, 0.10); }
+.hk-space-root[data-light-stage] .os-music-popover .omp-queue-jump:hover { background: rgba(28, 27, 25, 0.05); }
+.hk-space-root[data-light-stage] .os-music-popover .omp-foot { border-block-start-color: rgba(28, 27, 25, 0.09); }
+.hk-space-root[data-light-stage] .os-music-popover .omp-open-lib { color: #9A4406; }
+.hk-space-root[data-light-stage] .os-music-popover .om-slider { background: rgba(28, 27, 25, 0.16); accent-color: #B45309; }
+.hk-space-root[data-light-stage] .os-music-popover .om-slider::-webkit-slider-thumb { background: #B45309; }
+.hk-space-root[data-light-stage] .os-music-popover .om-slider::-moz-range-thumb { background: #B45309; }
+.hk-space-root[data-light-stage] .os-music-popover .om-lyric-line { color: rgba(28, 27, 25, 0.42); text-shadow: none; }
+.hk-space-root[data-light-stage] .os-music-popover .om-lyric-line:hover:not(:disabled) { background: rgba(28, 27, 25, 0.05); color: #1C1B19; }
+.hk-space-root[data-light-stage] .os-music-popover .om-lyric-line.is-current { color: #1C1B19; }
+
+.hk-space-root .os-music-popover[hidden] { display: none !important; }

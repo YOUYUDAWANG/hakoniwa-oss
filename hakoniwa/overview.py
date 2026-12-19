@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from datetime import date
 from typing import Any
 
 import asyncpg
+import httpx
 
 from . import attention, domains, events, quotas, views
-from .nenrin import NenrinClient
+from .nenrin import NenrinClient, NenrinError
 from .seal import Sealer
+
+log = logging.getLogger("hakoniwa.overview")
 
 
 SOURCE_LABEL = {"mac": "Mac 采集器（日记、照片）", "github": "GitHub", "nenrin": "年轮", "hibi": "日々 Hibi", "iphone": "iPhone 快捷指令"}
@@ -44,15 +49,32 @@ async def auto_complete_hands_on(conn: asyncpg.Connection, sealer: Sealer, srcs:
 
 
 async def build(pool: asyncpg.Pool, nenrin: NenrinClient, sealer: Sealer, d: date, sealed: bool) -> dict[str, Any]:
-    """sealed=False 时不带人、健康、卡片和盯梢状态（给没有 sealed 作用域的 key）。"""
-    raw_projects = await nenrin.projects()
-    held = views.held_projects(raw_projects)
-    nexts = [n for n in views.nexts(await nenrin.facts(["next"])) if n["project"] not in held]
-    graph = await nenrin.graph(views.GRAPH_TYPES)
+    """sealed=False 时不带人、健康、卡片和盯梢状态（给没有 sealed 作用域的 key）。年轮未配置或临时不可达时优雅降级返回本地数据。"""
+    nenrin_configured = bool(nenrin is not None and str(getattr(getattr(nenrin, "http", None), "base_url", "") or "").strip())
+    nenrin_ok = nenrin_configured
+    nenrin_error = ""
+    if nenrin_configured:
+        try:
+            raw_projects, raw_nexts, graph = await asyncio.gather(
+                nenrin.projects(),
+                nenrin.facts(["next"]),
+                nenrin.graph(views.GRAPH_TYPES),
+            )
+            held = views.held_projects(raw_projects)
+            nexts = [n for n in views.nexts(raw_nexts) if n["project"] not in held]
+        except (NenrinError, httpx.HTTPError, TimeoutError, OSError) as exc:
+            nenrin_ok = False
+            nenrin_error = str(exc)[:200] or type(exc).__name__
+            log.warning("overview: 年轮不可达，降级仅返回本地数据（%s）", nenrin_error)
+            raw_projects, held, nexts, graph = [], set(), [], {}
+    else:
+        raw_projects, held, nexts, graph = [], set(), [], {}
     res = views.resources(graph, d)
     projects, _ = views.projects(raw_projects, nexts, d)
     out: dict[str, Any] = {
         "today": d.isoformat(), "stale_days": views.STALE_DAYS, "soon_days": views.SOON_DAYS,
+        "nenrin_unavailable": not nenrin_ok,
+        **({"nenrin_error": nenrin_error} if nenrin_error else {}),
         "waiting": [n for n in nexts if n["waiting"]],
         "soon": [a for a in res["accounts"] if a["days_left"] is not None and a["days_left"] <= views.SOON_DAYS],
         "next_renew": next((a for a in res["accounts"] if a["days_left"] is not None and a["days_left"] >= 0), None),

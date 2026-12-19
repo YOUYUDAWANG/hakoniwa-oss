@@ -12,8 +12,9 @@ from datetime import date, datetime
 from typing import Any
 
 import asyncpg
+import jieba
 
-from . import insight, life_sense, recording_text
+from . import cognition_retrieval, insight, life_sense, native_memory, recording_text, search_index
 from .config import Settings
 from .seal import Sealer
 
@@ -41,21 +42,72 @@ def _require_all(query: str) -> bool:
     return "|" not in (query or "")
 
 
+# 问句里的时间 / 疑问外壳。只说明"什么时候问的"，不是要找的内容：
+# 正文写「这周」，问句说「上周」，不能因此对不上。
+_QUERY_FRAME = re.compile(
+    r"上上(?:次|周|月)|前(?:几|一|两)(?:天|周|月|年)|那一次|哪一次|什么(?:时候|时间)|哪天|多久"
+    r"|上(?:周|月|年)|这(?:周|月|年|几天)|下(?:周|月|年)|上次|这次|下次|当初|当时|最近|之前|以前|后来|那天|有次"
+    r"|今天|明天|昨天|现在|原来|到底|究竟|是否|有没有|说过|提过|提到|记不记得|记得"
+    r"|为什么|怎么样|如何|什么|怎么|哪|谁|多少|几"
+    r"|时候|来着|什么的|吗|呢|吧|啊|呀|么|嘛"
+)
+# 切词后剩下的纯功能字：去掉不影响"找的是什么"
+_STOP_WORDS = frozenset(
+    "我 你 他 她 它 我们 你们 他们 她们 它们 咱 咱们 自己 大家 这 那 这个 那个 这些 那些 此 该 某 每 各 任何"
+    " 的 地 得 了 着 过 吗 呢 吧 啊 呀 么 嘛 之 其"
+    " 和 与 及 或者 并 把 被 让 给 跟 对 向 往 从 到 在 于 用 做 有 没有 不 是 就 还 也 都 又 再"
+    " 一下 一些 一点 一直 一定 已经 还是 而且 但是 因为 所以 如果 虽然 然后 接着 于是 一个 第"
+    .split()
+)
+_ALNUM_PIECE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+_CJK_RUN = re.compile(r"[\u4e00-\u9fff]+")
+_PUNCT = re.compile(r"[?？!！。，,、：:；;「」『』\"'（）()\[\]]")
+
+
+def content_terms(query: str) -> list[str]:
+    """问句 → 要找的内容词（去重、小写）。
+
+    英文 / 数字串原样保留；中文用 jieba 切词后去掉问句外壳和功能字。
+    未登录的专有短语会被切坏（「音栖封面色号」→「音栖封 / 面色」），所以 `_body_match` 先试整串，切词只是兜底。
+    """
+    words: list[str] = []
+    for piece in _PUNCT.sub(" ", query or "").split():
+        pos = 0
+        for m in _ALNUM_PIECE.finditer(piece):
+            for run in _CJK_RUN.findall(piece[pos:m.start()]):
+                words += jieba.lcut(run)
+            words.append(m.group(0))
+            pos = m.end()
+        for run in _CJK_RUN.findall(piece[pos:]):
+            words += jieba.lcut(run)
+    out: list[str] = []
+    for w in words:
+        w = w.strip().lower()
+        if len(w) < 2 or w in _STOP_WORDS or _QUERY_FRAME.fullmatch(w):
+            continue
+        if w not in out:
+            out.append(w)
+    return out
+
+
 def _body_match(body: str, query: str, tokens: list[str], *, require_all: bool) -> bool:
+    """正文是否对得上问句。
+
+    1. 问句整串原样出现 → 命中（罕见短语、专有名词走这条，不依赖切词）。
+    2. 调用方按空白 / 逗号拆好的词：AND（默认）或 `|` 分隔的 OR。
+    3. 没有空格的中文长句：按内容词全部出现才算命中。只认内容词，问句里的「上次 / 什么时候」不算条件。
+    """
     bl = (body or "").lower()
     ql = " ".join((query or "").split()).lower()
-    if ql and ql in bl:
+    if len(ql) >= 2 and ql in bl:
         return True
-    if not tokens:
+    if tokens and (all(t in bl for t in tokens) if require_all else any(t in bl for t in tokens)):
+        return True
+    if not require_all:
+        # 显式写了 `|`：调用方已经表达了"任一即可"，不再做整句拆词
         return False
-    if all(t in bl for t in tokens) if require_all else any(t in bl for t in tokens):
-        return True
-    # 无空格长中文问句（如「上周和导师讨论毕业论文进度」）：拆成内容词再匹配，避免整句一字不差导致 0 命中
-    if len(tokens) == 1 and len(tokens[0]) >= 6:
-        sub = [t.lower() for t in recording_content_terms(ql) if len(t) >= 2 and t.lower() != tokens[0]]
-        if sub:
-            return all(t in bl for t in sub)
-    return False
+    terms = content_terms(ql)
+    return bool(terms) and all(t in bl for t in terms)
 
 
 _RECORDING_FRAME = re.compile(
@@ -131,6 +183,27 @@ def hit(
     return out
 
 
+# 「这段话里出现了转述来源」的线索：别的组、别人、新闻、听来的、同学的导师让他……
+# 这只是一个弱信号，不是可靠的判断：本人的经历里也常有这些词（「听说要改规则，我赶紧…」是自己的事）。
+# 所以它只用来排序和标注，不用来过滤——拿不准的留在结果里，由读的人自己看。
+_OTHER_PERSPECTIVE = re.compile(
+    r"隔壁组|隔壁实验室|别人的|旁人的|跟我没关系|跟我无关|不是我的"
+    r"|新闻里|报道|听说|据说|传闻|网上说"
+    r"|师姐|师兄|师弟|师妹|学姐|学弟|学妹|同学(?:说|的|提到|讲)"
+    r"|(?:他|她|他们|她们)(?:的)?(?:导师|老师|朋友|同事|室友)(?:让|叫|要|说|提到|讲|答应|承诺)"
+)
+# 查询本身在问别人的事：这时带转述线索的正是要找的，不往后排
+_ASKING_OTHERS = re.compile(r"隔壁组|隔壁实验室|师姐|师兄|师弟|师妹|学姐|学弟|学妹|同学|别人|旁人|新闻|报道|听说|传闻")
+
+
+def perspective_of(body: str) -> str:
+    """这段日记是本人经历，还是可能写的是别人的经历 / 转述。
+
+    `other` 只表示"里面出现了转述来源的线索"，不保证写的一定是别人的事；没有线索一律算本人经历。
+    """
+    return "other" if _OTHER_PERSPECTIVE.search(body or "") else "self"
+
+
 async def search_journals_keyword(
     conn: asyncpg.Connection,
     sealer: Sealer,
@@ -140,37 +213,77 @@ async def search_journals_keyword(
     from_day: date | None = None,
     to_day: date | None = None,
     limit: int = 8,
+    before_date: str | None = None,
+    before_id: int | None = None,
 ) -> dict[str, Any]:
-    """跨年关键词/多词检索日记正文（封存列解密扫描，不限最近 80 篇）。"""
+    """跨年关键词 / 多词检索日记正文（封存列解密扫描，不限最近 80 篇）。
+
+    扫完整个日期范围再决定返回哪些，所以能说清三件事：
+    - `scan_truncated`：扫描本身没扫完（到了解密上限），范围外可能还有；
+    - `result_truncated` / `has_more`：库扫完了，但命中比这次返回的多，带着 `before_date` + `before_id` 再调一次接着往旧查；
+    - `total_matched`：一共对上多少篇。
+
+    默认窗口同时留最新的和最早的那条：一个词被近文提过十次时，最早那次决定不会被挤掉。
+    """
     q = " ".join((query or "").split())
     if not q:
         return {"ok": False, "error": "query 为空", "hits": []}
     tokens = _tokens(q)
     require_all = _require_all(q)
-    rows = await conn.fetch(
-        """SELECT id, on_date, mood, body FROM journal
-           WHERE ($1::date IS NULL OR on_date = $1)
-             AND ($2::date IS NULL OR on_date >= $2)
-             AND ($3::date IS NULL OR on_date <= $3)
-           ORDER BY on_date DESC NULLS LAST, id DESC
-           LIMIT $4""",
-        on, from_day, to_day, JOURNAL_SCAN_CAP,
-    )
+    cap = max(1, min(int(limit or 8), JOURNAL_HIT_CAP))
+    before_d = life_sense.parse_day(before_date) if before_date else None
+    used_blind_idx = False
+    if require_all and sealer.ready and await search_index.is_kind_ready(conn, "journal", "journal"):
+        # 与 _body_match 三路并集严格对齐：若 jieba 抽出内容词，则任何命中整串/空白分词/内容词的文档必含全部内容词词片；
+        # 若问句全是停用词（terms 为空），则仅整串/空白分词可命中，取空白分词（或原串）词片作为必要条件。
+        terms = content_terms(q.lower())
+        idx_query = " ".join(terms) if terms else (" ".join(tokens) if tokens else q)
+        q_toks = search_index.query_tokens(sealer, "journal", idx_query)
+        if q_toks:
+            used_blind_idx = True
+            rows = await conn.fetch(
+                """SELECT j.id, j.on_date, j.mood, j.body
+                   FROM search_tokens_index idx
+                   JOIN journal j ON j.id = idx.entity_id
+                   WHERE idx.entity_kind = 'journal'
+                     AND (idx.tokens @> $7::text[] OR idx.truncated = TRUE)
+                     AND ($1::date IS NULL OR j.on_date = $1)
+                     AND ($2::date IS NULL OR j.on_date >= $2)
+                     AND ($3::date IS NULL OR j.on_date <= $3)
+                     AND ($5::date IS NULL
+                          OR j.on_date < $5
+                          OR (j.on_date = $5 AND $6::bigint IS NOT NULL AND j.id < $6))
+                   GROUP BY j.id, j.on_date, j.mood, j.body
+                   ORDER BY j.on_date DESC NULLS LAST, j.id DESC
+                   LIMIT $4""",
+                on, from_day, to_day, JOURNAL_SCAN_CAP, before_d, before_id, q_toks,
+            )
+    if not used_blind_idx:
+        rows = await conn.fetch(
+            """SELECT id, on_date, mood, body FROM journal
+               WHERE ($1::date IS NULL OR on_date = $1)
+                 AND ($2::date IS NULL OR on_date >= $2)
+                 AND ($3::date IS NULL OR on_date <= $3)
+                 AND ($5::date IS NULL
+                      OR on_date < $5
+                      OR (on_date = $5 AND $6::bigint IS NOT NULL AND id < $6))
+               ORDER BY on_date DESC NULLS LAST, id DESC
+               LIMIT $4""",
+            on, from_day, to_day, JOURNAL_SCAN_CAP, before_d, before_id,
+        )
     scanned = len(rows)
-    truncated_scan = scanned >= JOURNAL_SCAN_CAP
-    hits: list[dict[str, Any]] = []
+    matched: list[dict[str, Any]] = []
     for r in rows:
         try:
             body = sealer.open(r["body"]) if r["body"] else ""
         except Exception:  # noqa: BLE001
             continue
         mood = str(r["mood"] or "")
-        blob = f"{body}\n{mood}"
-        if not _body_match(blob, q, tokens, require_all=require_all):
+        if not _body_match(f"{body}\n{mood}", q, tokens, require_all=require_all):
             continue
         exact = q.lower() in body.lower()
         body_flat = " ".join((body or "").split())
-        hits.append(hit(
+        matched.append(hit(
             domain="journal",
             ref=f"journal:{r['id']}",
             on_date=r["on_date"].isoformat() if r["on_date"] else None,
@@ -180,15 +293,45 @@ async def search_journals_keyword(
             completeness="truncated" if len(body_flat) > EXCERPT_CHARS else "full",
             uncertain=False,
             verify={"ok": True, "via": "postgres_body", "journal_id": int(r["id"])},
+            extra={"perspective": perspective_of(body)},
         ))
-        if len(hits) >= max(1, min(limit, JOURNAL_HIT_CAP)):
-            break
+    return _window(matched, cap, scanned, query=q)
+
+
+def _window(matched: list[dict[str, Any]], cap: int, scanned: int, *, query: str) -> dict[str, Any]:
+    """从全部命中里取默认窗口，并如实说明有没有剩下。
+
+    窗口 = 最新的若干条 + （放不下时）最早的那一条。一个词被近文提过十次时，最早那次决定不会被挤掉。
+    续查游标指向「已经连续返回的那一段」的末尾，所以中间被跳过的条目带着游标再调就能取到。
+
+    问的是本人的事时，没有转述线索的排在前面、有线索的排在后面，方便先看自己的经历。
+    只排序、不过滤：判断"这是不是别人的事"靠的是几个词，并不可靠，本人的经历里也会有这些词，
+    拿它来过滤会让自己的日记悄悄消失。每条结果都带着 `perspective` 标记，是不是别人的事由读的人判断。
+    """
+    asking_others = bool(_ASKING_OTHERS.search(query))
+    ordered = matched if asking_others else sorted(matched, key=lambda h: h["perspective"] != "self")
+    by_time = sorted(matched, key=lambda h: (h["on_date"] or "", h["verify"]["journal_id"]), reverse=True)
+    # 连续返回最新的 frontier 条；窗口还有位置时，额外带上最早的那一条
+    frontier = min(len(by_time), max(cap - 1, 1))
+    window = by_time[:frontier]
+    if len(by_time) > frontier and len(window) < cap:
+        window = [*window, by_time[-1]]
+    keep = {h["ref"] for h in window}
+    picked = [h for h in ordered if h["ref"] in keep]
+    # 游标指向已连续返回的那一段的末尾，所以中间没返回的条目带着它再调一次就能取到
+    last = by_time[frontier - 1] if frontier else None
+    has_more = frontier < len(by_time)
     return {
         "ok": True,
-        "hits": hits,
+        "hits": picked,
         "scanned": scanned,
-        "scan_truncated": truncated_scan,
-        "match_mode": "and" if require_all else "or",
+        "scan_truncated": scanned >= JOURNAL_SCAN_CAP,
+        "result_truncated": has_more,
+        "has_more": has_more,
+        "total_matched": len(matched),
+        "before_date": last["on_date"] if has_more and last else None,
+        "before_id": int(last["verify"]["journal_id"]) if has_more and last else None,
+        "match_mode": "and" if _require_all(query) else "or",
     }
 
 
@@ -229,12 +372,16 @@ async def search_journals_semantic(
     limit: int = 8,
     transport: Any = None,
 ) -> dict[str, Any]:
-    """Hindsight 语义召回 → 仅采纳可回指 journal:* 的结果，并与 PG 原文核对。"""
+    """语义召回（native 走同机 pgvector 精确扫描；旧模式走 Hindsight）→ 仅采纳可回指 journal:* 的结果，并与 PG 原文核对。"""
     if settings is None or not insight.enabled(settings):
         return {"ok": False, "error": "insight_disabled", "hits": [], "degraded": True}
+    via_engine = "pgvector_then_postgres" if insight.uses_native(settings) else "hindsight_then_postgres"
     try:
-        pack = await insight.recall(settings, query, limit=max(limit * 3, 12), transport=transport)
-    except insight.InsightError as exc:
+        if insight.uses_native(settings):
+            pack = await native_memory.recall(conn, sealer, settings, query, limit=max(limit * 3, 12), journal_only=True, transport=transport)
+        else:
+            pack = await insight.recall(settings, query, limit=max(limit * 3, 12), transport=transport)
+    except (insight.InsightError, native_memory.NativeMemoryError) as exc:
         log.info("life_recall semantic unavailable: %s", str(exc)[:120])
         return {"ok": False, "error": type(exc).__name__, "detail": str(exc)[:160], "hits": [], "degraded": True}
     except Exception as exc:  # noqa: BLE001
@@ -263,7 +410,7 @@ async def search_journals_semantic(
                 completeness="missing_source",
                 uncertain=True,
                 verify={"ok": False, "reason": "observation_without_document_id"},
-                extra={"kind": "observation", "note": "思考层综合认识，不是设计说明；须另用关键词或带 journal: 的结果核原文"},
+                extra={"kind": "observation", "note": "思考层综合认识，不是设计约定；须另用关键词或带 journal: 的结果核原文"},
             ))
             continue
 
@@ -311,7 +458,7 @@ async def search_journals_semantic(
             uncertain=uncertain,
             verify={
                 "ok": True,
-                "via": "hindsight_then_postgres",
+                "via": via_engine,
                 "journal_id": jid,
                 "semantic_type": typ,
                 "query_terms_in_body": token_ok,
@@ -358,8 +505,15 @@ async def recall_journals(
     limit: int = 8,
     settings: Settings | None = None,
     use_semantic: bool = True,
+    before_date: str = "",
+    before_id: int | None = None,
+    transport: Any = None,
 ) -> dict[str, Any]:
-    """日记召回：关键词全库扫描 + 可选 Hindsight 语义并核原文。"""
+    """日记召回：关键词全库扫描 + 可选 Hindsight 语义并核原文。
+
+    「没找到」有两种，返回里分开说：`scan_truncated` 是这次没扫完（范围内可能还有）；两者都是 false 才是
+    整个日期范围里确实没有对得上的日记。`has_more` 为真时带 `before_date` / `before_id` 再调一次往旧翻。
+    """
     q = " ".join((query or "").split())
     if not q or len(q) > 200:
         raise ValueError("query 要 1–200 字")
@@ -370,14 +524,44 @@ async def recall_journals(
 
     kw = await search_journals_keyword(
         conn, sealer, q, on=on, from_day=from_d, to_day=to_d, limit=lim,
+        before_date=before_date or None, before_id=before_id,
     )
     sem: dict[str, Any] = {"ok": False, "hits": [], "degraded": True}
-    if use_semantic:
-        sem = await search_journals_semantic(
-            conn, sealer, settings, q, on=on, from_day=from_d, to_day=to_d, limit=lim,
-        )
+    # 语义召回没有"往旧翻"的游标；翻页时只走关键词，免得每一页都混进同一批语义结果
+    if use_semantic and not before_date:
+        eff_cfg = cognition_retrieval._effective_settings(settings)
+        rag_url = (getattr(eff_cfg, "rag_embed_url", "") or "").strip().rstrip("/")
+        legacy_url = (getattr(eff_cfg, "embed_url", "") or "").strip().rstrip("/")
+        rag_active = bool(cognition_retrieval.retrieval_v2_enabled(settings) and rag_url)
+        same_backend = bool(rag_active and legacy_url and rag_url == legacy_url)
+        ml_ok = False
+        if rag_active:
+            try:
+                ml_hits = await cognition_retrieval.recall_journal_multilingual(
+                    conn, sealer, q, settings=eff_cfg, on=on, from_day=from_d, to_day=to_d, limit=lim,
+                    transport=transport,
+                )
+                ml_ok = True
+                sem = {"ok": True, "hits": list(ml_hits), "degraded": False}
+            except Exception as exc:  # noqa: BLE001
+                log.info("life_recall multilingual fallback: %s", type(exc).__name__)
+        if not (same_backend and ml_ok):
+            legacy_sem = await search_journals_semantic(
+                conn, sealer, settings, q, on=on, from_day=from_d, to_day=to_d, limit=lim,
+            )
+            if ml_ok:
+                sem = {"ok": True, "hits": [*(sem.get("hits") or []), *(legacy_sem.get("hits") or [])], "degraded": False}
+            else:
+                sem = legacy_sem
 
     hits = _merge_journal_hits(kw.get("hits") or [], sem.get("hits") or [], limit=lim)
+    scanned_all = not kw.get("scan_truncated")
+    empty_reason = (
+        "" if hits else
+        "scan_incomplete" if not scanned_all else
+        "" if before_date else   # 往旧翻到头了：这一页空是正常的，前面几页已经回答了问题
+        "no_match_in_range"      # 第一页就空、而且扫完了：这个日期范围里确实没有
+    )
     return {
         "ok": True,
         "domain": "journal",
@@ -387,9 +571,26 @@ async def recall_journals(
         "to_day": to_d.isoformat() if to_d else "",
         "hits": hits,
         "hit_count": len(hits),
+        "perspective": {
+            "self_count": sum(1 for h in hits if h.get("perspective", "self") == "self"),
+            "hearsay_count": sum(1 for h in hits if h.get("perspective") == "other"),
+        },
+        "truncation": {
+            "scan_truncated": bool(kw.get("scan_truncated")),
+            "result_truncated": bool(kw.get("result_truncated")),
+            "has_more": bool(kw.get("has_more")),
+            "total_matched": kw.get("total_matched"),
+            "before_date": kw.get("before_date") or "",
+            "before_id": kw.get("before_id"),
+            "scanned": kw.get("scanned"),
+        },
+        "empty_reason": empty_reason,
         "keyword": {
             "scanned": kw.get("scanned"),
             "scan_truncated": kw.get("scan_truncated"),
+            "result_truncated": kw.get("result_truncated"),
+            "has_more": kw.get("has_more"),
+            "total_matched": kw.get("total_matched"),
             "match_mode": kw.get("match_mode"),
             "n": len(kw.get("hits") or []),
         },
@@ -402,6 +603,9 @@ async def recall_journals(
         "note": (
             "日记原文 trust=user_confirmed；Hindsight observation 为 nijika_hypothesis 且 uncertain。"
             "语义与原文词面不一致时 verify.query_terms_in_body=false，请读 excerpt 原文。"
+            "perspective=other 只表示这篇里出现了转述来源的线索（别人的组、听说、同学的导师……），"
+            "可能是别人的事，也可能是用户自己的事里提到了别人；它只影响排序，不会被过滤掉，请读 excerpt 判断。"
+            "scan_truncated=true 表示这次没扫完，不能说「从来没写过」。"
         ),
     }
 

@@ -54,6 +54,7 @@ function renderModelSection(data, reload) {
   const fast = el('input', { name: 'model_fast', class: 'sp-set-input', value: c.model_fast || '', placeholder: '留空同深想模型', autocomplete: 'off', spellcheck: 'false' });
   const chat = el('input', { name: 'model_chat', class: 'sp-set-input', value: c.model_chat || '', placeholder: '留空跟深想模型', autocomplete: 'off', spellcheck: 'false' });
   const review = el('input', { name: 'model_review', class: 'sp-set-input', value: c.model_review || '', placeholder: '留空同深想模型', autocomplete: 'off', spellcheck: 'false' });
+  const songArt = el('input', { name: 'model_song_art', class: 'sp-set-input', value: c.model_song_art || '', placeholder: '留空同深想模型', autocomplete: 'off', spellcheck: 'false' });
   const image = el('input', { name: 'model_image', class: 'sp-set-input', value: String(c.model_image || '').trim(), placeholder: '未选择', autocomplete: 'off', spellcheck: 'false' });
 
   const pick = { listLabel: '模型', loadingNote: '还没取到模型列表，可以直接填名字' };
@@ -61,15 +62,15 @@ function renderModelSection(data, reload) {
   const fastPick = combo(fast, { ...pick, emptyLabel: '同深想模型' });
   const chatPick = combo(chat, { ...pick, emptyLabel: '用默认挡位' });
   const reviewPick = combo(review, { ...pick, emptyLabel: '同深想模型' });
+  const songArtPick = combo(songArt, { ...pick, emptyLabel: '同深想模型' });
   const imagePick = combo(image, { ...pick, emptyLabel: '未选择' });
 
-  const on = el('input', { type: 'checkbox', role: 'switch', class: 'ui-switch', name: 'enabled', 'aria-label': '启用自动助手' });
+  const on = el('input', { type: 'checkbox', role: 'switch', class: 'ui-switch', name: 'enabled', 'aria-label': '启用云端辅助模型' });
   on.checked = Boolean(c.enabled);
   const sched = el('input', { type: 'checkbox', role: 'switch', class: 'ui-switch', name: 'schedule', 'aria-label': '启用定时调度' });
   sched.checked = Boolean(prefs.schedule);
   const tell = el('input', { type: 'checkbox', role: 'switch', class: 'ui-switch', name: 'tell_morning', disabled: !data.loop, 'aria-label': '早报推送至私聊' });
   tell.checked = Boolean(prefs.tell_morning);
-  const cap = el('input', { name: 'daily_tokens', type: 'number', min: '10000', step: '10000', inputmode: 'numeric', class: 'sp-set-input num', value: prefs.daily_tokens ?? '', placeholder: '不限', autocomplete: 'off' });
 
   const badge = el('span', { class: `sp-set-badge${c.ready ? ' is-ok' : ' is-warn'}` }, c.ready ? '已就绪' : '未配置');
   const alertsBox = el('div', { class: 'sp-set-alerts', hidden: true });
@@ -79,6 +80,7 @@ function renderModelSection(data, reload) {
     deep: el('span', { class: 'sp-set-field-warn', hidden: true }),
     fast: el('span', { class: 'sp-set-field-warn', hidden: true }),
     review: el('span', { class: 'sp-set-field-warn', hidden: true }),
+    songArt: el('span', { class: 'sp-set-field-warn', hidden: true }),
   };
 
   let gatewayModels = null;
@@ -115,6 +117,7 @@ function renderModelSection(data, reload) {
       { key: 'deep', label: '深想模型', input: deep },
       { key: 'fast', label: '日常模型', input: fast },
       { key: 'review', label: '录音清洗与整理模型', input: review },
+      { key: 'songArt', label: '曲绘分镜模型', input: songArt },
     ];
     for (const item of checkList) {
       const val = item.input.value.trim();
@@ -179,7 +182,7 @@ function renderModelSection(data, reload) {
     }
   };
 
-  for (const inp of [chat, image, deep, fast, review]) {
+  for (const inp of [chat, image, deep, fast, review, songArt]) {
     inp.addEventListener('input', refreshHealth);
     inp.addEventListener('change', refreshHealth);
   }
@@ -192,7 +195,7 @@ function renderModelSection(data, reload) {
     const names = [...new Set((models || []).map((m) => String(m || '').trim()).filter(Boolean))];
     gatewayModels = names.length ? new Set(names) : null;
     gatewayListError = '';
-    for (const p of [deepPick, fastPick, chatPick, reviewPick]) p.setOptions(names);
+    for (const p of [deepPick, fastPick, chatPick, reviewPick, songArtPick]) p.setOptions(names);
     imagePick.setOptions(imageGroups(names));
     refreshHealth();
   };
@@ -228,25 +231,24 @@ function renderModelSection(data, reload) {
     warnNode,
     hint ? el('span', { class: 'sp-set-field-hint' }, hint) : null);
 
-  const gwSummary = [c.ready ? '已就绪' : '未配置', c.base_url ? c.base_url.replace(/^https?:\/\//, '') : '', prefs.daily_tokens ? `上限 ${prefs.daily_tokens}` : '用量不限'].filter(Boolean).join(' · ');
+  const gwSummary = [c.ready ? '已就绪' : '未配置', c.base_url ? c.base_url.replace(/^https?:\/\//, '') : ''].filter(Boolean).join(' · ');
   const gatewayFold = el('details', { class: 'sp-set-fold', open: (!c.has_key || !c.base_url) || null },
     el('summary', {},
-      el('span', {}, '网关、总开关与预算'),
+      el('span', {}, '网关与总开关'),
       el('span', { class: 'sp-set-fold-meta num' }, gwSummary)),
     el('div', { class: 'sp-set-fold-body' },
       el('div', { class: 'sp-set-grid-2' },
         fld('接口协议', kind),
         fld('网关地址', url),
-        fld('API Key', key),
-        fld('每日用量上限（tokens）', cap, '留空不限；用量详情见「机器」页')),
+        fld('API Key', key)),
       el('div', { class: 'sp-set-list sp-set-sublist' },
-        switchRow('启用自动助手', on),
+        switchRow('启用云端辅助模型', on, '控制箱庭云端辅助任务（邮件抽取、复盘、曲绘、生图），不影响本地小夏主对话'),
         switchRow('启用定时调度', sched, schedulePlanHint(data.schedule_plan)),
         switchRow('早报推送至私聊', tell, data.loop ? '' : '未连接中台私聊通道'))));
 
   const hgSlots = (data.hg_slots && typeof data.hg_slots === 'object') ? data.hg_slots : {};
   const hgConsoleUrl = String(data.hg_console_url || '').trim();
-  const isHgManaged = [c.model_chat, c.model_deep, c.model_fast, c.model_image, c.model_review].some((m) => String(m || '').trim().startsWith('slot/'));
+  const isHgManaged = [c.model_chat, c.model_deep, c.model_fast, c.model_image, c.model_review, c.model_song_art].some((m) => String(m || '').trim().startsWith('slot/'));
   const reviewSlotResolved = String(c.model_review || '').trim().startsWith('slot/')
     ? (hgSlots[String(c.model_review || '').trim()]?.model || '')
     : '';
@@ -255,48 +257,104 @@ function renderModelSection(data, reload) {
     : '切场、对话精洗与复盘剖析共用，留空同深想模型';
   const reviewField = fld('录音清洗与整理模型', reviewPick.node, reviewHint, fieldWarns.review);
 
+  const songArtSlotResolved = String(c.model_song_art || '').trim().startsWith('slot/')
+    ? (hgSlots[String(c.model_song_art || '').trim()]?.model || '')
+    : '';
+  const songArtHint = songArtSlotResolved
+    ? `当前槽位解析：${songArtSlotResolved}；留空同深想模型`
+    : '听歌曲绘的查歌、立绘查找与分镜设计，留空同深想模型';
+  const songArtField = fld('曲绘分镜模型', songArtPick.node, songArtHint, fieldWarns.songArt);
+
   const manualFields = el('div', { class: 'sp-set-grid-2' },
-    fld('主对话模型', chatPick.node, '助手全部对话与后台回合，留空跟深想模型', fieldWarns.chat),
-    fld('生图模型（壁纸/配图）', imagePick.node, '壁纸、曲绘、画桌与助手画图', fieldWarns.image),
+    fld('主对话模型', chatPick.node, '小夏全部对话与后台回合，留空跟深想模型', fieldWarns.chat),
+    fld('生图模型（壁纸/配图）', imagePick.node, '壁纸、曲绘、画桌与小夏画图', fieldWarns.image),
     fld('深想模型（云端）', deepPick.node, '邮件、复盘、音乐、思考层洞察与兜底', fieldWarns.deep),
     fld('日常模型（云端）', fastPick.node, '轻量整理与思考层抽取，留空跟深想模型', fieldWarns.fast),
-    ...(isHgManaged ? [] : [reviewField]));
+    reviewField,
+    songArtField);
 
   let managedNode = null;
-  let reviewDirectNode = null;
   let fieldsArea = manualFields;
   if (isHgManaged) {
+    const chatSid = String(c.model_chat || '').trim();
+    const deepSid = String(c.model_deep || '').trim();
+    const fastSid = String(c.model_fast || '').trim();
+    const defaultDeepSlot = hgSlots['slot/hakoniwa-deep'] ? 'slot/hakoniwa-deep' : 'slot/hakoniwa-chat';
+    const defaultFastSlot = hgSlots['slot/hakoniwa-fast'] ? 'slot/hakoniwa-fast' : 'slot/hakoniwa-chat';
     const slotDefs = [
-      { title: '主对话（含助手）', sid: String(c.model_chat || '').trim() },
-      { title: '生图（壁纸/曲绘/画桌）', sid: String(c.model_image || '').trim() },
-      { title: '深想与思考层洞察', sid: String(c.model_deep || '').trim() },
-      { title: '轻量快任务与抽取', sid: String(c.model_fast || c.model_deep || '').trim() },
+      { key: 'model_chat', title: '主对话（含小夏）', sid: chatSid, defaultSlot: 'slot/hakoniwa-chat', inheritDeep: false, input: chat },
+      { key: 'model_image', title: '生图（壁纸/曲绘/画桌）', sid: String(c.model_image || '').trim(), defaultSlot: 'slot/hakoniwa-image', inheritDeep: false, input: image },
+      { key: 'model_deep', title: '深想与思考层洞察', sid: deepSid, defaultSlot: defaultDeepSlot, inheritDeep: false, input: deep },
+      { key: 'model_fast', title: '轻量快任务与抽取', sid: fastSid, defaultSlot: defaultFastSlot, inheritDeep: true, input: fast },
+      { key: 'model_review', title: '录音清洗与整理', sid: String(c.model_review || '').trim(), defaultSlot: 'slot/hakoniwa-review', inheritDeep: true, input: review },
+      { key: 'model_song_art', title: '曲绘分镜', sid: String(c.model_song_art || '').trim(), defaultSlot: 'slot/hakoniwa-song-art', inheritDeep: true, input: songArt },
     ];
+    const mergedCoreText = chatSid.startsWith('slot/')
+      && (deepSid === chatSid || !deepSid)
+      && (fastSid === chatSid || !fastSid);
+    const displayDefs = mergedCoreText
+      ? [
+        { key: 'model_chat', title: '主对话 / 深想 / 快任务（三合一）', sid: chatSid, inheritDeep: false },
+        ...slotDefs.filter((d) => !['model_chat', 'model_deep', 'model_fast'].includes(d.key)),
+      ]
+      : slotDefs;
+    const hasDriftedSlot = slotDefs.some(({ sid, inheritDeep }) => {
+      if (!sid) return !inheritDeep || !deepSid.startsWith('slot/');
+      return !sid.startsWith('slot/');
+    });
+    const restoreBtn = hasDriftedSlot
+      ? el('button', {
+        class: 'btn quiet',
+        type: 'button',
+        onclick: () => {
+          for (const def of slotDefs) {
+            if (!def.sid.startsWith('slot/')) {
+              const targetSlot = (!def.inheritDeep || hgSlots[def.defaultSlot]) ? def.defaultSlot : '';
+              def.input.value = targetSlot;
+            }
+          }
+          refreshHealth();
+          form.requestSubmit();
+        },
+      }, '一键恢复 HG 托管')
+      : null;
+
     managedNode = el('div', { class: 'sp-set-hg-slots' },
       el('div', { class: 'sp-set-hg-head' },
         el('div', { class: 'sp-set-hg-copy' },
-          el('span', { class: 'sp-set-row-title' }, '已由上游网关统一托管'),
-          el('span', { class: 'sp-set-row-sub' }, '切换模型、配置兜底与查看报错均在上游模型网关控制台完成，修改即时生效')),
-        hgConsoleUrl
-          ? el('a', { class: 'btn', href: hgConsoleUrl, target: '_blank', rel: 'noopener noreferrer' }, '去网关管理模型 ↗')
-          : null),
-      el('div', { class: 'sp-set-list' }, ...slotDefs.map(({ title, sid }) => {
-        const info = hgSlots[sid] || null;
+          el('span', { class: 'sp-set-row-title' }, '已由 HG 统一托管'),
+          el('span', { class: 'sp-set-row-sub' }, '全部模型与兜底顺位统一在 HG 控制台管理，修改即时生效')),
+        el('div', { class: 'sp-set-hg-actions' },
+          restoreBtn,
+          hgConsoleUrl
+            ? el('a', { class: 'btn', href: hgConsoleUrl, target: '_blank', rel: 'noopener noreferrer' }, '去 HG 管理模型 ↗')
+            : null)),
+      el('div', { class: 'sp-set-list' }, ...displayDefs.map(({ title, sid, inheritDeep }) => {
+        const effectiveSid = sid || (inheritDeep ? deepSid : '');
+        const isSlot = effectiveSid.startsWith('slot/');
+        const isManualOverride = Boolean(sid) && !sid.startsWith('slot/');
+        const info = isSlot ? (hgSlots[effectiveSid] || null) : null;
         const resolved = info?.model || '';
         const fallbacks = Array.isArray(info?.fallbacks) && info.fallbacks.length ? `备：${info.fallbacks.join(' → ')}` : '';
-        return el('div', { class: 'sp-set-row sp-set-hg-row' },
+        const subText = isManualOverride
+          ? `手动覆盖 · ${sid}`
+          : (!sid && inheritDeep && deepSid ? `跟随深想 · ${deepSid}` : (effectiveSid || '未绑定'));
+        const rightPrimary = isManualOverride
+          ? sid
+          : (resolved || (effectiveSid ? '网关在线解析' : '—'));
+        const rightSub = isManualOverride ? '未走 HG 兜底顺位' : fallbacks;
+        return el('div', { class: `sp-set-row sp-set-hg-row${isManualOverride ? ' is-override' : ''}` },
           el('div', { class: 'sp-set-row-copy' },
             el('span', { class: 'sp-set-row-title' }, title),
-            el('span', { class: 'sp-set-row-sub num' }, sid || '未绑定')),
+            el('span', { class: `sp-set-row-sub num${isManualOverride ? ' is-warn' : ''}` }, subText)),
           el('div', { class: 'sp-set-hg-target' },
-            el('span', { class: 'sp-set-hg-model num' }, resolved || (sid ? '网关在线解析' : '—')),
-            fallbacks ? el('span', { class: 'sp-set-row-sub num' }, fallbacks) : null));
+            el('span', { class: 'sp-set-hg-model num' }, rightPrimary),
+            rightSub ? el('span', { class: `sp-set-row-sub num${isManualOverride ? ' is-warn' : ''}` }, rightSub) : null));
       })));
-    reviewDirectNode = el('div', { class: 'sp-set-grid-2' }, reviewField);
     fieldsArea = el('details', { class: 'sp-set-fold' },
       el('summary', {},
         el('span', {}, '高级：槽位绑定与手动覆盖'),
-        el('span', { class: 'sp-set-fold-meta' }, '一般无需修改')),
+        el('span', { class: 'sp-set-fold-meta' }, hasDriftedSlot ? '存在手动覆盖，可点上方一键恢复' : '一般无需修改')),
       el('div', { class: 'sp-set-fold-body' }, manualFields));
   }
 
@@ -316,12 +374,12 @@ function renderModelSection(data, reload) {
           model_fast: fast.value.trim(),
           model_chat: chat.value.trim(),
           model_review: review.value.trim(),
+          model_song_art: songArt.value.trim(),
           model_image: image.value.trim(),
           enabled: on.checked,
           prefs: {
             schedule: sched.checked,
             tell_morning: tell.checked,
-            daily_tokens: cap.value.trim() ? Number(cap.value) : null,
           },
         });
         const sync = res?.insight_sync;
@@ -345,7 +403,6 @@ function renderModelSection(data, reload) {
   },
     alertsBox,
     managedNode,
-    reviewDirectNode,
     fieldsArea,
     gatewayFold,
     el('div', { class: 'sp-set-actions' }, saveBtn, fetchBtn, msg));

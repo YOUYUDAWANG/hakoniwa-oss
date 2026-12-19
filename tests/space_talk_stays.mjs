@@ -5,27 +5,30 @@ import {
   postureInHash,
   postureAfterHash,
   keepSpaceMounted,
+  parseSettingsHash,
   hashWithPosture,
   songTalkContext,
   createSpaceTalkController,
   createPostureTrail,
 } from '../hakoniwa/static/space/space-stay.js';
 
-assert.equal(postureInHash('#/space'), '');
+assert.equal(postureInHash('#/space'), 'desk');
+assert.equal(postureInHash('#/space/'), 'desk');
+assert.equal(postureInHash('#/space?foo=1'), '');
 assert.equal(postureInHash('#/space?posture=desk'), 'desk');
 assert.equal(postureInHash('#/space/music'), 'music');
 assert.equal(postureInHash('#/space/observatory?lens=finance'), 'observatory');
 assert.equal(postureInHash('#/space/nope'), '');
 assert.equal(postureInHash('#/search'), '');
 
-assert.equal(postureAfterHash('music', '#/space'), 'music');
+assert.equal(postureAfterHash('music', '#/space'), 'desk');
 assert.equal(postureAfterHash('music', '#/space?foo=1'), 'music');
 assert.equal(postureAfterHash('sanctuary', '#/space?posture=desk'), 'desk');
 assert.equal(postureAfterHash('sanctuary', '#/space/observatory'), 'observatory');
 assert.equal(postureAfterHash('nope', '#/space'), 'desk');
-assert.equal(postureAfterHash('talk', '#/space'), 'talk');
+assert.equal(postureAfterHash('talk', '#/space?foo=1'), 'talk');
 assert.equal(postureAfterHash('mercari', '#/space?foo=1'), 'mercari');
-assert.equal(postureAfterHash('fleet', '#/space'), 'fleet');
+assert.equal(postureAfterHash('fleet', '#/space?foo=1'), 'fleet');
 assert.equal(postureAfterHash('music', '#/space?posture=talk'), 'talk');
 assert.equal(postureAfterHash('desk', '#/space?posture=ledger'), 'ledger');
 assert.equal(postureInHash('#/space?posture=observatory&lens=rhythm'), 'observatory');
@@ -37,13 +40,12 @@ assert.equal(postureInHash('#/space/growth'), 'growth');
 assert.equal(postureInHash('#/space/growth?x=1'), 'growth');
 assert.equal(postureAfterHash('cinema', '#/space/growth'), 'growth');
 assert.equal(postureAfterHash('growth', '#/space/cinema'), 'cinema');
-assert.equal(postureAfterHash('growth', '#/space'), 'growth');
+assert.equal(postureAfterHash('growth', '#/space?foo=1'), 'growth');
 
 {
   // 挂进导航的每一页都走同一份地址识别。漏掉的页（成长页曾经漏在这份名单外）改地址不会切。
-  const shellSrc = readFileSync(new URL('../hakoniwa/static/space/space-shell.js', import.meta.url), 'utf8');
-  const postureBlock = shellSrc.slice(shellSrc.indexOf('const POSTURES = ['), shellSrc.indexOf('];', shellSrc.indexOf('const POSTURES = [')));
-  const postureIds = [...postureBlock.matchAll(/\['([a-z0-9_-]+)'/g)].map((m) => m[1]);
+  const { POSTURES } = await import('../hakoniwa/static/space/space-postures.js');
+  const postureIds = POSTURES.map(([id]) => id);
   assert.ok(postureIds.includes('growth') && postureIds.includes('calendar') && postureIds.includes('cinema'));
   for (const id of postureIds) {
     assert.equal(postureInHash(`#/space/${id}`), id, `#/space/${id}`);
@@ -52,9 +54,18 @@ assert.equal(postureAfterHash('growth', '#/space'), 'growth');
 
 assert.equal(keepSpaceMounted('#/space?posture=music', { inSpace: true, hasRoot: true }), true);
 assert.equal(keepSpaceMounted('#/space', { inSpace: true, hasRoot: true }), true);
+assert.equal(keepSpaceMounted('#/settings?tab=mail', { inSpace: true, hasRoot: true }), true);
+assert.equal(keepSpaceMounted('#/space/settings?tab=connections', { inSpace: true, hasRoot: true }), true);
 assert.equal(keepSpaceMounted('#/search', { inSpace: true, hasRoot: true }), false);
 assert.equal(keepSpaceMounted('#/space', { inSpace: false, hasRoot: true }), false);
 assert.equal(keepSpaceMounted('#/space', { inSpace: true, hasRoot: false }), false);
+
+assert.deepEqual(parseSettingsHash('#/settings?tab=mail'), { tab: 'mail', mail: '', mailError: '' });
+assert.deepEqual(parseSettingsHash('#/space/settings?tab=models'), { tab: 'models', mail: '', mailError: '' });
+assert.deepEqual(parseSettingsHash('#/settings?mail=ok'), { tab: 'connections', mail: 'ok', mailError: '' });
+assert.deepEqual(parseSettingsHash('#/settings?mail_error=token%20expired'), { tab: 'connections', mail: '', mailError: 'token expired' });
+assert.equal(parseSettingsHash('#/space/calendar'), null);
+assert.equal(parseSettingsHash('#/search'), null);
 
 {
   const trail = createPostureTrail();
@@ -93,11 +104,11 @@ assert.ok(withLens.startsWith('#/space?'));
 assert.ok(new URLSearchParams(withLens.slice(8)).get('posture') === 'observatory');
 assert.ok(new URLSearchParams(withLens.slice(8)).get('lens') === 'finance');
 
-const song = { title: '青春コンプレックス', artist: '示例乐队' };
+const song = { title: '青春コンプレックス', artist: '結束バンド' };
 const spoken = songTalkContext(song, { autoSend: true });
 assert.equal(spoken.area, '同听音乐');
 assert.equal(spoken.title, '《青春コンプレックス》');
-assert.equal(spoken.prompt, '说说这首《青春コンプレックス》（示例乐队）');
+assert.equal(spoken.prompt, '说说这首《青春コンプレックス》（結束バンド）');
 assert.equal(spoken.autoSend, true);
 assert.equal(spoken.focusInput, true);
 const quiet = songTalkContext(song, { focusInput: false });
@@ -248,7 +259,7 @@ globalThis.fetch = async (url) => {
     const events = [
       ['start', { thread: { id: 7, title: '' } }],
       ['nijika', { text: '真实中间回复', said: '', status: '', ops: [] }],
-      ['done', { message: { id: 2, status: 'done', parts: [{ type: 'text', text: '助手的真实最终回复' }] } }],
+      ['done', { message: { id: 2, status: 'done', parts: [{ type: 'text', text: '虹夏的真实最终回复' }] } }],
     ];
     let i = 0;
     return { ok: true, status: 200, body: { getReader: () => ({
@@ -290,7 +301,7 @@ assert.equal(hash, '#/space?posture=music');
 assert.equal(space.dataset.posture, 'music');
 assert.equal(space.classList.contains('is-chat-summoned'), true);
 const deadline = Date.now() + 4000;
-while (Date.now() < deadline && !ui.root.textContent.includes('助手的真实最终回复')) {
+while (Date.now() < deadline && !ui.root.textContent.includes('虹夏的真实最终回复')) {
   await new Promise((ok) => setTimeout(ok, 50));
 }
 await pending;
@@ -298,7 +309,7 @@ assert.equal(posture, 'music');
 assert.equal(hash, '#/space?posture=music');
 assert.equal(location.hash, '#/space?posture=music');
 assert.equal(space.dataset.posture, 'music');
-assert.ok(ui.root.textContent.includes('助手的真实最终回复'), ui.root.textContent);
+assert.ok(ui.root.textContent.includes('虹夏的真实最终回复'), ui.root.textContent);
 assert.ok(ui.root.textContent.includes('青春コンプレックス'), ui.root.textContent);
 // 主干：这句话发出去，话题条就收起，回复留在输入栏上方的气泡里
 const chip = walk(ui.root).find((n) => n.classList?.contains('sp-omni-topic-chip'));
@@ -314,8 +325,8 @@ function walk(node, acc = []) {
 
 const clearCss = readFileSync(new URL('../hakoniwa/static/space/space-clear.css', import.meta.url), 'utf8');
 assert.ok(!clearCss.includes('.sp-chat-edge'));      // 侧面对话按钮 2026-11-16 删了
-assert.ok(clearCss.includes('bottom: 170px'));
-assert.ok(clearCss.includes('bottom: 82px'));
+// 两个视图共用同一底栏。实际覆盖范围由 space_bubble_window 验证。
+assert.ok(clearCss.includes('[data-posture="music"] .sp-omni-dock { bottom: var(--sp-dock-lift,'));
 assert.ok(clearCss.includes('blur(22px)'));
 assert.ok(!clearCss.includes('bottom: 76px'));
 assert.ok(!clearCss.includes('468px'));

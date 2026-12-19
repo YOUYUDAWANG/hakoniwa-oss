@@ -1,0 +1,241 @@
+/* 箱庭 2.0 · 台面无边界主动脉搏区（desk-grok-hub.css）
+ * 严格遵循 Principal UI/UX 规范：
+ * 1. grid-area: grok 锁定在左栏 <= 28rem，右侧油画人物区 100% 净空；
+ * 2. 零厚重黑盒子、零卡片套卡片、零药丸堆叠，纯编辑态浮字与原版台面无缝同源；
+ * 3. 每行最多 1 颗低饱和操作（停止 / 去拍板），副文以 12.5px 等宽中点连接。
+ */
+
+.sp-grok-hub {
+  grid-area: grok;
+  justify-self: start;
+  width: 100%;
+  max-width: var(--sp-desk-measure, 28rem);
+  padding: 0 0 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: var(--sp-ink-1, #fffdf8);
+  text-shadow: var(--sp-halo, 0 1px 2px rgba(0, 0, 0, 0.58), 0 0 12px rgba(0, 0, 0, 0.32));
+}
+.sp-grok-hub[hidden] { display: none; }
+
+.sp-grok-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.sp-grok-title-group {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.sp-grok-pulse {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  flex: none;
+  background: #34d399;
+}
+.sp-grok-pulse.is-wait { background: #fbbf24; }
+.sp-grok-pulse.is-run { background: #60a5fa; }
+.sp-grok-eyebrow {
+  font-size: 12.5px;
+  font-weight: 550;
+  line-height: 1.4;
+  letter-spacing: 0.01em;
+  color: var(--sp-ink-2, rgba(255, 250, 240, 0.84));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sp-grok-mode-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--sp-ink-3, rgba(255, 248, 235, 0.62));
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  flex: none;
+  text-shadow: inherit;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+.sp-grok-mode-link:hover {
+  color: var(--sp-ink-1, #fffdf8);
+  background: rgba(255, 250, 240, 0.08);
+}
+.sp-grok-mode-link.is-prep { color: #a7f3d0; }
+.sp-grok-mode-link.is-obs { color: #fde68a; }
+.sp-grok-mode-dot {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 50%;
+  background: rgba(255, 248, 235, 0.36);
+}
+.sp-grok-mode-dot.is-prep { background: #34d399; }
+.sp-grok-mode-dot.is-obs { background: #fbbf24; }
+
+.sp-grok-list {
+  display: flex;
+  flex-direction: column;
+}
+.sp-grok-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 0;
+  border-top: 1px solid rgba(255, 248, 235, 0.11);
+}
+.sp-grok-row-main {
+  flex: 1 1 0;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+  text-shadow: inherit;
+}
+.sp-grok-row-title-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.sp-grok-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  flex: none;
+}
+.sp-grok-dot.is-wait { background: #fbbf24; }
+.sp-grok-dot.is-run { background: #60a5fa; }
+.sp-grok-row-title {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--sp-ink-1, #fffdf8);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sp-grok-row-main:hover .sp-grok-row-title {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: rgba(255, 232, 163, 0.55);
+}
+.sp-grok-row-meta {
+  margin: 3px 0 0 13.5px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--sp-ink-3, rgba(255, 248, 235, 0.66));
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.sp-grok-stop {
+  flex: none;
+  margin-top: 1px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(252, 165, 165, 0.34);
+  background: rgba(127, 29, 29, 0.24);
+  color: #fecaca;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-shadow: none;
+  transition: background-color 0.15s ease;
+}
+.sp-grok-stop:hover { background: rgba(185, 28, 28, 0.38); }
+.sp-grok-go {
+  flex: none;
+  margin-top: 2px;
+  border: 0;
+  padding: 2px 4px;
+  background: transparent;
+  color: #ffe8a3;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-shadow: inherit;
+}
+.sp-grok-go:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+.sp-grok-delivs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 12px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 248, 235, 0.10);
+}
+.sp-grok-delivs-label {
+  font-size: 12px;
+  color: var(--sp-ink-3, rgba(255, 248, 235, 0.54));
+  flex: none;
+}
+.sp-grok-deliv-link {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  max-width: 100%;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--sp-ink-2, rgba(255, 250, 240, 0.86));
+  font-size: 12.5px;
+  line-height: 1.45;
+  cursor: pointer;
+  text-shadow: inherit;
+}
+.sp-grok-deliv-link:hover .sp-grok-deliv-name {
+  color: #ffe8a3;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.sp-grok-deliv-kind {
+  flex: none;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 600;
+  color: #ffe8a3;
+}
+.sp-grok-deliv-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+
+/* 暖纸浅色舞台 */
+.hk-space-root[data-light-stage] .sp-grok-hub {
+  color: #1c1b19;
+  text-shadow: none;
+}
+.hk-space-root[data-light-stage] .sp-grok-eyebrow,
+.hk-space-root[data-light-stage] .sp-grok-deliv-link { color: #4a453e; }
+.hk-space-root[data-light-stage] .sp-grok-row-title { color: #1c1b19; }
+.hk-space-root[data-light-stage] .sp-grok-row-meta,
+.hk-space-root[data-light-stage] .sp-grok-delivs-label,
+.hk-space-root[data-light-stage] .sp-grok-mode-link { color: #6e675f; }
+.hk-space-root[data-light-stage] .sp-grok-mode-link.is-prep { color: #047857; }
+.hk-space-root[data-light-stage] .sp-grok-mode-link.is-obs { color: #b45309; }
+.hk-space-root[data-light-stage] .sp-grok-row,
+.hk-space-root[data-light-stage] .sp-grok-delivs { border-top-color: rgba(28, 27, 25, 0.09); }
+.hk-space-root[data-light-stage] .sp-grok-go,
+.hk-space-root[data-light-stage] .sp-grok-deliv-kind { color: #b45309; }
+.hk-space-root[data-light-stage] .sp-grok-stop {
+  border-color: rgba(185, 28, 28, 0.28);
+  background: rgba(185, 28, 28, 0.08);
+  color: #b91c1c;
+}

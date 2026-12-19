@@ -1,4 +1,4 @@
-"""活态书桌（Living Desk）、全景观测台（ 双轨财务隔离）、原件地窖与共处意识端到端测试。"""
+"""活态书桌（Living Desk）、全景观测台（ref 双轨财务隔离）、原件地窖与共处意识端到端测试。"""
 
 from __future__ import annotations
 
@@ -79,7 +79,7 @@ async def test_living_desk_synthesis_encryption_plain_guard_and_30_version_rollb
     today_d = date(2026, 11, 12)
 
     async with pool.acquire() as conn:
-        # 1a. 还没人摆过台面：程序每次现合成一份，照实标 system，不落库、不署助手的名（2026-11-12）。
+        # 1a. 还没人摆过台面：程序每次现合成一份，照实标 system，不落库、不署虹夏的名（2026-11-12）。
         # 原来第一次读就存成第 1 版，写着「清晨自动为你摆好首屏台面」，下午还挂着这句。
         snap0 = await living_desk.get_desk_snapshot(conn, sealer, today_d=today_d)
         assert snap0["ok"] is True
@@ -92,12 +92,12 @@ async def test_living_desk_synthesis_encryption_plain_guard_and_30_version_rollb
         assert len(snap0["manifest"]["curated_cards"]) <= 3
         assert await conn.fetchval("SELECT count(*) FROM desk_state") == 0
 
-        # 一个「进行中」的目标不会被程序顶上来当主线（需求说明过那三个目标没有想做的感觉）
+        # 一个「进行中」的目标不会被程序顶上来当主线（预期过那三个目标没有想做的感觉）
         await conn.execute("INSERT INTO goals(title, status, created_by) VALUES ('日语进阶', '进行中', 'test')")
         snap_goal = await living_desk.get_desk_snapshot(conn, sealer, today_d=today_d)
         assert snap_goal["manifest"]["lead_compass"]["id"] == "empty"
 
-        # 助手摆了第 1 版：从这时起才有版本、理由和密文
+        # 虹夏摆了第 1 版：从这时起才有版本、理由和密文
         await living_desk.update_desk_manifest(
             conn, sealer,
             manifest={"lead_compass": {"title": "晴窗下先把发表稿过一遍", "why_now": "周五就要讲了。", "half_step": "对照表已经放在手边。"}, "curated_cards": []},
@@ -107,7 +107,7 @@ async def test_living_desk_synthesis_encryption_plain_guard_and_30_version_rollb
         assert snap1["version"] == 1 and snap1["actor"] == "nijika" and snap1["curated_by"] == "nijika"
         assert snap1["reason_note"] == "今天只放发表这一件"
         assert snap1["manifest"]["lead_compass"]["title"] == "晴窗下先把发表稿过一遍"
-        # 推给网页的变更也要带上是谁摆的，不然页面内容是她的、最上面却写「助手还没摆台面」
+        # 推给网页的变更也要带上是谁摆的，不然页面内容是她的、最上面却写「虹夏还没摆台面」
         pushed = [ev for ev in streams.recent_space_events(limit=5) if ev["event"] == "desk_patch"][-1]["data"]
         assert pushed["actor"] == "nijika" and pushed["curated_by"] == "nijika" and pushed["reason_note"] == "今天只放发表这一件"
         assert living_desk.desk_patch_payload(snap0)["curated_by"] == "system"
@@ -121,22 +121,22 @@ async def test_living_desk_synthesis_encryption_plain_guard_and_30_version_rollb
         d1 = await living_desk.upsert_dossier(
             conn,
             sealer,
-            slug="example_univ-seminar",
-            title="示例大学周五发表幻灯片定稿",
+            slug="waseda-seminar",
+            title="及川研周五发表幻灯片定稿",
             narrative="教务与研究室来信已对齐，重点补充实验对照表。",
             half_step="已替你把三组基准延迟整理成表格草稿，过目即可贴入。",
             priority=90,
             due_date=today_d + timedelta(days=2),
-            project="示例大学研究",
+            project="早稻田研究",
             evidence_refs=[{"kind": "mail", "id": "msg_waseda_1", "label": "研究室日程信"}],
         )
         w1 = await living_desk.upsert_wish(
             conn,
             sealer,
-            slug="example_band-vinyl",
+            slug="bocchi-vinyl",
             kind="release",
-            title="示例乐队黑胶再版预约",
-            query_hint="示例乐队 アナログ盤",
+            title="結束バンド黑胶再版预约",
+            query_hint="結束バンド アナログ盤",
             target_price=5500,
             status="hit",
             note="塔店涩谷刚放出少量补货名额",
@@ -149,7 +149,7 @@ async def test_living_desk_synthesis_encryption_plain_guard_and_30_version_rollb
         assert w_raw.startswith("enc:v1:")
 
         synth = await living_desk.synthesize_default_manifest(conn, sealer, today_d=today_d)
-        assert synth["lead_compass"]["dossier_slug"] == "example_univ-seminar"
+        assert synth["lead_compass"]["dossier_slug"] == "waseda-seminar"
         assert any(c["kind"] == "wish" for c in synth["curated_cards"])
 
         # 1c. Wave B 解绑：超额副卡温和截取到 MAX_CURATED_CARDS，不再抛 ValueError 拒收整份台面
@@ -226,7 +226,7 @@ async def test_stage_cartridges_lock_rollback_and_css_whitelist(pool, clean):
         locked = await living_desk.stage_op(conn, op="lock", cartridge_id="midnight", actor="owner")
         assert locked["active"]["locked"] is True
 
-        # 助手后台自动尝试切画报折页 -> 被锁礼貌拦下
+        # 虹夏后台自动尝试切画报折页 -> 被锁礼貌拦下
         blocked = await living_desk.stage_op(conn, op="mount", cartridge_id="zine", actor="nijika")
         assert blocked["ok"] is False
         assert blocked["locked"] is True
@@ -259,7 +259,7 @@ async def test_stage_cartridges_lock_rollback_and_css_whitelist(pool, clean):
             )
 
 
-# ---------- 4. 全景观测台  双轨财务物理隔离、原件地窖防跨轨穿透、共处意识与 MCP 全链路 ----------
+# ---------- 4. 全景观测台 ref 双轨财务物理隔离、原件地窖防跨轨穿透、共处意识与 MCP 全链路 ----------
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -287,7 +287,7 @@ async def test_observatory_dual_finance_cellar_presence_and_mcp_e2e(pool, clean,
                 "amount": 1280,
                 "currency": "JPY",
                 "category": "餐饮",
-                "merchant": "示例街区咖喱食堂",
+                "merchant": "下北泽咖喱食堂",
                 "owner": "个人",
                 "note": "和同学午饭聚餐",
             },
@@ -301,7 +301,7 @@ async def test_observatory_dual_finance_cellar_presence_and_mcp_e2e(pool, clean,
             today_d,
         )
 
-        # 写入公司经营支出、公司回款收入与煤炉在途单（测试  绝不混入个人账！）
+        # 写入公司经营支出、公司回款收入与煤炉在途单（测试 ref 绝不混入个人账！）
         company_cost_tx = await domains.create(
             conn,
             domains.COLLECTIONS["transactions"],
@@ -339,7 +339,7 @@ async def test_observatory_dual_finance_cellar_presence_and_mcp_e2e(pool, clean,
         escrow_id = await conn.fetchval(
             """INSERT INTO escrow_orders
                (source, ext_id, marketplace, title, ordered_on, gross_amount, est_net_amount, currency, owner, stage, note)
-               VALUES ('mercari_system', 'm99887766', 'mercari', '示例乐队 初回限定アクスタ', $1, 8800, 7720, 'JPY', '公司', 'awaiting_shipment', '买家已付款待今晚便利店寄出')
+               VALUES ('mercari_system', 'm99887766', 'mercari', '結束バンド 初回限定アクスタ', $1, 8800, 7720, 'JPY', '公司', 'awaiting_shipment', '买家已付款待今晚便利店寄出')
                RETURNING id""",
             today_d,
         )
@@ -352,13 +352,13 @@ async def test_observatory_dual_finance_cellar_presence_and_mcp_e2e(pool, clean,
             """INSERT INTO mail_messages (id, account, subject, sender, received_at, body, sealed_body)
                VALUES ('msg_prof_1', 'owner@example.com', $1, $2, now(), '', $3)""",
             sealer.seal("下周研究室组会时间确认"),
-            sealer.seal("导师 <prof@example.com>"),
-            sealer.seal("同学你好，下周三下午三点在 A 号楼讨论原型进展。"),
+            sealer.seal("及川教授 <prof@example.com>"),
+            sealer.seal("同学你好，下周三下午三点在 63 号馆讨论原型进展。"),
         )
         person = await domains.create(
             conn,
             domains.COLLECTIONS["people"],
-            {"name": "示例成员B", "relation": "伙伴", "how_met": "示例街区 STARRY 演出", "contact": "ryo@example.com", "note": "经常借饭钱但贝斯编曲极稳"},
+            {"name": "山田凉", "relation": "伙伴", "how_met": "下北泽 STARRY 演出", "contact": "ryo@example.com", "note": "经常借饭钱但贝斯编曲极稳"},
             sealer,
             "owner",
             "test",
@@ -374,14 +374,14 @@ async def test_observatory_dual_finance_cellar_presence_and_mcp_e2e(pool, clean,
             sealer.seal(json.dumps({"apps": {"Cursor": 42, "Arc": 12}})),
         )
 
-        nijika_key = await create_key(conn, "agent-host-15-nijika-test", ["read", "write", "sealed", "nijika"])
+        nijika_key = await create_key(conn, "wsl-nijika-test", ["read", "write", "sealed", "nijika"])
 
     s = settings.model_copy(update={"dev_owner": True})
     app = server.build_app(s)
     with TestClient(app, client=("127.0.0.1", 5000)) as tc:
         origin_hdrs = {**OWNER_HEADERS, "Origin": s.origin}
 
-        # 4a. 验证全景观测台双轨财务物理隔离（）与 30s 缓存
+        # 4a. 验证全景观测台双轨财务物理隔离（ref）与 30s 缓存
         r_obs1 = tc.get("/api/observatory/snapshot?force=1", headers=OWNER_HEADERS)
         assert r_obs1.status_code == 200
         obs = r_obs1.json()
@@ -402,9 +402,9 @@ async def test_observatory_dual_finance_cellar_presence_and_mcp_e2e(pool, clean,
         assert any(f["stage"] == "awaiting_shipment" and f["count"] == 1 for f in obs["mercari_studio"]["funnel"])
 
         assert len(obs["rhythm_telemetry"]["hourly_spectrum"]) == 24
-        assert obs["rhythm_telemetry"]["rings"]["sleep"]["current"] == 7.3
+        assert obs["rhythm_telemetry"]["rings"]["sleep"]["current"] == 7.2
         assert len(obs["fleet_telemetry"]["nodes"]) >= 4
-        assert {n["id"] for n in obs["fleet_telemetry"]["nodes"]} >= {"agent_host_15-nijika", "cloud_server", "macbook", "workstation_4"}
+        assert {n["id"] for n in obs["fleet_telemetry"]["nodes"]} >= {"wsl-nijika", "oci", "macbook", "macmini"}
 
         r_obs2 = tc.get("/api/observatory/snapshot", headers=OWNER_HEADERS)
         assert r_obs2.status_code == 200
@@ -413,11 +413,11 @@ async def test_observatory_dual_finance_cellar_presence_and_mcp_e2e(pool, clean,
         # 4b. 验证原件地窖按需解密钻取 & 严禁跨账本穿透
         r_mail_sheet = tc.get("/api/cellar/sheet?kind=mail&id=msg_prof_1", headers=OWNER_HEADERS)
         assert r_mail_sheet.status_code == 200
-        assert "A 号楼讨论原型进展" in r_mail_sheet.json()["body_text"]
+        assert "63 号馆讨论原型进展" in r_mail_sheet.json()["body_text"]
 
         r_pfin_ok = tc.get(f"/api/cellar/sheet?kind=personal_finance&id={personal_tx['id']}", headers=OWNER_HEADERS)
         assert r_pfin_ok.status_code == 200
-        assert r_pfin_ok.json()["title"] == "示例街区咖喱食堂"
+        assert r_pfin_ok.json()["title"] == "下北泽咖喱食堂"
 
         # 拿公司采购流水 ID 查 personal_finance 必须返回 404 物理隔离
         r_cross_blocked = tc.get(f"/api/cellar/sheet?kind=personal_finance&id={company_cost_tx['id']}", headers=OWNER_HEADERS)
@@ -437,7 +437,7 @@ async def test_observatory_dual_finance_cellar_presence_and_mcp_e2e(pool, clean,
         assert r_person_sheet.status_code == 200
         assert "贝斯编曲极稳" in r_person_sheet.json()["body_text"]
 
-        r_search = tc.get("/api/cellar/search?q=示例街区", headers=OWNER_HEADERS)
+        r_search = tc.get("/api/cellar/search?q=下北泽", headers=OWNER_HEADERS)
         assert r_search.status_code == 200
         assert len(r_search.json()["items"]) >= 2
 
@@ -458,7 +458,7 @@ async def test_observatory_dual_finance_cellar_presence_and_mcp_e2e(pool, clean,
                 "manifest": {
                     "lead_compass": {
                         "title": "确认周三下午组会原型演示要点",
-                        "why_now": "导师刚发来教室与时间确认信。",
+                        "why_now": "及川教授刚发来教室与时间确认信。",
                         "half_step": "已替你拟好两句收到回复草稿。",
                         "next_label": "过目并寄出",
                     },
@@ -470,8 +470,8 @@ async def test_observatory_dual_finance_cellar_presence_and_mcp_e2e(pool, clean,
         )
         assert st_desk == "ok" and out_desk["ok"] is True
 
-        st_alias, out_alias = _mcp_call(tc, nijika_key, "hakoniwa_nijika_wish", {"op": "track", "title": "示例街区二手效果器巡店", "kind": "gear"})
-        assert st_alias == "ok" and out_alias["wish"]["title"] == "示例街区二手效果器巡店"
+        st_alias, out_alias = _mcp_call(tc, nijika_key, "hakoniwa_nijika_wish", {"op": "track", "title": "下北泽二手效果器巡店", "kind": "gear"})
+        assert st_alias == "ok" and out_alias["wish"]["title"] == "下北泽二手效果器巡店"
 
         st_stage, out_stage = _mcp_call(tc, nijika_key, "hakoniwa_nijika_stage", {"op": "mount", "cartridge_id": "zine", "reason_note": "午后切画报模式"})
         assert st_stage == "ok" and out_stage["cartridge"] == "zine"
@@ -483,12 +483,12 @@ async def test_observatory_dual_finance_cellar_presence_and_mcp_e2e(pool, clean,
         )
         assert st_sanc_al == "ok" and out_sanc_al["ok"] is True
 
-        # 4e. 验证空间共处意识上报 + 对话入口自动拼入且不污染 daytalk 设计说明
+        # 4e. 验证空间共处意识上报 + 对话入口自动拼入且不污染 daytalk 设计约定
         # 「正在听」以播放器心跳为准（2026-11-15）：播放器正报着这首歌，页面上报的歌名本身不算数
         r_play = tc.post(
             "/api/music/sessions/0c0c0c0c-0000-4000-8000-00000000cccc",
             headers=origin_hdrs,
-            json={"state": {"revision": 1, "status": "playing", "song": {"id": "trk_1", "title": "光の中へ", "artist": "示例乐队"}}},
+            json={"state": {"revision": 1, "status": "playing", "song": {"id": "trk_1", "title": "光の中へ", "artist": "結束バンド"}}},
         )
         assert r_play.status_code == 200, r_play.text
         r_pres = tc.post(
@@ -499,18 +499,18 @@ async def test_observatory_dual_finance_cellar_presence_and_mcp_e2e(pool, clean,
                 "lens": "finance",
                 "finance_track": "personal",
                 "cartridge": "zine",
-                "song": {"id": "trk_1", "title": "光の中へ", "artist": "示例乐队", "lyric_line": "揺れる陽炎の向こうへ"},
+                "song": {"id": "trk_1", "title": "光の中へ", "artist": "結束バンド", "lyric_line": "揺れる陽炎の向こうへ"},
                 "focus_card": {"kind": "mail", "id": "msg_prof_1", "title": "下周研究室组会时间确认"},
             },
         )
         assert r_pres.status_code == 200
         assert r_pres.json()["song"]["title"] == "光の中へ"
 
-        # 模拟 agent_host_15 助手桥心跳在线，发起本人聊天，核验桥接任务自动携带现场快照且 daytalk 原话纯净
+        # 模拟 WSL 虹夏桥心跳在线，发起本人聊天，核验桥接任务自动携带现场快照且 daytalk 原话纯净
         r_hb = tc.post(
             "/api/nijika/bridge/poll",
             headers={"Authorization": f"Bearer {nijika_key}"},
-            json={"host": "agent_host_15-test", "session_id": "sess-1", "wait_sec": 0},
+            json={"host": "wsl-test", "session_id": "sess-1", "wait_sec": 0},
         )
         assert r_hb.status_code == 200
         user_raw_msg = "帮我看看这封信要不要今晚就回？"
@@ -526,7 +526,7 @@ async def test_observatory_dual_finance_cellar_presence_and_mcp_e2e(pool, clean,
         r_poll = tc.post(
             "/api/nijika/bridge/poll",
             headers={"Authorization": f"Bearer {nijika_key}"},
-            json={"host": "agent_host_15-test", "session_id": "sess-1", "wait_sec": 0},
+            json={"host": "wsl-test", "session_id": "sess-1", "wait_sec": 0},
         )
         assert r_poll.status_code == 200
         claimed = r_poll.json()["task"]
@@ -682,3 +682,43 @@ def test_desk_card_and_drawer_say_the_same_thing_about_one_deliverable():
         assert card["state_short"] == drawer["status_short"]
         for k in ("awaiting", "can_merge", "can_revise", "can_revert", "can_discard"):
             assert card[k] == drawer[k]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_desk_mark_belongs_to_the_displayed_edition(pool, clean, settings):
+    """同一个默认主卡 ID 会跨版复用，回退后版本号本身也会复用。"""
+    app = server.build_app(settings.model_copy(update={"dev_owner": True, "background_loops": False}))
+    path = "/api/space/desk"
+    with TestClient(app, client=("127.0.0.1", 5000), headers={"Origin": settings.origin}) as client:
+        def publish(title):
+            result = client.post(path, json={"manifest": {"lead_compass": {"title": title},
+                                                          "curated_cards": [{"title": "副卡", "id": "spare"}]}})
+            assert result.status_code == 200, result.text
+            return result.json()
+
+        prior = publish("上一个版本")
+        first = publish("寄件甲")
+        mark = {"card_id": "lead-compass", "verdict": "done", "expected_version": first["version"],
+                "expected_updated_at": first["updated_at"]}
+        # 同一版处理另一张卡，不会让之前的操作失效。
+        assert client.post(path + "/mark", json={**mark, "card_id": "spare"}).status_code == 200
+        publish("联络乙")
+        assert client.post(path + "/mark", json=mark).status_code == 409
+        assert client.get(path).json()["manifest"]["lead_compass"]["title"] == "联络乙"
+
+        assert client.post(path + "/rollback", json={"target_version": prior["version"]}).status_code == 200
+        newer = publish("交稿丙")
+        assert first["version"] == newer["version"] and first["updated_at"] != newer["updated_at"]
+        for change in (mark, {**mark, "verdict": "hide"}, {**mark, "expected_updated_at": None},
+                       {k: v for k, v in mark.items() if k != "expected_updated_at"}):
+            assert client.post(path + "/mark", json=change).status_code == 409
+        assert client.get(path).json()["manifest"]["lead_compass"]["title"] == "交稿丙"
+        async with pool.acquire() as conn:
+            assert not await conn.fetchval("SELECT count(*) FROM desk_card_marks WHERE card_id='lead-compass'")
+
+        current = {**mark, "expected_updated_at": newer["updated_at"]}
+        for _ in range(2):
+            assert client.post(path + "/mark", json=current).json()["manifest"]["lead_compass"] is None
+        # 无前提的旧客户端仍能完成自己的卡。
+        legacy = client.post(path + "/mark", json={"card_id": "spare", "verdict": "done"})
+        assert legacy.json()["cleared"]

@@ -1,5 +1,5 @@
 // 新空间顶栏「等你定」浏览器行为检查（2026-11-15）。
-// 设计说明：「老版的桌面里面的今天 那种卡片式的提案 请求确认之类的做的还挺好的 … 重写一下放进新版界面」。
+// 设计约定：「老版的桌面里面的今天 那种卡片式的提案 请求确认之类的做的还挺好的 … 重写一下放进新版界面」。
 // 用假的后端把新空间整页跑起来，核对：
 // 1. 顶栏件数、浮层里的排序（旧「今天」的轻重：今天要定的提案、快到期的约定在前；还有几天的来信排在提案和提问后面，纯提醒在后）、一次摆开 3 张；
 // 2. 全层只有一个实心主按钮，卡片没有底和框、浮层没有毛玻璃；
@@ -41,7 +41,7 @@ const state = {
   cards: [{ id: 134, kind: 'ask', state: 'open', title: '画图服务还没开，这张壁纸仍停着', text: '你刚才说会把本机画图服务打开。我这边再查过，服务仍没在运行。', options: ['我已经打开了，继续画', '这张先不做'], recommend: 0 }],
   drafts: [{ id: 77, subject: '周四面谈的时间', to: ['老师 <sensei@example.com>'], cc: [], account: 'me@example.com', created_by: 'butler:ask', why: '老师上周问过面谈时间，你说周四下午有空', body: '先生\n\n木曜日の15時からはいかがでしょうか。', created_at: new Date().toISOString() }],
   mail_todo: [{ id: 'm-1', ids: ['m-1', 'm-2'], domain: 'city.example.jp', action: '国民健康保险缴费单本月 20 日截止', summary: '区役所寄来本月缴费单，金额 4,200 日元。', in_days: 5, count: 2, account: 'me@example.com' }],
-  promises: [{ id: 5, person: '示例联系人', person_id: 3, what: '把上次拍的照片发过去', direction: '我答应的', in_days: 1 }],
+  promises: [{ id: 5, person: '华维', person_id: 3, what: '把上次拍的照片发过去', direction: '我答应的', in_days: 1 }],
 };
 const posts = [];
 let failMailDone = true;
@@ -95,6 +95,32 @@ const server = http.createServer((req, res) => {
       const body = raw ? JSON.parse(raw) : {};
       posts.push({ path: url.pathname, body });
       let m;
+      if ((m = url.pathname.match(/^\/api\/butler\/items\/(\d+)\/reply$/))) {
+        const id = Number(m[1]);
+        const it = state.pending.find((x) => x.id === id);
+        state.pending = state.pending.filter((x) => x.id !== id);
+        json(res, 200, { item: { ...it, status: 'accepted', result: body.answer }, run: null });
+        return;
+      }
+      if (url.pathname === '/__test/add-inquiries') {
+        state.pending.push(
+          {
+            id: 432, key: 'buyna:demo-form-mail', kind: '叩问', mode: 'suggested', status: 'open',
+            title: '演示站的咨询表单，要不要真的发信', due: iso(today),
+            did: '我刚打开过演示站。点了提交只在页面上显示已收到，信不会发到任何地方。',
+            options: [], action: { type: 'inquire', options: [] }, created_at: new Date().toISOString(),
+          },
+          {
+            id: 433, key: 'buyna:demo-form-copy', kind: '叩问', mode: 'suggested', status: 'open',
+            title: '演示站页脚邮箱要不要改', due: iso(today),
+            did: '页脚写着 info@example.com。',
+            options: [{ label: '保留现状', does: 'answer', recommended: false }, { label: '换测试邮箱', does: 'answer', recommended: false }],
+            action: { type: 'inquire', options: ['保留现状', '换测试邮箱'] }, created_at: new Date().toISOString(),
+          },
+        );
+        json(res, 200, { ok: true });
+        return;
+      }
       if ((m = url.pathname.match(/^\/api\/butler\/items\/(\d+)\/decide$/))) {
         const id = Number(m[1]);
         const it = state.pending.find((x) => x.id === id);
@@ -122,7 +148,7 @@ const server = http.createServer((req, res) => {
       if (url.pathname === '/api/mail/info/done') {
         if (failMailDone) { failMailDone = false; json(res, 409, { error: 'conflict', detail: '测试用的失败' }); return; }
         state.mail_todo = [];
-        json(res, 200, { done: 2 });
+        json(res, 200, { ok: true, done: 1, already_done: 1, unavailable: 0, detail: '本次标记 1 封，另有 1 封此前已处理' });
         return;
       }
       if ((m = url.pathname.match(/^\/api\/c\/promises\/(\d+)$/))) {
@@ -265,12 +291,13 @@ try {
   const restFold = dlg.locator('.say-rest');
   if (!(await restFold.evaluate((n) => n.open))) await restFold.locator(':scope > summary').click();
   const mailCard = dlg.locator('[data-obj="mail"]');
-  await mailCard.getByRole('button', { name: '处理了' }).click();
+  assert.match(await mailCard.textContent(), /组内最早：5 天后截止/);
+  await mailCard.getByRole('button', { name: '这 2 封都处理了', exact: true }).click();
   await mailCard.locator('.say-error', { hasText: '没办成：测试用的失败' }).waitFor();
-  assert.equal(await mailCard.getByRole('button', { name: '处理了' }).isEnabled(), true);
-  assert.deepEqual(lastPost(/\/api\/mail\/info\/done$/).body, { ids: ['m-1', 'm-2'] });
-  await mailCard.getByRole('button', { name: '处理了' }).click();
-  await dlg.locator('.say-done', { hasText: '记为处理了' }).waitFor();
+  assert.equal(await mailCard.getByRole('button', { name: '这 2 封都处理了', exact: true }).isEnabled(), true);
+  assert.deepEqual(lastPost(/\/api\/mail\/info\/done$/).body, { ids: ['m-1', 'm-2'], scope: 'group' });
+  await mailCard.getByRole('button', { name: '这 2 封都处理了', exact: true }).click();
+  await dlg.locator('.say-done', { hasText: '本次标记 1 封，另有 1 封此前已处理' }).waitFor({timeout: 3000});
 
   // 5. 约定：做到了
   await dlg.locator('[data-obj="promise"]').getByRole('button', { name: '做到了' }).click();
@@ -301,7 +328,34 @@ try {
   await page.waitForFunction(() => !document.querySelector('dialog.sp-decide-dialog[open]')
     && document.querySelector('.hk-space-root')?.classList.contains('is-chat-summoned'), null, { timeout: 5000 });
 
-  // 9. 手机宽度：不横向溢出，按钮够大
+  // 9. 无选项叩问（#432）与带选项叩问点「换个说法告诉她」（#433）：都在卡内直接走 /reply 结案，不再跳去无关联自由聊天
+  await page.evaluate(() => fetch('/__test/add-inquiries', { method: 'POST' }));
+  await page.keyboard.press('Escape');
+  await page.locator('.sp-decide-pill').click();
+  await dlg.waitFor({ state: 'visible' });
+  const openAsk = dlg.locator('[data-item-id="432"]');
+  await openAsk.waitFor({ state: 'visible' });
+  assert.equal(await openAsk.getByRole('button', { name: '回她一句' }).count(), 0, '无选项叩问直接亮出输入框，不再多点一步或跳聊天');
+  const openInput = openAsk.locator('.say-reply input.ui-input');
+  await openInput.waitFor({ state: 'visible' });
+  await openInput.fill('不要发信');
+  await openAsk.locator('.say-reply button', { hasText: '回她' }).click();
+  await dlg.locator('.say-done', { hasText: '已回答：不要发信' }).waitFor({ timeout: 5000 });
+  assert.deepEqual(lastPost(/\/api\/butler\/items\/432\/reply$/).body, { answer: '不要发信' });
+  assert.equal(await page.evaluate(() => document.querySelector('.hk-space-root')?.classList.contains('is-chat-summoned')), false, '就地回答叩问不该弹开无关联自由聊天');
+
+  const choiceAsk = dlg.locator('[data-item-id="433"]');
+  await choiceAsk.waitFor({ state: 'visible' });
+  await choiceAsk.getByRole('button', { name: '换个说法告诉她' }).click();
+  await choiceAsk.getByRole('button', { name: '换个说法告诉她' }).click();
+  assert.equal(await choiceAsk.locator('.say-reply').count(), 1, '重复点击「换个说法告诉她」只聚焦同一输入框，不叠第二个');
+  const choiceInput = choiceAsk.locator('.say-reply input.ui-input');
+  await choiceInput.fill('先留着，过阵子再改');
+  await choiceInput.press('Enter');
+  await dlg.locator('.say-done', { hasText: '已回答：先留着，过阵子再改' }).waitFor({ timeout: 5000 });
+  assert.deepEqual(lastPost(/\/api\/butler\/items\/433\/reply$/).body, { answer: '先留着，过阵子再改' });
+
+  // 10. 手机宽度：不横向溢出，按钮够大
   await page.setViewportSize({ width: 390, height: 844 });
   await page.keyboard.press('Escape');
   await page.locator('.sp-decide-pill').click();

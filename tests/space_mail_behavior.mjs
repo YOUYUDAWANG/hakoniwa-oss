@@ -1,4 +1,6 @@
-// 新空间专门邮箱姿态（2026-11-14）：哈希直达、列表、读信、写信入口、等发送草稿。
+// 新空间专门邮箱姿态（箱庭邮局 v3 全量重做回归验证）：
+// 三栏桌面工作室、自动平台聚合簇（煤炉/佩佩）、读过即筛门卫条、智能自适应高度暗/亮 HTML + 白纸原色切换、
+// 超长会话中间折叠、可折叠 44px 快回胶囊、多选批量悬浮条、护盾抽屉、账号内联改名、快捷键与 390px 手机适配。
 // 用法：node tests/space_mail_behavior.mjs
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -14,7 +16,7 @@ const SHOTS = process.env.SPACE_MAIL_SHOTS || '/tmp/hakoniwa-mail-shots';
 const HTML = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>箱庭邮箱验证</title>
+<title>箱庭邮局 v3 验证</title>
 <link rel="stylesheet" href="/static/ui/tokens.css">
 <link rel="stylesheet" href="/static/ui/components.css">
 <link rel="stylesheet" href="/static/app.css">
@@ -79,117 +81,208 @@ try {
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'mail');
   await page.waitForSelector('.sp-mail-posture .sp-mail-row', { timeout: 10000 });
 
-  // 2026-11-16：单行工具条；账户是下拉，不再常驻地址芯片墙；无「邮箱」大标题
-  assert.equal(await page.locator('.sp-mail-title').count(), 0);
-  assert.equal(await page.locator('.sp-mail-toolbar').count(), 1);
-  assert.equal(await page.locator('.sp-mail-scope-sum').textContent(), '聚合');
-  assert.equal(await page.locator('.sp-mail-filters .sp-mail-chip.is-on', { hasText: '有用的' }).count(), 1);
-  assert.equal(await page.locator('.sp-mail-search-toggle').count(), 1);
-  // 聚合列表读的是后台收信收进来的信：写上次收信是什么时候，不写「本地缓存 · 点刷新才拉远端」（2026-11-15）
-  const aggHint = await page.locator('.sp-mail-cache-hint').first().textContent();
-  assert.match(aggHint, /上次收信 3 分钟前/);
-  assert.match(aggHint, /聚合里不标未读/);
-  assert.doesNotMatch(aggHint, /缓存/);
-  assert.equal(await page.locator('.sp-mail-head-acts .sp-mail-btn', { hasText: '刷新' }).getAttribute('title'), '现在收一次信');
-  // 聚合里不知道读没读过：一行未读样式都没有（原来接口写死「都读过」，夹具里又带着未读，两头都不对）
-  assert.equal(await page.locator('.sp-mail-row.is-unread').count(), 0);
-
-  const listText = await page.locator('.sp-mail-list-pane').textContent();
-  assert.match(listText, /示例大学|ゼミ/);
-  assert.match(listText, /等你点发送/);
-  assert.match(listText, /需要处理/);
-  assert.doesNotMatch(listText, /聚合 · 有用的/);
-  // 「有用的」不应出现纯收据 Apple
-  assert.doesNotMatch(listText, /Your receipt from Apple/);
-
-  await page.locator('.sp-mail-filters .sp-mail-chip', { hasText: '全部' }).click();
-  await page.waitForFunction(() => (document.querySelector('.sp-mail-list-pane')?.textContent || '').includes('Apple'));
-
-  await page.locator('.sp-mail-filters .sp-mail-chip', { hasText: '有用的' }).click();
-  await page.waitForFunction(() => !(document.querySelector('.sp-mail-list-pane')?.textContent || '').includes('Apple'));
-  // 点刷新是收一次信：收完写结果
-  await page.locator('.sp-mail-head-acts .sp-mail-btn', { hasText: '刷新' }).click();
-  await page.waitForFunction(() => /上次收信 刚刚 · 没有新信/.test(document.querySelector('.sp-mail-cache-hint')?.textContent || ''));
-
-  // 切到单个邮箱：下拉里选；那边的列表是现查的，有已读未读，提示写的是列表缓存
-  await page.locator('.sp-mail-scope-sum').click();
-  await page.locator('.sp-mail-scope-opt', { hasText: 'me@example.com' }).click();
-  await page.waitForSelector('.sp-mail-row.is-unread', { timeout: 5000 });
-  assert.match(await page.locator('.sp-mail-cache-hint').first().textContent(), /本地缓存/);
-  assert.equal(await page.locator('.sp-mail-head-acts .sp-mail-btn', { hasText: '刷新' }).getAttribute('title'), '强制从邮箱服务商拉取并更新缓存');
-  await page.locator('.sp-mail-scope-sum').click();
-  await page.locator('.sp-mail-scope-opt', { hasText: '聚合' }).click();
-  await page.waitForFunction(() => /上次收信/.test(document.querySelector('.sp-mail-cache-hint')?.textContent || ''));
-
-  // 主按钮层级：未打开信件时，左栏与顶栏只留「写信」一颗琥珀主按钮（待发与待办用柔和 tonal，不抢视觉焦点）
+  // 1) 三栏桌面结构：左轨（唯一琥珀写信 CTA + 视图 + 智能分流 + 多账号直出 + 护盾）+ 中栏会话流 + 右栏阅读台
+  assert.equal(await page.locator('.sp-mail-rail').count(), 1);
   assert.equal(await page.locator('.sp-mail-posture .sp-mail-btn.is-primary').count(), 1);
-  // U18 补充：需要处理的条目点正文也能直接打开原信，不必只瞄准小按钮
-  await page.locator('.sp-mail-todo .sp-mail-line-main.is-clickable').first().click();
-  await page.waitForSelector('.sp-mail-letter-subj', { timeout: 8000 });
-  assert.equal(await page.locator('.sp-mail-letter-acts .sp-mail-btn', { hasText: '拟回信' }).count(), 1, 'U18：读信页应有一键「拟回信」');
+  assert.equal(await page.locator('.sp-mail-rail [data-tab="todo"].is-on').count(), 1);
+  assert.ok(await page.locator('.sp-mail-acct-row').count() >= 3, '左轨应直接列出全部已连邮箱');
+  assert.match(await page.locator('.sp-mail-cache-hint').first().textContent(), /上次收信 3 分钟前/);
 
-  await page.locator('.sp-mail-row', { hasText: '示例大学' }).first().click();
+  // 煤炉与佩佩默认自动进「自动聚合」，绝不污染「值得看」
+  const focusListText = await page.locator('.sp-mail-list-scroll').textContent();
+  assert.match(focusListText, /及川研|ゼミ/);
+  assert.match(focusListText, /等你点发送/);
+  assert.doesNotMatch(focusListText, /メルカリ|PayPay|Apple/);
+  // 时间分组标题存在
+  assert.ok(await page.locator('.sp-mail-time-group').count() >= 2);
+
+  // 2) 切「自动聚合」：煤炉 / 佩佩 / Apple 自动折叠成平台簇；点开煤炉簇 -> 打开智能 HTML -> 读过即筛「不值得看·全存档」
+  await page.locator('.sp-mail-rail [data-tab="bundle"]').click();
+  await page.waitForSelector('.sp-mail-cluster-row[data-cluster-domain="mercari.jp"]', { timeout: 6000 });
+  assert.ok(await page.locator('.sp-mail-cluster-row').count() >= 3, '自动聚合应折叠出煤炉/佩佩/Apple 等平台簇');
+  await page.screenshot({ path: path.join(SHOTS, 'mail-v3-bundles-dark.png') });
+
+  await page.locator('.sp-mail-cluster-row[data-cluster-domain="mercari.jp"]').click();
+  await page.waitForSelector('.sp-mail-cluster-drill', { timeout: 5000 });
+  await page.locator('.sp-mail-row', { hasText: '商品が売れました' }).first().click();
   await page.waitForSelector('.sp-mail-letter-subj', { timeout: 8000 });
-  const letter = await page.locator('.sp-mail-letter').textContent();
-  assert.match(letter, /投影仪|投影|ゼミ|发表/);
-  assert.equal(await page.locator('.sp-mail-letter .sp-mail-btn.is-primary', { hasText: '回信' }).count(), 1);
-  // 读信与列表同一层透气：不铺纯黑板；正文靠字影可读；链接默认折叠
+  // 智能 HTML 默认直接渲染高保真 Shadow DOM 阅读器（零双滚动条、宽版自动等比缩放适配、隔离 pre-wrap 与 text-shadow）
+  await page.waitForSelector('.sp-mail-body-slot .sp-mail-shadow-host', { timeout: 6000 });
+  await page.waitForFunction(() => document.querySelector('.sp-mail-body-slot .sp-mail-shadow-host')
+    ?.shadowRoot?.querySelector('.hk-mail-doc')?.style.transform.startsWith('scale('), null, {timeout: 5000});
+  const readerCheck = await page.locator('.sp-mail-body-slot .sp-mail-shadow-host').evaluate((h) => {
+    const vp = h.shadowRoot?.querySelector('.hk-mail-viewport');
+    const sb = h.shadowRoot?.querySelector('.hk-mail-scale-box');
+    const doc = h.shadowRoot?.querySelector('.hk-mail-doc');
+    const cs = doc ? getComputedStyle(doc) : null;
+    return {
+      theme: doc?.getAttribute('data-mail-theme') || '',
+      whiteSpace: cs?.whiteSpace || '',
+      textShadow: cs?.textShadow || '',
+      transform: doc?.style.transform || '',
+      vpW: vp?.clientWidth || 0,
+      sbW: sb?.offsetWidth || 0,
+    };
+  });
+  assert.equal(readerCheck.theme, 'dark', `暗色舞台下应为 dark 主题：${readerCheck.theme}`);
+  assert.equal(readerCheck.whiteSpace, 'normal', `Shadow DOM 不应继承 pre-wrap：${readerCheck.whiteSpace}`);
+  assert.equal(readerCheck.textShadow, 'none', `Shadow DOM 不应继承外层 text-shadow：${readerCheck.textShadow}`);
+  assert.match(readerCheck.transform, /^scale\(/, `1040px 宽版 HTML 邮件应自动等比缩放：${readerCheck.transform}`);
+  assert.ok(readerCheck.sbW <= readerCheck.vpW + 2, `缩放后宽度不应超出阅读栏：${readerCheck.sbW} > ${readerCheck.vpW}`);
+
+  // 列表摘要多行展示且阅读台顶部完整显示摘要（不再单行截断看不完）
+  const snipWs = await page.locator('.sp-mail-row-snip').first().evaluate((n) => getComputedStyle(n).whiteSpace);
+  assert.equal(snipWs, 'normal', `列表摘要不应再 white-space: nowrap 截断：${snipWs}`);
+  const summaryText = await page.locator('.sp-mail-summary-strip .sp-mail-summary-text').textContent();
+  assert.match(summaryText || '', /发货后系统会自动通知买家并更新物流进度/, `阅读台应完整展示摘要：${summaryText}`);
+
+  await page.screenshot({ path: path.join(SHOTS, 'mail-v3-html-dark-native.png') });
+  await page.locator('.sp-mail-body-tools .sp-mail-chip', { hasText: '白纸原色' }).click();
+  await page.waitForFunction(() => document.querySelector('.sp-mail-body-slot .sp-mail-shadow-host')?.shadowRoot?.querySelector('.hk-mail-doc')?.getAttribute('data-mail-theme') === 'paper', null, { timeout: 4000 });
+  assert.ok(await page.locator('.sp-mail-body-tools .sp-mail-chip', { hasText: '双语对照' }).isVisible(), '应提供一键双语对照翻译按钮');
+  await page.screenshot({ path: path.join(SHOTS, 'mail-v3-html-screener-dark.png') });
+  // 校验新写信器（密送 BCC、附件按钮、存草稿、10 秒发送后悔药）与新增「已发送」「垃圾箱」左轨视图
+  assert.ok(await page.locator('.sp-mail-rail [data-tab="sent"]').isVisible(), '左轨应包含已发送视图');
+  assert.ok(await page.locator('.sp-mail-rail [data-tab="spam"]').isVisible(), '左轨应包含垃圾箱视图');
+  await page.locator('.sp-mail-compose-cta').click();
+  await page.waitForSelector('.sp-mail-compose', { timeout: 4000 });
+  await page.locator('.sp-mail-compose-head-acts .sp-mail-chip', { hasText: '密送' }).click();
+  assert.ok(await page.locator('.sp-mail-compose input[placeholder*="密送"]').isVisible(), '点开后应显示密送 BCC 输入框');
+  assert.ok(await page.locator('.sp-mail-compose-acts button', { hasText: '+ 附件' }).isVisible(), '写信区应提供附件上传入口');
+  assert.ok(await page.locator('.sp-mail-compose-opts', { hasText: '10 秒发送后悔药' }).isVisible(), '写信区应提供 10 秒发送撤回开关');
+  await page.locator('.sp-mail-compose-head-acts .sp-mail-chip', { hasText: '关闭' }).click();
+  await page.locator('.sp-mail-row', { hasText: '商品が売れました' }).first().click();
+  await page.waitForSelector('.sp-mail-screener', { timeout: 6000 });
+  // 确保列表头绝不出现误渲染的字面量 "null"
+  assert.ok(!(await page.locator('.sp-mail-list-head').textContent()).includes('null'), '列表头不应出现字面量 null');
+
+  // 点击阅读页顶部「读过即筛」门卫条 -> 「不值得看·全存档」 -> 煤炉立刻移入「分流存档」
+  await page.locator('.sp-mail-screener .sp-mail-scr-btn', { hasText: '不值得看·全存档' }).click();
+  await page.waitForSelector('.sp-mail-rail [data-tab="archived_noise"] .sp-mail-nav-cnt', { timeout: 6000 });
+  await page.locator('.sp-mail-rail [data-tab="archived_noise"]').click();
+  await page.waitForFunction(() => (document.querySelector('.sp-mail-list-scroll')?.textContent || '').includes('商品が売れました'));
+
+  // 3) 回到「值得看」：测试 8 封超长会话中间折叠（首封 + 展开更早 5 封历史往来 + 末 2 封）
+  await page.locator('.sp-mail-rail [data-tab="todo"]').click();
+  await page.waitForSelector('.sp-mail-row', { timeout: 6000 });
+  await page.locator('.sp-mail-row', { hasText: '音频降噪实验数据' }).first().click();
+  await page.waitForSelector('.sp-mail-fold-pill', { timeout: 6000 });
+  assert.match(await page.locator('.sp-mail-fold-pill').textContent(), /展开更早 5 封历史往来/);
+  await page.locator('.sp-mail-fold-pill').click();
+  await page.waitForFunction(() => document.querySelectorAll('.sp-mail-msg-item').length === 8);
+
+  // 4) 键盘流 J/K、可折叠 44px 快回胶囊（R 展开 -> 发送并加入等回复）
+  await page.locator('.sp-mail-row', { hasText: '及川研' }).first().click();
+  await page.waitForSelector('.sp-mail-letter-subj', { timeout: 6000 });
+  assert.equal(await page.locator('.sp-mail-msg-item.is-collapsed').count(), 2);
+  assert.equal(await page.locator('.sp-mail-msg-item.is-expanded').count(), 1);
+  // 读信透气：不铺黑板，正文靠字影
   const letterBg = await page.locator('.sp-mail-letter').evaluate((n) => getComputedStyle(n).backgroundColor);
   assert.ok(letterBg === 'rgba(0, 0, 0, 0)' || letterBg === 'transparent', letterBg);
-  const bodyShadow = await page.locator('.sp-mail-body-slot').evaluate((n) => getComputedStyle(n).textShadow);
-  assert.ok(bodyShadow && bodyShadow !== 'none', bodyShadow);
-  assert.equal(await page.locator('.sp-mail-letter > .sp-mail-links').count(), 0);
-  await page.screenshot({ path: path.join(SHOTS, 'mail-read.png') });
+  // 底部快回默认折叠为 44px 单行
+  assert.equal(await page.locator('.sp-mail-quick-reply.is-expanded').count(), 0);
+  await page.keyboard.press('r');
+  await page.waitForSelector('.sp-mail-quick-reply.is-expanded', { timeout: 4000 });
+  await page.waitForFunction(() => document.activeElement?.classList.contains('sp-mail-qr-input'), null, { timeout: 4000 });
+  const first = page.locator('.sp-mail-row', { hasText: '及川研' }).first();
+  const other = page.locator('.sp-mail-row', { hasText: '音频降噪实验数据' }).first();
+  const replyInput = page.getByRole('textbox', {name:'快速回复正文'});
+  await replyInput.fill('还没发送的合成回复');
+  await other.click();
+  await page.waitForFunction(() => document.querySelector('.sp-mail-letter-subj')?.textContent.includes('音频降噪实验数据'));
+  if (await replyInput.count()) assert.equal(await replyInput.inputValue(),'','不同会话不能看到原快回内容');
+  await first.click();
+  await page.waitForFunction(() => document.querySelector('.sp-mail-letter-subj')?.textContent.includes('及川研'));
+  if (!await replyInput.isVisible()) await page.keyboard.press('r');
+  await replyInput.waitFor();
+  assert.equal(await replyInput.inputValue(),'还没发送的合成回复','切回来可以续写，不必重输');
+  await replyInput.fill('明天提交最终题目，需要 HDMI 转换器。');
+  await page.locator('.sp-mail-qr-foot .sp-mail-chip', { hasText: '等回复' }).click();
+  await page.locator('.sp-mail-qr-foot .sp-mail-btn', { hasText: '发送' }).click();
+  await page.waitForFunction(() => (document.querySelector('.sp-mail-timeline')?.textContent || '').includes('明天提交最终题目'));
 
-  // 收拾一封（功能缺口 F09）：读信页先要真有「归档」「删除」「标成未读」；归档后列表里没了、提示条能撤销；右键一封能删
-  const rowsNow = () => page.evaluate(() => [...document.querySelectorAll('.sp-mail-row .sp-mail-row-subj')].map((x) => x.textContent));
-  for (const name of ['归档', '删除', '标成未读']) {
-    assert.equal(await page.locator('.sp-mail-letter-acts .sp-mail-btn', { hasText: name }).count(), 1, `读信页要有「${name}」`);
-  }
-  const before = await rowsNow();
-  await page.locator('.sp-mail-letter-acts .sp-mail-btn', { hasText: '归档' }).click();
+  // 截图 1：深色桌面三栏工作室读信
+  await page.screenshot({ path: path.join(SHOTS, 'mail-read-dark.png') });
+
+  // 截图 2：浅色暖纸桌面三栏工作室读信
+  await page.evaluate(() => {
+    document.documentElement.dataset.spaceAppearance = 'light';
+    const root = document.querySelector('.hk-space-root');
+    if (root) { root.dataset.lightStage = '1'; root.dataset.appearance = 'light'; }
+    document.body.style.background = '#F6F4F0';
+  });
+  await page.waitForTimeout(150);
+  await page.screenshot({ path: path.join(SHOTS, 'mail-read-light.png') });
+  await page.evaluate(() => {
+    delete document.documentElement.dataset.spaceAppearance;
+    const root = document.querySelector('.hk-space-root');
+    if (root) { delete root.dataset.lightStage; delete root.dataset.appearance; }
+    document.body.style.background = '#1c1916';
+  });
+
+  // 5) 多选批量悬浮条（悬停滑出勾选框并点击后弹出）+ 快捷键 H 延后 / E 归档 + 撤销
+  await page.locator('.sp-mail-row').first().hover();
+  await page.locator('.sp-mail-row .sp-mail-row-chk').first().click();
+  await page.waitForSelector('.sp-mail-batch-bar:not([hidden])', { timeout: 4000 });
+  assert.match(await page.locator('.sp-mail-batch-cnt').textContent(), /已选 1/);
+  await page.locator('.sp-mail-batch-bar .sp-mail-chip', { hasText: '取消' }).click();
+  await page.waitForFunction(() => document.querySelector('.sp-mail-batch-bar')?.hidden === true);
+
+  await page.keyboard.press('h');
+  await page.waitForSelector('.sp-mail-snooze-pop', { timeout: 3000 });
+  await page.locator('.sp-mail-snooze-opt', { hasText: '明早' }).click();
   await page.waitForFunction(() => ![...document.querySelectorAll('.sp-mail-row')].some((x) => /ゼミ発表順/.test(x.textContent)));
-  assert.equal(await page.locator('.sp-mail-letter-subj').count(), 0, '归档以后读信页回到空的');
-  await page.locator('.toast-act', { hasText: '撤销' }).first().click();
-  await page.waitForFunction(() => [...document.querySelectorAll('.sp-mail-row')].some((x) => /ゼミ発表順/.test(x.textContent)));
-  assert.deepEqual(await rowsNow(), before, '撤销归档以后回到原来的位置');
-  const target = page.locator('.sp-mail-row').nth(1);
-  const targetSubj = await target.locator('.sp-mail-row-subj').textContent();
-  await target.click({ button: 'right' });
-  await page.waitForSelector('.sp-mail-menu', { timeout: 3000 });
-  assert.deepEqual(await page.locator('.sp-mail-menu [role="menuitem"]').allTextContents(), ['归档', '删除', '标成未读']);
-  await page.keyboard.press('ArrowDown');
-  assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), '删除', '右键菜单支持方向键移动焦点');
-  await page.locator('.sp-mail-menu [role="menuitem"]', { hasText: '删除' }).click();
-  await page.waitForFunction((t) => ![...document.querySelectorAll('.sp-mail-row-subj')].some((x) => x.textContent === t), targetSubj);
-  assert.match(await page.locator('#toast-host').textContent(), /废纸篓/);
   await page.locator('.toast-act', { hasText: '撤销' }).last().click();
-  await page.waitForFunction((t) => [...document.querySelectorAll('.sp-mail-row-subj')].some((x) => x.textContent === t), targetSubj);
-  await page.locator('.sp-mail-row', { hasText: 'ゼミ発表順' }).first().click();
-  await page.waitForSelector('.sp-mail-letter-subj', { timeout: 8000 });
+  await page.waitForFunction(() => [...document.querySelectorAll('.sp-mail-row')].some((x) => /ゼミ発表順/.test(x.textContent)));
 
-  await page.locator('.sp-mail-head-acts .sp-mail-btn.is-primary', { hasText: '写信' }).click();
+  // 6) 护盾抽屉与一键筛查预览 + 快捷键 ? 浮层
+  await page.locator('.sp-mail-shield-btn').click();
+  await page.waitForSelector('dialog.sp-mail-shield-dlg[open]', { timeout: 5000 });
+  assert.match(await page.locator('dialog.sp-mail-shield-dlg').textContent(), /mercari\.jp/);
+  await page.screenshot({ path: path.join(SHOTS, 'mail-v3-shield.png') });
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('dialog.sp-mail-shield-dlg[open]'));
+
+  await page.keyboard.press('?');
+  await page.waitForSelector('dialog.sp-mail-kbd-dlg[open]', { timeout: 4000 });
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('dialog.sp-mail-kbd-dlg[open]'));
+
+  // 7) 快捷键 / 聚焦搜索框，Esc 失焦不退页；C 写信
+  await page.keyboard.press('/');
+  assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('sp-mail-search')), true);
+  await page.keyboard.press('Escape');
+  assert.equal(await page.evaluate(() => document.querySelector('.hk-space-root')?.dataset.posture), 'mail');
+
+  await page.keyboard.press('c');
   await page.waitForSelector('.sp-mail-compose', { timeout: 5000 });
-  assert.equal(await page.locator('.sp-mail-compose-title').textContent(), '写信');
-
-  await page.screenshot({ path: path.join(SHOTS, 'mail-compose.png') });
   await page.locator('.sp-mail-compose-acts .sp-mail-btn', { hasText: '取消' }).click();
 
-  await page.locator('.sp-mail-pending .sp-mail-btn', { hasText: '改一下' }).click();
-  await page.waitForSelector('.sp-mail-compose-title', { timeout: 5000 });
-  assert.match(await page.locator('.sp-mail-compose-title').textContent(), /改好再发/);
-
+  // 8) 手机 390×844 适配：单栏下钻 + 抽屉切换 + 零横向溢出
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(200);
   const overflow = await page.evaluate(() => {
-    const root = document.querySelector('.sp-mail-posture');
-    return root ? root.scrollWidth - root.clientWidth : -1;
+    const r = document.querySelector('.sp-mail-posture');
+    return r ? r.scrollWidth - r.clientWidth : -1;
   });
   assert.ok(overflow <= 2, `手机宽不应横向溢出：${overflow}`);
-  await page.screenshot({ path: path.join(SHOTS, 'mail-phone.png') });
+  await page.locator('.sp-mail-row', { hasText: '及川研' }).first().click();
+  await page.waitForSelector('.sp-mail-letter .sp-mail-back', { state: 'visible', timeout: 5000 });
+  await page.screenshot({ path: path.join(SHOTS, 'mail-phone-read.png') });
+  await page.locator('.sp-mail-letter .sp-mail-back').click();
+  await page.waitForSelector('.sp-mail-list-pane', { state: 'visible', timeout: 5000 });
+  await page.screenshot({ path: path.join(SHOTS, 'mail-phone-list.png') });
+
+  // 手机打开左轨抽屉
+  await page.locator('.sp-mail-rail-toggle').click();
+  await page.waitForSelector('.sp-mail-studio.is-rail-open', { timeout: 3000 });
+  await page.screenshot({ path: path.join(SHOTS, 'mail-phone-rail.png') });
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('.sp-mail-studio.is-rail-open'));
+  assert.equal(await page.evaluate(() => document.querySelector('.hk-space-root')?.dataset.posture), 'mail');
 
   assert.deepEqual(errors, []);
-  console.log('ok mail posture', JSON.stringify({ shots: SHOTS }));
+  console.log('ok mail studio v3', JSON.stringify({ shots: SHOTS }));
 } finally {
   await browser.close();
   server.close();

@@ -64,7 +64,7 @@ async def _push_locked(conn: asyncpg.Connection, nenrin: NenrinClient, goal_id: 
         return False
     g = dict(row)
     g["target_date"] = g["target_date"].isoformat() if g.get("target_date") else None
-    # sync_by 只记是谁改的目标，不是设计说明。没有当轮逐字原话就记成 agent 报告。
+    # sync_by 只记是谁改的目标，不是设计约定。没有当轮逐字原话就记成 agent 报告。
     # 旧的 user_decision 不能被这份报告取代：年轮会拒绝，nenrin_fact 留着。不改标，也不回填。
     args: dict[str, Any] = {
         "project": PROJECT, "category": "decision", "text": goal_text(g),

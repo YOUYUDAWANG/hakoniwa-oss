@@ -350,7 +350,7 @@ try {
   // 关它是因为要开别的浮层（搜索）：别把「等你定」又顶回来盖住搜索
   await openHandoff();
   await page.evaluate(() => {
-    const b = [...document.querySelectorAll('.sp-topbar button')].find((x) => /搜索/.test(x.getAttribute('title') || ''));
+    const b = [...document.querySelectorAll('.sp-topbar button')].find((x) => /搜索/.test(x.getAttribute('data-tip') || x.getAttribute('title') || ''));
     b?.click();
   });
   await page.waitForTimeout(400);

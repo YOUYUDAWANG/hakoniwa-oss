@@ -1,5 +1,5 @@
 """思考层（2026-11-08 接入 Hindsight）：人生的记录、年轮里关于用户的事实、邮件摘要单向同步进同机的 Hindsight，
-由它抽实体、连关系、合成观察（observations）和常驻洞察（mental models），给助手看「记录之间的联系」。
+由它抽实体、连关系、合成观察（observations）和常驻洞察（mental models），给虹夏看「记录之间的联系」。
 
 - 人生仍是唯一真相。Hindsight 只是可重建的派生层：库不进备份，坏了删掉重建再同步一遍就行。
 - 封存列以明文进 Hindsight（2026-11-07 用户同意），所以它只监听 127.0.0.1、单独一个库。
@@ -24,7 +24,7 @@ from typing import Any
 import asyncpg
 import httpx
 
-from . import domains, portrait
+from . import domains, mail_projection, native_memory, portrait
 from .config import Settings
 from .nenrin import NenrinClient
 from .seal import Sealer
@@ -33,44 +33,45 @@ log = logging.getLogger("hakoniwa.insight")
 
 LIFE = ("goals", "goal_logs", "people", "interactions", "promises", "life_events", "journal",
         "health_metrics", "health_records", "conclusions", "documents", "excerpts")
-MAIL_KINDS = ("deadline", "appointment", "school", "bill", "order", "shipping", "notice", "receipt")  # 不收 security（验证码、登录提醒）、newsletter、account
+MAIL_KINDS = ("deadline", "appointment", "school", "bill", "order", "notice")  # 2026-11-26 阶段 1 减负：去掉高频流水账 receipt/shipping，立减半数无效抽取
 NENRIN_CATS = ("decision", "background", "constraint", "failure", "next")
 NENRIN_PROJECTS = ("用户画像与偏好", "箱庭", "人生")   # 这几个项目全收，其余项目只收 decision
 PREFIXES = ("goal:", "goal_step:", "goal_log:", "person:", "interaction:", "promise:", "event:", "journal:",
-            "health_metric:", "health_record:", "conclusion:", "document:", "excerpt:", "note:", "mail:", "nenrin:", "portrait:")
+            "health_metric:", "health_record:", "conclusion:", "document:", "excerpt:", "note:", "mail:", "nenrin:", "portrait:", "life_day:")
+_SENSITIVE_LIFE_DIGEST_RE = re.compile(
+    r"(?:专注达|择思达|利他林|阿托莫西汀|哌甲酯|concerta|ritalin|strattera|vyvanse|adderall|methylphenidate|atomoxetine|"
+    r"\b-?\d{1,3}\.\d{4,}\s*,\s*-?\d{1,3}\.\d{4,}\b)",
+    re.I,
+)
 CAT = {"decision": "决定", "background": "背景", "constraint": "约束", "failure": "失败经验", "next": "待办"}
 EMAIL_RE = re.compile(r"[\w.+-]+@([\w-]+\.[\w.-]+)")
 
-# 常驻洞察：问题由人生定，答案由 Hindsight 在后台写好、新材料进来后重写
-MODELS = (
-    ("mainline", "人生主线", "我现在人生的主线是什么？我的精力和时间实际花在哪些事情上，和我自己说想要的目标是否一致？"),
-    ("patterns", "反复出现的模式", "我做决定和做事时反复出现的模式有哪些？哪些是长处，哪些需要警惕？每条给出证据。"),
-    ("shaping", "经历与认知如何影响现在", "哪些过往经历和认知结论在影响我现在的判断和目标？把「经历 → 认知 → 现在的选择」的链条讲清楚，只用有证据的链条。"),
-    ("people", "重要的人", "我生活里重要的人有哪些？和他们的关系近况如何，我答应过他们什么、欠他们什么？"),
-    ("gaps", "说的和做的", "我说过的原则、偏好和决定，与我实际的行动之间有哪些不一致或张力？"),
-    ("desire", "真正想要的", "我真正想要什么？什么事让我有劲，什么事让我提不起劲？只用我自己说过、写过的话当证据，没有证据就说不知道。"),
-)
-# 速写：给助手每轮对话自动带着的短版（用户 2026-11-10：思考层一直在跑，但她不主动带着它聊，感觉不到作用）。
-# 其余几份是长文，要她自己调 insight_models 才看得到；这一份短，由思考层和别的洞察一样在后台重写。
-BRIEF_ID = "brief"
-BRIEF = (BRIEF_ID, "给助手的速写", "写一份关于我的速写，给每天和我聊天的陪伴者看，让她知道我是个什么样的人。不超过 600 字，不分标题，不列证据，不给建议。"
-         "依次写：我真正想要什么；什么让我有劲、什么让我提不起劲；我做事和做决定时反复出现的模式；我现在实际在忙什么、心思在哪；对我重要的人。"
-         "每点一两句，尽量用我自己的词。只写记录里有依据的，没有依据的那一点直接不写。")
-MODELS = MODELS + (BRIEF,)
+# 常驻洞察单一真源（直接复用 native_memory.MODEL_SPECS，消除双份重复定义；含 crosslinks 与 brief）
+BRIEF_ID = native_memory.BRIEF_ID
+MODELS = native_memory.MODEL_SPECS
+BRIEF = native_memory.MODEL_BY_ID[BRIEF_ID]
 BRIEF_MAX_TOKENS = 8192
 BRIEF_LIMIT = 4000          # W3-8：放宽速写与常驻洞察生成和展示上限
 BRIEF_CACHE = timedelta(minutes=10)
 _brief_cache: dict[str, tuple[datetime, str]] = {}
 MODEL_MAX_TOKENS = 16384
-REFRESH_EVERY = timedelta(hours=12)
+REFRESH_EVERY = timedelta(days=7)  # 2026-11-26 阶段 1 过渡减负：从 12h 改为周更，准备切换至阶段 2 原生周综合
 
 
 class InsightError(Exception):
     pass
 
 
+def uses_native(settings: Settings) -> bool:
+    return (getattr(settings, "insight_backend", "hindsight") or "hindsight").strip().lower() == "native"
+
+
+def runs_native_shadow(settings: Settings) -> bool:
+    return (getattr(settings, "insight_backend", "hindsight") or "hindsight").strip().lower() in ("shadow", "native")
+
+
 def enabled(settings: Settings) -> bool:
-    return bool(settings.insight_url)
+    return uses_native(settings) or bool(getattr(settings, "insight_url", ""))
 
 
 def client(settings: Settings, transport: httpx.AsyncBaseTransport | None = None, timeout: float = 60.0) -> httpx.AsyncClient:
@@ -159,7 +160,7 @@ async def collect(pool: asyncpg.Pool, nenrin: NenrinClient, sealer: Sealer) -> l
             c = domains.get_collection(name)
             R[name] = [domains._row(c, r, sealer) for r in await conn.fetch(f"SELECT * FROM {c.table} ORDER BY id")]
         steps = [dict(r) for r in await conn.fetch("SELECT * FROM goal_steps ORDER BY id")]
-        mails = await conn.fetch("SELECT * FROM mail_info WHERE kind = ANY($1::text[]) ORDER BY received_at", list(MAIL_KINDS))
+        mails = await mail_projection.fetch_mail_info_by_kinds(conn, list(MAIL_KINDS))
         mail_rows = [{**dict(m), "sender": sealer.open(m["sender"]), "summary": sealer.open(m["summary"]), "action": sealer.open(m["action"])}
                      for m in mails]
     goals = {g["id"]: g for g in R["goals"]}
@@ -232,20 +233,88 @@ async def collect(pool: asyncpg.Pool, nenrin: NenrinClient, sealer: Sealer) -> l
                         + ("，我已处理" if m.get("done_at") else "")),
                         _ts(m["received_at"]), ["src:mail", "domain:邮件"], "人生 · 邮件摘要"))
 
-    async with pool.acquire() as conn:   # 管家自己的观察笔记（2026-11-08）：三层记忆里这一层原来只在提示词里，现在也进思考层一起检索
-        for n in await conn.fetch("SELECT key, body, by_user, updated_at FROM butler_notes ORDER BY key"):
-            body = sealer.open(n["body"])
-            out.append(_doc(f"note:{n['key']}", ("用户亲自写给管家的叮嘱" if n["by_user"] else "管家（助手）对用户的观察") + f"（{n['key']}）：{body}",
-                            _ts(n.get("updated_at")), ["src:alife", "domain:管家笔记"], "人生 · 管家笔记"))
+    # 2026-11-26 记忆架构治本（阶段 1）：停止把 butler_notes 整表解密灌进思考层，
+    # 彻底断绝「年轮镜像双份灌入 / 系统凭据抽乱码 / 未证实猜测回声链」。
+    # 旧有 note:* 文档会在下轮同步时由对账删除逻辑自动从 Hindsight 清除。
 
-    # 用户对「助手怎么理解他」表过态的那些（2026-11-10 用户：系统缺连接，各部分是孤立的）：确认过的、说不对并给了自己说法的。
+    # 用户对「虹夏怎么理解他」表过态的那些（2026-11-10 用户：系统缺连接，各部分是孤立的）：确认过的、说不对并给了自己说法的。
     # 这样思考层重写洞察时知道哪些看法他认、哪些他否了。没确认的提议不进（只是猜测）；「别记这个」的不进（他不想留）。
     async with pool.acquire() as conn:
-        for r in await conn.fetch("SELECT id, facet, text, prior_text, status, correction, decided_at, updated_at FROM portrait_with_source WHERE status IN ('confirmed','corrected') ORDER BY id"):
-            label, text = portrait.FACETS[r["facet"]][0], portrait.reading(r, sealer)
-            body = (f"我确认过，这样理解我是对的（{label}）：{text}" if r["status"] == "confirmed"
-                    else f"有人这样理解我（{label}）：「{text}」。我说这不对，我自己的说法是：{sealer.open(r['correction'])}")
+        for r in await conn.fetch(
+            f"SELECT id, facet, text, prior_text, status, {portrait.CURRENT_CORRECTION_SQL}, decided_at, updated_at "
+            "FROM portrait_with_source p WHERE status IN ('confirmed','corrected') ORDER BY id"
+        ):
+            label = portrait.FACETS[r["facet"]][0]
+            if r["status"] == "confirmed":
+                body = f"我确认过，这样理解我是对的（{label}）：{portrait.reading(r, sealer)}"
+            else:
+                body = f"有人这样理解我（{label}）：「{sealer.open(r['text'])}」。我说这不对"
+                if r["correction"]:
+                    body += f"，我自己的说法是：{sealer.open(r['correction'])}"
             out.append(_doc(f"portrait:{r['id']}", body, _ts(r["decided_at"], r["updated_at"]), ["src:alife", "domain:理解"], "人生 · 用户对「怎么理解我」的表态"))
+
+    # 提纯白名单日摘要（Stage 3）：只进作息节律桶、粗粒度外出地名与活动汇总，严禁药名、经纬度、原始转写或 OCR 原文进 Hindsight
+    async with pool.acquire() as conn:
+        ld_rows = await conn.fetch(
+            """SELECT local_day, features_sealed, computed_at FROM life_days
+               WHERE local_day >= (SELECT coalesce(max(local_day), CURRENT_DATE) - 90 FROM life_days)
+               ORDER BY local_day ASC"""
+        )
+        ep_rows = await conn.fetch(
+            """SELECT local_day, kind, payload_sealed FROM life_episodes
+               WHERE kind = 'outing'
+                 AND local_day >= (SELECT coalesce(max(local_day), CURRENT_DATE) - 90 FROM life_days)
+               ORDER BY start_at ASC"""
+        )
+    outings_by_day: dict[date, list[str]] = {}
+    for er in ep_rows:
+        try:
+            ep_p = json.loads(sealer.open(er["payload_sealed"])) if er["payload_sealed"] else {}
+        except Exception:  # noqa: BLE001
+            ep_p = {}
+        for pl in (ep_p.get("places") or [])[:4]:
+            s_pl = str(pl or "").strip()
+            if s_pl and not _SENSITIVE_LIFE_DIGEST_RE.search(s_pl):
+                outings_by_day.setdefault(er["local_day"], []).append(s_pl)
+
+    for lr in ld_rows:
+        try:
+            feat = json.loads(sealer.open(lr["features_sealed"])) if lr["features_sealed"] else {}
+        except Exception:  # noqa: BLE001
+            continue
+        day_d: date = lr["local_day"]
+        sl = feat.get("sleep") or {}
+        metrics = feat.get("metrics") or {}
+        parts: list[str] = []
+        if sl.get("hours") is not None and not sl.get("is_partial"):
+            bed_s = sl.get("bedtime_clock") or ""
+            wake_s = sl.get("wake_clock") or ""
+            span_s = f"（{bed_s}→{wake_s}）" if (bed_s and wake_s) else ""
+            parts.append(f"睡眠 {sl['hours']} 小时{span_s}")
+        steps_v = (metrics.get("steps") or {}).get("value")
+        daylight_v = (metrics.get("daylight_min") or {}).get("value")
+        ex_v = (metrics.get("exercise_min") or {}).get("value")
+        if steps_v:
+            parts.append(f"步数约 {int(round(float(steps_v)))} 步")
+        if daylight_v:
+            parts.append(f"日光下 {int(round(float(daylight_v)))} 分钟")
+        if ex_v:
+            parts.append(f"运动 {int(round(float(ex_v)))} 分钟")
+        places_uniq = list(dict.fromkeys(outings_by_day.get(day_d) or []))[:4]
+        if places_uniq:
+            parts.append("外出经过：" + "、".join(places_uniq))
+        if not parts:
+            continue
+        body = f"{day_d.isoformat()} 生活节律提纯摘要：" + "；".join(parts)
+        if _SENSITIVE_LIFE_DIGEST_RE.search(body):
+            body = _SENSITIVE_LIFE_DIGEST_RE.sub("", body)
+        out.append(_doc(
+            f"life_day:{day_d.isoformat()}",
+            body,
+            _ts(day_d, lr.get("computed_at")),
+            [*A, "domain:生活节律"],
+            "人生 · 每日节律提纯摘要",
+        ))
 
     facts, closed = await fact_snapshot(nenrin)
     out.closed_facts = closed
@@ -733,7 +802,7 @@ UNSTICK_TYPES = ("consolidation", "refresh_mental_model")   # 取消了不丢东
 async def unstick(settings: Settings, *, now: datetime | None = None, dry_run: bool = False,
                   transport: httpx.AsyncBaseTransport | None = None) -> dict[str, Any]:
     """取消卡住的后台操作。Hindsight 重启时正在跑的那一轮会一直停在 processing，同一个库后面的合成就一直排队，
-    而且什么都不报（2026-11-08 因此停了 18 小时，年轮 ）。正常跑着的操作每几十秒更新一次进度，
+    而且什么都不报（2026-11-08 因此停了 18 小时，年轮 ref）。正常跑着的操作每几十秒更新一次进度，
     所以合成或重写洞察超过 30 分钟没有任何进度更新，就当它卡住了。"""
     if not enabled(settings):
         return {"ok": False, "error": "没配 HAKONIWA_INSIGHT_URL，思考层没开"}
@@ -756,11 +825,26 @@ async def unstick(settings: Settings, *, now: datetime | None = None, dry_run: b
     return {"ok": True, "cancelled": cancelled}
 
 
-# ---------- 给助手读 ----------
+# ---------- 给虹夏读 ----------
 
-async def brief(settings: Settings, *, now: datetime | None = None, transport: httpx.AsyncBaseTransport | None = None) -> str:
-    """速写正文，给系统提示用。思考层没开、还没写出来、连不上，都返回空串：这是锦上添花，不能拖住或弄坏一轮对话。十分钟内不重复取。"""
+async def brief(
+    settings: Settings,
+    *,
+    now: datetime | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    pool: asyncpg.Pool | None = None,
+    sealer: Sealer | None = None,
+) -> str:
+    """速写正文，给系统提示用。native 模式下直读箱庭加密表 native_insights；hindsight 模式下读 Hindsight 容器。"""
     if not enabled(settings):
+        return ""
+    if uses_native(settings) and pool is not None and sealer is not None:
+        try:
+            return await native_memory.read_brief(pool, sealer)
+        except Exception as exc:  # noqa: BLE001
+            log.info("原生速写取不到：%s", str(exc)[:120])
+            return ""
+    if not settings.insight_url:
         return ""
     now = now or datetime.now(timezone.utc)
     key = f"{settings.insight_url}|{settings.insight_bank}"
@@ -778,8 +862,22 @@ async def brief(settings: Settings, *, now: datetime | None = None, transport: h
     return text
 
 
-async def models(settings: Settings, model_id: str | None = None, transport: httpx.AsyncBaseTransport | None = None) -> dict[str, Any]:
+async def models(
+    settings: Settings,
+    model_id: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    *,
+    pool: asyncpg.Pool | None = None,
+    sealer: Sealer | None = None,
+    nenrin: Any = None,
+    ask: native_memory.AskFn | None = None,
+    today_d: date | None = None,
+) -> dict[str, Any]:
     if not enabled(settings):
+        return {"ok": False, "error": "思考层没开"}
+    if uses_native(settings) and pool is not None and sealer is not None:
+        return await native_memory.read_models(pool, sealer, model_id, nenrin=nenrin, ask=ask, today_d=today_d)
+    if not settings.insight_url:
         return {"ok": False, "error": "思考层没开"}
     async with client(settings, transport) as http:
         if model_id:
@@ -792,8 +890,24 @@ async def models(settings: Settings, model_id: str | None = None, transport: htt
             "note": "给 id 才返回全文。内容是思考层根据记录综合出来的看法，带证据但不是用户亲口说的；用户问到时说清是「从记录里看出来的」。"}
 
 
-async def recall(settings: Settings, query: str, limit: int = 10, transport: httpx.AsyncBaseTransport | None = None) -> dict[str, Any]:
+async def recall(
+    settings: Settings,
+    query: str,
+    limit: int = 10,
+    transport: httpx.AsyncBaseTransport | None = None,
+    *,
+    pool: asyncpg.Pool | None = None,
+    sealer: Sealer | None = None,
+) -> dict[str, Any]:
     if not enabled(settings):
+        return {"ok": False, "error": "思考层没开"}
+    if uses_native(settings) and pool is not None and sealer is not None:
+        async with pool.acquire() as conn:
+            try:
+                return await native_memory.recall(conn, sealer, settings, query, limit=limit, transport=transport)
+            except native_memory.NativeMemoryError as exc:
+                raise InsightError(str(exc)) from exc
+    if not settings.insight_url:
         return {"ok": False, "error": "思考层没开"}
     async with client(settings, transport, timeout=90.0) as http:
         r = await _call(http, "POST", "/memories/recall", json={"query": query, "max_tokens": 8192})
@@ -806,7 +920,7 @@ async def recall(settings: Settings, query: str, limit: int = 10, transport: htt
 
 
 # ---------- 思考层读出来的 → 待用户确认的理解 ----------
-# 2026-11-10 连接：思考层能看全部封存材料，常驻洞察是它读完写好的；助手的理解要用户确认才算数。
+# 2026-11-10 连接：思考层能看全部封存材料，常驻洞察是它读完写好的；虹夏的理解要用户确认才算数。
 # 这里把前者变成后者的候选，省掉每次重读全部日记（backfill understand 只在回填后手动跑一次用）。
 # 把关还是 portrait.propose_from_history 那一套：只限不会过期的类别，至少两条依据出自相隔 30 天以上、真有日记的日子，只是提议。
 
@@ -839,14 +953,23 @@ async def propose(pool: asyncpg.Pool, sealer: Sealer, settings: Settings, ask: A
         for r in await conn.fetch("SELECT text, status FROM portrait_items WHERE status IN ('proposed','confirmed','corrected','dropped') ORDER BY id"):
             (declined if r["status"] in ("corrected", "dropped") else have).append(sealer.open(r["text"]))
     parts: list[str] = []
-    async with client(settings, transport) as http:
-        for mid in PROPOSE_MODELS:
+    if uses_native(settings):
+        for mid in (*PROPOSE_MODELS, BRIEF_ID):
             try:
-                m = await _call(http, "GET", f"/mental-models/{mid}")
-            except Exception:  # noqa: BLE001 — 哪份取不到就少看一份
+                m = await native_memory.read_models(pool, sealer, mid)
+            except Exception:  # noqa: BLE001
                 continue
             if (m.get("content") or "").strip():
                 parts.append(f"## {m.get('name') or mid}\n{m['content'].strip()[: PROPOSE_BUDGET // len(PROPOSE_MODELS)]}")
+    else:
+        async with client(settings, transport) as http:
+            for mid in PROPOSE_MODELS:
+                try:
+                    m = await _call(http, "GET", f"/mental-models/{mid}")
+                except Exception:  # noqa: BLE001 — 哪份取不到就少看一份
+                    continue
+                if (m.get("content") or "").strip():
+                    parts.append(f"## {m.get('name') or mid}\n{m['content'].strip()[: PROPOSE_BUDGET // len(PROPOSE_MODELS)]}")
     if not parts:
         return {"ok": True, "skipped": "常驻洞察还没写出来"}
     user = "\n\n".join(parts)
@@ -927,11 +1050,13 @@ def _parse_env_file(path: Path) -> dict[str, str]:
 def read_runtime_status(settings: Settings, cfg: Any | None = None) -> dict[str, Any]:
     """只读读取思考层当前实际运行的非敏感模型配置，并与箱庭设置页核对是否一致（绝不返回 API Key）。"""
     on = enabled(settings)
-    want = hindsight_env_updates(cfg) if cfg is not None else None
+    native = uses_native(settings)
+    want = hindsight_env_updates(cfg) if (cfg is not None and not native) else None
     out: dict[str, Any] = {
         "enabled": on,
+        "backend": "native" if native else ("hindsight" if on else "off"),
         "env_managed": False,
-        "in_sync": None,
+        "in_sync": True if (on and native) else None,
         "drifted": [],
         "configured": {
             "extract": want["HINDSIGHT_API_LLM_MODEL"],
@@ -939,7 +1064,7 @@ def read_runtime_status(settings: Settings, cfg: Any | None = None) -> dict[str,
         } if want else None,
         "runtime": None,
     }
-    if not on:
+    if not on or native:
         return out
     env_path = _env_file_path(settings)
     if env_path is None or not env_path.is_file():
@@ -1024,10 +1149,30 @@ async def _restart_hindsight_service(*, wait_ready: bool, settings: Settings, tr
     if not wait_ready:
         args.append("--no-block")
     args.append("hindsight.service")
+    proc: asyncio.subprocess.Process | None = None
     try:
-        proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
         _, stderr = await asyncio.wait_for(proc.communicate(), timeout=60.0 if wait_ready else 10.0)
+    except asyncio.CancelledError:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+        raise
     except Exception as exc:  # noqa: BLE001
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
         return False, f"重启思考层失败：{type(exc).__name__}"
     if proc.returncode != 0:
         err = (stderr or b"").decode("utf-8", errors="replace").strip()[:160]

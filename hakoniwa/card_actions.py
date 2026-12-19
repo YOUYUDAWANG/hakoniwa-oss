@@ -15,10 +15,9 @@
 - 直接做（record，2026-11-23 Wave B 解绑）：只守不可逆物理安全底线，其余自带 undo / row_history 的本地可逆增改
   （含日程 schedule_add/update/delete、例行 routine_add、目标、收支分类、年轮普通事实与非敏感交付流转 dev_revise/dev_discard）均可直接执行。
   - 邀请码（invite）：只能建议，必须本人在网页卡片点采纳才生成；不进库、不经过模型。
-  - 人工登录（login_help）：只能建议，本人点卡片才切换到助手屏幕。
   - 开发合并（dev_merge）：直接执行复用 t3_dispatch.direct_merge_block_reason 全量准入检查（状态须为 ready、零跳过测试、自动合并开关开、仓库允许自动合并且未触发 is_sensitive / sensitive_always_ask / 生产与底层文件红线）；不满足一律须走本人卡片确认。
   - 派活（dispatch）：仍受能力表 level=auto 与 hands.paused 开关约束，高危（level=ask）必须走建议卡片。
-- 年轮「用户决定」（user_decision）：仅在当轮存在真实设计说明 answered_quote 时才记为 user_decision 并写入原话；模型自行起草的 source_quote 一律按 agent_report 记入，绝不冒充设计说明。
+- 年轮「用户决定」（user_decision）：仅在当轮存在真实设计约定 answered_quote 时才记为 user_decision 并写入原话；模型自行起草的 source_quote 一律按 agent_report 记入，绝不冒充设计约定。
 - 删除：没有通用删除动作。撤销一条 add 会删掉那一条，那是用户点的；那一条之后被改过、或者已经有别的记录挂在它下面，就不撤。
 - 每个动作的「对象」由程序算（targets）：用户拒绝过的对象 90 天内不再提，模型换 key 也绕不过去。
 """
@@ -35,31 +34,22 @@ import asyncpg
 
 from decimal import Decimal, InvalidOperation
 
-from . import action_lifecycle, domains, gcal, goal_sync, hands, heart, mail as _mail, nijika_screen, t3_dispatch
-from .auth import Principal
+from . import action_lifecycle, cinema_runtime_adapter, config, domains, gcal, goal_sync, hands, heart, mail_runtime_adapter, t3_dispatch
+from .auth import Principal, ScopeError
 from .brain import plain
+from .domain_action import ActionContext, ActionNotFound
+from .goal_step_actions import GOAL_STEP_UPDATE, GOAL_STEPS_ADD, preflight_goal_step_card
+from .person_actions import PERSON_DONE_PROMISE, PERSON_LOG_CONTACT
 from .loop import LoopClient, LoopError
 from .nenrin import NenrinClient, NenrinError
 from .passkeys import create_invite
 from .seal import Sealer
 from .views import norm
 
-# 每件派出去的活都带上的规矩（ 用户已废除旧的「禁止读外部代理提示词」限制）
+# 每件派出去的活都带上的规矩（ref 用户已废除旧的「禁止读爱丽丝提示词」限制）
 DISPATCH_RULES = ""
 
 _ROUTINE_HM = re.compile(r"^(\d{1,2}):(\d{2})$")
-_OAUTH_SITE_RE = re.compile(
-    r"(?:gmail|google\s*(?:drive|calendar|photos|mail|账号|授权|oauth)?|gdrive|谷歌(?:云盘|网盘|邮箱|日历|相册|账号)|箱庭设置|重新连接|/api/connect/|#/settings)",
-    re.I,
-)
-_OAUTH_RESUME_RE = re.compile(
-    r"(?:箱庭设置|/api/connect/|#/settings|重新连接.{0,12}(?:邮箱|网盘|gmail|google|日历|相册)|在.{0,6}自己.{0,4}浏览器.{0,12}(?:授权|登录))",
-    re.I,
-)
-
-
-def _is_self_browser_oauth(site: str, resume: str) -> bool:
-    return bool(_OAUTH_SITE_RE.search(site) or _OAUTH_RESUME_RE.search(resume))
 _ROUTINE_WEEK = "一二三四五六日"
 
 def _clean_routine_times(raw: Any) -> list[str]:
@@ -94,6 +84,32 @@ def _routine_when_text(times: list[str], weekdays: list[int]) -> str:
     return f"{days} {'、'.join(times)}"
 
 DEV_ACTIONS = ("dev_merge", "dev_revise", "dev_revert", "dev_discard")
+T3_ACTIONS = ("t3_respond", "t3_send", "t3_settle")
+_T3_EXECUTOR: Any = None
+_CINEMA_STATE: Any = None
+_MAIL_STATE: Any = None
+
+
+def set_t3_executor(fn: Any) -> None:
+    """由服务启动层注册工坊动作执行器，避免 card_actions 反向依赖高层路由模块。"""
+    global _T3_EXECUTOR
+    _T3_EXECUTOR = fn
+
+
+def set_cinema_state(st: Any) -> None:
+    """绑定影音客户端上下文（settings 与测试注入 transport），避免反向导入 http_core。"""
+    global _CINEMA_STATE
+    _CINEMA_STATE = st
+    cinema_runtime_adapter.set_runtime_state(st)
+
+
+def set_mail_state(st: Any) -> None:
+    """绑定邮箱运行时上下文（settings 与测试注入 transport），避免反向导入 http_core。"""
+    global _MAIL_STATE
+    _MAIL_STATE = st
+    mail_runtime_adapter.set_runtime_state(st)
+
+
 DEV_ACTION_ALIASES = {
     "worktree_merge": "dev_merge",
     "worktree_revise": "dev_revise",
@@ -101,7 +117,7 @@ DEV_ACTION_ALIASES = {
     "worktree_revert": "dev_revert",
     "worktree_discard": "dev_discard",
 }
-TYPES = ("add", "update", "batch_add", "batch_update", "schedule_add", "schedule_update", "schedule_delete", "routine_add", "login_help", "goal_steps_add", "goal_step_done", "mail_done", "merge_people", "nenrin_fact", "dispatch", "close_nexts", "write_facts", *DEV_ACTIONS, "inquire", "invite", "none")
+TYPES = ("add", "update", "batch_add", "batch_update", "schedule_add", "schedule_update", "schedule_delete", "routine_add", "goal_steps_add", "goal_step_done", "mail_done", "merge_people", "nenrin_fact", "dispatch", "close_nexts", "write_facts", *DEV_ACTIONS, *T3_ACTIONS, "cinema_maintain", "inquire", "invite", "none")
 SECRET = "secret"   # execute 返回的 exec 里这一键只给本次网页回应，不进库（邀请码）
 INVITE_MINUTES = 10
 # 2026-11-08 收编：拆目标步骤、勾步骤、标邮件待办处理了，原来是三个直接写库的工具，绕过了撤销、拒绝记忆和记账，现在走同一条管线
@@ -109,7 +125,7 @@ DIRECT_SPECIAL = ("goal_steps_add", "goal_step_done", "mail_done")
 OUTCOMES = {"done": "做完了", "drop": "不用再做", "rewrite": "改写成剩下的"}
 DIRECT = ("add", "update", "batch_add", "batch_update")
 BATCH_LIMIT = 200
-PARTIAL_TYPES = ("close_nexts", "write_facts", "batch_update", "batch_add")
+PARTIAL_TYPES = ("close_nexts", "write_facts", "batch_update", "batch_add", "cinema_maintain")
 _ROW_META = ("source", "ext_id")
 
 
@@ -169,6 +185,8 @@ def has_parts(a: dict[str, Any]) -> bool:
         return bool(a.get("ids"))
     if t == "batch_add":
         return bool(a.get("rows"))
+    if t == "cinema_maintain":
+        return a.get("mode") == "popular_on" or bool(a.get("items"))
     return True
 FACT_CATEGORIES = ("decision", "constraint", "verified", "failure", "next", "background")
 BUTLER = Principal(kind="butler", name="管家", scopes=frozenset({"read", "write", "sealed"}), via="internal")
@@ -176,6 +194,14 @@ BUTLER = Principal(kind="butler", name="管家", scopes=frozenset({"read", "writ
 
 class ActionError(Exception):
     pass
+
+
+class UncertainEffectError(ActionError):
+    """外部副作用已发出但回执未知（如超时/断线）：携带必须落盘保留的 effect_state='unknown' 字段，禁止擦除幂等键。"""
+
+    def __init__(self, message: str, *, exec_patch: dict[str, Any]):
+        super().__init__(message)
+        self.exec_patch = exec_patch
 
 
 @dataclass
@@ -354,17 +380,6 @@ def parse(raw: Any, *, fallback_title: str = "") -> dict[str, Any]:
         return _parse_schedule(raw, fallback_title=fallback_title)
     if t in ("schedule_update", "schedule_delete"):
         return _parse_schedule_change(t, raw)
-    if t == "login_help":   # 计划阶段 4.4：仅限无 API 的第三方网站需要在她的 agent_host_15 桌面浏览器接管登录
-        site = _clip_text(raw.get("site"), 40)
-        resume = _clip_text(raw.get("resume"), 300)
-        if not site or not resume:
-            raise ActionError("login_help 要写 site（哪个网站）和 resume（他登好以后你接着做什么）")
-        if _is_self_browser_oauth(site, resume):
-            raise ActionError(
-                "Google 账号（Gmail/Drive/日历/相册）与箱庭设置 OAuth 重连严禁使用 login_help（它会跳去你的 agent_host_15 桌面）；"
-                "请改用 action={'type': 'none'} 并在 options 里填 url（如 /api/connect/gmail/start 或 /#/settings?tab=mail），或直接把链接发在对话里"
-            )
-        return {"type": t, "site": site, "resume": resume}
     if t == "routine_add":   # 计划阶段 4.3：她替他定期做的事（每天或周几、几点、做什么）
         title = _clip_text(raw.get("title"), 120)
         if not title:
@@ -409,28 +424,16 @@ def parse(raw: Any, *, fallback_title: str = "") -> dict[str, Any]:
         return out
     if t == "goal_steps_add":
         try:
-            goal_id = int(raw.get("goal_id"))
-        except (TypeError, ValueError) as exc:
-            raise ActionError("goal_steps_add 要带整数 goal_id") from exc
-        steps = raw.get("steps")
-        if not isinstance(steps, list) or not 1 <= len(steps) <= 8:
-            raise ActionError("steps 要是 1 到 8 步")
-        clean = []
-        for st in steps:
-            if not isinstance(st, dict) or not str(st.get("title") or "").strip():
-                raise ActionError("每一步要有 title")
-            one = {"title": str(st["title"]).strip()[:200]}
-            if st.get("due"):
-                one["due"] = str(st["due"]).strip()
-            if st.get("note"):
-                one["note"] = str(st["note"]).strip()[:200]
-            clean.append(one)
-        return {"type": t, "goal_id": goal_id, "steps": clean}
+            clean = GOAL_STEPS_ADD.validate({"goal_id": raw.get("goal_id"), "steps": raw.get("steps")})
+        except domains.Invalid as exc:
+            raise ActionError(str(exc)) from exc
+        return {"type": t, "goal_id": clean["goal_id"], "steps": clean["steps"]}
     if t == "goal_step_done":
         try:
-            return {"type": t, "step_id": int(raw.get("step_id"))}
-        except (TypeError, ValueError) as exc:
-            raise ActionError("goal_step_done 要带整数 step_id") from exc
+            clean = GOAL_STEP_UPDATE.validate({"step_id": raw.get("step_id"), "patch": {"done": True}})
+        except domains.Invalid as exc:
+            raise ActionError(str(exc)) from exc
+        return {"type": t, "step_id": clean["step_id"]}
     if t == "mail_done":
         ids = [str(x).strip() for x in (raw.get("ids") or []) if str(x).strip()] if isinstance(raw.get("ids"), list) else []
         if not ids or len(ids) > 50:
@@ -560,6 +563,76 @@ def parse(raw: Any, *, fallback_title: str = "") -> dict[str, Any]:
         elif raw.get("reason") or raw.get("note"):
             out["reason"] = str(raw.get("reason") or raw.get("note") or "").strip()[:300]
         return out
+    if t in T3_ACTIONS:
+        tid = str(raw.get("thread_id") or "").strip()[:120]
+        if not tid:
+            raise ActionError(f"{t} 要带 thread_id")
+        out_t3: dict[str, Any] = {
+            "type": t,
+            "thread_id": tid,
+            "environment_id": str(raw.get("environment_id") or raw.get("environment") or "").strip()[:80],
+        }
+        if t == "t3_respond":
+            if rid := str(raw.get("request_id") or "").strip()[:120]:
+                out_t3["request_id"] = rid
+            if version := str(raw.get("request_version") or "").strip():
+                out_t3["request_version"] = version
+            if dec := str(raw.get("decision") or "").strip()[:40]:
+                out_t3["decision"] = dec
+            if isinstance(raw.get("answers"), dict) and raw["answers"]:
+                out_t3["answers"] = dict(raw["answers"])
+            if fb := str(raw.get("feedback") or ""):
+                out_t3["feedback"] = fb.strip()[:600] if out_t3.get("decision") else fb
+            if not (out_t3.get("decision") or out_t3.get("answers") or out_t3.get("feedback")):
+                raise ActionError("t3_respond 至少要带 decision、answers 或 feedback")
+        elif t == "t3_send":
+            msg = str(raw.get("message") or raw.get("text") or "").strip()[:2000]
+            if not msg:
+                raise ActionError("t3_send 要带 message")
+            out_t3["message"] = msg
+            out_t3["mode"] = str(raw.get("mode") or "auto").strip().lower()[:16]
+        return out_t3
+    if t == "cinema_maintain":
+        mode = str(raw.get("mode") or "").strip().lower()
+        if mode not in ("upgrade", "cleanup", "popular_on"):
+            raise ActionError("cinema_maintain 的 mode 只能是 upgrade、cleanup 或 popular_on")
+        bid = re.sub(r"[^A-Za-z0-9_-]", "", str(raw.get("batch_id") or "").strip())[:64]
+        if mode == "popular_on":
+            pop_raw = raw.get("popular") if isinstance(raw.get("popular"), dict) else {}
+            pop = {k: pop_raw[k] for k in ("enabled", "movie", "tv", "anime") if k in pop_raw and pop_raw[k] not in (None, "")}
+            if not pop:
+                pop = {"enabled": "on"}
+            return {"type": "cinema_maintain", "mode": "popular_on", "batch_id": bid or "popular-on", "popular": pop}
+        raw_items = raw.get("items")
+        if not isinstance(raw_items, list) or not 1 <= len(raw_items) <= 50:
+            raise ActionError("cinema_maintain 要带 1 到 50 条整理项 items")
+        clean_items: list[dict[str, Any]] = []
+        for idx, it in enumerate(raw_items):
+            if not isinstance(it, dict):
+                raise ActionError(f"cinema_maintain 第 {idx + 1} 项不是对象")
+            iop = str(it.get("op") or "").strip().lower()
+            lbl = _clip_text(it.get("label"), 160)
+            if iop == "upgrade_replace":
+                tgt = str(it.get("target") or "").strip().lstrip("/")[:400]
+                cand = str(it.get("candidate_source") or "").strip().lstrip("/")[:400]
+                if not tgt or not cand or ".." in tgt.split("/") or ".." in cand.split("/") or "/" not in tgt:
+                    raise ActionError(f"第 {idx + 1} 项 upgrade_replace 需要合法的 target 与 candidate_source")
+                clean_items.append({"op": iop, "target": tgt, "candidate_source": cand, **({"label": lbl} if lbl else {})})
+            elif iop == "quarantine_remove":
+                sc = str(it.get("scope") or "staging").strip().lower()
+                p = str(it.get("path") or "").strip().lstrip("/")[:400]
+                if sc not in ("clean", "staging") or not p or ".." in p.split("/"):
+                    raise ActionError(f"第 {idx + 1} 项 quarantine_remove 需要合法的 scope 与 path")
+                if sc == "clean" and "/" not in p:
+                    raise ActionError(f"第 {idx + 1} 项禁止直接隔离一级媒体库根目录")
+                if sc == "staging" and p.split("/")[0] in ("订阅新番", "Movies", "TV Shows"):
+                    raise ActionError(f"第 {idx + 1} 项禁止整桶隔离共享目录")
+                clean_items.append({"op": iop, "scope": sc, "path": p, **({"label": lbl} if lbl else {})})
+            else:
+                raise ActionError(f"第 {idx + 1} 项 op 只能是 upgrade_replace 或 quarantine_remove")
+        if not bid:
+            bid = f"{mode}-{_h(*(x.get('target') or x.get('path') for x in clean_items))}"
+        return {"type": "cinema_maintain", "mode": mode, "batch_id": bid, "items": clean_items}
     if t == "invite":
         return {"type": "invite"}
     if t == "inquire":
@@ -588,14 +661,16 @@ async def _same_person(conn: asyncpg.Connection, name: str) -> int | None:
 
 
 def direct_allowed(a: dict[str, Any], said: bool, answered_quote: str = "") -> str | None:
-    """管家能不能不问用户直接做这件事。只守不可逆物理安全底线（邀请码、人工登录、高危派活与敏感合入在 check() 里核对），
+    """管家能不能不问用户直接做这件事。只守不可逆物理安全底线（邀请码、高危派活与敏感合入在 check() 里核对），
     其余自带 undo/row_history 的本地可逆记录、日程、例行、年轮事实与非敏感交付流转一律放行直接做。"""
     del said, answered_quote
     t = a["type"]
     if t == "invite":
         return "邀请码只能用 suggest，等用户本人在网页卡片上点采纳才生成"
-    if t == "login_help":
-        return "要他登录用 op=suggest 建一张卡（action.type=login_help），他点了才会去你的屏幕"
+    if t in ("t3_respond", "t3_send"):
+        return "对用户手动 T3 会话的回复或指令必须走待拍板卡，由他本人点击确认后再发送"
+    if t == "cinema_maintain":
+        return "片库洗版替换、清理隔离与开启全自动热榜订阅必须走待拍板卡（suggest），未经用户拍板绝不直接执行"
     if t == "dispatch":       # 能不能直接派看能力表里那种方式的等级，在 check 里查
         if not a.get("to"):
             return "直接派活要写 to 和 mode（能力表里等级是 auto 的方式）；其余派活用 suggest"
@@ -627,8 +702,6 @@ def targets(a: dict[str, Any], title: str = "") -> list[str]:
         return [f"routine:{_h(_norm(a['title']), ','.join(a['times']))}"]
     if t in ("schedule_update", "schedule_delete"):
         return [f"{t}:{a['id']}"]
-    if t == "login_help":
-        return [f"login:{_h(_norm(a['site']))}"]
     if t == "update":
         return [f"update:{a['collection']}:{a['id']}:{','.join(sorted(a['data']))}"]
     if t == "batch_update":
@@ -654,6 +727,13 @@ def targets(a: dict[str, Any], title: str = "") -> list[str]:
         return [f"mail_done:{i}" for i in a["ids"]]
     if t in DEV_ACTIONS:
         return [f"{t}:{a['deliverable_id']}"]
+    if t in T3_ACTIONS:
+        return [f"{t}:{a.get('environment_id') or ''}:{a['thread_id']}:{a.get('request_id') or _h(a.get('message') or a.get('decision') or '')}"]
+    if t == "cinema_maintain":
+        if a.get("mode") == "popular_on":
+            pop = a.get("popular") or {}
+            return [f"cinema_maintain:popular_on:{_h(sorted((k, str(v)) for k, v in pop.items()))}"]
+        return [f"cinema_maintain:{_h(it.get('op'), it.get('target') or it.get('path'))}" for it in (a.get("items") or [])]
     if t == "inquire":
         return [f"inquire:{_h(_norm(title))}"]
     if t == "invite":   # 拒绝一次邀请码只是「这次不用」，不该挡住以后真要加设备
@@ -674,6 +754,11 @@ def sub_target(a: dict[str, Any], part: Any) -> str:
         return f"update:{a['collection']}:{part}:{','.join(sorted(a['data']))}"
     if a["type"] == "batch_add":
         return _add_target(a["collection"], _business_row(part))
+    if a["type"] == "cinema_maintain":
+        if a.get("mode") == "popular_on":
+            pop = a.get("popular") or {}
+            return f"cinema_maintain:popular_on:{_h(sorted((k, str(v)) for k, v in pop.items()))}"
+        return f"cinema_maintain:{_h(part.get('op'), part.get('target') or part.get('path'))}"
     return f"next:{part['id']}" if a["type"] == "close_nexts" else f"wfact:{_h(part['project'], _norm(part['text']))}"
 
 
@@ -689,6 +774,8 @@ def without(a: dict[str, Any], drop: set[str]) -> dict[str, Any]:
         return a | {"ids": [i for i in a["ids"] if sub_target(a, i) not in drop]}
     if a["type"] == "batch_add":
         return a | {"rows": [row for row in a["rows"] if sub_target(a, row) not in drop]}
+    if a["type"] == "cinema_maintain" and a.get("mode") != "popular_on":
+        return a | {"items": [it for it in (a.get("items") or []) if sub_target(a, it) not in drop]}
     return a
 
 
@@ -753,38 +840,35 @@ async def check(conn: asyncpg.Connection, env: Env, a: dict[str, Any], direct: b
             if not str(a.get("done_when") or "").strip():
                 raise ActionError("独立副本写代码派活必须写清 done_when（怎么算做完），供异构复查核对")
     if a["type"] in DEV_ACTIONS:
-        drow = await conn.fetchrow(
-            "SELECT id, project, branch, files_changed, diff_stat, is_sensitive, sensitivity_reason, state, test_passed, test_skipped, test_failed, deployed_sha FROM dev_deliverables WHERE id=$1",
-            a["deliverable_id"],
-        )
+        drow = await conn.fetchrow("SELECT * FROM dev_deliverables WHERE id=$1", a["deliverable_id"])
         if drow is None:
             raise ActionError(f"开发交付单 #{a['deliverable_id']} 不存在")
-        if direct and a["type"] == "dev_merge":
-            if block := await t3_dispatch.direct_merge_block_reason(conn, drow):
-                raise ActionError(block)
-        if a["type"] == "dev_merge" and (
-            int(drow["test_passed"] or 0) <= 0 or int(drow["test_skipped"] or 0) != 0 or int(drow["test_failed"] or 0) != 0
-        ):
-            raise ActionError("测试未通过或存在跳过的用例，禁止合并上线")
+        if a["type"] == "dev_merge":
+            if direct:
+                if block := await t3_dispatch.direct_merge_block_reason(conn, drow, sealer=env.sealer):
+                    raise ActionError(block)
+            else:
+                if tech_block := await t3_dispatch.technical_merge_block_reason(conn, drow, sealer=env.sealer, is_owner=True):
+                    raise ActionError(tech_block)
         if a["type"] == "dev_revert" and drow["state"] != "deployed":
             raise ActionError("只有已合并上线的改动才能撤回")
-    if a["type"] == "goal_steps_add" and not await conn.fetchval("SELECT 1 FROM goals WHERE id=$1", a["goal_id"]):
-        raise ActionError(f"目标 #{a['goal_id']} 不存在")
-    if a["type"] == "goal_step_done":
-        st = await conn.fetchrow("SELECT done FROM goal_steps WHERE id=$1", a["step_id"])
-        if st is None:
-            raise ActionError(f"步骤 #{a['step_id']} 不存在")
-        if st["done"]:
-            raise ActionError(f"步骤 #{a['step_id']} 已经是完成的了")
+    if a["type"] in ("goal_steps_add", "goal_step_done"):
+        try:
+            await preflight_goal_step_card(conn, a)
+        except (domains.Invalid, ActionNotFound) as exc:
+            raise ActionError(str(exc)) from exc
     if a["type"] == "mail_done":
-        have = {r["message_id"] for r in await conn.fetch("SELECT message_id FROM mail_info WHERE message_id = ANY($1::text[]) AND done_at IS NULL", a["ids"])}
+        try:
+            have = await mail_runtime_adapter.check_mail_done_ids(conn, a["ids"], st=_MAIL_STATE)
+        except mail_runtime_adapter.MailAdapterError as exc:
+            raise ActionError(str(exc)) from exc
         if not have:
             raise ActionError("这些信的待办不存在或已经处理过了")
         if missing := sorted(set(a["ids"]) - have):
             raise ActionError(f"这些信的待办不存在或已经处理过了：{', '.join(missing[:5])}")
 
 
-LOCAL = ("add", "update", "batch_add", "batch_update", "schedule_add", "schedule_update", "schedule_delete", "routine_add", "login_help", "goal_steps_add", "goal_step_done", "mail_done", "merge_people", "inquire", "invite", "none")   # 只动「人生」自己的库；其余要调年轮或中台
+LOCAL = ("add", "update", "batch_add", "batch_update", "schedule_add", "schedule_update", "schedule_delete", "routine_add", "goal_steps_add", "goal_step_done", "mail_done", "merge_people", "inquire", "invite", "none")   # 只动「人生」自己的库；其余要调年轮或中台
 _SCHEDULE_ALIASES = {"calendar_add": "schedule_add", "schedule_cancel": "schedule_delete", "calendar_update": "schedule_update", "calendar_delete": "schedule_delete",
                      "schedule_edit": "schedule_update", "schedule_remove": "schedule_delete"}
 _SCHEDULE_COLLECTIONS = ("calendar", "calendar_events", "schedule")
@@ -806,7 +890,14 @@ async def execute(conn: asyncpg.Connection, env: Env, a: dict[str, Any], who: Pr
         acc = None
         if c.name == "balance_snapshots":  # 撤销时账户余额要能回到加之前的样子
             acc = await conn.fetchrow("SELECT id, balance, balance_date FROM accounts WHERE id=$1", int(a["data"].get("account_id") or 0))
-        item = await domains.create(conn, c, a["data"], env.sealer, who.actor if who.kind != "butler" else "butler", source)
+        if c.name == "interactions":
+            actx = ActionContext(caller="card", principal=who, today=env.today, sealer=env.sealer)
+            try:
+                item = (await PERSON_LOG_CONTACT.run(conn, actx, {**a["data"], "_strict_fields": True})).data["item"]
+            except (domains.Invalid, ActionNotFound, ScopeError) as exc:
+                raise ActionError(str(exc)) from exc
+        else:
+            item = await domains.create(conn, c, a["data"], env.sealer, who.actor if who.kind != "butler" else "butler", source)
         if c.name == "goals":
             await goal_sync.mark(conn, item["id"], who)
             return f"{c.label} #{item['id']} 加好了，正在同步年轮", {}, {"state": "done", "goal": item["id"]}
@@ -818,7 +909,14 @@ async def execute(conn: asyncpg.Connection, env: Env, a: dict[str, Any], who: Pr
     if a["type"] == "update":
         c = domains.COLLECTIONS[a["collection"]]
         before = await domains.get(conn, c, a["id"], env.sealer)
-        item = await domains.update(conn, c, a["id"], a["data"], env.sealer, actor=_actor(who))
+        if c.name == "promises" and set(a["data"]) == {"done"}:
+            actx = ActionContext(caller="card", principal=who, today=env.today, sealer=env.sealer)
+            try:
+                item = (await PERSON_DONE_PROMISE.run(conn, actx, {"promise_id": a["id"], "done": a["data"]["done"]})).data["promise"]
+            except (domains.Invalid, ActionNotFound, ScopeError) as exc:
+                raise ActionError(str(exc)) from exc
+        else:
+            item = await domains.update(conn, c, a["id"], a["data"], env.sealer, actor=_actor(who))
         if item is None:
             raise ActionError(f"{c.label} #{a['id']} 不存在")
         fields = sorted(a["data"])
@@ -840,18 +938,32 @@ async def execute(conn: asyncpg.Connection, env: Env, a: dict[str, Any], who: Pr
         saved = {f.name: before[f.name] for f in c.fields if before.get(f.name) not in (None, "")}
         return f"{c.label} #{a['id']} 删掉了", {"type": "recreate", "collection": c.name, "data": saved}, {"state": "done"}
     if a["type"] == "goal_steps_add":
-        created = await domains.add_goal_steps(conn, a["goal_id"], a["steps"], who.actor if who.kind != "butler" else "butler", source)
-        gtitle = await conn.fetchval("SELECT title FROM goals WHERE id=$1", a["goal_id"])
-        return (f"目标「{gtitle}」加了 {len(created)} 个步骤", {"type": "remove_steps", "goal_id": a["goal_id"], "ids": [s["id"] for s in created]},
+        actx = ActionContext(caller="card", principal=who, today=env.today)
+        try:
+            res = await GOAL_STEPS_ADD.run(conn, actx, {"goal_id": a["goal_id"], "steps": a["steps"]})
+        except (domains.Invalid, ActionNotFound, ScopeError) as exc:
+            raise ActionError(str(exc)) from exc
+        created = res.data["created"]
+        return (f"目标「{res.data['goal_title']}」加了 {len(created)} 个步骤",
+                {"type": "remove_steps", "goal_id": a["goal_id"], "ids": [s["id"] for s in created]},
                 {"state": "done", "steps": created})
     if a["type"] == "goal_step_done":
-        step = await domains.update_goal_step(conn, a["step_id"], {"done": True}, env.today, who.actor if who.kind != "butler" else "butler")
-        if step is None:
-            raise ActionError(f"步骤 #{a['step_id']} 不存在")
-        return (f"步骤「{step['title']}」勾掉了", {"type": "reopen_step", "step_id": a["step_id"], "goal_id": step["goal_id"], "title": step["title"], "on_date": env.today.isoformat()},
+        actx = ActionContext(caller="card", principal=who, today=env.today)
+        try:
+            res = await GOAL_STEP_UPDATE.run(
+                conn, actx, {"step_id": a["step_id"], "patch": {"done": True}, "require_undone": True},
+            )
+        except (domains.Invalid, ActionNotFound, ScopeError) as exc:
+            raise ActionError(str(exc)) from exc
+        step = res.data["step"]
+        return (f"步骤「{step['title']}」勾掉了",
+                {"type": "reopen_step", "step_id": a["step_id"], "goal_id": step["goal_id"], "title": step["title"], "on_date": env.today.isoformat()},
                 {"state": "done", "step": step})
     if a["type"] == "mail_done":
-        n = await _mail.info_done(conn, a["ids"])
+        try:
+            n = await mail_runtime_adapter.execute_mail_done(conn, a["ids"], st=_MAIL_STATE)
+        except mail_runtime_adapter.MailAdapterError as exc:
+            raise ActionError(str(exc)) from exc
         return f"{n} 封信的待办标成处理了", {"type": "mail_reopen", "ids": a["ids"]}, {"state": "done", "marked": n}
     if a["type"] == "merge_people":
         pcol = domains.COLLECTIONS["people"]
@@ -875,7 +987,7 @@ async def execute(conn: asyncpg.Connection, env: Env, a: dict[str, Any], who: Pr
         return f"把「{drop['name']}」（#{a['drop_id']}）合并进「{keep['name']}」（#{a['keep_id']}）了", {}, {"state": "done"}
     if a["type"] == "nenrin_fact":
         q = (answered_quote or "").strip()
-        # 严守「只有拿得出当轮真实设计说明才算 user_decision」：有当轮 answered_quote 时自动填原话（不再因标点差一字拒收），
+        # 严守「只有拿得出当轮真实设计约定才算 user_decision」：有当轮 answered_quote 时自动填原话（不再因标点差一字拒收），
         # 无 answered_quote 时一律按 agent_report 记入，绝不采信模型自编的 source_quote 冒充用户决定。
         is_user_decision = bool(said and q and a.get("source_kind") == "user_decision")
         args = {"project": a["project"], "category": a["category"], "text": a["text"], "evidence_date": env.today.isoformat(),
@@ -925,13 +1037,27 @@ async def execute(conn: asyncpg.Connection, env: Env, a: dict[str, Any], who: Pr
             detail += (f"\n\n这件活来自年轮待办 #{a['next']}。做完并验证后，用 write_fact 取代 #{a['next']}"
                        "（supersedes，category=verified；没做成写 failure，只做了一部分就改写成剩下的 next），「箱庭」会据此记成做完。")
         effect = action_lifecycle.begin_effect_patch(effect_class="hub_dispatch", effect_key=event_id)
+        if str(ref or "").isdigit():
+            await conn.execute(
+                "UPDATE butler_items SET exec = coalesce(exec, '{}'::jsonb) || $2::jsonb WHERE id=$1 AND status='running'",
+                int(ref),
+                {**effect, "event_id": event_id, **hand_ex},
+            )
         try:
             res = await env.loop.event(id=event_id, type=etype, subject=f"#{ref}",
                                        summary=f"{a['project']}：{a['task'][:80]}", detail=detail)
         except LoopError as exc:
-            # 4B：超时/断线不换新 event_id 重发；结果未知须先核对
-            raise ActionError(
-                f"中台没收或超时，结果未知（勿盲目重派，幂等键 {event_id}）：{exc}"
+            # 4B：超时/断线不换新 event_id 重发；结果未知须落盘 effect_state='unknown' 并保留幂等键，禁止自动盲重试
+            unknown_patch = {
+                **effect,
+                **action_lifecycle.mark_effect_unknown_patch(str(exc)),
+                "state": "unknown",
+                "event_id": event_id,
+                **hand_ex,
+            }
+            raise UncertainEffectError(
+                f"中台没收或超时，结果未知（勿盲目重派，幂等键 {event_id}）：{exc}",
+                exec_patch=unknown_patch,
             ) from exc
         routed = res.get("routed") or []
         if not routed:  # 没人接的活不能算「已交给 agent」
@@ -974,9 +1100,6 @@ async def execute(conn: asyncpg.Connection, env: Env, a: dict[str, Any], who: Pr
             return await gcal.write_local(conn, env.sealer, a)
         except gcal.ScheduleWriteError as exc:
             raise ActionError(str(exc)) from exc
-    if a["type"] == "login_help":   # 他点了「去她的屏幕登录」：记下来，他在屏幕上点「交还」时叫她接着做（nijika_screen.api_release）
-        await nijika_screen.wait_for_login(conn, a["site"], a["resume"])
-        return f"去她的屏幕登录 {a['site']}，登好点「交还」，她接着做", {}, {"state": "done"}
     if a["type"] in ("schedule_update", "schedule_delete"):
         try:
             return await (gcal.edit_event if a["type"] == "schedule_update" else gcal.remove_event)(conn, env.sealer, a)
@@ -1006,6 +1129,22 @@ async def execute(conn: asyncpg.Connection, env: Env, a: dict[str, Any], who: Pr
             return f"已丢弃开发改动：{item['title']}", {}, {"state": "done", "deliverable_id": did, "deliverable_state": item["state"]}
         except (t3_dispatch.DeliverableError, t3_dispatch.DeliverableConflictError, t3_dispatch.DeliverableNotFoundError) as exc:
             raise ActionError(str(exc)) from exc
+    if a["type"] in T3_ACTIONS:
+        if _T3_EXECUTOR is None:
+            raise ActionError("工坊原生模块尚未启用，请稍后再试")
+        try:
+            return await _T3_EXECUTOR(a)
+        except Exception as exc:  # noqa: BLE001
+            raise ActionError(f"执行工坊操作失败：{exc}") from exc
+    if a["type"] == "cinema_maintain":
+        if who.kind != "owner" or getattr(who, "via", "") == "chat":
+            raise ActionError("片库洗版替换、清理隔离与开启自动热榜只能由本人在网页卡片上亲自点击确认")
+        try:
+            return await cinema_runtime_adapter.execute_cinema_maintain(
+                conn, a, actor=_actor(who), st=_CINEMA_STATE,
+            )
+        except cinema_runtime_adapter.CinemaAdapterError as exc:
+            raise ActionError(str(exc)) from exc
     return "记下了", {}, {"state": "done"}
 
 
@@ -1019,7 +1158,7 @@ async def _batch_update(conn: asyncpg.Connection, env: Env, a: dict[str, Any], a
             domains._prepare(c, a["data"], env.sealer, partial=True)
         except domains.Invalid as exc:
             raise ActionError(str(exc)) from exc
-        locked = await conn.fetch(f"SELECT id FROM {c.table} WHERE id = ANY($1::bigint[]) FOR UPDATE", a["ids"])
+        locked = await conn.fetch(f"SELECT id FROM {c.table} WHERE id = ANY($1::bigint[]) ORDER BY id FOR UPDATE", a["ids"])
         have = {r["id"] for r in locked}
         if missing := [i for i in a["ids"] if i not in have]:
             raise ActionError(f"{c.label}不存在：{', '.join(str(i) for i in missing[:8])}")
@@ -1248,7 +1387,10 @@ async def apply_undo(conn: asyncpg.Connection, env: Env, u: dict[str, Any]) -> s
             raise ActionError("年轮没收：" + "；".join(bad))
         return f"年轮里重新开了 {len(ok)} 条待办（{'、'.join(ok)}）" + (f"；没开成 {len(bad)} 条：{'；'.join(bad)}" if bad else "")
     if u["type"] == "mail_reopen":
-        n = await conn.fetchval("WITH r AS (UPDATE mail_info SET done_at=NULL WHERE message_id = ANY($1::text[]) AND done_at IS NOT NULL RETURNING 1) SELECT count(*) FROM r", u["ids"])
+        try:
+            n = await mail_runtime_adapter.reopen_mail_done(conn, u["ids"], st=_MAIL_STATE)
+        except mail_runtime_adapter.MailAdapterError as exc:
+            raise ActionError(str(exc)) from exc
         return f"{n} 封信的待办放回去了"
     if u["type"] == "routine_remove":
         if (await conn.execute("DELETE FROM routines WHERE id = $1", int(u["id"]))) != "DELETE 1":
@@ -1264,6 +1406,11 @@ async def apply_undo(conn: asyncpg.Connection, env: Env, u: dict[str, Any]) -> s
             return await gcal.restore_event(conn, env.sealer, u)
         except gcal.ScheduleWriteError as exc:
             raise ActionError(str(exc)) from exc
+    if u["type"] in ("cinema_quarantine_restore", "cinema_popular_off"):
+        try:
+            return await cinema_runtime_adapter.undo_cinema_maintain(conn, u, st=_CINEMA_STATE)
+        except cinema_runtime_adapter.CinemaAdapterError as exc:
+            raise ActionError(str(exc)) from exc
     c = domains.COLLECTIONS[u["collection"]]
     if c.name == "goals":
         raise ActionError("目标已经同步到年轮，撤不了；要改回去请到目标页再改一次")
@@ -1273,7 +1420,7 @@ async def apply_undo(conn: asyncpg.Connection, env: Env, u: dict[str, Any]) -> s
             raise ActionError("这一批没有可恢复的快照")
         target_ids = [int(p["id"]) for p in prev]
         async with conn.transaction():
-            await conn.fetch(f"SELECT id FROM {c.table} WHERE id = ANY($1::bigint[]) FOR UPDATE", target_ids)
+            await conn.fetch(f"SELECT id FROM {c.table} WHERE id = ANY($1::bigint[]) ORDER BY id FOR UPDATE", target_ids)
             for p in prev:
                 cur = await domains.get(conn, c, int(p["id"]), env.sealer)
                 if cur is None:
@@ -1289,7 +1436,7 @@ async def apply_undo(conn: asyncpg.Connection, env: Env, u: dict[str, Any]) -> s
         if not ids:
             raise ActionError("这一批没有新写入的，撤不了")
         async with conn.transaction():
-            await conn.fetch(f"SELECT id FROM {c.table} WHERE id = ANY($1::bigint[]) FOR UPDATE", ids)
+            await conn.fetch(f"SELECT id FROM {c.table} WHERE id = ANY($1::bigint[]) ORDER BY id FOR UPDATE", ids)
             for i in ids:
                 cur = await domains.get(conn, c, i, env.sealer)
                 if cur is None:

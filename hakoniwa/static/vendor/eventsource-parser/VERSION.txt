@@ -1,0 +1,4 @@
+package: eventsource-parser
+version: 4.1.3
+license: MIT
+upstream: https://github.com/rexxars/eventsource-parser

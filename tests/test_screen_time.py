@@ -39,13 +39,13 @@ def test_rules_live_only_where_sync_has_nothing_and_every_device_hour_capped():
              "apps": [{"app": "YouTube", "seconds": s}]} for h, s in ((8, 1200), (10, 2400), (14, 1200))]
     mac = [({"host": "macbook", "window_start": at(15).isoformat(), "active_seconds": 3000, "apps": []}, at(16)),
            ({"host": "macbook", "window_start": at(15).isoformat(), "active_seconds": 3000, "apps": []}, at(16)),   # 重送的同一条
-           ({"host": "workstation_4", "window_start": at(15).isoformat(), "active_seconds": 2400, "apps": []}, at(16)),
+           ({"host": "macmini", "window_start": at(15).isoformat(), "active_seconds": 2400, "apps": []}, at(16)),
            ({"host": "macbook", "window_start": at(16).isoformat(), "active_seconds": 9000, "apps": []}, at(17))]   # 坏数：一小时 150 分钟
     mac_h, phone_h = screen_time.combine(mac, synced, live, start=lo, end=hi, tz=JST, synced_until=at(11))
     assert {h.hour: (round(v.minutes), v.source) for h, v in phone_h.items()} == {10: (30, "synced"), 14: (20, "live")}
     # 8 点：同步已经到了 11 点，那一小时同步那一路没有记录就是没用手机，不拿实时的补
     assert {h.hour: v.minutes for h, v in mac_h.items()} == {15: 60.0, 16: 60.0}
-    assert mac_h[at(15)].devices == {"macbook": 50.0, "workstation_4": 40.0} and mac_h[at(16)].devices == {"macbook": 60.0}
+    assert mac_h[at(15)].devices == {"macbook": 50.0, "macmini": 40.0} and mac_h[at(16)].devices == {"macbook": 60.0}
 
     # 同步还没到的时候，同一小时只有实时的就用实时的
     _, phone_h = screen_time.combine([], [], live, start=lo, end=hi, tz=JST, synced_until=None)

@@ -3,7 +3,7 @@
  * 说话栏只留还在跑、卡住、或要你处理的后台单。
  * 对着已提交的 agent-ui/ask.js 渲染（发布仓不装 frontend/node_modules，不能靠 esbuild 现编源码）：
  * side.tasks 全是 phase=done（含「[自进化]」已上线、转存完成）时不渲染 .ask-tasks；
- * 混有一条 phase=running 时只显示这一条；卡住和待处理的留下。刷新后已完成的也不回来。
+ * 混有自动维护与本题委托时，只显示本题委托；卡住和待处理的留下。
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -17,7 +17,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 function task(over) {
   return {
     kind: 'deliverable', kind_label: '改动交付', detail: '', progress: null, progress_label: '',
-    updated_at: '2026-11-24T03:00:00Z', started_at: null, age_label: '24分钟前', stale: false, here: false,
+    updated_at: '2026-11-24T03:00:00Z', started_at: null, age_label: '24分钟前', stale: false, here: true,
     ...over,
   };
 }
@@ -30,12 +30,15 @@ const DONE_TASKS = [
   task({id: 'g1', kind: 'gdrive', kind_label: '云盘转存', title: 'hiro Drive 转存', phase: 'done', status_text: '转存完成', age_label: '12小时前'}),
 ];
 const MIXED_TASKS = [
+  task({id: 'auto', kind: 't3', title: '整理店铺截图', phase: 'running', status_text: '正在后台运行', here: false}),
   task({id: 'r1', title: '还在改日历预告', phase: 'running', status_text: '正在处理', age_label: '2分钟前', progress: 0.4}),
   ...DONE_TASKS,
 ];
 const KEPT_TASKS = [
   task({id: 's1', kind: 'gdrive', kind_label: '云盘转存', title: '转存卡住了', phase: 'stalled', status_text: '可能卡住了'}),
-  task({id: 'w1', title: '等你点头的那份', phase: 'waiting', status_text: '等你点头'}),
+  task({id: 'w1', title: '等核验的那份', phase: 'waiting', status_text: '已交回结果，待核验', deliverable_id: 11}),
+  task({id: 'b1', title: '后台会自己处理的失败', phase: 'failed', status_text: '没跑成', deliverable_id: 12}),
+  task({id: 'w2', title: '等你点头的那份', phase: 'waiting', status_text: '等你点头', deliverable_id: 13, needs_owner: true}),
   ...DONE_TASKS,
 ];
 const TASKS = {done: DONE_TASKS, mixed: MIXED_TASKS, kept: KEPT_TASKS};
@@ -55,7 +58,7 @@ function pageHtml() {
 <script type="module">
   try {
     const {mountAsk} = await import('/static/agent-ui/ask.js');
-    mountAsk(document.getElementById('host'), {herSide: true, pins: true, toast() {}});
+    mountAsk(document.getElementById('host'), {herSide: true, pins: true, toast() {}, openDecide() {}});
     document.documentElement.dataset.booted = '1';
   } catch (err) {
     document.documentElement.dataset.bootError = String(err && (err.stack || err));
@@ -101,7 +104,7 @@ try {
     }
     if (reqPath === '/api/chat/threads') return route.fulfill(json({threads: [], more: false, pinned: []}));
     if (reqPath === '/api/chat/current') return route.fulfill(json({thread: null, spoken_at: null, fresh: false}));
-    if (reqPath === '/api/chat/models') return route.fulfill(json({models: ['助手'], default: '助手'}));
+    if (reqPath === '/api/chat/models') return route.fulfill(json({models: ['虹夏'], default: '虹夏'}));
     if (reqPath === '/api/chat/her') return route.fulfill(json({online: true, ever: true, last_seen_at: null, line: ''}));
     if (reqPath.startsWith('/api/nijika/screen')) return route.fulfill(json({configured: false, reachable: false, sampled_at: new Date().toISOString()}));
     return route.fulfill(json({}));
@@ -152,22 +155,37 @@ try {
       return;
     }
     assert.equal(view.hasBar, true, `${where} 应渲染 .ask-tasks`);
-    assert.doesNotMatch(view.bar, /已上线|转存完成|自进化|hiro Drive/);
+    assert.doesNotMatch(view.bar, /已上线|转存完成|自进化|hiro Drive|整理店铺截图/);
     if (next === 'mixed') {
       assert.match(view.bar, /还在改日历预告/);
       assert.match(view.bar, /正在处理/);
       assert.doesNotMatch(view.bar, /项/, `${where} 不应把已完成的算进条数：${view.bar}`);
       return;
     }
-    assert.match(view.bar, /转存卡住了/);
-    assert.match(view.bar, /可能卡住了/);
-    assert.match(view.bar, /2 项/);
+    assert.match(view.bar, /等你点头的那份/);
+    assert.doesNotMatch(view.bar, /转存卡住了|后台会自己处理的失败/);
+    assert.match(view.bar, /4 项/);
   };
   for (const [width, height] of [[390, 844], [1280, 800]]) {
     await page.setViewportSize({width, height});
     for (const next of ['done', 'mixed', 'kept']) {
       await openTalk(next);
       expect(await aboveInput(), next, width, height, false);
+      if (next === 'kept') {
+        await page.locator('.ask-tasks-toggle').click();
+        const list = page.locator('.ask-tasks-list');
+        assert.match(await page.locator('.ask-tasks-main').innerText(), /1 等你定/);
+        assert.match(await page.locator('.ask-tasks-main').innerText(), /1 等候/);
+        assert.equal(await list.getByRole('button', {name: '去处理 ›：等你点头的那份'}).count(), 1);
+        await page.getByRole('button', {name: '刷新后台进度'}).focus();
+        await page.keyboard.press('Tab');
+        assert.equal(await list.evaluate(el => el === document.activeElement), true, '键盘能到达可滚动的任务明细');
+        if (await list.evaluate(el => el.scrollHeight > el.clientHeight)) {
+          await page.keyboard.press('End');
+          await page.waitForFunction(() => document.querySelector('.ask-tasks-list').scrollTop > 0, null, {timeout: 2000});
+        }
+        assert.match(await list.locator('.ask-task-row').first().innerText(), /等你点头的那份/);
+      }
       await Promise.all([
         page.waitForResponse((r) => r.url().includes('/api/chat/side') && r.ok(), {timeout: 8000}),
         page.reload({waitUntil: 'domcontentloaded'}),

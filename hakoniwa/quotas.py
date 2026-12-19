@@ -1,7 +1,22 @@
-"""额度：外部算力（如 Colab）、CLI 订阅额度及各家模型 API 的余额或配额追踪。
+"""额度：Colab 的 CU、Grok 的额度、各家模型 API 的余额或配额（2026-11-07 用户要加）。
 
-数据在 quotas 表，集合声明在 domains.py。支持通过 /api/ingest 接收外部上报的额度快照，
-以及查询 OpenRouter、DeepSeek、Moonshot 等具有公开余额接口的模型 API（key 加密存在 settings 表）。
+数据在 quotas 表，集合声明在 domains.py（网页、管家、MCP 的增删改都走那里）。这里管三件事：
+1. 自动采，按 auto_key 更新那一条，数是看到多少记多少：
+   - hg：Mac mini 上的 HG（Hachimi Gateway）管理台额度页显示的那几条（2026-11-15 需求：「那个额度条 我觉得就是和HG上面的同步就可以
+     同步显示HG上面的那些东西」）。Mac mini 每 5 分钟调 HG 自己的 snapshot 和显示规则，把页面上显示的条目推到 /api/ingest
+     （deploy/mac/hg-quota-push.py，事件 hg/quota），这里只照抄，不再自己推导。HG 不显示的（停用账号、过期读数）这里也没有。
+   - cpa（2026-11-15 起停用，采集代码同日删掉）：原来由 MacBook 每小时 ssh 到 Mac mini 只读打开 HG 的原始库自己推导，
+     和 HG 页面对不上（MacBook 合盖就停更，HG 早已不显示的读数还留着）。旧条目迁移 093 已归档；旧采集器要是还交 cpa 批次，
+     ingest 照收不写库（RETIRED_SOURCES）。
+   - colab：OCI 上官方 colab 命令行（google-colab-cli）已登录的各个 Google 账号，`colab usage` 报的 CU 余额。
+     账号是 H3 启动器（~/services/colab-h3/h3ctl）登录的，这里只读余额，不开运行时。OCI 每 30 分钟查一次。
+   - grok：MacBook 上 grok 命令行（Grok Build）登录的 SuperGrok 账号，用它自带的 stdio 协议问 `_x.ai/billing`
+     （和界面里 /usage 同一份数：本期用了百分之几、哪天重置）。不开会话、不花额度。MacBook 每小时采一次交给 OCI。
+   - 有公开余额接口的模型 API（OpenRouter、DeepSeek、Moonshot）：key 由用户在设置页填，加密存在 settings 表，
+     OCI 每 30 分钟查一次（hakoniwa-inventory.service），资源页也能点「立即刷新」。
+2. 采不到的说清楚为什么（MANUAL），页面上请用户手工录，不编数。
+   2026-11-07 用户指出 Colab、Grok 在自己的项目里都有现成接口，改成自动采（之前误判为采不到）。
+3. 汇总和提醒（digest）：快用完、快到期、过了重置点所以数已经旧了、该更新了。早报经 overview 读，周回顾经 hk_quotas 读。
 """
 
 from __future__ import annotations
@@ -98,10 +113,22 @@ PROVIDERS: dict[str, Provider] = {p.key: p for p in [
     Provider("moonshot", "Moonshot（Kimi）", "https://api.moonshot.cn/v1/users/me/balance", "platform.moonshot.cn → API Key 管理", parse_moonshot),
 ]}
 AUTO_SOURCES = ("hg", "colab", "grok")   # 不用 key 的来源，auto_key 以 "<来源>:" 开头；模型 API 的是 "api:<来源>:"
-SOURCE_LABELS = {"hg": "上游模型网关", "cpa": "旧版配额上报（已停用）",
-                 "colab": "Colab 算力配额",
-                 "grok": "Grok CLI 配额"} | {k: p.service for k, p in PROVIDERS.items()}
-RETIRED_SOURCES = {"cpa": "旧版配额上报已停用，批次不再写库"}
+TELEMETRY_SOURCES = ("cockpit", "magpie", "t3_pool")   # 端侧只读遥测快照来源：记在 quota_runs.snapshot，不污染 quotas 表与观测台 HG 额度条
+SOURCE_LABELS = {"hg": "HG（Mac mini 上的 Hachimi Gateway 管理台）", "cpa": "CPA（Mac mini 上的 cpa-manager-plus，已停用）",
+                 "colab": "Colab（OCI 上的 colab 命令行）",
+                 "grok": "Grok（MacBook 上的 grok 命令行）",
+                 "cockpit": "Cockpit Tools（MacBook 本地只读额度历史）",
+                 "magpie": "Magpie（MacBook 本地只读额度与用量）",
+                 "t3_pool": "T3 调度池（WSL 冷却与路由状态，经 HG 中转）"} | {k: p.service for k, p in PROVIDERS.items()}
+TELEMETRY_VIA = {
+    "cockpit": "MacBook Cockpit Tools 只读推送",
+    "magpie": "MacBook Magpie 只读推送",
+    "t3_pool": "HG 中转 · WSL T3 调度池",
+}
+_SAFE_FP_RE = re.compile(r"^[0-9a-f]{8,64}$")
+_INLINE_EMAIL_RE = re.compile(r"([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)")
+# 停用的来源：旧采集器还会交来批次（MacBook 上装着的旧版每小时交一次 cpa），收到不写库也不报错，免得把现在的条目标成「没再看到」
+RETIRED_SOURCES = {"cpa": "2026-11-15 起额度改从 HG 同步，cpa 的批次不再写库"}
 KEY_PREFIX = "quota.key."
 GONE_NOTE = "这次采集没再看到它"   # 来源采集成功了、却不再报这一条（来源换了、账号停用）：ingest 写进 auto_error，retire_stale 认它
 
@@ -146,7 +173,7 @@ RETRY_PAUSE = 1.5
 
 async def fetch_provider(p: Provider, api_key: str, transport: httpx.AsyncBaseTransport | None = None) -> dict[str, Any]:
     at = _now().isoformat()
-    base = {"source": p.key, "via": "cloud_server 直连", "collected_at": at, "items": []}
+    base = {"source": p.key, "via": "OCI 直连", "collected_at": at, "items": []}
     r: httpx.Response | None = None
     err = ""
     for attempt in (1, 2):   # 超时、断线和 429/5xx 是临时的，隔一会儿再试一次；认证和格式错不重试
@@ -187,7 +214,7 @@ async def collect_api(conn: asyncpg.Connection, sealer: Sealer, transport: httpx
 
 # ---------- HG：管理台额度页显示什么，这里就记什么 ----------
 
-HG_VIA = "workstation_3 每 5 分钟推送"
+HG_VIA = "Mac mini 每 5 分钟推送"
 HG_SYNC_STALE = timedelta(seconds=jobs_registry.stale_after("hg_quota"))   # 多久没新的算同步停了：和 /health/deep 用同一个数，记在登记表里
 
 
@@ -204,6 +231,7 @@ def hg_batch(payload: dict[str, Any], tz: str = "Asia/Tokyo", received_at: datet
         return base | {"error": "HG 推来的内容里没有额度条目（items）"}
     zone = ZoneInfo(tz)
     items = []
+    snap_items = []
     for i, it in enumerate(raw):
         try:
             provider, account_id, window = (str(it.get(k) or "").strip() for k in ("provider", "account_id", "window"))
@@ -216,17 +244,44 @@ def hg_batch(payload: dict[str, Any], tz: str = "Asia/Tokyo", received_at: datet
             return base | {"error": f"HG 推来的第 {i + 1} 条格式不对，这次没记"}
         scope = str(it.get("scope") or "").strip()
         reset = _ms(it.get("reset_at"))
+        auto_key = (f"hg:{provider}:{account_id}:{window}" + (f":{scope}" if scope else ""))[:200]
+        raw_fp = str(it.get("account_fp") or "").strip().lower()
+        account_fp = raw_fp if _SAFE_FP_RE.fullmatch(raw_fp) else ""
+        account_disp = _mask_emails_text(str(it.get("account") or "").strip())[:120]
         items.append({
-            "auto_key": (f"hg:{provider}:{account_id}:{window}" + (f":{scope}" if scope else ""))[:200],
+            "auto_key": auto_key,
             "service": str(it.get("provider_name") or provider)[:80],
-            "name": " · ".join(x for x in (str(it.get("account") or "").strip(), str(it.get("window_name") or window).strip()) if x)[:200],
+            "name": " · ".join(x for x in (account_disp, str(it.get("window_name") or window).strip()) if x)[:200],
             "unit": "%", "remaining": _fmt_pct(remaining), "total": "100",
             "resets_on": reset.astimezone(zone).date().isoformat() if reset else None,
             "resets_at": reset.isoformat() if reset else None,
             "reset_kind": "定期重置" if reset else "不重置",
             "checked_at": seen.isoformat(), "order": order,
         })
-    return base | {"items": items}
+        snap_items.append({
+            "auto_key": auto_key,
+            "provider": provider[:60],
+            "provider_name": str(it.get("provider_name") or provider)[:80],
+            "account_id": account_id[:80],
+            "account": account_disp,
+            "account_fp": account_fp,
+            "window": window[:60],
+            "window_name": str(it.get("window_name") or window)[:80],
+            "scope": scope[:80],
+            "remaining": float(round(remaining, 4)),
+            "total": 100.0,
+            "unit": "%",
+            "resets_at": reset.isoformat() if reset else None,
+            "observed_at": seen.isoformat(),
+            "order": order,
+        })
+    snapshot = {
+        "schema": str(payload.get("schema") or "hg.push.v1")[:60],
+        "collected_at": at.isoformat(),
+        "hidden": int(payload.get("hidden") or 0),
+        "items": snap_items,
+    }
+    return base | {"items": items, "snapshot": snapshot}
 
 
 def hg_sync(run: dict[str, Any] | None, now_: datetime) -> dict[str, Any]:
@@ -247,6 +302,11 @@ def hg_sync(run: dict[str, Any] | None, now_: datetime) -> dict[str, Any]:
 def _mask_email(s: str) -> str:
     local, _, domain = s.partition("@")
     return f"{local[:2]}…@{domain}"
+
+
+def _mask_emails_text(s: str) -> str:
+    """文本里的任何完整邮箱统一打码，确保原始邮箱不落入后端快照。"""
+    return _INLINE_EMAIL_RE.sub(lambda m: f"{m.group(1)[:2]}…@{m.group(2)}", str(s or ""))
 
 
 def _ms(v: Any) -> datetime | None:
@@ -279,7 +339,7 @@ async def _exec(argv: list[str], env: dict[str, str] | None = None, timeout: flo
 # ---------- Colab：官方 colab 命令行登录的各个 Google 账号 ----------
 
 COLAB_BIN = "~/.local/bin/colab"
-COLAB_ACCOUNTS = "~/.config/colab-cli/accounts"   # 每个账号一个目录（cloud_server 上 h3ctl 建的），COLAB_ACCOUNT=<目录名> 选账号
+COLAB_ACCOUNTS = "~/.config/colab-cli/accounts"   # 每个账号一个目录（OCI 上 h3ctl 建的），COLAB_ACCOUNT=<目录名> 选账号
 
 
 def parse_colab_usage(text: str) -> Decimal:
@@ -330,21 +390,74 @@ async def collect_colab(colab_bin: str | None = None, accounts_dir: str | None =
 GROK_BINS = ("~/.grok/bin/grok", "~/.local/bin/grok")
 GROK_METHOD = "_x.ai/billing"                       # 界面里 /usage 弹窗用的同一个扩展方法
 GROK_PERIODS = {"USAGE_PERIOD_TYPE_WEEKLY": "每周", "USAGE_PERIOD_TYPE_MONTHLY": "每月", "USAGE_PERIOD_TYPE_DAILY": "每日"}
+_GROK_BILLING_MARKERS = ("isUnifiedBillingUser", "onDemandCap", "onDemandUsed", "prepaidBalance", "billingPeriodStart", "billingPeriodEnd")
+_SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
+
+
+def _parse_grok_ts(v: Any) -> datetime | None:
+    if v is None or v == "":
+        return None
+    if not isinstance(v, str):
+        raise ValueError("周期时间不是字符串")
+    s = v.strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("周期时间格式不对") from exc
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _grok_billing_shape(res: Any) -> str:
+    """脱敏结构摘要：只记字段是否存在、类型与已知周期枚举，不记原始值或账号文本。"""
+    if not isinstance(res, dict):
+        return f"res_type={type(res).__name__}"
+    cfg = res.get("config")
+    if not isinstance(cfg, dict):
+        return f"config_type={type(cfg).__name__}"
+    usage_type = type(cfg["creditUsagePercent"]).__name__ if "creditUsagePercent" in cfg else "missing"
+    period = cfg.get("currentPeriod")
+    if isinstance(period, dict):
+        pt_raw = str(period.get("type") or "").strip()
+        pt = pt_raw if pt_raw in GROK_PERIODS else ("unknown" if pt_raw else "empty")
+        period_info = f"period={pt}(start={'yes' if period.get('start') else 'no'},end={'yes' if period.get('end') else 'no'})"
+    else:
+        period_info = f"period_type={type(period).__name__}"
+    tier_flag = "yes" if str(res.get("subscription_tier") or "").strip() else "no"
+    cfg_keys = sorted(k for k in cfg if isinstance(k, str) and _SAFE_KEY_RE.fullmatch(k))[:12]
+    return f"usage={usage_type}, {period_info}, tier={tier_flag}, cfg_keys={','.join(cfg_keys) or 'none'}"
 
 
 def parse_grok_billing(res: dict[str, Any], tz: str = "Asia/Tokyo") -> list[dict[str, Any]]:
-    """{"config": {"creditUsagePercent": 2.0, "currentPeriod": {"type": ..., "end": ...}, ...}, "subscription_tier": "SuperGrok Heavy"}"""
-    cfg = res["config"]
-    used = _dec(cfg["creditUsagePercent"])
+    """{"config": {"creditUsagePercent": 2.0, "currentPeriod": {"type": ..., "end": ...}, ...}, "subscription_tier": "SuperGrok Heavy"}
+    上游 xai-grok-shell BillingConfig 经 proto3/serde 序列化：周期刚重置、用量为 0% 时可能省略标量键 creditUsagePercent。
+    仅在周期完整有效（已知周期枚举、start/end 齐全且 end > start）且具备账单契约标记时把缺键按 0% 处理；其余缺键或显式 null/非法类型仍报错。"""
+    if not isinstance(res, dict):
+        raise ValueError("返回结果不是对象")
+    cfg = res.get("config")
+    if not isinstance(cfg, dict):
+        raise ValueError("缺少有效 config")
+    raw_period = cfg.get("currentPeriod")
+    if raw_period is not None and not isinstance(raw_period, dict):
+        raise ValueError("currentPeriod 不是对象")
+    period = raw_period or {}
+    period_type = str(period.get("type") or "").strip()
+    start = _parse_grok_ts(period.get("start"))
+    period_end = _parse_grok_ts(period.get("end"))
+    end = period_end or _parse_grok_ts(cfg.get("billingPeriodEnd"))
+    tier = str(res.get("subscription_tier") or "").strip()
+    if "creditUsagePercent" in cfg:
+        used = _dec(cfg["creditUsagePercent"])
+    else:
+        has_contract = bool(tier) or any(k in cfg for k in _GROK_BILLING_MARKERS)
+        if period_type in GROK_PERIODS and start is not None and period_end is not None and period_end > start and has_contract:
+            used = Decimal(0)
+        else:
+            raise ValueError("缺少 creditUsagePercent")
     if used < 0 or used > 1000:
         raise ValueError("用量百分比不合理")
-    period = cfg.get("currentPeriod") or {}
-    end_s = period.get("end") or cfg.get("billingPeriodEnd")
-    end = datetime.fromisoformat(end_s) if end_s else None
-    if end is not None and end.tzinfo is None:
-        end = end.replace(tzinfo=timezone.utc)
-    window = GROK_PERIODS.get(str(period.get("type") or ""), "本期")
-    tier = str(res.get("subscription_tier") or "").strip()
+    window = GROK_PERIODS.get(period_type, "本期")
     return [{"auto_key": "grok:credits", "service": "Grok", "name": " · ".join(x for x in (tier, f"{window}额度") if x)[:200],
              "unit": "%", "remaining": str(max(Decimal(100) - used, Decimal(0))), "total": "100",
              "resets_on": end.astimezone(ZoneInfo(tz)).date().isoformat() if end else None,
@@ -407,13 +520,17 @@ async def collect_grok(grok_bin: str | None = None, tz: str = "Asia/Tokyo", time
     exe = grok_bin or shutil.which("grok") or next((p for p in map(os.path.expanduser, GROK_BINS) if os.access(p, os.X_OK)), None)
     if not exe:
         return base | {"error": "这台机器上没有 grok 命令行"}
+    res: Any = None
     try:
         res = await _acp_call([exe, "agent", "--no-leader", "stdio"], GROK_METHOD, timeout)
         return base | {"items": [it | {"checked_at": _now().isoformat()} for it in parse_grok_billing(res, tz)]}
     except (CollectError, OSError) as exc:
         return base | {"error": str(exc) or type(exc).__name__}
     except (KeyError, TypeError, ValueError, InvalidOperation, AttributeError) as exc:
-        return base | {"error": f"grok 返回的格式不认识（{type(exc).__name__}），没记数"}
+        reason = f"{type(exc).__name__}：{exc}" if isinstance(exc, ValueError) and str(exc) else type(exc).__name__
+        shape = _grok_billing_shape(res) if res is not None else ""
+        detail = f"{reason}；{shape}" if shape else reason
+        return base | {"error": f"grok 返回的格式不认识（{detail}），没记数"}
 
 
 # ---------- 写库 ----------
@@ -482,10 +599,203 @@ async def ingest(conn: asyncpg.Connection, batch: dict[str, Any]) -> dict[str, A
                                key, f"这次没查到（{f.get('error') or '原因不明'}）"[:300])
         gone = await conn.execute("UPDATE quotas SET auto_error = $3, updated_at = now() WHERE source = $1 AND auto_key <> ALL($2::text[]) AND auto_error = ''",
                                   f"auto:{src}", keys, GONE_NOTE)
-        await conn.execute("""INSERT INTO quota_runs(source, collected_at, ok, error, items, via) VALUES ($1, $2, true, $3, $4, $5)
-                              ON CONFLICT (source) DO UPDATE SET collected_at=EXCLUDED.collected_at, ok=true, error=EXCLUDED.error, items=EXCLUDED.items, via=EXCLUDED.via""",
-                           src, at, "；".join(notes)[:500], n_items, str(batch.get("via") or ""))
+        snap_json = json.dumps(batch["snapshot"], ensure_ascii=False) if isinstance(batch.get("snapshot"), dict) else None
+        if snap_json is not None:
+            await conn.execute("""INSERT INTO quota_runs(source, collected_at, ok, error, items, via, snapshot) VALUES ($1, $2, true, $3, $4, $5, $6::jsonb)
+                                  ON CONFLICT (source) DO UPDATE SET collected_at=EXCLUDED.collected_at, ok=true, error=EXCLUDED.error,
+                                    items=EXCLUDED.items, via=EXCLUDED.via, snapshot=EXCLUDED.snapshot""",
+                               src, at, "；".join(notes)[:500], n_items, str(batch.get("via") or ""), snap_json)
+        else:
+            await conn.execute("""INSERT INTO quota_runs(source, collected_at, ok, error, items, via) VALUES ($1, $2, true, $3, $4, $5)
+                                  ON CONFLICT (source) DO UPDATE SET collected_at=EXCLUDED.collected_at, ok=true, error=EXCLUDED.error, items=EXCLUDED.items, via=EXCLUDED.via""",
+                               src, at, "；".join(notes)[:500], n_items, str(batch.get("via") or ""))
     return {"items": n_items, "gone": int(gone.split()[-1])} | ({"failed": len(notes)} if notes else {})
+
+
+def _sanitize_telemetry_number(v: Any) -> float | None:
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        d = _dec(v)
+    except (ValueError, InvalidOperation):
+        return None
+    return float(round(d, 4))
+
+
+def sanitize_telemetry_payload(source: str, payload: dict[str, Any], received_at: datetime | None = None) -> dict[str, Any]:
+    """清洗并校验来自 Cockpit Tools / Magpie 的只读额度遥测快照（不落原始邮箱、不存凭据）。"""
+    if source not in TELEMETRY_SOURCES:
+        raise ValueError(f"不支持的遥测来源：{source}")
+    if not isinstance(payload, dict):
+        raise ValueError("遥测载荷必须是 JSON 对象")
+    at = _ts_or_none(payload.get("collected_at")) or received_at or _now()
+    via = _mask_emails_text(str(payload.get("via") or TELEMETRY_VIA[source]).strip())[:200]
+    err = _mask_emails_text(str(payload.get("error") or "").strip())[:500]
+    if err:
+        return {"source": source, "collected_at": at, "via": via, "ok": False, "error": err, "items": 0, "snapshot": None}
+
+    if source == "t3_pool":
+        raw_pool = payload.get("pool")
+        if not isinstance(raw_pool, dict):
+            return {"source": source, "collected_at": at, "via": via, "ok": False,
+                    "error": "t3_pool 推送缺少 pool 对象", "items": 0, "snapshot": None}
+        provs_out = []
+        for p in (raw_pool.get("providers") or [])[:40]:
+            if not isinstance(p, dict):
+                continue
+            pname = str(p.get("provider") or "").strip()[:80]
+            if not pname:
+                continue
+            provs_out.append({
+                "rank": p.get("rank"),
+                "provider": pname,
+                "label": _mask_emails_text(str(p.get("label") or pname).strip())[:80],
+                "model": str(p.get("model") or "").strip()[:80],
+                "state": str(p.get("state") or p.get("scheduler_state") or "unknown").strip()[:32],
+                "cooldown_kind": str(p.get("cooldown_kind") or "").strip()[:32],
+                "cooldown_remaining": str(p.get("cooldown_remaining") or "").strip()[:48],
+                "cooldown_until": str(p.get("cooldown_until") or "").strip()[:48],
+            })
+        clean_pool = {
+            "profile": str(raw_pool.get("profile") or "").strip()[:40],
+            "allowed_providers": [str(x)[:80] for x in (raw_pool.get("allowed_providers") or [])[:20]],
+            "disabled": [str(x)[:80] for x in (raw_pool.get("disabled") or [])[:20]],
+            "disabled_until": {
+                str(k)[:80]: str(v)[:48]
+                for k, v in (raw_pool.get("disabled_until") or {}).items()
+            } if isinstance(raw_pool.get("disabled_until"), dict) else {},
+            "providers": provs_out,
+        }
+        snap = {"schema": "t3.pool.v1", "collected_at": at.isoformat(), "pool": clean_pool}
+        return {"source": source, "collected_at": at, "via": via, "ok": True, "error": "",
+                "items": len(provs_out) + len(clean_pool["disabled"]), "snapshot": snap}
+
+    raw_items = payload.get("upstream_quotas")
+    if not isinstance(raw_items, list):
+        return {"source": source, "collected_at": at, "via": via, "ok": False,
+                "error": f"{source} 推送缺少 upstream_quotas 列表", "items": 0, "snapshot": None}
+
+    clean_items: list[dict[str, Any]] = []
+    for raw in raw_items[:400]:
+        if not isinstance(raw, dict):
+            continue
+        provider = str(raw.get("provider") or "").strip().lower()[:60]
+        if not provider:
+            continue
+        raw_fp = str(raw.get("account_fp") or "").strip().lower()
+        account_fp = raw_fp if _SAFE_FP_RE.fullmatch(raw_fp) else ""
+        obs_dt = _ts_or_none(raw.get("observed_at"))
+        rst_dt = _ts_or_none(raw.get("resets_at"))
+        clean_extras: dict[str, Any] = {}
+        if isinstance(raw.get("extras"), dict):
+            for ek, ev in list(raw["extras"].items())[:20]:
+                k = str(ek or "").strip()[:48]
+                if not k or any(s in k.lower() for s in ("token", "secret", "key", "password", "cookie", "auth")):
+                    continue
+                if isinstance(ev, (int, float, bool)) or ev is None:
+                    clean_extras[k] = ev
+                elif isinstance(ev, str):
+                    clean_extras[k] = _mask_emails_text(ev)[:160]
+                elif isinstance(ev, dict):
+                    clean_extras[k] = {
+                        str(sk)[:32]: (_mask_emails_text(sv)[:120] if isinstance(sv, str) else sv)
+                        for sk, sv in list(ev.items())[:10]
+                        if not any(s in str(sk).lower() for s in ("token", "secret", "key", "password", "cookie", "auth"))
+                        and isinstance(sv, (str, int, float, bool, type(None)))
+                    }
+        clean_items.append({
+            "provider": provider,
+            "provider_label": _mask_emails_text(str(raw.get("provider_label") or provider).strip())[:80],
+            "account_id": _mask_emails_text(str(raw.get("account_id") or "").strip())[:80],
+            "account": _mask_emails_text(str(raw.get("account") or "").strip())[:120],
+            "account_fp": account_fp,
+            "workspace": _mask_emails_text(str(raw.get("workspace") or "").strip())[:60],
+            "plan": _mask_emails_text(str(raw.get("plan") or "").strip())[:60],
+            "window": str(raw.get("window") or "").strip()[:60],
+            "window_label": _mask_emails_text(str(raw.get("window_label") or raw.get("window") or "").strip())[:80],
+            "kind": str(raw.get("kind") or "window").strip()[:32],
+            "remaining": _sanitize_telemetry_number(raw.get("remaining")),
+            "total": _sanitize_telemetry_number(raw.get("total")),
+            "unit": str(raw.get("unit") or "").strip()[:24],
+            "display": _mask_emails_text(str(raw.get("display") or "").strip())[:120],
+            "resets_at": rst_dt.isoformat() if rst_dt else None,
+            "observed_at": obs_dt.isoformat() if obs_dt else None,
+            "status": str(raw.get("status") or "").strip()[:32],
+            "error": _mask_emails_text(str(raw.get("error") or "").strip())[:240],
+            **({"extras": clean_extras} if clean_extras else {}),
+        })
+
+    clean_metering: dict[str, Any] | None = None
+    raw_m = payload.get("local_metering")
+    if isinstance(raw_m, dict):
+        def _clean_bucket(b: Any) -> dict[str, Any]:
+            if not isinstance(b, dict):
+                return {}
+            out_b: dict[str, Any] = {}
+            for pk, pv in list(b.items())[:40]:
+                if not isinstance(pv, dict):
+                    continue
+                out_b[str(pk)[:60]] = {
+                    "calls": int(pv.get("calls") or 0),
+                    "input_tokens": int(pv.get("input_tokens") or 0),
+                    "output_tokens": int(pv.get("output_tokens") or 0),
+                    "cache_read_tokens": int(pv.get("cache_read_tokens") or 0),
+                    "cache_write_tokens": int(pv.get("cache_write_tokens") or 0),
+                    "cost_usd": _sanitize_telemetry_number(pv.get("cost_usd")) or 0.0,
+                }
+            return out_b
+
+        m_obs = _ts_or_none(raw_m.get("sampled_at")) or at
+        clean_metering = {
+            "date": str(raw_m.get("date") or "")[:16],
+            "sampled_at": m_obs.isoformat(),
+            "via": _mask_emails_text(str(raw_m.get("via") or via))[:160],
+            "direct": _clean_bucket(raw_m.get("direct")),
+            "via_hg_cpa": _clean_bucket(raw_m.get("via_hg_cpa")),
+            "truncated": bool(raw_m.get("truncated")),
+            "error": _mask_emails_text(str(raw_m.get("error") or "").strip())[:240],
+        }
+
+    notes = [_mask_emails_text(str(n).strip())[:200] for n in (payload.get("notes") or [])[:10] if str(n or "").strip()]
+    snapshot = {
+        "schema": str(payload.get("schema") or f"{source}.quota.v1")[:60],
+        "source": source,
+        "collected_at": at.isoformat(),
+        "via": via,
+        "upstream_quotas": clean_items,
+        **({"local_metering": clean_metering} if clean_metering is not None else {}),
+        **({"notes": notes} if notes else {}),
+    }
+    return {"source": source, "collected_at": at, "via": via, "ok": True, "error": "", "items": len(clean_items), "snapshot": snapshot}
+
+
+async def store_telemetry_snapshot(
+    conn: asyncpg.Connection,
+    source: str,
+    payload: dict[str, Any],
+    received_at: datetime | None = None,
+) -> dict[str, Any]:
+    """落库 Cockpit Tools / Magpie 只读额度快照到 quota_runs.snapshot。失败时保留旧快照但标 ok=false 与错误原因。"""
+    clean = sanitize_telemetry_payload(source, payload, received_at)
+    if not clean["ok"]:
+        await conn.execute(
+            """INSERT INTO quota_runs(source, collected_at, ok, error, items, via)
+               VALUES ($1, $2, false, $3, 0, $4)
+               ON CONFLICT (source) DO UPDATE
+               SET collected_at=EXCLUDED.collected_at, ok=false, error=EXCLUDED.error, via=EXCLUDED.via""",
+            clean["source"], clean["collected_at"], clean["error"], clean["via"],
+        )
+        return {"source": clean["source"], "ok": False, "error": clean["error"]}
+    snap_json = json.dumps(clean["snapshot"], ensure_ascii=False)
+    await conn.execute(
+        """INSERT INTO quota_runs(source, collected_at, ok, error, items, via, snapshot)
+           VALUES ($1, $2, true, '', $3, $4, $5::jsonb)
+           ON CONFLICT (source) DO UPDATE
+           SET collected_at=EXCLUDED.collected_at, ok=true, error='',
+               items=EXCLUDED.items, via=EXCLUDED.via, snapshot=EXCLUDED.snapshot""",
+        clean["source"], clean["collected_at"], clean["items"], clean["via"], snap_json,
+    )
+    return {"source": clean["source"], "ok": True, "items": clean["items"], "has_metering": "local_metering" in clean["snapshot"]}
 
 
 RETIRE_ACTOR = "quota-retire"
@@ -624,15 +934,15 @@ async def sources(conn: asyncpg.Connection, sealer: Sealer) -> list[dict[str, An
         r = runs.get(src)
         return {"collected_at": r["collected_at"].isoformat(), "ok": r["ok"], "error": r["error"], "items": r["items"], "via": r["via"]} if r else None
 
-    out = [{"source": "hg", "label": SOURCE_LABELS["hg"], "how": "workstation_3 每 5 分钟把 HG 管理台额度页显示的条目推过来：HG 显示什么这里就记什么，HG 不显示的（停用账号、过期读数）这里也没有",
+    out = [{"source": "hg", "label": SOURCE_LABELS["hg"], "how": "Mac mini 每 5 分钟把 HG 管理台额度页显示的条目推过来：HG 显示什么这里就记什么，HG 不显示的（停用账号、过期读数）这里也没有",
             "needs_key": False, "has_key": None, "run": run("hg")},
            {"source": "colab", "label": SOURCE_LABELS["colab"], "refreshable": True,
-            "how": "cloud_server 每 30 分钟用已登录的官方 colab 命令行（colab usage）查每个账号的 CU 余额；命令行不给 CU 的到期日",
+            "how": "OCI 每 30 分钟用已登录的官方 colab 命令行（colab usage）查每个账号的 CU 余额；命令行不给 CU 的到期日",
             "needs_key": False, "has_key": None, "run": run("colab")},
            {"source": "grok", "label": SOURCE_LABELS["grok"],
             "how": "MacBook 每小时用已登录的 grok 命令行问 SuperGrok 本期额度用了多少、哪天重置（和 grok 里 /usage 看到的一样），不开会话、不花额度",
             "needs_key": False, "has_key": None, "run": run("grok")}]
     for k, p in PROVIDERS.items():
-        out.append({"source": k, "label": p.service, "how": f"cloud_server 每 30 分钟用你填的 key 查 {p.url}", "where": p.where,
+        out.append({"source": k, "label": p.service, "how": f"OCI 每 30 分钟用你填的 key 查 {p.url}", "where": p.where,
                     "needs_key": True, "has_key": keys[k]["has_key"], "key_tail": keys[k]["key_tail"], "run": run(k)})
     return out

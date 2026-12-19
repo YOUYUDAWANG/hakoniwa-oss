@@ -1,4 +1,4 @@
-"""助手听歌时开口、提议记录和节制（2026-11-10，方案「助手音乐与选项」第 3 步）。
+"""虹夏听歌时开口、提议记录和节制（2026-11-10，方案「虹夏音乐与选项」第 3 步）。
 说什么、给什么选项由模型定；程序只判断值不值得去问她、把关、记下后来怎么样。"""
 
 from __future__ import annotations
@@ -72,7 +72,7 @@ async def test_quiet_rules_respect_explicit_mute_without_lockout(pool, clean):
         await offers.mute(c, "music.many", False, O)
         assert await offers.quiet(c, O, "music.many", NOW) == ""
         await offers.mute(c, "music.skips", True, O)
-        assert await offers.quiet(c, O, "music.skips", NOW) == "需求说明过别再提这个"
+        assert await offers.quiet(c, O, "music.skips", NOW) == "预期过别再提这个"
         with pytest.raises(ValueError):
             await offers.mute(c, "music.continue", True, O)
         # 采纳率
@@ -114,11 +114,11 @@ async def test_say_prompt_omits_options_when_allowed_empty_and_avoids_duplicate_
     cfg = Config("openai", "https://gw.test/v1", "sk", "m-deep", "m-fast", True)
     await music_say.say(
         cfg, "music.about", taste={"counts": {}}, library=None, recent=[],
-        song={"title": "夜航星", "artist": "示例乐队", "album": "示例乐队", "playCount": 3},
+        song={"title": "夜航星", "artist": "結束バンド", "album": "結束バンド", "playCount": 3},
         lyrics=["第一行歌词"], facts={}, about_user="",
         local_now=datetime(2026, 11, 23, 21, 0, tzinfo=ZoneInfo("Asia/Tokyo")),
         transport=httpx.MockTransport(Model(answer).handler),
-        song_context="正在放：《夜航星》示例乐队（专辑《示例乐队》）\n歌词（曲库缓存，只供你理解这首歌，不要大段引用）：\n第一行歌词",
+        song_context="正在放：《夜航星》結束バンド（专辑《結束バンド》）\n歌词（曲库缓存，只供你理解这首歌，不要大段引用）：\n第一行歌词",
     )
     prompt = seen["prompt"]
     assert "选项是他可以直接点的按钮" not in prompt and '"options"' not in prompt
@@ -165,42 +165,35 @@ async def test_say_endpoint_model_speaks_and_outcomes_are_logged(client, pool, m
               {"line": "", "options": []}]
     model = Model(lambda prompt: script.pop(0))
     monkeypatch.setattr(server.state, "llm_transport", httpx.MockTransport(model.handler), raising=False)
-    client.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers=client.h)
+    client.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers=client.h)
     say = lambda trigger, sid="so1": client.post("/api/music/say", json={"trigger": trigger, "song_id": sid}, headers=client.h)
     assert say("about").json()["reason"].startswith("管家的模型还没开") and model.requests == []
     client.post("/api/butler/config", json={"api_key": "sk-1", "model_deep": "m-deep", "model_fast": "m-fast", "enabled": True}, headers=client.h)
     assert say("whatever").status_code == 400 and say("about", "bad id").status_code == 400
-    # 说说这首：用户要的，直接问她
+    # 说说这首：用户主动要的，直接问她
     a = say("about").json()["offer"]
     assert a["kind"] == "music.about" and a["line"].startswith("我印象里") and a["options"] == [] and a["mutable"] is False and a["id"]
     prompt = model.requests[-1]["messages"][-1]["content"]
-    for must in ("他点了「说说这首」", "正在放：《青春コンプレックス》 示例乐队", "专辑《示例乐队》", "完整歌词", "一行", "要说明是你的印象", "把 line 留空"):
+    for must in ("他点了「说说这首」", "正在放：《青春コンプレックス》 結束バンド", "专辑《結束バンド》", "完整歌词", "一行", "要说明是你的印象", "把 line 留空"):
         assert must in prompt, must
-    assert "可用动作：\n" not in prompt and "箱庭助手" in model.requests[-1]["messages"][0]["content"]
-    # 连切三首：记录播放的回包里带提示；她给的选项里不属于这一类的丢掉
-    assert say("skips").json() == {"offer": None, "reason": "没有连着切三首"}
+    assert "可用动作：\n" not in prompt and "伊地知虹夏" in model.requests[-1]["messages"][0]["content"]
+    # 2026-12-01 用户决定关闭主动听歌小提案：skips 和 song 直接返回关闭，不调模型、不写 nijika_offers
     n = len(model.requests)
-    hints = [client.post("/api/music/plays", json=play(f"sk{i}", listened=4, position=4, reason="changed") | {"song": {"id": f"sk{i}", "title": f"切歌{i}", "artist": "示例乐队", "album": "示例乐队", "albumId": "al1", "duration": 204}}, headers=client.h).json().get("hint") for i in range(3)]
-    assert hints == [None, None, "skips"] and len(model.requests) == n                                      # 提示本身不调模型
-    s = say("skips").json()["offer"]
-    assert s["kind"] == "music.skips" and s["mutable"] is True and s["options"] == [{"label": "安静点", "action": "music.steer", "arg": "安静的女声"}]
-    assert "music.steer" in model.requests[-1]["messages"][-1]["content"] and "music.star：" not in model.requests[-1]["messages"][-1]["content"]
-    # 阶段 2 解绑：取消 10 分钟硬冷却，直接问她，她自己判断不用说即返回不记提议
-    assert say("song", "brandnew").json() == {"offer": None, "reason": "她觉得这会儿不用说"}
-    client.post("/api/music/plays", json=play("so1"), headers=client.h)                                       # 放过一次、曲库没记录：不是第一次，也没听很多次
-    assert say("song", "so1").json()["reason"] == "这首没什么特别的"
-    # 后来怎么样：点了方向（采纳）；只认第一次；别再提这个
+    assert say("skips").json() == {"offer": None, "reason": "听歌小提案已关闭"}
+    assert say("song", "brandnew").json() == {"offer": None, "reason": "听歌小提案已关闭"}
+    assert say("song", "so1").json() == {"offer": None, "reason": "听歌小提案已关闭"}
+    assert len(model.requests) == n
+    # 后来怎么样：对 about 反馈仍正常记入、mute 接口照常
     out = lambda oid, **body: client.post(f"/api/offers/{oid}", json=body, headers=client.h)
-    assert out(s["id"], outcome="adopted", action="music.steer").json() == {"ok": True}
-    assert out(s["id"], outcome="ignored").json() == {"ok": False}
     assert out(a["id"], outcome="whatever").status_code == 400 and out(a["id"], outcome="adopted", action="music.pause").status_code == 400
     assert out(a["id"], outcome="ignored").json() == {"ok": True}
-    assert out(s["id"], outcome="rejected", action="mute", mute=True).json() == {"ok": False}             # 已经定过了，但「别再提」照样生效
+    assert out(a["id"], outcome="adopted").json() == {"ok": False}
+    assert client.post("/api/offers/mute", json={"kind": "music.skips", "on": True}, headers=client.h).json()["muted"] == ["music.skips"]
     st = client.get("/api/offers/stats").json()
-    assert st["muted"] == ["music.skips"] and {k["kind"]: (k["shown"], k["adopted"], k["ignored"]) for k in st["kinds"]} == {"music.about": (1, 0, 1), "music.skips": (1, 1, 0)}
+    assert st["muted"] == ["music.skips"] and {k["kind"]: (k["shown"], k["adopted"], k["ignored"]) for k in st["kinds"]} == {"music.about": (1, 0, 1)}
     assert client.post("/api/offers/mute", json={"kind": "music.skips", "on": False}, headers=client.h).json()["muted"] == []
     async with pool.acquire() as c:
-        assert [r["ok"] for r in await c.fetch("SELECT ok FROM audit_log WHERE action='music_say' ORDER BY id")] == [False, True, True, True]
+        assert [r["ok"] for r in await c.fetch("SELECT ok FROM audit_log WHERE action='music_say' ORDER BY id")] == [False, True]
         writer = await create_key(c, "writer", ["read", "write", "sealed"])
     k = {"Authorization": f"Bearer {writer}"}
     assert client.post("/api/music/say", json={"trigger": "about", "song_id": "so1"}, headers=k).status_code == 403
@@ -211,15 +204,13 @@ async def test_say_endpoint_model_speaks_and_outcomes_are_logged(client, pool, m
 async def test_continue_offer_is_logged_and_direction_reaches_her(client, pool, monkeypatch):
     model = Model(lambda prompt: {"picks": [{"n": 1}], "line": "换成安静的了。", "options": [{"label": "撤掉", "action": "music.undo_picks"}, {"label": "收藏", "action": "music.star"}]})
     monkeypatch.setattr(server.state, "llm_transport", httpx.MockTransport(model.handler), raising=False)
-    client.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers=client.h)
+    client.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers=client.h)
     client.post("/api/butler/config", json={"api_key": "sk-1", "model_deep": "m-deep", "model_fast": "m-fast", "enabled": True}, headers=client.h)
     r = client.post("/api/music/continue", json={"queue": ["so1"], "direction": "安静的女声"}, headers=client.h).json()
-    assert r["offer"]["id"] and r["offer"]["mutable"] is False and r["offer"]["options"] == [{"label": "撤掉", "action": "music.undo_picks"}]
+    assert r["on"] is True and len(r["songs"]) == 1 and r["offer"] is None
     assert "他点了你给的选项：「安静的女声」" in model.requests[-1]["messages"][-1]["content"]
-    # 接歌后播放器照常继续；没有按按钮，不记成他的态度。
-    assert client.post(f"/api/offers/{r['offer']['id']}", json={"outcome": "ignored"}, headers=client.h).json() == {"ok": True}
     async with pool.acquire() as c:
-        assert tuple(await c.fetchrow("SELECT outcome, action FROM nijika_offers WHERE id=$1", r["offer"]["id"])) == ("ignored", "")
+        assert await c.fetchval("SELECT count(*) FROM nijika_offers WHERE kind='music.continue'") == 0
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -237,12 +228,12 @@ async def test_listening_block_for_everyday_chat(pool, clean):
     async with pool.acquire() as c:
         sid = "11111111-2222-3333-4444-555555555555"
         from hakoniwa import music_control
-        await music_control.heartbeat(c, sid, O, {"revision": 1, "status": "playing", "song": {"id": "so9", "title": "夜航星", "artist": "示例乐队", "by": "nijika", "why": "深夜适合安静吉他"}}, True)
+        await music_control.heartbeat(c, sid, O, {"revision": 1, "status": "playing", "song": {"id": "so9", "title": "夜航星", "artist": "結束バンド", "by": "nijika", "why": "深夜适合安静吉他"}}, True)
         await offers.log(c, O, offers.offer("music.about", "这段前奏的木吉他很干净。"), song_id="so9")
         live_text = await music_history.block(c, tz)
         # 阶段 2 解绑：角落挂着「等你定」不再跨模块硬封锁音乐开口
         say_row = await offers.log(c, O, {"kind": offers.SAY, "line": "有 1 件事等你定", "options": []})
         assert await offers.quiet(c, O, "music.repeat", datetime.now(timezone.utc)) == ""
         await offers.decide(c, O, say_row["id"], "ignored")
-    assert "正在放：《夜航星》示例乐队（你排进队列的，当时理由：深夜适合安静吉他）" in live_text
+    assert "正在放：《夜航星》結束バンド（你排进队列的，当时理由：深夜适合安静吉他）" in live_text
     assert "这段前奏的木吉他很干净。" in live_text and "刚挂在音乐旁" in live_text

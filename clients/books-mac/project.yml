@@ -1,0 +1,87 @@
+name: ShuxiMac
+options:
+  bundleIdPrefix: org.hakoniwa
+  deploymentTarget:
+    macOS: "14.0"
+  developmentLanguage: zh-Hans
+# Optional local overrides: copy Config/Secrets.example.xcconfig to Config/Secrets.xcconfig
+settings:
+  base:
+    DEVELOPMENT_TEAM: ""CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.10"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "9"
+    HIBI_SERVER: https://hakoniwa.example.com
+    HIBI_API_KEY: ""
+targets:
+  ShuxiMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: ../mac-shared/MacSessionKeychain.swift
+      - path: ../mac-shared/HakoniwaSharedSession.swift
+      - Sources
+      - Resources/Assets.xcassets
+      - path: ../books-ios/Sources/Core/ShuxiCodec.swift
+      - path: ../books-ios/Sources/Core/ShuxiClient.swift
+      - path: ../books-ios/Sources/Core/ShuxiClientAuth.swift
+      - path: ../books-ios/Sources/Core/ShuxiModel.swift
+      - path: ../books-ios/Sources/Core/ShuxiKeychainAndCache.swift
+      - path: ../books-ios/Sources/Core/ShuxiPlatformImage.swift
+      - path: ../books-ios/Sources/Core/ShuxiAccountStorage.swift
+      - path: ../books-ios/Sources/Core/ShuxiChatModels.swift
+      - path: ../books-ios/Sources/Books/BookModels.swift
+      - path: ../books-ios/Sources/Books/BookLocalStore.swift
+      - path: ../books-ios/Sources/Books/BookOfflineDictionary.swift
+      - path: ../books-ios/Sources/Books/BookOfflineEngine.swift
+      - path: ../books-ios/Sources/Books/BookTTSModels.swift
+      - path: ../books-ios/Sources/Books/ComicImagePipeline.swift
+      - path: ../books-ios/Sources/Books/ComicUpscaler.swift
+      - path: ../books-ios/Sources/Books/MangaNativeStore.swift
+      - path: ../books-ios/Sources/Books/ShuxiModel+Books.swift
+      - path: ../books-ios/Sources/Books/ReaderBridgeShared.swift
+      - path: ../books-ios/Sources/Books/reader-bridge.html
+        buildPhase: resources
+      - path: ../../hakoniwa/static/space/books-core.js
+        buildPhase: resources
+      - path: ../../hakoniwa/static/vendor/foliate-js
+        type: folder
+        buildPhase: resources
+    entitlements:
+      path: ShuxiMac.entitlements
+      properties:
+        com.apple.developer.associated-domains: [webcredentials:hakoniwa.example.com]
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)
+          - $(AppIdentifierPrefix)org.hakoniwa.shared-session
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: example.com
+        PRODUCT_NAME: 书箱
+        PRODUCT_MODULE_NAME: ShuxiMac
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Sources/Info.plist
+        ENABLE_HARDENED_RUNTIME: YES
+        SWIFT_EMIT_LOC_STRINGS: YES
+  ShuxiMacTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - Tests
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: example.com.tests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/书箱.app/Contents/MacOS/书箱"
+        OTHER_SWIFT_FLAGS: ["-DSHUXI_UNIT_TESTS"]
+    dependencies:
+      - target: ShuxiMac
+schemes:
+  ShuxiMac:
+    build:
+      targets:
+        ShuxiMac: all
+        ShuxiMacTests: [test]
+    test:
+      targets: [ShuxiMacTests]

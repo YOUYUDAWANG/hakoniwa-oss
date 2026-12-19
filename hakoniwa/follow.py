@@ -18,9 +18,7 @@ from typing import Any
 
 import asyncpg
 
-from . import clock, domains
-
-from . import goal_sync
+from . import apns, clock, domains, event_coalescer, goal_sync
 from .nenrin import NenrinClient
 
 log = logging.getLogger("hakoniwa.follow")
@@ -35,14 +33,22 @@ async def take_changes(conn: asyncpg.Connection, changes: list[dict[str, Any]]) 
     created = [c["fact"] for c in changes if c["kind"] == "created" and isinstance(c.get("fact"), dict)]
     expired = 0
     if rows:
+        closed_ids = [r[0] for r in rows]
         await conn.executemany(
             """INSERT INTO nenrin_closed(fact_id, kind, closure_kind, superseded_by, closed_at) VALUES ($1, $2, $3, $4, $5)
                ON CONFLICT (fact_id) DO UPDATE SET kind=EXCLUDED.kind, closure_kind=EXCLUDED.closure_kind,
                  superseded_by=EXCLUDED.superseded_by, closed_at=EXCLUDED.closed_at
                WHERE nenrin_closed.closed_at < EXCLUDED.closed_at
                   OR (nenrin_closed.closed_at = EXCLUDED.closed_at AND EXCLUDED.kind='closed')""", rows)
-        expired = await expire_suggestions(conn, [r[0] for r in rows])
-        await closed_dispatches(conn, [r[0] for r in rows])
+        expired = await expire_suggestions(conn, closed_ids)
+        await closed_dispatches(conn, closed_ids)
+        await event_coalescer.cancel_closed_nenrin(conn, closed_ids)
+        if expired > 0:
+            rem = int(await conn.fetchval(
+                "SELECT count(*) FROM butler_items WHERE mode='suggested' AND (status='open' OR (status='later' AND snooze_until <= $1::date))",
+                clock.today(),
+            ) or 0)
+            await apns.enqueue_decide_sync(conn, rem, tag=f"follow-{closed_ids[0]}")
     if rows or created:
         await sync_goal_facts(conn, rows, created)
     return {"closed": len(rows), "expired": expired}
@@ -95,13 +101,28 @@ def _goal_title_mentioned(title: str, text: str) -> bool:
 
 
 async def sync_goal_facts(conn: asyncpg.Connection, closed_rows: list[tuple[Any, ...]], created_facts: list[dict[str, Any]]) -> int:
-    """外部 Agent（如 Grok Bot、外部代理、Claude）在年轮里改了目标事实或写了新成果时，自动回流到「箱庭」的目标与进展：
+    """外部 Agent（如 Grok Bot、爱丽丝、Claude）在年轮里改了目标事实或写了新成果时，自动回流到「箱庭」的目标与进展：
     1. 目标关联的 nenrin_fact 被取代时，把 goals.nenrin_fact 跟进到新事实编号；
     2. 外部 Agent 新写的 verified 事实如果明确提到某个进行中目标的标题（且不是 hakoniwa 自己写的），自动记一笔幂等的 goal_logs 进展。"""
     synced = 0
+    created_versions = {
+        int(f["id"]): int(f["version"])
+        for f in (created_facts or [])
+        if f.get("id") and f.get("version")
+    }
     for fid, _kind, _ckind, sup_by, _at in closed_rows:
         if sup_by:
-            n = await conn.execute("UPDATE goals SET nenrin_fact=$2, nenrin_version=1 WHERE nenrin_fact=$1", fid, sup_by)
+            new_ver = created_versions.get(int(sup_by))
+            if new_ver is not None:
+                n = await conn.execute(
+                    "UPDATE goals SET nenrin_fact=$2, nenrin_version=$3 WHERE nenrin_fact=$1",
+                    fid, sup_by, new_ver,
+                )
+            else:
+                n = await conn.execute(
+                    "UPDATE goals SET nenrin_fact=$2, nenrin_version=COALESCE(nenrin_version, 0) + 1 WHERE nenrin_fact=$1",
+                    fid, sup_by,
+                )
             if n != "UPDATE 0":
                 synced += 1
     if not created_facts:
@@ -114,7 +135,7 @@ async def sync_goal_facts(conn: asyncpg.Connection, closed_rows: list[tuple[Any,
         text = str(f.get("text") or "").strip()
         by = str(f.get("created_by") or "")
         cat = str(f.get("category") or "")
-        if not fid or not text or any(tag in by.lower() for tag in ("hakoniwa", "alife")) or by in ("箱庭", "人生"):
+        if not fid or not text or any(tag in by.lower() for tag in ("hakoniwa", "alife", "nijika-home")) or by in ("箱庭", "人生"):
             continue
         written_at = f.get("created_at")
         # Replay is useful for missed logs, but an old fact must not undo a later local edit.

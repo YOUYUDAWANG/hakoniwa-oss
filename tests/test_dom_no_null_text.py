@@ -43,12 +43,14 @@ def _top_args(s: str, i: int) -> list[str]:
 
 def _null_args(path: Path) -> list[str]:
     s = path.read_text(encoding="utf-8")
-    maybe_null = set(re.findall(r"const\s+(\w+)\s*=\s*[^;]*?\?[^;]*?:\s*null\s*;", s, re.S))
     hits = []
     for m in CALL.finditer(s):
         for arg in _top_args(s, m.end() - 1):
             a = arg.strip()
-            if a == "null" or a in maybe_null or (not a.startswith("el(") and re.search(r"\?[^?]*:\s*null\s*$", a, re.S)):
+            # Names repeat across unrelated functions. Check the closest declaration before this use.
+            declarations = list(re.finditer(rf"\b(?:const|let)\s+{re.escape(a)}\s*=\s*([^;]*)", s[:m.start()])) if a.isidentifier() else []
+            nullable = declarations and re.search(r"\?[^;]*:\s*null\s*$", declarations[-1][1])
+            if a == "null" or nullable or (not a.startswith("el(") and re.search(r"\?[^?]*:\s*null\s*$", a, re.S)):
                 hits.append(f"{path.relative_to(STATIC)}:{s.count(chr(10), 0, m.start()) + 1} .{m.group(1)}(… {a[:60]} …)")
     return hits
 

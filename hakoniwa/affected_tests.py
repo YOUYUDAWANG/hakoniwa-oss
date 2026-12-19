@@ -8,7 +8,7 @@
   哪个 pytest（或它用 node 调起的 tests/*.mjs、*.js 浏览器脚本）引用了受影响的文件就挑上。
 - tests/ 下的浏览器脚本和辅助模块：挑调用、import 它们的 pytest。
 
-2026-11-15 需求说明：「这些测试是不是可以给他们减一下呀 就只要做这种必要的测试 非必要的测试都一概不做」。
+2026-11-15 需求：「这些测试是不是可以给他们减一下呀 就只要做这种必要的测试 非必要的测试都一概不做」。
 当天一次上线要跑二十到七十多个测试文件、四到十三分钟，大半是顺着引用关系连带挑进来的。所以上线门禁现在默认只挑
 必要的（select_necessary）：改到的模块自己的测试、这次动过的测试文件、改到的部署脚本自己的测试、守门测试。
 上面那套顺着引用关系扩出去的挑法（select_tests_for_paths）留着，要用时加 --wide。
@@ -34,9 +34,21 @@ SLOW_BROWSER_SUITES = {
     "tests/test_ui_sweep.py",
 }
 
-# 不管改了什么都跑的：后端规范的守门测试（docs/backend-standard.md），和开源边界的守门测试（AGENTS.md「开源边界」）。
-# 都只读文件、不连库，几秒跑完；只在挑中了才跑的话，新写的第二套实现、新加的个人内容所在的文件多半挑不中它们。
-ALWAYS_RUN = ("tests/test_backend_standard.py", "tests/test_open_source_boundary.py")
+# 不管改了什么都跑的：后端规范的守门测试（docs/backend-standard.md）、开源边界守门测试、
+# 以及跨端接口/模块连贯性契约测试（防 404 接口、画风漂移、死设置复活和新表孤岛）。
+# 都只读文件、不连库，几秒跑完。
+ALWAYS_RUN = (
+    "tests/test_backend_standard.py",
+    "tests/test_open_source_boundary.py",
+    "tests/test_coherence_contracts.py",
+)
+
+CHAT_MARKDOWN_PATHS = {
+    "frontend/src/ask-markdown.tsx",
+    "hakoniwa/static/agent-ui/ask.js",
+    "hakoniwa/static/views/chat-core.js",
+}
+CHAT_MARKDOWN_TEST = "tests/test_chat_markdown_performance.py"
 
 # 直接 import 某个模块的测试文件超过全部测试的这个比例，就当它是基础设施模块（server、seal、auth、nenrin、
 # domains、brain.tools 这类），改它时不按 import 关系扩，只用映射表和同名测试——否则改一行就近乎全量。
@@ -47,23 +59,43 @@ AGGREGATOR_SHARE = 0.2
 # 两个比例都至少按这么多个算：仓库很小的时候谈不上基础设施和汇总入口
 GRAPH_MIN = 10
 
+# 电子书和财务账本的名字撞了，电子书模块的主测试按这里认。
+BACKEND_OWN_TESTS = {"books": "tests/test_ebooks.py"}
+
 BACKEND_MAP: dict[str, tuple[str, ...]] = {
     "chat_scope": ("tests/test_chat_scope.py", "tests/test_space_converse.py"),
     "creation_style": ("tests/test_creation_style.py",),
     "desk_kit": ("tests/test_creation_style.py", "tests/test_desk_kit.py"),
     "agent_ui": ("tests/test_agent_ui.py",),
     "affected_tests": ("tests/test_deploy_script.py",),
+    "archive_export": ("tests/test_archive_export.py",),
+    "receipt_parse": ("tests/test_receipt_parse.py",),
     "app_insights": ("tests/test_app_insights.py",),
     "attachments": ("tests/test_mailbox.py",),
     "attention": ("tests/test_m1_m2_alter_ego.py",),
     "auth": ("tests/test_auth.py",),
+    "relayed_consent": ("tests/test_relayed_consent.py", "tests/test_agent_chat.py", "tests/test_trusted_local_handoff.py", "tests/test_stage1_security_invariants.py"),
     "backfill": ("tests/test_backfill.py",),
     "blobstore": ("tests/test_blobstore.py",),
-    "t3_dispatch": ("tests/test_t3_dispatch.py", "tests/test_living_desk_and_observatory.py"),
+    "books": ("tests/test_mcp_tool_list.py",),
+    "books_http": ("tests/test_ebooks.py", "tests/test_viewer.py"),
+    "t3_dispatch": ("tests/test_t3_dispatch.py", "tests/test_workshop_review.py", "tests/test_living_desk_and_observatory.py"),
+    "t3_chat_bridge": ("tests/test_t3_delivery_machine.py", "tests/test_t3_workspace.py", "tests/test_oss_round2_counteraudit.py", "tests/test_workshop_kettu.py"),
+    "t3_workspace": ("tests/test_t3_workspace.py", "tests/test_workshop_review.py", "tests/test_oss_round2_counteraudit.py", "tests/test_workshop_kettu.py"),
+    "workshop_kettu": ("tests/test_workshop_kettu.py", "tests/test_workshop_kettu_integration.py", "tests/test_t3_workspace.py"),
+    "workshop_delivery": ("tests/test_workshop_kettu.py", "tests/test_workshop_kettu_integration.py", "tests/test_t3_workspace.py"),
+    "workshop_state": ("tests/test_workshop_kettu.py", "tests/test_t3_delivery_machine.py", "tests/test_t3_workspace.py", "tests/test_living_desk_and_observatory.py"),
+    "workshop_rules": ("tests/test_workshop_kettu.py", "tests/test_t3_delivery_machine.py", "tests/test_oss_round2_counteraudit.py"),
+    "workshop_review": ("tests/test_workshop_review.py", "tests/test_t3_dispatch.py", "tests/test_t3_workspace.py"),
     "domain_hooks": ("tests/test_record_writes.py", "tests/test_domains.py", "tests/test_finance.py", "tests/test_mail.py"),
+    "domain_action": ("tests/test_action_pilot_parity.py", "tests/test_record_writes.py", "tests/test_domains.py", "tests/test_offers.py", "tests/test_mcp.py", "tests/test_review_module.py"),
+    "goal_step_actions": ("tests/test_action_pilot_parity.py",),
+    "person_actions": ("tests/test_action_pilot_parity.py", "tests/test_offers.py", "tests/test_mcp.py", "tests/test_record_writes.py"),
+    "bridge_lease": ("tests/test_nijika_bridge.py",),
     "butler": ("tests/test_butler.py",),
-    "caldav": ("tests/test_calendar_module.py",),
-    "calendar_hub": ("tests/test_calendar_module.py",),
+    "caldav": ("tests/test_calendar_module.py", "tests/test_ics_recurrence.py"),
+    "calendar_hub": ("tests/test_calendar_module.py", "tests/test_ics_recurrence.py"),
+    "ics_recurrence": ("tests/test_ics_recurrence.py", "tests/test_calendar_module.py", "tests/test_mail_safety.py"),
     "review_hub": ("tests/test_review_module.py", "tests/test_review_sentences.py", "tests/test_review_auto_analyze.py", "tests/test_voice.py"),
     "review_analysis": ("tests/test_review_module.py", "tests/test_review_sentences.py", "tests/test_review_auto_analyze.py", "tests/test_review_p2_voice_clean.py"),
     "review_actions": ("tests/test_review_module.py", "tests/test_review_auto_analyze.py"),
@@ -76,27 +108,36 @@ BACKEND_MAP: dict[str, tuple[str, ...]] = {
     "daytalk": ("tests/test_daytalk.py",),
     "db": ("tests/test_server.py", "tests/test_backend_integrity.py"),
     "domains": ("tests/test_domains.py", "tests/test_finance.py", "tests/test_m1_m2_alter_ego.py", "tests/test_shop.py"),
-    "events": ("tests/test_flow.py", "tests/test_m1_m2_alter_ego.py", "tests/test_nijika_bridge.py"),
-    "event_coalescer": ("tests/test_shield_record.py", "tests/test_living_desk_and_observatory.py", "tests/test_event_wake.py"),
+    "events": ("tests/test_events_notify_wake.py", "tests/test_flow.py", "tests/test_m1_m2_alter_ego.py", "tests/test_nijika_bridge.py", "tests/test_jimoty_reminders.py"),
+    "event_coalescer": ("tests/test_shield_record.py", "tests/test_living_desk_and_observatory.py", "tests/test_event_wake.py", "tests/test_jimoty_reminders.py"),
+    "jimoty": ("tests/test_jimoty_reminders.py",),
     "fanear": ("tests/test_fanear.py",),
     "fanear_dav": ("tests/test_fanear_dav.py",),
-    "finance": ("tests/test_shop.py", "tests/test_finance.py", "tests/test_m1_m2_alter_ego.py"),
+    "finance": ("tests/test_books.py", "tests/test_shop.py", "tests/test_finance.py", "tests/test_m1_m2_alter_ego.py"),
     "follow": ("tests/test_flow_photos_github.py",),
     "gdrive": ("tests/test_gdrive.py", "tests/test_mail.py", "tests/test_voice.py", "tests/test_voice_upload_and_parallel.py"),
     "gdrive_ops": ("tests/test_gdrive.py", "tests/test_mcp_tool_list.py", "tests/test_access_gates.py"),
     "voice": ("tests/test_voice.py", "tests/test_voice_upload_and_parallel.py", "tests/test_review_sentences.py"),
-    "gcal": ("tests/test_gcal.py", "tests/test_schedule_write.py", "tests/test_calendar_module.py"),
+    "gcal": ("tests/test_gcal.py", "tests/test_schedule_write.py", "tests/test_calendar_module.py", "tests/test_ics_recurrence.py"),
     "desk_pack": ("tests/test_desk_pack.py", "tests/test_schedule_write.py"),
     "github_hook": ("tests/test_flow_photos_github.py",),
     "goal_sync": ("tests/test_domains.py",),
     "hands": ("tests/test_hands.py", "tests/test_nijika_bridge.py"),
     "heart": ("tests/test_heart.py",),
-    "sense_distill": ("tests/test_mind_kernel.py", "tests/test_sense_sync.py", "tests/test_life_recall.py", "tests/test_wechat_archive.py"),
+    "sense_distill": ("tests/test_mind_kernel.py", "tests/test_sense_sync.py", "tests/test_life_recall.py", "tests/test_wechat_archive.py", "tests/test_weekly_brief_recall.py"),
     "sense_sync": ("tests/test_sense_sync.py", "tests/test_mind_kernel.py"),
     "life_recall": ("tests/test_life_recall.py", "tests/test_mind_kernel.py"),
     "wechat_archive": ("tests/test_wechat_archive.py", "tests/test_life_recall.py"),
+    "cognition_retrieval": (
+        "tests/test_cognition_retrieval.py",
+        "tests/test_context_builder.py",
+        "tests/test_persona_cards.py",
+        "tests/test_life_recall.py",
+    ),
     "context_builder": (
         "tests/test_context_builder.py",
+        "tests/test_cognition_retrieval.py",
+        "tests/test_pi_context_oci.py",
         "tests/test_nijika_bridge.py",
         "tests/test_chat_scope.py",
         "tests/test_mind_kernel.py",
@@ -107,10 +148,15 @@ BACKEND_MAP: dict[str, tuple[str, ...]] = {
     "living_desk": ("tests/test_living_desk_and_observatory.py",),
     "loop": ("tests/test_loop.py",),
     "machine_metrics": ("tests/test_observatory.py", "tests/test_living_desk_and_observatory.py"),
-    "mail": ("tests/test_mail.py", "tests/test_m1_m2_alter_ego.py"),
-    "mail_http": ("tests/test_mail.py", "tests/test_mailbox.py", "tests/test_finance.py"),
+    "mail": ("tests/test_mail.py", "tests/test_mail_m4.py", "tests/test_mail_safety.py", "tests/test_m1_m2_alter_ego.py"),
+    "mail_safety": ("tests/test_mail_safety.py", "tests/test_mail.py", "tests/test_mail_threads.py", "tests/test_mailbox.py"),
+    "mail_triage": ("tests/test_mail_m4.py", "tests/test_mail.py", "tests/test_mail_threads.py"),
+    "mail_drivers": ("tests/test_mail_drivers.py", "tests/test_mail_m4.py", "tests/test_mailbox.py", "tests/test_mailbox_imap.py"),
+    "mail_search": ("tests/test_mail_search.py", "tests/test_mailbox.py"),
+    "mail_threads": ("tests/test_mail_threads.py", "tests/test_mail_m4.py", "tests/test_mailbox.py"),
+    "mail_http": ("tests/test_mail.py", "tests/test_mailbox.py", "tests/test_mail_drivers.py", "tests/test_mail_search.py", "tests/test_mail_threads.py", "tests/test_mail_m4.py", "tests/test_finance.py"),
     "connectors_http": ("tests/test_backfill.py", "tests/test_voice_upload_and_parallel.py", "tests/test_flow.py"),
-    "mailbox": ("tests/test_mailbox.py", "tests/test_mailbox_imap.py"),
+    "mailbox": ("tests/test_mailbox.py", "tests/test_mailbox_imap.py", "tests/test_mail_drivers.py", "tests/test_mail_search.py", "tests/test_mail_threads.py"),
     "making_clean": ("tests/test_b3_info.py",),
     "mcp_tools": ("tests/test_mcp.py", "tests/test_nijika_bridge.py", "tests/test_nijika_cinema_media.py", "tests/test_nijika_music_ingest.py"),
     "cinema": ("tests/test_cinema.py",),
@@ -127,7 +173,9 @@ BACKEND_MAP: dict[str, tuple[str, ...]] = {
     "music_foryou": ("tests/test_music_foryou.py",),
     "music_history": ("tests/test_music_history.py",),
     "music_lore": ("tests/test_music_lore.py",),
-    "music_media": ("tests/test_music.py",),
+    "music_media": ("tests/test_music.py", "tests/test_music_lyrics_check.py"),
+    "music_lyrics_match": ("tests/test_music.py", "tests/test_music_lyrics_check.py"),
+    "music_lyrics_timeline": ("tests/test_music.py", "tests/test_music_lyrics_check.py"),
     "music_online": ("tests/test_music_online.py",),
     "music_picks": ("tests/test_music_picks.py", "tests/test_music_recs.py", "tests/test_music_foryou.py"),
     "music_recs": ("tests/test_music_recs.py", "tests/test_music_picks.py"),
@@ -146,8 +194,10 @@ BACKEND_MAP: dict[str, tuple[str, ...]] = {
     "phone_apps": ("tests/test_observatory.py", "tests/test_desk_pack.py", "tests/test_phone_live.py"),
     "phone_live": ("tests/test_phone_live.py", "tests/test_observatory.py", "tests/test_desk_pack.py"),
     "offers": ("tests/test_offers.py",),
-    "overview": ("tests/test_today_stage.py", "tests/test_m0_alter_ego.py"),
+    "overview": ("tests/test_m0_alter_ego.py",),
     "passkeys": ("tests/test_passkeys.py",),
+    "persona_cards": ("tests/test_persona_cards.py", "tests/test_persona_runtime_v03.py"),
+    "persona_runtime": ("tests/test_persona_runtime_v03.py", "tests/test_persona_cards.py", "tests/test_persona_native_history_claim.py"),
     "photos": ("tests/test_flow_photos_github.py",),
     "pm": ("tests/test_pm.py", "tests/test_paused_projects.py"),
     "portrait": ("tests/test_portrait.py",),
@@ -156,18 +206,20 @@ BACKEND_MAP: dict[str, tuple[str, ...]] = {
     "pulse": ("tests/test_pulse.py", "tests/test_living_desk_and_observatory.py"),
     "qqtalk": ("tests/test_qqtalk.py",),
     "together": ("tests/test_together.py", "tests/test_mcp.py"),
-    "quotas": ("tests/test_quotas.py",),
+    "quotas": ("tests/test_quotas.py", "tests/test_quota_unified.py"),
+    "quota_unified": ("tests/test_quota_unified.py",),
     "say": ("tests/test_say_cards.py", "tests/test_say_whisper.py"),
     "sanctuary": ("tests/test_creation_style.py", "tests/test_desk_kit.py", "tests/test_sanctuary_and_workshop_live.py", "tests/test_mcp.py"),
     "seal": ("tests/test_auth.py",),
-    "shop": ("tests/test_shop.py", "tests/test_finance.py", "tests/test_living_desk_and_observatory.py"),
+    "shop": ("tests/test_books.py", "tests/test_shop.py", "tests/test_finance.py", "tests/test_living_desk_and_observatory.py"),
+    "http_core": ("tests/test_api_wrapper.py", "tests/test_server.py"),
     "server": ("tests/test_server.py", "tests/test_backend_integrity.py"),
     "records_http": ("tests/test_record_writes.py", "tests/test_domains.py", "tests/test_upgrades.py", "tests/test_flow.py"),
     "card_actions": ("tests/test_butler.py", "tests/test_schedule_write.py", "tests/test_nijika_bridge.py"),
     "chat_bridge_runtime": ("tests/test_butler.py", "tests/test_nijika_bridge.py", "tests/test_plain_chat.py", "tests/test_chat_title.py"),
     "confirm_cards": ("tests/test_butler.py", "tests/test_schedule_write.py", "tests/test_nijika_bridge.py"),
     "butler_http": ("tests/test_butler.py", "tests/test_nijika_bridge.py", "tests/test_heart.py", "tests/test_portrait.py"),
-    "streams": ("tests/test_agent_ui.py", "tests/test_record_writes.py"),
+    "streams": ("tests/test_streams_resync.py", "tests/test_agent_ui.py", "tests/test_record_writes.py"),
     "trajectory": ("tests/test_experience.py",),
     "views": ("tests/test_views.py",),
     "words": ("tests/test_words.py", "tests/test_t3_dispatch.py", "tests/test_desk_marks.py", "tests/test_desk_pack.py"),
@@ -175,12 +227,69 @@ BACKEND_MAP: dict[str, tuple[str, ...]] = {
 
 BRAIN_MAP: dict[str, tuple[str, ...]] = {
     "plain": ("tests/test_output_safety.py",),
-    "llm": ("tests/test_butler.py", "tests/test_model_calls.py"),
+    "llm": ("tests/test_butler.py", "tests/test_model_calls.py", "tests/test_exp_c_routing_ledger_sentinel.py", "tests/test_pi_context_oci.py"),
     "schedule": ("tests/test_loop.py", "tests/test_nijika_bridge.py", "tests/test_schedule_retry.py"),
     "stream": ("tests/test_nijika_bridge.py",),
 }
 
-DB_FIXTURE_RE = re.compile(r"\bdef\s+test_\w*\s*\([^)]*\b(?:pool|clean)\b", re.S)
+RUNTIME_INVARIANT_FILES = (
+    "tests/runtime_invariants/test_f1_identity_and_fifo.py",
+    "tests/runtime_invariants/test_f2_cancel_and_withdrawal.py",
+    "tests/runtime_invariants/test_f3_lease_and_recovery.py",
+    "tests/runtime_invariants/test_f4_privilege_and_taint.py",
+    "tests/runtime_invariants/test_f5_attribution_and_cards.py",
+    "tests/runtime_invariants/test_f6_goal_monotonicity.py",
+    "tests/runtime_invariants/test_f7_delivery_idempotency.py",
+)
+
+RUNTIME_INVARIANT_MAP: dict[str, tuple[str, ...]] = {
+    "hakoniwa/bridge_lease.py": (
+        "tests/runtime_invariants/test_f1_identity_and_fifo.py",
+        "tests/runtime_invariants/test_f3_lease_and_recovery.py",
+    ),
+    "hakoniwa/nijika_bridge.py": (
+        "tests/runtime_invariants/test_f1_identity_and_fifo.py",
+        "tests/runtime_invariants/test_f2_cancel_and_withdrawal.py",
+        "tests/runtime_invariants/test_f3_lease_and_recovery.py",
+        "tests/runtime_invariants/test_f4_privilege_and_taint.py",
+        "tests/runtime_invariants/test_f5_attribution_and_cards.py",
+        "tests/runtime_invariants/test_f7_delivery_idempotency.py",
+    ),
+    "hakoniwa/bg_control.py": (
+        "tests/runtime_invariants/test_f2_cancel_and_withdrawal.py",
+        "tests/runtime_invariants/test_f3_lease_and_recovery.py",
+    ),
+    "hakoniwa/chat_interact.py": (
+        "tests/runtime_invariants/test_f5_attribution_and_cards.py",
+    ),
+    "hakoniwa/chat_bridge_runtime.py": (
+        "tests/runtime_invariants/test_f2_cancel_and_withdrawal.py",
+        "tests/runtime_invariants/test_f7_delivery_idempotency.py",
+    ),
+    "hakoniwa/intent_loop.py": (
+        "tests/runtime_invariants/test_f6_goal_monotonicity.py",
+    ),
+    "hakoniwa/nijika_artifacts.py": (
+        "tests/runtime_invariants/test_f4_privilege_and_taint.py",
+    ),
+    "deploy/runtime/exit_gate/__init__.py": (
+        "tests/runtime_invariants/test_f4_privilege_and_taint.py",
+        "tests/runtime_invariants/test_f5_attribution_and_cards.py",
+    ),
+    "deploy/runtime/nijika_turn_blocks.py": (
+        "tests/runtime_invariants/test_f4_privilege_and_taint.py",
+        "tests/runtime_invariants/test_f5_attribution_and_cards.py",
+    ),
+    "deploy/runtime/nijika_hermes_daemon.py": (
+        "tests/runtime_invariants/test_f2_cancel_and_withdrawal.py",
+    ),
+    "deploy/runtime/nijika_bridge_client.py": (
+        "tests/runtime_invariants/test_f3_lease_and_recovery.py",
+        "tests/runtime_invariants/test_f7_delivery_idempotency.py",
+    ),
+}
+
+DB_FIXTURE_RE = re.compile(r"\bdef\s+test_\w*\s*\([^)]*\b(?:pool|clean|fresh_schema|pg_runtime|rt_clean)\b", re.S)
 
 STATIC_DIR = "hakoniwa/static"
 STATIC_EXTS = (".js", ".mjs", ".css", ".html")
@@ -215,7 +324,7 @@ def _module_name(rel: str) -> str:
 
 def _walk_files(repo: Path, top: str, suffixes: tuple[str, ...]) -> list[str]:
     """top 下面这些后缀的文件（相对仓库的路径）。不跟目录软链、读不了的目录跳过：
-    线上 hakoniwa/static/nijika 是指向 /var/lib/hakoniwa 网盘挂载的软链，挂载断了会报 Input/output error（2026-11-15 实测）。"""
+    线上 hakoniwa/static/nijika 是指向 /mnt/s10 网盘挂载的软链，挂载断了会报 Input/output error（2026-11-15 实测）。"""
     # 不用 os.walk：它判断子目录时会跟着软链去 stat，断掉的网盘挂载要等两秒多才报错
     out: list[str] = []
     todo = [repo / top]
@@ -244,7 +353,11 @@ class _RepoIndex:
         self.repo = repo
         self._src: dict[str, str] = {}
         tests_dir = repo / "tests"
-        self.tests = sorted(f"tests/{f.name}" for f in tests_dir.glob("test_*.py")) if tests_dir.is_dir() else []
+        self.tests = sorted(
+            p.relative_to(repo).as_posix()
+            for p in (tests_dir.rglob("test_*.py") if tests_dir.is_dir() else ())
+            if "__pycache__" not in p.parts
+        )
         self.scripts = sorted(
             f"tests/{f.name}" for f in tests_dir.glob("*") if f.suffix in SCRIPT_EXTS
         ) if tests_dir.is_dir() else []
@@ -285,13 +398,23 @@ class _RepoIndex:
     def _py_imports(self, rel: str, helpers: dict[str, str] | None = None) -> set[str]:
         """rel 这个文件 import 了哪些 hakoniwa 模块（点分名）；测试文件还算上它 import 的 tests/ 辅助模块（相对路径）。"""
         src = self.src(rel)
-        # 整个文件 ast.parse 太慢（大测试文件几千行），先用正则摘出 import 语句（含函数里的延迟 import），再逐条解析
+        # 整个文件 ast.parse 太慢（大测试文件几千行），先用正则摘出 import 语句（含函数里的延迟 import），再逐条解析；
+        # 若遇到多行 import 括号内含 ')' 注释导致正则截断报 SyntaxError，则对该文件回退完整 ast.parse 绝不静默丢弃。
         nodes: list[ast.stmt] = []
+        need_full_ast = False
         for stmt in _IMPORT_STMT_RE.findall(src):
             try:
                 nodes.extend(ast.parse(stmt.strip()).body)
             except (SyntaxError, ValueError):
-                continue
+                need_full_ast = True
+                break
+        if need_full_ast:
+            nodes = []
+            try:
+                tree = ast.parse(src)
+                nodes = [n for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))]
+            except SyntaxError:
+                nodes = []
         pkg = list(Path(rel).parent.parts)
         out: set[str] = set()
         for node in nodes:
@@ -529,9 +652,16 @@ def select_tests_for_paths(repo: Path, changed_paths: list[str]) -> list[str]:
         p = raw.replace("\\", "/").lstrip("./")
         if not p:
             continue
+        if inv_tests := RUNTIME_INVARIANT_MAP.get(p):
+            picked.update(inv_tests)
+        if p in CHAT_MARKDOWN_PATHS:
+            picked.add(CHAT_MARKDOWN_TEST)
 
         # 1. 直接改动的测试文件或浏览器巡检脚本
         if p.startswith("tests/"):
+            if p in ("tests/runtime_invariants/_pg_runtime.py", "tests/runtime_invariants/conftest.py"):
+                picked.update(RUNTIME_INVARIANT_FILES)
+                continue
             if p.endswith(SCRIPT_EXTS):   # 浏览器脚本：挑用 node 调起它的 pytest
                 picked.update(index.script_tests(p))
             elif p.endswith(".py") and not Path(p).name.startswith("test_") and Path(p).name != "conftest.py":
@@ -540,8 +670,6 @@ def select_tests_for_paths(repo: Path, changed_paths: list[str]) -> list[str]:
                 picked.add(p)
             elif Path(p).name in ("ui_sweep.mjs", "contrast_sweep.mjs"):
                 picked.add("tests/test_ui_sweep.py")
-            elif Path(p).name == "curtain_words_check.mjs":
-                picked.add("tests/test_curtain_words.py")
             elif Path(p).name == "space_converse_check.mjs":
                 picked.add("tests/test_space_converse.py")
             elif Path(p).name == "space_review_behavior.mjs":
@@ -554,15 +682,34 @@ def select_tests_for_paths(repo: Path, changed_paths: list[str]) -> list[str]:
                     picked.add("tests/test_music_online.py")
             continue
 
-        # 2. 部署脚本
+        # 2. 部署脚本与工具脚本
+        if p.startswith("scripts/"):
+            own = f"tests/test_{Path(p).stem.replace('-', '_')}.py"
+            picked.add(own if (repo / own).is_file() else "tests/test_deploy_script.py")
+            continue
         if p.startswith("deploy/"):
             picked.add("tests/test_deploy_script.py")
+            if p == "deploy/sync-global-agents.py":
+                picked.add("tests/test_user_standards_sync.py")
             if p.startswith("deploy/hands/"):
                 picked.add("tests/test_t3_dispatch.py")
+                own = f"tests/test_{Path(p).stem.replace('-', '_')}.py"
+                if (repo / own).is_file():
+                    picked.add(own)
             if p.startswith("deploy/mac/") and "collector" in Path(p).name:   # Mac 上的采集器：电脑活动、手机屏幕使用
                 picked.update(("tests/test_collector_aw.py", "tests/test_collector_screentime.py"))
-            if p.startswith("deploy/agent_host_15/"):   # agent_host_15 助手书房常驻守护与双车道流式桥
-                picked.add("tests/test_nijika_bridge.py")
+            if p == "deploy/mac/music-lyrics-align.py":
+                picked.add("tests/test_music_lyrics_offset.py")
+            if p.startswith(("deploy/runtime/", "deploy/wsl/")):   # 跨平台共享运行时（Studio/WSL）常驻守护与双车道流式桥
+                picked.update((
+                    "tests/test_nijika_bridge.py",
+                    "tests/test_pi_context_invariants.py",
+                    "tests/test_daemon_compaction.py",
+                    "tests/test_persona_shared_revocation.py",
+                    "tests/test_exit_gate.py",
+                    "tests/test_browser_isolation_invariants.py",
+                    "tests/test_wave3_prefix_cache_and_compaction.py",
+                ))
             continue
 
         # 3. 数据库迁移
@@ -597,12 +744,8 @@ def select_tests_for_paths(repo: Path, changed_paths: list[str]) -> list[str]:
                 picked.update(("tests/test_say_cards.py", "tests/test_say_whisper.py"))
             if name == "nijika-offer.js":
                 picked.add("tests/test_offers.py")
-            if name in ("projects.js", "os-app-projects.js", "reviews.js"):
+            if name in ("projects.js", "os-app-projects.js"):
                 picked.update(("tests/test_pm.py", "tests/test_paused_projects.py"))
-            if name in ("today.js", "os-app-today.js"):
-                picked.add("tests/test_today_stage.py")
-            if name in ("curtain-words.js", "os-preview-win.js", "os-app-today.js"):
-                picked.add("tests/test_curtain_words.py")
             if name == "passkey.js":
                 picked.add("tests/test_passkeys.py")
             if p.startswith("hakoniwa/static/space/") and name in ("omni-converse.js", "converse-core.js", "ask-view.js", "space-talk.css"):
@@ -632,7 +775,7 @@ def select_tests_for_paths(repo: Path, changed_paths: list[str]) -> list[str]:
             if p.startswith("hakoniwa/brain/"):
                 picked.update(BRAIN_MAP.get(stem, ("tests/test_butler.py",)))
                 continue
-            direct = f"tests/test_{stem}.py"
+            direct = BACKEND_OWN_TESTS.get(stem, f"tests/test_{stem}.py")
             if (repo / direct).is_file():
                 picked.add(direct)
             if stem in BACKEND_MAP:
@@ -659,7 +802,7 @@ def select_necessary(repo: Path, changed_paths: list[str]) -> list[str]:
     - 后端模块 hakoniwa/x.py：同名的 tests/test_x.py；没有同名测试的，取映射表里登记的第一个，保证改了就至少有一个测试在看。
     - 页面脚本和样式 hakoniwa/static/…/foo-bar.js：同名的 tests/test_foo_bar.py（有才跑）；words.js 跑 test_words。
       语法检查不在这里挑，push.sh 和派活脚本另外对每个改到的 .js 跑 node --check。
-    - 部署脚本：它自己的测试（push.sh 一类是 test_deploy_script，派活和合并脚本是 test_devloop，采集器和 agent_host_15 侧同理）。
+    - 部署脚本：它自己的测试（push.sh 一类是 test_deploy_script，派活和合并脚本是 test_devloop，采集器和 WSL 侧同理）。
     - 迁移：带一个最小的带库测试，把迁移实际跑一遍。
     """
     picked: set[str] = set()
@@ -668,8 +811,15 @@ def select_necessary(repo: Path, changed_paths: list[str]) -> list[str]:
         p = raw.replace("\\", "/").lstrip("./")
         if not p:
             continue
+        if inv_tests := RUNTIME_INVARIANT_MAP.get(p):
+            picked.update(inv_tests)
+        if p in CHAT_MARKDOWN_PATHS:
+            picked.add(CHAT_MARKDOWN_TEST)
         name, stem = Path(p).name, Path(p).stem
         if p.startswith("tests/"):
+            if p in ("tests/runtime_invariants/_pg_runtime.py", "tests/runtime_invariants/conftest.py"):
+                picked.update(RUNTIME_INVARIANT_FILES)
+                continue
             if p.endswith(".py") and name.startswith("test_"):
                 picked.add(p)
             elif name in ("conftest.py", "fakes.py"):
@@ -686,13 +836,38 @@ def select_necessary(repo: Path, changed_paths: list[str]) -> list[str]:
             own = f"tests/test_{stem.replace('-', '_')}.py"
             picked.add(own if (repo / own).is_file() else "tests/test_deploy_script.py")
             continue
+        if p == "docs/user-standards.md":
+            picked.add("tests/test_user_standards_sync.py")
+            continue
+        if p.startswith(("docs/oss-absorption/", "docs/skills/oss-absorption/")):
+            picked.add("tests/test_oss_absorption.py")
+            continue
+        if p.startswith("evalbench/"):
+            picked.add("tests/test_self_evolve.py")
+            continue
         if p.startswith("deploy/"):
-            if p.startswith("deploy/hands/"):
+            if p == "deploy/sync-global-agents.py":
+                picked.add("tests/test_user_standards_sync.py")
+            elif p == "deploy/ingest-gate.sh":
+                picked.update(("tests/test_ingest_gate.py", "tests/test_self_evolve.py"))
+            elif p.startswith("deploy/hands/"):
                 picked.add("tests/test_t3_dispatch.py")
+                if name.startswith("self_evolve"):
+                    picked.add("tests/test_self_evolve.py")
             elif p.startswith("deploy/mac/") and "collector" in name:
                 picked.update(("tests/test_collector_aw.py", "tests/test_collector_screentime.py"))
-            elif p.startswith("deploy/agent_host_15/"):
-                picked.add("tests/test_nijika_bridge.py")
+            elif p == "deploy/mac/music-lyrics-align.py":
+                picked.add("tests/test_music_lyrics_offset.py")
+            elif p.startswith(("deploy/runtime/", "deploy/wsl/")):
+                picked.update((
+                    "tests/test_nijika_bridge.py",
+                    "tests/test_pi_context_invariants.py",
+                    "tests/test_daemon_compaction.py",
+                    "tests/test_persona_shared_revocation.py",
+                    "tests/test_exit_gate.py",
+                    "tests/test_browser_isolation_invariants.py",
+                    "tests/test_wave3_prefix_cache_and_compaction.py",
+                ))
             else:
                 picked.add("tests/test_deploy_script.py")
             own = f"tests/test_{stem.replace('-', '_')}.py"   # deploy/mac/hg-quota-push.py → tests/test_hg_quota_push.py
@@ -710,13 +885,63 @@ def select_necessary(repo: Path, changed_paths: list[str]) -> list[str]:
                 picked.add(own)
             continue
         if p.startswith("hakoniwa/") and p.endswith(".py"):
-            own = f"tests/test_{stem}.py"
+            if name == "__init__.py":
+                continue
+            own = BACKEND_OWN_TESTS.get(stem, f"tests/test_{stem}.py")
             if (repo / own).is_file():
                 picked.add(own)
                 continue
             mapped = BRAIN_MAP.get(stem, ()) if p.startswith("hakoniwa/brain/") else BACKEND_MAP.get(stem, ())
             if mapped:
                 picked.add(mapped[0])
+                continue
+            # 自动最小必要回退：当无同名测试也未手工登记时，直接查导入图挑选最专一的直接测试（或 1 跳上游必要测试），
+            # 既彻底消灭 0 覆盖黑洞，又严格保持每个模块仅 1~2 个必要测试的低验证成本。
+            index = index or _RepoIndex(repo)
+            index._build_py()
+            mod = _module_name(p)
+            direct = [
+                t
+                for t, imps in index.test_imports.items()
+                if mod in imps and t not in ALWAYS_RUN and t not in SLOW_BROWSER_SUITES
+            ]
+            if direct:
+                def _specificity(t: str) -> tuple[int, int, int, str]:
+                    t_stem = Path(t).stem
+                    name_match = 0 if stem in t_stem else 1
+                    is_prop = 0 if t.startswith("tests/property/") else 1
+                    hk_deps = sum(1 for x in index.test_imports.get(t, ()) if x.startswith("hakoniwa"))
+                    return (name_match, is_prop, hk_deps, t)
+
+                direct.sort(key=_specificity)
+                picked.add(direct[0])
+                # 扫描整个 direct 列表补齐第 1 个互补类型测试（属性测试 <-> 业务测试），绝不只看 direct[1]
+                first_is_prop = direct[0].startswith("tests/property/")
+                complement = next(
+                    (t for t in direct[1:] if t.startswith("tests/property/") != first_is_prop),
+                    None,
+                )
+                if complement:
+                    picked.add(complement)
+                continue
+            # 1 跳上游回退：内部子模块无直接测试时，按调用方依赖数升序选最专一的直接调用方必要测试
+            importers_sorted = sorted(
+                index.importers.get(mod, ()),
+                key=lambda im: (len(index.imports_of.get(im, ())), im),
+            )
+            for importer in importers_sorted:
+                imp_rel = index.mods.get(importer)
+                if not imp_rel or imp_rel == p:
+                    continue
+                imp_stem = Path(imp_rel).stem
+                imp_own = BACKEND_OWN_TESTS.get(imp_stem, f"tests/test_{imp_stem}.py")
+                if (repo / imp_own).is_file():
+                    picked.add(imp_own)
+                    break
+                imp_map = BRAIN_MAP.get(imp_stem, ()) if imp_rel.startswith("hakoniwa/brain/") else BACKEND_MAP.get(imp_stem, ())
+                if imp_map and (repo / imp_map[0]).is_file():
+                    picked.add(imp_map[0])
+                    break
     return sorted(t for t in picked if (repo / t).is_file())
 
 
@@ -726,12 +951,61 @@ def with_always_run(repo: Path, selected: list[str]) -> list[str]:
 
 
 def tests_need_database(repo: Path, test_paths: list[str]) -> bool:
+    """用 AST 精确检测测试是否依赖数据库（直接/传递 fixture、autouse、usefixtures 或直连 PG），不误伤字符串字面量与注释。"""
     for rel in test_paths:
         fp = repo / rel
         if not fp.is_file():
             continue
         src = fp.read_text(encoding="utf-8", errors="ignore")
-        if DB_FIXTURE_RE.search(src):
+        try:
+            tree = ast.parse(src, filename=str(fp))
+        except SyntaxError:
+            if DB_FIXTURE_RE.search(src):
+                return True
+            continue
+
+        fixture_deps: dict[str, set[str]] = {}
+        autouse_fixtures: set[str] = set()
+        test_arg_names: set[str] = set()
+        usefixture_names: set[str] = set()
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                fn = node.func
+                if isinstance(fn, ast.Name) and fn.id in ("create_pool", "get_pg_runtime"):
+                    return True
+                if isinstance(fn, ast.Attribute):
+                    if fn.attr in ("create_pool", "get_pg_runtime"):
+                        return True
+                    if fn.attr == "connect" and isinstance(fn.value, ast.Name) and fn.value.id == "asyncpg":
+                        return True
+                    if fn.attr == "usefixtures":
+                        for arg in node.args:
+                            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                                usefixture_names.add(arg.value)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                params = {a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)}
+                if node.name.startswith("test_"):
+                    test_arg_names |= params
+                for dec in node.decorator_list:
+                    target = dec.func if isinstance(dec, ast.Call) else dec
+                    if isinstance(target, ast.Attribute) and target.attr == "fixture":
+                        fixture_deps[node.name] = params
+                        if isinstance(dec, ast.Call):
+                            for kw in dec.keywords:
+                                if kw.arg == "autouse" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                                    autouse_fixtures.add(node.name)
+
+        db_names = {"pool", "clean", "fresh_schema", "pg_runtime", "rt_clean"}
+        changed = True
+        while changed:
+            changed = False
+            for fname, deps in fixture_deps.items():
+                if fname not in db_names and (deps & db_names):
+                    db_names.add(fname)
+                    changed = True
+
+        if (autouse_fixtures & db_names) or (usefixture_names & db_names) or (test_arg_names & db_names):
             return True
     return False
 

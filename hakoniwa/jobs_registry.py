@@ -23,12 +23,29 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any
 
 import asyncpg
 
+from . import status
+
 log = logging.getLogger("hakoniwa.jobs_registry")
+
+MailHealthProbeFn = Callable[[asyncpg.Connection, float], Awaitable[dict[str, Any]]]
+_MAIL_HEALTH_PROBE: MailHealthProbeFn | None = None
+
+
+def register_mail_health_probe(fn: MailHealthProbeFn | None) -> None:
+    """由上层 mail_projection 注册邮箱健康探针，保持 jobs_registry 基础层零向上导入与零 mail_* 裸 SQL。"""
+    global _MAIL_HEALTH_PROBE
+    _MAIL_HEALTH_PROBE = fn
+
+
+def get_mail_health_probe() -> MailHealthProbeFn | None:
+    return _MAIL_HEALTH_PROBE
 
 MINUTE, HOUR, DAY = 60, 3600, 86400
 
@@ -53,9 +70,9 @@ class Job:
 
 
 JOBS: tuple[Job, ...] = (
-    Job("mail", "收信", TIMER, "hakoniwa-mail.timer", "每 2 分钟", 2 * MINUTE, 3 * 2 * MINUTE + 600,
+    Job("mail", "收信", TIMER, "hakoniwa-mail.timer", "每 1 分钟", 1 * MINUTE, 3 * MINUTE + 600,
         "三个周期，加一轮最长 600 秒（TimeoutStartSec）", heartbeat="mail", when="mail", alt_loop="run_mail"),
-    Job("calendar", "日历同步和日程提醒", TIMER, "hakoniwa-mail.timer", "每 2 分钟（和收信同一条命令）", 2 * MINUTE, 3 * 2 * MINUTE + 600,
+    Job("calendar", "日历同步和日程提醒", TIMER, "hakoniwa-mail.timer", "每 1 分钟（和收信同一条命令）", 1 * MINUTE, 3 * MINUTE + 600,
         "和收信一样", heartbeat="calendar", when="mail"),
     Job("watch", "盯梢与清扫", TIMER, "hakoniwa-watch.timer", "每 10 分钟", 10 * MINUTE, 3 * 10 * MINUTE + 300,
         "三个周期，加一轮最长 300 秒", heartbeat="watch", when="watch", alt_loop="run_watch"),
@@ -80,6 +97,9 @@ JOBS: tuple[Job, ...] = (
         "最长的间隔是 12:10 到次日 00:10（12 小时），加 2 小时余量", heartbeat="day-page"),
     Job("router", "事件路由", LOOP, "run_router", "有事件就醒，最长 30 秒扫一次", 30, 3 * 30 + 60,
         "三个周期加 60 秒", heartbeat="router"),
+    Job("mail_realtime", "实时收信（IMAP IDLE / Gmail 增量脉搏）", LOOP, "run_mail_realtime",
+        "常驻；IMAP IDLE 推送 + 客户端在线每 12 秒查 Gmail 增量，离线每 55 秒", 55, 3 * 55 + 120,
+        "三个周期加 120 秒", heartbeat="mail_realtime", when="mail"),
     Job("nenrin_feed", "年轮变更流", LOOP, "run_nenrin_feed", "常驻；流上安静时每 30 秒记一次，流断了每 60 秒拉一次", 60, 3 * 60 + 120,
         "三个周期加 120 秒", heartbeat="nenrin_feed", when="nenrin"),
     # 2026-11-15 并进年轮变更流那个循环（规范 4：变更流只由一个消费者拉）：每拉完一轮写，流上安静时最多每 30 秒跑一次跟进的杂事再写，
@@ -88,15 +108,20 @@ JOBS: tuple[Job, ...] = (
         "和年轮变更流一样：三个周期加 120 秒", heartbeat="follow", when="nenrin"),
     Job("sense_sync", "关注同步", LOOP, "run_sense_sync", "每 10 分钟", 10 * MINUTE, 3 * 10 * MINUTE + 120,
         "三个周期加 120 秒", heartbeat="sense_sync"),
+    Job("workshop_sync", "工坊多机同步与治理", LOOP, "run_workshop_sync", "每 25 秒", 25, 3 * 25 + 90,
+        "三个周期加 90 秒（含多机网络超时余量）", heartbeat="workshop_sync"),
     Job("channel", "中台卡片通道", LOOP, "run_channel", "常驻；一次长轮询最长 50 秒", 50, 3 * 50 + 300,
         "三个周期，加中台连不上时最长 300 秒的退避", heartbeat="channel", when="loop"),
-    Job("hg_quota", "HG 额度同步", PUSH, "workstation_3 的 launchd com.hakoniwa.hg-quota（deploy/mac/hg-quota-push.py）", "每 5 分钟推一次", 5 * MINUTE,
+    Job("hg_quota", "HG 额度同步", PUSH, "Mac mini 的 launchd com.hakoniwa.hg-quota（deploy/mac/hg-quota-push.py）", "每 5 分钟推一次", 5 * MINUTE,
         3 * 5 * MINUTE + 5 * MINUTE, "三个周期加 5 分钟；观测台额度条用的是同一个数（quotas.HG_SYNC_STALE）",
-        seen_in="quota_runs:hg", when="hg", deep=False),   # workstation_3 关机不等于箱庭坏了：同步停了在观测台额度条上照实显示，不让 /health/deep 变红
-    Job("music_webm", "Ogg 歌换 WebM（给 Safari 内核放）", PUSH, "workstation_3 的 launchd com.hakoniwa.music-webm（deploy/mac/music-webm-sync.py）",
+        seen_in="quota_runs:hg", when="hg", deep=False),   # Mac mini 关机不等于箱庭坏了：同步停了在观测台额度条上照实显示，不让 /health/deep 变红
+    Job("music_webm", "Safari 和音栖的音乐版本转换", PUSH, "Mac mini 的 launchd com.hakoniwa.music-webm（deploy/mac/music-webm-sync.py）",
         "每 5 分钟来问一次", 5 * MINUTE, 3 * 5 * MINUTE + 4 * MINUTE, "三个周期，加一轮最长 4 分钟",
-        heartbeat="music_webm", deep=False),   # 同上：workstation_3 停了只是新歌暂时没换好（照旧给直链），不让 /health/deep 变红
-    Job("hermes-backup", "助手会话库备份", PUSH, "家里 agent_host_15 的 systemd niji-hermes-backup.timer（deploy/agent_host_15/hermes-backup.py）",
+        heartbeat="music_webm", deep=False),   # 同上：Mac mini 停了只是新歌暂时没换好（照旧给直链），不让 /health/deep 变红
+    Job("music_lyrics_align", "本地曲库歌词音频人声自动偏移校准", PUSH, "Mac mini 的 launchd com.hakoniwa.music-lyrics-align（deploy/mac/music-lyrics-align.py）",
+        "每 5 分钟来问一次", 5 * MINUTE, 3 * 5 * MINUTE + 6 * MINUTE, "三个周期，加一轮音频推理最长 6 分钟",
+        heartbeat="music_lyrics_align", deep=False),   # Mac mini 停了只是新歌暂未自动校准，不影响箱庭运行
+    Job("hermes-backup", "虹夏会话库备份", PUSH, "Studio 的 launchd org.hakoniwa.xiaoxia.backup（deploy/runtime/hermes-backup.py）",
         "每天 04:40", None, 26 * HOUR, "一天一次，加 2 小时余量",
         heartbeat="hermes-backup", when="bridge"),
 )
@@ -136,57 +161,76 @@ def render_table() -> str:
 async def health(conn: asyncpg.Connection, on: dict[str, bool]) -> dict[str, Any]:
     """按登记表判谁停了。on 是调用方知道的开关（watch / loop / nenrin）；mail 和 hg 这里自己从库里看。
 
-    返回 /health/deep 的正文：ok、stale（停了的）、ages（每个心跳多少秒前）、expected（要求有心跳的）、
-    waiting（从没写过心跳、还在等第一次的）、jobs（每个登记任务一行，给人和页面看）。"""
+    返回 /health/deep 的正文：ok、stale（停了的）、failed（推来或采集明确报失败的）、ages（每个心跳多少秒前）、
+    expected（要求有心跳的）、waiting（从没写过心跳、还在等第一次的）、jobs（每个登记任务一行，含 state / age_label / error）。"""
     rows = await conn.fetch(
         """SELECT key, extract(epoch FROM now() - updated_at) AS age FROM settings
            WHERE key LIKE 'heartbeat.%' OR key LIKE $1""", SINCE_PREFIX + "%")
     ages = {r["key"][len("heartbeat."):]: float(r["age"]) for r in rows if r["key"].startswith("heartbeat.")}
     since = {r["key"][len(SINCE_PREFIX):]: float(r["age"]) for r in rows if r["key"].startswith(SINCE_PREFIX)}
-    # 收信：按是否连了邮箱决定是否要求（不按 mail_age 非空），全部账号掉授权时立即标红而非静默关掉
-    mail_row = await conn.fetchrow(
-        """SELECT count(*) AS total,
-                  count(*) FILTER (WHERE NOT needs_reauth) AS ok_cnt,
-                  extract(epoch FROM now() - max(last_sync) FILTER (WHERE NOT needs_reauth)) AS mail_age
-           FROM mail_accounts"""
+    mail_stale_after = float(BY_NAME["mail"].stale_after)
+    # 收信：按是否连了邮箱决定是否要求（不按 mail_age 非空），全部账号掉授权时立即标红而非静默关掉；
+    # 单个账号偶发一次超时但仍在 stale_after（16 分钟）内刚同步过，由 ops_health（连败阈值）与设置页 last_error 反映，
+    # 不把整条收信任务瞬时打红成 503；仅从未成功同步过或距上次成功同步已超过 stale_after 的报错账号才标 failed。
+    mail_stats = (
+        await _MAIL_HEALTH_PROBE(conn, mail_stale_after)
+        if _MAIL_HEALTH_PROBE is not None
+        else {"total": 0, "ok_cnt": 0, "stale_errors": 0, "mail_age": None}
     )
-    mail_total = int(mail_row["total"] or 0) if mail_row else 0
-    mail_ok_cnt = int(mail_row["ok_cnt"] or 0) if mail_row else 0
+    mail_total = int(mail_stats.get("total") or 0)
+    mail_ok_cnt = int(mail_stats.get("ok_cnt") or 0)
+    mail_stale_errors = int(mail_stats.get("stale_errors") or 0)
     mail_reauth = max(0, mail_total - mail_ok_cnt)
     all_mail_reauth = mail_total > 0 and mail_ok_cnt == 0
-    mail_age = mail_row["mail_age"] if mail_row else None
-    if mail_age is not None and ("mail" not in ages or float(mail_age) < ages["mail"]):
-        ages["mail"] = float(mail_age)
+    mail_age = mail_stats.get("mail_age")
+    if mail_total:
+        ages.pop("mail", None)  # 调度器启动不能代替账号成功收信
+        if mail_age is not None:
+            ages["mail"] = float(mail_age)
     seen = dict(ages)
-    for r in await conn.fetch("SELECT source, extract(epoch FROM now() - collected_at) AS age FROM quota_runs"):
-        seen[f"quota_runs:{r['source']}"] = float(r["age"])
+    run_status: dict[str, tuple[bool, str]] = {}
+    for r in await conn.fetch("SELECT source, extract(epoch FROM now() - collected_at) AS age, ok, error FROM quota_runs"):
+        key = f"quota_runs:{r['source']}"
+        seen[key] = float(r["age"])
+        run_status[key] = (bool(r["ok"]), str(r["error"] or "").strip())
     bridge_seen = await conn.fetchval(
         "SELECT (host <> '' AND last_seen_at > 'epoch'::timestamptz) FROM nijika_bridge_state WHERE id = 1"
     )
     on = dict(on) | {"mail": mail_total > 0, "hg": "quota_runs:hg" in seen, "bridge": bool(bridge_seen)}
 
-    expected, stale, waiting, jobs, unmarked = [], [], [], [], []
+    expected, stale, failed, waiting, jobs, unmarked = [], [], [], [], [], []
     for j in JOBS:
         active = not j.when or bool(on.get(j.when))
         age = seen.get(j.heartbeat if j.heartbeat else j.seen_in)
+        run_ok, run_err = run_status.get(j.seen_in, (True, ""))
         if not active:
             state = "off"
         elif j.name == "mail" and all_mail_reauth:
             state = "stale"
+        elif j.name == "mail" and mail_stale_errors:
+            state = "failed"
+            run_err = f"{mail_stale_errors} 个邮箱持续同步未完成"
         elif age is None:
             if j.name not in since:
                 unmarked.append(j.name)
             state = "stale" if since.get(j.name, 0.0) > j.stale_after else "waiting"
+        elif not run_ok:
+            state = "failed"
         else:
             state = "stale" if age > j.stale_after else "ok"
+        if state == "failed":
+            failed.append(j.name)
         if active and j.deep:
             expected.append(j.name)
-            if state == "stale":
+            if state in ("stale", "failed"):
                 stale.append(j.name)
             elif state == "waiting":
                 waiting.append(j.name)
+        age_label = status.ago(timedelta(seconds=max(0.0, age))) if age is not None else ""
+        err = run_err[:200] if state == "failed" else ""
         jobs.append({"name": j.name, "label": j.label, "trigger": j.trigger, "schedule": j.schedule, "state": state,
-                     "age": None if age is None else round(age), "stale_after": j.stale_after, "deep": j.deep})
+                     "age": None if age is None else round(age), "age_label": age_label, "stale_after": j.stale_after,
+                     "deep": j.deep, "error": err})
     if unmarked:   # 第一次看到这个任务没有心跳：从现在起等它，等满阈值还没有才算停了
         try:
             await conn.executemany(
@@ -200,6 +244,7 @@ async def health(conn: asyncpg.Connection, on: dict[str, bool]) -> dict[str, Any
     return {
         "ok": not stale,
         "stale": stale,
+        "failed": failed,
         "ages": shown,
         "expected": expected,
         "waiting": waiting,

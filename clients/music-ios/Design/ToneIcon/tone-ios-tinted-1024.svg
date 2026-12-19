@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="t_bg" x1="0.08" y1="0.02" x2="0.92" y2="0.98">
+      <stop offset="0%" stop-color="#1A1A1A"/>
+      <stop offset="100%" stop-color="#080808"/>
+    </linearGradient>
+    <radialGradient id="t_orb" cx="0.32" cy="0.24" r="0.78">
+      <stop offset="0%" stop-color="#B8B8B8"/>
+      <stop offset="55%" stop-color="#787878"/>
+      <stop offset="100%" stop-color="#4A4A4A"/>
+    </radialGradient>
+    <linearGradient id="t_disc" x1="0.12" y1="0.06" x2="0.88" y2="0.94">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.96"/>
+      <stop offset="55%" stop-color="#E5E5E5" stop-opacity="0.78"/>
+      <stop offset="100%" stop-color="#C8C8C8" stop-opacity="0.56"/>
+    </linearGradient>
+    <filter id="t_blur" x="-35%" y="-35%" width="170%" height="170%">
+      <feGaussianBlur stdDeviation="34"/>
+    </filter>
+    <clipPath id="t_clip">
+      <path fill-rule="evenodd" d="M 566 162 A 296 296 0 1 0 566 754 A 296 296 0 1 0 566 162 Z M 566 366 A 92 92 0 1 1 566 550 A 92 92 0 1 1 566 366 Z"/>
+    </clipPath>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#t_bg)"/>
+  <circle cx="372" cy="652" r="208" fill="url(#t_orb)"/>
+  <path fill-rule="evenodd" d="M 566 162 A 296 296 0 1 0 566 754 A 296 296 0 1 0 566 162 Z M 566 366 A 92 92 0 1 1 566 550 A 92 92 0 1 1 566 366 Z" fill="url(#t_disc)"/>
+  <g clip-path="url(#t_clip)">
+    <circle cx="372" cy="652" r="214" fill="#FFFFFF" opacity="0.35" filter="url(#t_blur)"/>
+  </g>
+</svg>

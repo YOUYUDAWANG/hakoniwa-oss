@@ -14,7 +14,7 @@ import pytest_asyncio
 
 from hakoniwa import music_lore as ml
 
-TITLE, ARTIST, ALBUM = "青春コンプレックス", "示例乐队", "示例乐队"
+TITLE, ARTIST, ALBUM = "青春コンプレックス", "結束バンド", "結束バンド"
 
 
 def page(pid, title, extract, lang="ja"):
@@ -23,12 +23,12 @@ def page(pid, title, extract, lang="ja"):
 
 JA_PAGES = [
     page(1, "青春コンプレックス (他のバンドの曲)", "「青春コンプレックス」は、別のバンドが歌う楽曲。"),     # 歌名同じで歌手違い：丢掉
-    page(2, "青春コンプレックス", "「青春コンプレックス」は、示例乐队の1stシングル。アニメ『示例乐队!』のオープニングテーマ。"),
-    page(3, "示例乐队 (アルバム)", "『示例乐队』は、示例乐队の1stアルバム。2022年12月28日発売。"),
-    page(4, "示例乐队", "示例乐队は、アニメ『示例乐队!』に登場する4人組のバンド。"),
-    page(5, "示例乐队!", "『示例乐队!』は、はまじあきによる漫画。"),                  # 无关
+    page(2, "青春コンプレックス", "「青春コンプレックス」は、結束バンドの1stシングル。アニメ『ぼっち・ざ・ろっく!』のオープニングテーマ。"),
+    page(3, "結束バンド (アルバム)", "『結束バンド』は、結束バンドの1stアルバム。2022年12月28日発売。"),
+    page(4, "結束バンド", "結束バンドは、アニメ『ぼっち・ざ・ろっく!』に登場する4人組のバンド。"),
+    page(5, "ぼっち・ざ・ろっく!", "『ぼっち・ざ・ろっく!』は、はまじあきによる漫画。"),                  # 无关
 ]
-SONG_FULL = ("「青春コンプレックス」は、示例乐队の1stシングル。\n\n== 制作背景 ==\n作詞はクリタミノリ、作曲は廣晃。ギターのリフから作られた。\n\n"
+SONG_FULL = ("「青春コンプレックス」は、結束バンドの1stシングル。\n\n== 制作背景 ==\n作詞はクリタミノリ、作曲は廣晃。ギターのリフから作られた。\n\n"
              "== 収録アルバム ==\n1stアルバムに収録。\n\n== 脚注 ==\nref")
 
 
@@ -57,7 +57,7 @@ class Net:
             search = q["gsrsearch"]
             pages = self.wiki.get(lang, [])
             if search == ARTIST:
-                pages = [p for p in pages if p["title"].startswith("示例乐队")]        # 搜歌手名：歌手页和专辑页
+                pages = [p for p in pages if p["title"].startswith("結束バンド")]        # 搜歌手名：歌手页和专辑页
             return httpx.Response(200, json={"query": {"pages": pages}} if pages else {"batchcomplete": True})
         if host == "api.bgm.tv":
             assert req.method == "POST" and req.url.path == "/v0/search/subjects" and json.loads(req.content)["filter"] == {"type": [3]}
@@ -85,9 +85,9 @@ async def fresh(pool, clean):
 
 
 def test_same_song_different_versions_share_a_key():
-    k = ml.song_key("青春コンプレックス", "示例乐队")
-    assert k == ml.song_key("青春コンプレックス (TV size)", "示例乐队") == ml.song_key("青春コンプレックス - 2023 Remaster", "示例乐队 feat. 誰か")
-    assert k == ml.song_key("青春コンプレックス（Live）", "示例乐队") == ml.song_key("青春コンプレックス【アニメver.】", " 示例乐队 ")
+    k = ml.song_key("青春コンプレックス", "結束バンド")
+    assert k == ml.song_key("青春コンプレックス (TV size)", "結束バンド") == ml.song_key("青春コンプレックス - 2023 Remaster", "結束バンド feat. 誰か")
+    assert k == ml.song_key("青春コンプレックス（Live）", "結束バンド") == ml.song_key("青春コンプレックス【アニメver.】", " 結束バンド ")
     assert ml.song_key("Lemon", "米津玄師") == ml.song_key("LEMON (Instrumental)", "米津玄師") == ml.song_key("Lemon  ", "米津 玄師")
     assert ml.song_key("Lemon", "米津玄師") != ml.song_key("Lemon", "別の人")           # 同名不同歌手不是同一首
     assert ml.song_key("Lemon (Lemon)", "A") != ml.song_key("Lemon", "A")               # 括号里不是版本说明就保留
@@ -113,28 +113,28 @@ async def test_wikipedia_hits_song_album_artist_with_sections_and_filters_wrong_
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_chinese_and_english_wikipedia_are_labelled_by_language():
-    zh = [page(1, "青春Complex", "《青春Complex》是示例乐队的单曲。", "zh")]
+    zh = [page(1, "青春Complex", "《青春Complex》是结束乐队的单曲。", "zh")]
     zh[0]["title"] = "青春コンプレックス"
     en = [page(1, "Seishun Complex", "x", "en")]
     got = await run(Net(wiki={"zh": zh, "en": en}))
     assert [f["source"] for f in got["facts"]] == []                    # 中文页标题对上了但摘要里没有歌手：不采用；英文标题对不上
-    zh[0]["extract"] = "《青春コンプレックス》是示例乐队的单曲。"
+    zh[0]["extract"] = "《青春コンプレックス》是結束バンド的单曲。"
     got = await run(Net(wiki={"zh": zh}))
     assert [f["source"] for f in got["facts"]][:1] == ["中文维基百科《青春コンプレックス》"]
 
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_bangumi_hit_and_mismatch_filter():
-    ok = bgm_subject(10, "青春コンプレックス", "示例乐队", "TV动画《示例乐队！》片头曲单曲。")
+    ok = bgm_subject(10, "青春コンプレックス", "結束バンド", "TV动画《孤独摇滚！》片头曲单曲。")
     wrong_artist = bgm_subject(11, "青春コンプレックス", "别的乐队", "同名但不是这一首。")
-    wrong_title = bgm_subject(12, "完全无关的专辑", "示例乐队", "歌手对但标题对不上。")
+    wrong_title = bgm_subject(12, "完全无关的专辑", "結束バンド", "歌手对但标题对不上。")
     got = await run(Net(wiki={}, bgm=[wrong_artist, wrong_title, ok]))
     assert {f["url"] for f in got["facts"]} == {"https://bgm.tv/subject/10"}
     texts = [f["text"] for f in got["facts"]]
-    assert "条目：发售日期 2022-12-28；厂牌 Aniplex；艺术家 示例乐队" in texts
+    assert "条目：发售日期 2022-12-28；厂牌 Aniplex；艺术家 結束バンド" in texts
     assert any("片头曲单曲" in t for t in texts) and all(f["source"].startswith("Bangumi 番组计划《") for f in got["facts"])
     # 专辑条目：歌名对不上，但专辑名和歌手对得上，标成收录专辑
-    album = bgm_subject(13, "示例乐队", "示例乐队", "1st 专辑。")
+    album = bgm_subject(13, "結束バンド", "結束バンド", "1st 专辑。")
     got = await run(Net(wiki={}, bgm=[album]))
     assert got["facts"] and got["facts"][0]["about"] == "album" and got["facts"][0]["text"].startswith("收录专辑条目：")
 
@@ -174,7 +174,7 @@ async def test_lookup_caches_same_song_across_versions_and_expires(pool, fresh):
     first = await ml.lookup(pool, TITLE, ARTIST, ALBUM, transport=tr, now=now)
     assert first["found"] and first["cached"] is False
     n = len(net.calls)
-    again = await ml.lookup(pool, "青春コンプレックス (TV size)", "示例乐队 feat. 誰か", ALBUM, transport=tr, now=now + timedelta(days=20))
+    again = await ml.lookup(pool, "青春コンプレックス (TV size)", "結束バンド feat. 誰か", ALBUM, transport=tr, now=now + timedelta(days=20))
     assert again["cached"] is True and len(net.calls) == n and again["facts"] == first["facts"] and again["key"] == first["key"]
     async with pool.acquire() as c:
         row = await c.fetchrow("SELECT song_key, title, artist, facts, sources FROM music_lore_cache")
@@ -207,7 +207,7 @@ async def test_nothing_found_is_cached_briefly_but_all_down_is_not_cached(pool, 
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_title_only_query_needs_a_song_page():
-    pages = [page(1, "青春コンプレックス", "青春コンプレックスは、示例乐队の楽曲。"), page(2, "春の歌", "春の歌は、ある町の名前。")]
+    pages = [page(1, "青春コンプレックス", "青春コンプレックスは、結束バンドの楽曲。"), page(2, "春の歌", "春の歌は、ある町の名前。")]
     got = await ml.fetch(TITLE, "", "", transport=httpx.MockTransport(Net(wiki={"ja": pages}).handler))
     assert any("楽曲" in f["text"] for f in got["facts"])
     pages = [page(1, "青春コンプレックス", "青春コンプレックスは、1990年に建てられた建物。")]                  # 没给歌手，页面也不是歌：不采用
@@ -232,9 +232,9 @@ async def test_without_artist_still_queries_all_sources_and_marks_title_only():
     got = await ml.fetch("Lemon", "米津玄師", "", transport=httpx.MockTransport(Net(wiki={}, bgm=[same_name], voca=[miku]).handler))
     assert got["facts"] == [] and got["title_only"] is False
     # 副标题容错与合唱歌手拆分
-    sub_page = [page(9, "青春コンプレックス 〜TV动画版〜", "「青春コンプレックス」は、示例乐队の楽曲。")]
-    sub_got = await ml.fetch("青春コンプレックス", "示例乐队 / 示例成员C", "", transport=httpx.MockTransport(Net(wiki={"ja": sub_page}).handler))
-    assert sub_got["facts"] and "示例乐队の楽曲" in sub_got["facts"][0]["text"]
+    sub_page = [page(9, "青春コンプレックス 〜TV动画版〜", "「青春コンプレックス」は、結束バンドの楽曲。")]
+    sub_got = await ml.fetch("青春コンプレックス", "結束バンド / 喜多郁代", "", transport=httpx.MockTransport(Net(wiki={"ja": sub_page}).handler))
+    assert sub_got["facts"] and "結束バンドの楽曲" in sub_got["facts"][0]["text"]
 
 
 @pytest.mark.asyncio
@@ -271,7 +271,8 @@ async def test_character_and_artist_search_hits_persons_vocadb_and_filters_svg()
     assert names[0] == "花譜" and "花" in names
     assert not hasattr(ml, "_PERSON_OK_CAREERS")   # 已去掉 4 职业窄白名单
     urls = [im["url"] for im in res["images"]]
-    assert "https://static.vocadb.net/img/Artist/mainOrig/83929.jpg" in urls
+    assert "https://static.vocadb.net/img/Artist/mainOrig/83929.jpg" not in urls  # VocaDB 歌手方形社交头像不充当全身立绘
+    assert any(w["url"] == "https://kamitsubaki.jp/artist/kaf/" for w in res["items"][0].get("web_links", []))
     assert "https://img.test/kaf_bgm.jpg" in urls
     assert not any("Gthumb.svg" in u for u in urls)
 

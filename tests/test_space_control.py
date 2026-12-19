@@ -89,7 +89,7 @@ async def test_space_action_must_match_surface(pool, clean):
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_space_push_miss_opens_page_when_no_session(pool, clean, monkeypatch):
-    """没开看图页时操纵：不装成功，但会广播切页 + miss（）。"""
+    """没开看图页时操纵：不装成功，但会广播切页 + miss（ref）。"""
     from hakoniwa import control_park
     control_park.clear_all()
     events = []
@@ -112,7 +112,7 @@ async def test_space_push_miss_opens_page_when_no_session(pool, clean, monkeypat
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_space_parked_command_delivers_on_heartbeat(pool, clean, monkeypatch):
-    """miss 寄存后：页面心跳一到就自动送出，不用她再发一次（）。"""
+    """miss 寄存后：页面心跳一到就自动送出，不用她再发一次（ref）。"""
     from hakoniwa import control_park
     control_park.clear_all()
     monkeypatch.setattr("hakoniwa.streams.publish_space_event", lambda *a, **k: None)
@@ -130,7 +130,7 @@ async def test_space_parked_command_delivers_on_heartbeat(pool, clean, monkeypat
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_space_push_miss_when_control_disabled(pool, clean, monkeypatch):
-    """会话活着但关了动手：不装成功，广播 disabled miss（）。"""
+    """会话活着但关了动手：不装成功，广播 disabled miss（ref）。"""
     events = []
     monkeypatch.setattr(
         "hakoniwa.streams.publish_space_event",

@@ -7,7 +7,7 @@
 每次推送都原样加密存下，按正文去重。饭耳没有公开这份 JSON 的格式；2026-11-11 它的测试推送里给了转写的样子：
     {"event": …, "action": …, "id": …, "revision": …, "day": "2026-11-11", "timeZone": "Asia/Tokyo", "schema_version": 1,
      "data": {"chunkID": …, "start": …, "end": …,
-              "sentences": [{"id": …, "start": …, "end": …, "isMe": false, "speakerName": "示例联系人", "text": "…"}]}}
+              "sentences": [{"id": …, "start": …, "end": …, "isMe": false, "speakerName": "华哥", "text": "…"}]}}
 带 sentences 的推送转进「一天的记录」（day_recordings，一块录音一条，按 chunkID 去重，改了字再推只更新那一条）。
 2026-11-15 起逐句另存一份到 recording_sentences（086 迁移）：每句的起止时间、是不是本人、说话人名不再丢，复盘按句子拼对话行。
 别的种类（每场对话的整理、时段卡和总结、待办）还没见过真实样子，原文照存；2026-11-11 起另按事件名和字段名认个大概，

@@ -1,12 +1,14 @@
 """看图 / 放映厅的会话指令（对齐 music_control：心跳取令、回执才算做完）。
 
-surface: gallery | cinema。浏览器在对应姿态上报 snapshot；助手经 MCP / 对话工具下指令。
-发送 ≠ 执行成功；页面没开、关了「让助手操纵」、或用户已改状态，指令作废。
+surface: gallery | cinema。浏览器在对应姿态上报 snapshot；虹夏经 MCP / 对话工具下指令。
+发送 ≠ 执行成功；页面没开、关了「让虹夏操纵」、或用户已改状态，指令作废。
 """
 from __future__ import annotations
 
 import re
 from typing import Any
+
+from . import domain_registry, growth, http_core
 
 SURFACES = ("gallery", "cinema")
 GALLERY_ACTIONS = {"open", "next", "previous", "fav", "related", "columns", "source", "close"}
@@ -80,7 +82,7 @@ async def heartbeat(conn: Any, sid: str, owner: str, surface: str, snapshot: dic
                  snapshot=EXCLUDED.snapshot, updated_at=now()""",
             sid, owner, surface, revision, bool(enabled), clean,
         )
-        # 页面刚因 miss 打开：把短时寄存的操纵落成待执行指令（）
+        # 页面刚因 miss 打开：把短时寄存的操纵落成待执行指令（ref）
         if enabled:
             from . import control_park
             intent = control_park.claim(owner=owner, surface=surface)
@@ -124,7 +126,7 @@ async def enqueue(conn: Any, sid: str, run_id: int | None, action: str, args: di
             sid,
         )
         if not r or not r["fresh"] or not r["enabled"]:
-            raise ValueError("当前看图/放映厅页面未连接或已停止助手操纵")
+            raise ValueError("当前看图/放映厅页面未连接或已停止虹夏操纵")
         allowed = GALLERY_ACTIONS if r["surface"] == "gallery" else CINEMA_ACTIONS
         if action not in allowed:
             raise ValueError(f"{r['surface']} 不支持动作 {action}")
@@ -142,12 +144,12 @@ async def enqueue(conn: Any, sid: str, run_id: int | None, action: str, args: di
 
 
 def _publish_control_miss(*, surface: str, action: str, reason: str) -> None:
-    """页面没开 / 关了动手：让开着的 #/space 立刻看见，并在没开时先切过去（）。"""
+    """页面没开 / 关了动手：让开着的 #/space 立刻看见，并在没开时先切过去（ref）。"""
     from .streams import publish_space_event
 
     label = "看图" if surface == "gallery" else "放映厅"
     if reason == "no_session":
-        # reason=control_miss：客户端只切页、不另弹「她带你来了」（miss 自己会粘住）（）
+        # reason=control_miss：客户端只切页、不另弹「她带你来了」（miss 自己会粘住）（ref）
         publish_space_event(
             "space_action",
             {"op": "navigate", "posture": surface, "reason": "control_miss"},
@@ -183,6 +185,19 @@ async def push(conn: Any, surface: str, action: str, args: dict[str, Any] | None
             )
         if not row:
             _publish_control_miss(surface=surface, action=action, reason="no_session")
+            if sealer := getattr(http_core.state, "sealer", None):
+                try:
+                    async with conn.transaction():
+                        await growth.record_friction_signal(
+                            conn,
+                            sealer,
+                            kind="control_miss",
+                            module=surface,
+                            dedupe_key=f"control_miss:{surface}:{action}",
+                            summary=f"{label}操纵未命中（{action}）：页面当时未建立心跳会话，已自动尝试打开寄存",
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
             if owner:
                 from . import control_park
                 control_park.park(owner=owner, surface=surface, action=action, args=args)
@@ -240,3 +255,44 @@ async def live_state(conn: Any, surface: str, *, owner: str | None = None) -> di
             surface,
         )
     return dict(row) if row else None
+
+
+async def active_cinema_item_ids(conn: Any, owner: str) -> set[str]:
+    """查询某用户在放映厅近 15 秒内处于活跃播放态（playing=true, paused=false）的 item_id 集合。"""
+    rows = await conn.fetch(
+        """SELECT snapshot->>'item_id' AS item_id
+           FROM space_sessions
+           WHERE owner = $1 AND surface = 'cinema' AND enabled
+             AND updated_at > now() - interval '15 seconds'
+             AND snapshot @> '{"playing":true,"paused":false}'::jsonb""",
+        owner,
+    )
+    return {str(r["item_id"]) for r in rows if r["item_id"]}
+
+
+async def active_cinema_live_map(conn: Any) -> dict[str, set[str]]:
+    """查询全部用户在放映厅近 15 秒内处于活跃播放态的 {owner: {item_id, ...}} 映射。"""
+    rows = await conn.fetch(
+        """SELECT owner, snapshot->>'item_id' AS item_id
+           FROM space_sessions
+           WHERE surface = 'cinema' AND enabled
+             AND updated_at > now() - interval '15 seconds'
+             AND snapshot @> '{"playing":true,"paused":false}'::jsonb"""
+    )
+    out: dict[str, set[str]] = {}
+    for r in rows:
+        iid = str(r["item_id"] or "")
+        if iid:
+            out.setdefault(str(r["owner"]), set()).add(iid)
+    return out
+
+
+def register_live_session_probes() -> None:
+    domain_registry.register_live_session_probe("cinema", active_cinema_item_ids)
+
+
+def unregister_live_session_probes() -> None:
+    domain_registry.unregister_live_session_probe("cinema")
+
+
+register_live_session_probes()

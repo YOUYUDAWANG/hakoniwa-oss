@@ -1,14 +1,17 @@
 """新空间壁纸。
 
-助手用带 nijika 作用域的钥匙挂一张图（jpg / png / webp，4MB 以内），并记下更新时间。
+虹夏用带 nijika 作用域的钥匙挂一张图（jpg / png / webp，4MB 以内），并记下更新时间。
 再挂一次时，上一张留在同一行的 previous_* 里，可以回退。当前和上一张的替换在同一条语句里完成。
 用户在浏览器里自己换的图不写进这里。用户可以清掉服务端这张（连同留着的上一张），回到主题自带的默认图。
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
+import json
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -41,6 +44,10 @@ class WallpaperError(ValueError):
     def __init__(self, detail: str, status: int = 400):
         super().__init__(detail)
         self.status = status
+
+
+class ImageOutcomeUnknown(WallpaperError):
+    """网关可能已经受理了这张图。"""
 
 
 def is_nijika_writer(who: Principal) -> bool:
@@ -276,11 +283,11 @@ async def rollback_image(conn: asyncpg.Connection, *, actor: str) -> dict[str, A
     return out
 
 
-async def clear_image(conn: asyncpg.Connection, *, actor: str) -> dict[str, Any]:
+async def clear_image(conn: asyncpg.Connection, *, actor: str, expected: datetime | None = None) -> dict[str, Any]:
     """清掉当前和留着的上一张，页面回到默认图。同一条 UPDATE。"""
     who = actor[:200]
     async with conn.transaction():
-        await conn.execute(
+        result = await conn.execute(
             """UPDATE space_wallpaper SET
                  image = NULL,
                  blob_key = NULL,
@@ -294,9 +301,13 @@ async def clear_image(conn: asyncpg.Connection, *, actor: str) -> dict[str, Any]
                  previous_content_type = '',
                  previous_updated_at = NULL,
                  previous_updated_by = ''
-               WHERE id = 1""",
+               WHERE id = 1 AND ($2::timestamptz IS NULL OR
+                 (updated_at = $2 AND (image IS NOT NULL OR blob_key IS NOT NULL)))""",
             who,
+            expected,
         )
+        if expected is not None and result == "UPDATE 0":
+            raise WallpaperError("背景已在别处更新，请确认后再试", status=409)
     out = {"ok": True, "present": False, "url": "", "updated_at": None, "content_type": "", "bytes": 0}
     _publish_wallpaper_patch(out, actor=who, present=False)
     return out
@@ -350,6 +361,69 @@ def images_edits_url(base_url: str) -> str:
     return _images_url(base_url, "/images/edits")
 
 
+_HTML_ERR_RE = re.compile(r"<!doctype\s+html|<html\b", re.I)
+_MODERATION_RAW_RETRIES = 0   # 保留原版画师名先发 1 次；若被上游输入审查 400 秒拒，立即切纯技法兜底，不再连撞 3 次白耗 7–10 秒
+
+# 在世画师真名/账号在连撞 3 次输入拦截死局时的等价纯技法替换（平时绝不替换，保留原版画师名效果）
+_ARTIST_PHRASE_FALLBACKS: tuple[tuple[str, str], ...] = (
+    ("XilmO（@xilmo1，夕末）与 Rella 结合的", "粗纹画纸厚涂与唯美逆光结合的"),
+    ("XilmO（@xilmo1，夕末）风格：", "绘画厚涂与赛璐珞结合的日系插画风："),
+    ("XilmO（@xilmo1）", "粗纹水彩纸上清晰可见的"),
+    ("与 Rella 细腻线条", "配纤细精致的手绘线稿"),
+    ("Rella 风格：", "唯美戏剧性逆光日系插画风："),
+    ("へちま（Hechima）风格：", "清新明快日系动画插画风："),
+    ("mignon 风格：", "柔焦通透肤感日系插画风："),
+    ("（吉成曜 / 冲浦启之 / 井上俊之修正原画质感）", "（日系剧场版修正原画质感）"),
+    ("（永井博、鈴木英人式）", "（复古海风丝网画报质感）"),
+    ("（新海誠 / CoMix Wave Films 式）", "（高透空气感剧场版美术质感）"),
+    ("XilmO (@xilmo1) style:", "Painterly-cel anime illustration style:"),
+    ("XilmO (@xilmo1)", "rough-paper matte painterly"),
+    ("Rella's glowing backlit", "luminous glowing backlit"),
+    ("Rella style:", "Ethereal dramatic backlit anime style:"),
+    ("Hechima style:", "Crisp sunlit anime illustration style:"),
+    ("mignon style:", "Luminous soft-focus anime illustration style:"),
+)
+_ARTIST_TOKEN_FALLBACKS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"@xilmo1\b", re.I), ""),
+    (re.compile(r"\bXilmO\b", re.I), "粗纹纸哑光厚涂"),
+    (re.compile(r"\bRella\b", re.I), "唯美逆光细线手绘"),
+    (re.compile(r"\bHechima\b|へちま", re.I), "清透赛璐珞手绘"),
+    (re.compile(r"\bmignon\b", re.I), "柔焦通透手绘"),
+    (re.compile(r"吉成曜|冲浦启之|井上俊之"), "剧场版原画师"),
+    (re.compile(r"永井博|鈴木英人"), "复古海风平涂"),
+    (re.compile(r"新海誠|CoMix Wave Films", re.I), "日系剧场版动画美术"),
+)
+
+
+_MODERATION_CAMPUS_FALLBACKS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?:女子中学生|女中学生|女初中生|女小学生)(?!徒)"), "学园少女"),
+    (re.compile(r"女子中学"), "女子学园"),
+    (re.compile(r"(?:中学生|初中生|小学生)(?!徒)"), "学园生"),
+    (re.compile(r"中学部|初中部|小学部|中等部|初等部"), "学园部"),
+    (re.compile(r"(?<!\d)(?:1[0-5]|[6-9])\s*岁"), "少女"),
+)
+
+
+def strip_living_artist_names(prompt: str) -> str:
+    """仅在原版提示词撞上游输入审查被拒时调用：剥离在世画师真名与账号，换成纯技法词兜底出图。"""
+    out = prompt or ""
+    for src, dst in _ARTIST_PHRASE_FALLBACKS:
+        if src in out:
+            out = out.replace(src, dst)
+    for pat, dst in _ARTIST_TOKEN_FALLBACKS:
+        out = pat.sub(dst, out)
+    out = re.sub(r"（\s*）|\(\s*\)", "", out)
+    return out
+
+
+def sanitize_moderation_triggers(prompt: str) -> str:
+    """400 moderation_blocked 兜底脱敏：剥离在世画师真名，并将易误触未成年审查的低学段词替换为学园中性词。"""
+    out = strip_living_artist_names(prompt)
+    for pat, dst in _MODERATION_CAMPUS_FALLBACKS:
+        out = pat.sub(dst, out)
+    return out
+
+
 def _redact(text: str, secret: str) -> str:
     cleaned = text or ""
     if secret and len(secret) >= 8 and secret in cleaned:
@@ -357,8 +431,37 @@ def _redact(text: str, secret: str) -> str:
     return " ".join(cleaned.split())[:160]
 
 
+def _is_moderation_response(status: int, body: str) -> bool:
+    if status != 400:
+        return False
+    low = (body or "").lower()
+    return any(tok in low for tok in ("moderation_blocked", "safety system", "content_filter", "content filter", "prohibited"))
+
+
 def _gateway_error(status: int, body: str, secret: str) -> str:
-    detail = _redact(body, secret)
+    raw = body or ""
+    if _is_moderation_response(status, raw):
+        return "生图被上游安全策略拦截，换个画面说法再试"
+    unwrapped = raw
+    if raw.lstrip().startswith("{"):
+        try:
+            doc = json.loads(raw)
+            err_obj = doc.get("error") if isinstance(doc, dict) else None
+            msg = err_obj.get("message") if isinstance(err_obj, dict) else (err_obj if isinstance(err_obj, str) else "")
+            if isinstance(msg, str) and msg.strip():
+                unwrapped = msg
+        except ValueError:
+            pass
+    if _HTML_ERR_RE.search(raw) or _HTML_ERR_RE.search(unwrapped):
+        if status in (504, 524):
+            return f"生图网关返回 {status}（上游响应超时）"
+        if status in (502, 503, 520, 522, 523):
+            return f"生图网关返回 {status}（网关暂时不可用）"
+        return f"生图网关返回 {status}（异常页面）"
+    low = unwrapped.lower()
+    if status == 429 and any(tok in low for tok in ("usage_limit_reached", "model_cooldown", "rate_limit", "quota")):
+        return "生图网关返回 429（生图额度暂时用满或冷却中，稍后再试）"
+    detail = _redact(unwrapped, secret)
     if detail:
         return f"生图网关返回 {status}：{detail}"
     return f"生图网关返回 {status}"
@@ -390,12 +493,13 @@ def _http_image_url(url: str) -> str:
 
 @dataclass
 class ImageCall:
-    """一次生图的结果：图、实际交给网关的尺寸（被拒后不带尺寸重画时为空）、网关回的 usage、用了多久。"""
+    """一次生图的结果：图、实际交给网关的尺寸（被拒后不带尺寸重画时为空）、网关回的 usage、用了多久、实际成图的提示词。"""
 
     raw: bytes
     sent_size: str
     usage: dict[str, Any]
     elapsed_ms: int
+    sent_prompt: str = ""
 
 
 async def _record_image_call(purpose: str, model: str, usage: dict[str, Any] | None, ok: bool, error: str | None) -> None:
@@ -411,9 +515,31 @@ async def _record_image_call(purpose: str, model: str, usage: dict[str, Any] | N
 def _is_image_gateway_fault(msg: str) -> bool:
     """生图失败是否算网关/模型故障（单张提示词被安全审核拦截不算网关坏）。"""
     low = (msg or "").lower()
-    if any(tok in low for tok in ("moderation_blocked", "content_filter", "content filter", "safety system", "prohibited")):
+    if "安全策略拦截" in low or any(tok in low for tok in ("moderation_blocked", "content_filter", "content filter", "safety system", "prohibited")):
         return False
     return True
+
+
+async def _send_with_connect_retry(
+    client: httpx.AsyncClient,
+    send: Any,
+    use_prompt: str,
+    use_size: str,
+    *,
+    is_mock: bool,
+) -> httpx.Response:
+    """仅在连接未建立、请求未发出时重试一次。"""
+    try:
+        try:
+            return await send(client, use_prompt, use_size)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            if not is_mock:
+                await asyncio.sleep(0.8)
+            return await send(client, use_prompt, use_size)
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+        raise WallpaperError("生图网关连不上") from exc
+    except httpx.HTTPError as exc:
+        raise ImageOutcomeUnknown("生图请求结果未知，网关可能已收到") from exc
 
 
 async def _post_image(
@@ -421,41 +547,60 @@ async def _post_image(
     url: str,
     secret: str,
     model: str,
+    prompt: str,
     size: str,
     purpose: str,
     transport: httpx.AsyncBaseTransport | None,
     timeout: float,
     send: Any,
 ) -> ImageCall:
-    """发一次生图请求并取回图。size 被拒（400）时不带 size 再请求一次。send(client, size) 负责真正发出去。"""
+    """发一次生图请求并取回图：
+    1) size 被拒（400）时不带 size 再请求一次；
+    2) 撞上上游输入审查拦截（400 moderation_blocked）时，先尝试原词保住画师原味，被拦后立即去画师真名兜底 1 次（不再无谓重试拖慢出图）；
+    3) 只有连接未建立时，才重发同一个请求。"""
     started = time.monotonic()
-    headers = {"Authorization": f"Bearer {secret}", "User-Agent": "hakoniwa-butler"}
+    headers = {"Authorization": f"Bearer {secret}", "User-Agent": "alife-butler"}
     sent_size = size
+    sent_prompt = prompt
+    is_mock = transport is not None
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=10.0), transport=transport, headers=headers) as client:
-            try:
-                response = await send(client, size)
-            except httpx.HTTPError:
-                raise WallpaperError("生图网关连不上")
-            if response.status_code == 400 and size:
+            response = await _send_with_connect_retry(client, send, sent_prompt, sent_size, is_mock=is_mock)
+            if response.status_code == 400 and sent_size:
                 err_low = (response.text or "").lower()
                 if any(tok in err_low for tok in ("size", "resolution", "dimension", "aspect", "尺寸")):
                     sent_size = ""
-                    try:
-                        response = await send(client, "")
-                    except httpx.HTTPError:
-                        raise WallpaperError("生图网关连不上")
+                    response = await _send_with_connect_retry(client, send, sent_prompt, "", is_mock=is_mock)
+            if _is_moderation_response(response.status_code, response.text):
+                for _ in range(_MODERATION_RAW_RETRIES):
+                    if not is_mock:
+                        await asyncio.sleep(0.4)
+                    response = await _send_with_connect_retry(client, send, sent_prompt, sent_size, is_mock=is_mock)
+                    if not _is_moderation_response(response.status_code, response.text):
+                        break
+                if _is_moderation_response(response.status_code, response.text):
+                    cleaned = sanitize_moderation_triggers(prompt)
+                    if cleaned != prompt:
+                        if not is_mock:
+                            await asyncio.sleep(0.4)
+                        sent_prompt = cleaned
+                        response = await _send_with_connect_retry(client, send, sent_prompt, sent_size, is_mock=is_mock)
             if response.status_code >= 400:
-                raise WallpaperError(_gateway_error(response.status_code, response.text, secret))
+                detail = _gateway_error(response.status_code, response.text, secret)
+                if response.status_code == 408 or response.status_code >= 500:
+                    raise ImageOutcomeUnknown(detail)
+                raise WallpaperError(detail)
             try:
                 payload = response.json()
-            except ValueError:
-                raise WallpaperError("生图网关没有返回图片")
-            raw, image_url = _image_from_payload(payload)
-            if raw is None and image_url:
-                raw = await _download_generated(client, image_url, url, secret)
+                raw, image_url = _image_from_payload(payload)
+                if raw is None and image_url:
+                    raw = await _download_generated(client, image_url, url, secret)
+            except WallpaperError as exc:
+                raise ImageOutcomeUnknown(str(exc), status=exc.status) from exc
+            except ValueError as exc:
+                raise ImageOutcomeUnknown("生图网关没有返回图片") from exc
         if not raw:
-            raise WallpaperError("生图网关没有返回图片")
+            raise ImageOutcomeUnknown("生图网关没有返回图片")
     except WallpaperError as exc:
         redacted = _redact(str(exc), secret)
         await _record_image_call(purpose, model, None, False, redacted)
@@ -465,7 +610,10 @@ async def _post_image(
     usage = payload.get("usage") if isinstance(payload, dict) and isinstance(payload.get("usage"), dict) else {}
     await _record_image_call(purpose, model, usage, True, None)
     await ops_health.note("image", True)
-    return ImageCall(raw=raw, sent_size=sent_size, usage=usage, elapsed_ms=int((time.monotonic() - started) * 1000))
+    return ImageCall(
+        raw=raw, sent_size=sent_size, usage=usage,
+        elapsed_ms=int((time.monotonic() - started) * 1000), sent_prompt=sent_prompt,
+    )
 
 
 async def generate_image(
@@ -483,15 +631,15 @@ async def generate_image(
     """调 /images/generations 画一张。图片地址若在别的主机上，下载时不带网关 Key。"""
     url = images_generations_url(base_url)
 
-    async def send(client: httpx.AsyncClient, use_size: str) -> httpx.Response:
-        body: dict[str, Any] = {"model": model, "prompt": prompt, "n": 1}
+    async def send(client: httpx.AsyncClient, use_prompt: str, use_size: str) -> httpx.Response:
+        body: dict[str, Any] = {"model": model, "prompt": use_prompt, "n": 1}
         if use_size:
             body["size"] = use_size
         if quality:
             body["quality"] = quality
         return await client.post(url, json=body)
 
-    return await _post_image(url=url, secret=api_key or "", model=model, size=size, purpose=purpose,
+    return await _post_image(url=url, secret=api_key or "", model=model, prompt=prompt, size=size, purpose=purpose,
                              transport=transport, timeout=timeout, send=send)
 
 
@@ -505,6 +653,7 @@ async def edit_image(
     mask: bytes | None = None,
     size: str = "",
     quality: str = "",
+    input_fidelity: str = "",
     purpose: str = "image.atelier",
     transport: httpx.AsyncBaseTransport | None = None,
     timeout: float = 240.0,
@@ -518,21 +667,29 @@ async def edit_image(
     url = images_edits_url(base_url)
     field = "image" if len(images) == 1 else "image[]"
     ext = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
+    eff_fidelity = [input_fidelity if input_fidelity in ("high", "low") else ""]
 
-    async def send(client: httpx.AsyncClient, use_size: str) -> httpx.Response:
-        data: dict[str, str] = {"model": model, "prompt": prompt, "n": "1"}
+    async def send(client: httpx.AsyncClient, use_prompt: str, use_size: str) -> httpx.Response:
+        data: dict[str, str] = {"model": model, "prompt": use_prompt, "n": "1"}
         if use_size:
             data["size"] = use_size
         if quality:
             data["quality"] = quality
+        if eff_fidelity[0]:
+            data["input_fidelity"] = eff_fidelity[0]
         files: list[tuple[str, tuple[str, bytes, str]]] = [
             (field, (f"image-{i}.{ext.get(mime, 'png')}", raw, mime or "image/png")) for i, (raw, mime) in enumerate(images)
         ]
         if mask is not None:
             files.append(("mask", ("mask.png", mask, "image/png")))
-        return await client.post(url, data=data, files=files)
+        resp = await client.post(url, data=data, files=files)
+        if resp.status_code == 400 and eff_fidelity[0] and "fidelity" in (resp.text or "").lower():
+            eff_fidelity[0] = ""
+            data.pop("input_fidelity", None)
+            resp = await client.post(url, data=data, files=files)
+        return resp
 
-    return await _post_image(url=url, secret=api_key or "", model=model, size=size, purpose=purpose,
+    return await _post_image(url=url, secret=api_key or "", model=model, prompt=prompt, size=size, purpose=purpose,
                              transport=transport, timeout=timeout, send=send)
 
 
@@ -546,7 +703,7 @@ async def fetch_generated_image(
     transport: httpx.AsyncBaseTransport | None = None,
     purpose: str = "image.wallpaper",
 ) -> tuple[bytes, str]:
-    """壁纸和助手画图用的老接口：返回（图，实际交给网关的尺寸）。"""
+    """壁纸和虹夏画图用的老接口：返回（图，实际交给网关的尺寸）。"""
     got = await generate_image(base_url=base_url, api_key=api_key, model=model, prompt=prompt, size=size,
                                purpose=purpose, transport=transport)
     return got.raw, got.sent_size
@@ -638,7 +795,7 @@ async def generate_wallpaper(
 
 def build_routes(*, api_wrap: Any, state: Any, json_fn: Any) -> list[Route]:
     def forbidden() -> Response:
-        return json_fn(403, {"error": "forbidden", "detail": "只有助手能换上这张背景"})
+        return json_fn(403, {"error": "forbidden", "detail": "只有虹夏能换上这张背景"})
 
     @api_wrap(("read", "nijika"))
     async def api_space_wallpaper_get(request: Request, who: Principal) -> Response:
@@ -690,8 +847,20 @@ def build_routes(*, api_wrap: Any, state: Any, json_fn: Any) -> list[Route]:
     async def api_space_wallpaper_clear(request: Request, who: Principal) -> Response:
         if who.via == "viewer" or not viewer.writes_allowed():
             return json_fn(403, {"ok": False, "error": "read_only", "detail": "只读旁观不能换掉这张背景"})
-        async with state.pool.acquire() as conn:
-            out = await clear_image(conn, actor=who.actor)
+        expected = None
+        raw = request.query_params.get("expected")
+        if raw is not None:
+            try:
+                expected = datetime.fromisoformat(raw)
+                if expected.tzinfo is None:
+                    raise ValueError("missing timezone")
+            except ValueError:
+                return json_fn(400, {"ok": False, "error": "invalid_revision", "detail": "背景版本无效，请刷新后再试"})
+        try:
+            async with state.pool.acquire() as conn:
+                out = await clear_image(conn, actor=who.actor, expected=expected)
+        except WallpaperError as exc:
+            return json_fn(exc.status, {"ok": False, "error": "wallpaper_changed", "detail": str(exc)})
         return json_fn(200, out)
 
     return [

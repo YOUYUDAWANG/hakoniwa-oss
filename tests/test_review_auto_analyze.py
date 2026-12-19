@@ -1,4 +1,4 @@
-"""每晚自动剖析当天的正事录音（2026-11-15 需求说明：「要，每晚剖析」）。模型是假的。"""
+"""每晚自动剖析当天的正事录音（2026-11-15 需求：「要，每晚剖析」）。模型是假的。"""
 
 from __future__ import annotations
 
@@ -10,15 +10,15 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 
-from hakoniwa import review_hub
+from hakoniwa import review_hub, transcript_clean
 from hakoniwa.brain import llm as brain_llm
 from hakoniwa.seal import Sealer
 
 JST = ZoneInfo("Asia/Tokyo")
 DAY = date(2026, 11, 14)
-TALK = ("示例联系人：下周三之前我把报价单发给你，你看完再定要不要合作，这个项目预算大概在两百万日元左右。\n"
+TALK = ("陈老师：下周三之前我把报价单发给你，你看完再定要不要合作，这个项目预算大概在两百万日元左右。\n"
         "我：好的，那我周四给你回复，顺便把我们这边的方案也整理一份发过去，确认一下交付的时间安排。\n"
-        "示例联系人：可以，另外合同的部分我这边需要法务再确认一下，大概要一周左右，到时候我们再开一次会。")
+        "陈老师：可以，另外合同的部分我这边需要法务再确认一下，大概要一周左右，到时候我们再开一次会。")
 PROMISE = "下周三之前我把报价单发给你，你看完再定要不要合作，这个项目预算大概在两百万日元左右。"
 
 
@@ -35,11 +35,11 @@ def _llm(calls: list[int], *, fail: bool = False) -> httpx.MockTransport:
             idxs = [int(m.group(1)) for m in re.finditer(r"^\[(\d+)\]", script, re.M)]
             lo, hi = (min(idxs), max(idxs)) if idxs else (0, 0)
             body = {
-                "title": "和示例联系人谈报价",
+                "title": "和陈老师谈报价",
                 "summary": "谈报价、合同和交付时间的安排",
                 "participants": [
                     {"label": "我", "is_self": True, "clues": "本人"},
-                    {"label": "示例联系人", "is_self": False, "clues": "报价方"},
+                    {"label": "陈老师", "is_self": False, "clues": "报价方"},
                 ],
                 "fixes": [{"heard": "报价单", "should": "報價單", "certain": True}, {"heard": "没出现过的词", "should": "x", "certain": True}],
                 "sections": [{"from": lo, "to": hi, "kind": "topic", "keep": True, "title": "报价与合同安排"}],
@@ -73,11 +73,11 @@ def _llm(calls: list[int], *, fail: bool = False) -> httpx.MockTransport:
                                              "usage": {"prompt_tokens": 10, "completion_tokens": 10}})
         elif "清洗" in joined or "usable_summary" in joined:
             idxs = sorted({int(m.group(1)) for m in re.finditer(r"\[(\d+)\]", joined)})
-            body = {"usable_summary": "和示例联系人谈报价与合同", "turns": [{"idx": i, "scene": "conversation", "keep": True, "reason": ""} for i in idxs]}
+            body = {"usable_summary": "和陈老师谈报价与合同", "turns": [{"idx": i, "scene": "conversation", "keep": True, "reason": ""} for i in idxs]}
         else:
-            body = {"title": "和示例联系人谈报价", "conclusions": [{"text": "报价下周三前发来", "turn_idx": 0, "quote_anchor": PROMISE}],
+            body = {"title": "和陈老师谈报价", "conclusions": [{"text": "报价下周三前发来", "turn_idx": 0, "quote_anchor": PROMISE}],
                     "four_dimensions": {}, "promises": [{"direction": "对方答应的", "what": "下周三前发报价单", "due": "",
-                                                        "speaker": "示例联系人", "turn_idx": 0, "quote_anchor": PROMISE}],
+                                                        "speaker": "陈老师", "turn_idx": 0, "quote_anchor": PROMISE}],
                     "people_increments": []}
         return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": json.dumps(body, ensure_ascii=False)},
                                                       "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 10}})
@@ -142,7 +142,7 @@ async def test_gives_up_after_three_failed_tries(pool, clean, settings) -> None:
 async def test_whole_long_conversation_reaches_the_model(pool, clean, settings) -> None:
     """11-14 两场 567 句、868 句的对话，原来只发开头 75、中间 60、结尾 55 句（全文的 29% 和 15%）。"""
     sealer = Sealer(settings.seal_key.get_secret_value())
-    lines = [f"{'示例联系人' if i % 2 else '我'}：第{i}句，关于合同和报价我们再确认一下第{i}个细节。" for i in range(600)]
+    lines = [f"{'陈老师' if i % 2 else '我'}：第{i}句，关于合同和报价我们再确认一下第{i}个细节。" for i in range(600)]
     sent: list[str] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -211,9 +211,9 @@ async def test_slow_analysis_answers_still_analyzing_then_finishes_in_background
             return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
                                              "usage": {"prompt_tokens": 10, "completion_tokens": 10}})
         if "清洗" in joined or "usable_summary" in joined:
-            body = {"usable_summary": "和示例联系人谈报价", "turns": [{"idx": 0, "scene": "conversation", "keep": True, "reason": ""}]}
+            body = {"usable_summary": "和陈老师谈报价", "turns": [{"idx": 0, "scene": "conversation", "keep": True, "reason": ""}]}
         else:
-            body = {"title": "和示例联系人谈报价", "conclusions": [{"text": "报价下周三前发来", "quote_anchor": PROMISE}],
+            body = {"title": "和陈老师谈报价", "conclusions": [{"text": "报价下周三前发来", "quote_anchor": PROMISE}],
                     "four_dimensions": {}, "promises": [], "people_increments": []}
         return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": json.dumps(body, ensure_ascii=False)},
                                                       "finish_reason": "stop"}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
@@ -237,7 +237,7 @@ async def test_slow_analysis_answers_still_analyzing_then_finishes_in_background
                 break
             time.sleep(0.1)
         assert d["analyzing"] is False and d["session"]["analysis"]["source"] == "llm_verified"
-        assert d["session"]["title"] == "和示例联系人谈报价"
+        assert d["session"]["title"] == "和陈老师谈报价"
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -305,7 +305,7 @@ async def test_voice_n_bound_as_me_is_only_for_this_session(pool, clean, setting
                VALUES ('voice-1', 'watch', $1, $2, $3, 'zh', $4, false, 'owner')""",
             datetime(2026, 11, 14, 15, 0, tzinfo=JST), datetime(2026, 11, 14, 15, 20, tzinfo=JST), DAY,
             sealer.seal("声音 29：我现在是找到一个老板，想把卡牌业务挂到他那边，确认一下合同和报价的安排。\n"
-                        "示例联系人：可以，下周三之前我把报价单发给你，你看完再定要不要合作，预算大概两百万日元。"))
+                        "陈老师：可以，下周三之前我把报价单发给你，你看完再定要不要合作，预算大概两百万日元。"))
         sessions = await review_hub.sync_recording_sessions(conn, sealer, settings, DAY)
         sid = sessions[0]["id"]
         out = await review_hub.bind_session_speaker(conn, sealer, settings, session_id=sid, raw_speaker="声音 29", is_self=True)
@@ -535,15 +535,117 @@ async def test_auto_review_cycle_lock_window_and_review_model_override(pool, cle
         old_clean = await conn.fetchval("SELECT clean_sealed FROM recording_sessions WHERE on_date = $1", date(2026, 11, 4))
         assert not old_clean
 
-        # 5) 晚间 22:30 刷新导师短评一次；5 分钟后再次触发不再重复调模型
+        # 5) 2026-11-26：取消晚间 22:00 自动出导师短评（不撞睡前降落跑道），仅显式 force_mentor=True 时刷新且命中缓存不重复调模型
         seen_models.clear()
-        ev1 = await review_hub.auto_review_cycle(conn, sealer, settings, datetime(2026, 11, 14, 22, 30, tzinfo=JST), limit=1, llm_transport=transport)
+        ev_auto = await review_hub.auto_review_cycle(conn, sealer, settings, datetime(2026, 11, 14, 22, 30, tzinfo=JST), limit=1, llm_transport=transport)
+        assert ev_auto["done"] == [] and ev_auto["analyzed"] == [] and ev_auto["mentor_refreshed"] is False and len(mentor_calls) == 0
+        ev1 = await review_hub.auto_review_cycle(conn, sealer, settings, datetime(2026, 11, 14, 22, 30, tzinfo=JST), limit=1, force_mentor=True, llm_transport=transport)
         assert ev1["done"] == [] and ev1["analyzed"] == [] and ev1["mentor_refreshed"] is True and len(mentor_calls) == 1
-        ev2 = await review_hub.auto_review_cycle(conn, sealer, settings, datetime(2026, 11, 14, 22, 35, tzinfo=JST), limit=1, llm_transport=transport)
+        ev2 = await review_hub.auto_review_cycle(conn, sealer, settings, datetime(2026, 11, 14, 22, 35, tzinfo=JST), limit=1, force_mentor=True, llm_transport=transport)
         assert ev2["done"] == [] and ev2["analyzed"] == [] and len(mentor_calls) == 1
+        assert ev2["mentor_refreshed"] is False
+        await conn.execute("UPDATE daily_reviews SET updated_at=$1 WHERE on_date=$2", datetime(2026, 11, 14, 21, 55, tzinfo=JST), DAY)
+        ev3 = await review_hub.auto_review_cycle(conn, sealer, settings, datetime(2026, 11, 14, 22, 40, tzinfo=JST), limit=1, force_mentor=True, llm_transport=transport)
+        assert ev3["mentor_refreshed"] is True and len(mentor_calls) == 2
 
         # 6) _session_needs_clean：chunk_digest 未变且完整 V3 对话就绪时，即使 turns_hash 变化也不触发重洗
         sample_clean = json.loads(sealer.open(await conn.fetchval("SELECT clean_sealed FROM recording_sessions WHERE id = $1", r1["done"][0])))
         cd = str(sample_clean.get("chunk_digest") or "")
         assert cd and review_hub._session_needs_clean(sample_clean, [{"idx": 0, "text": "声纹提示微调后的不同哈希"}], cd) is False
         assert review_hub._session_needs_clean(sample_clean, [{"idx": 0, "text": "新切片来了"}], "different-digest") is True
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_failed_reclean_on_updated_chunks_is_not_marked_done_and_checkpoints_v3_plan(pool, clean, settings, monkeypatch) -> None:
+    """回归：已清洗过的场次新增录音切片后：
+    1) 若重洗 Step 1 报错未写入新结果，review-auto 必须如实记入 failed 且不拿旧 clean 跑剖析（原代码误判 done）；
+    2) 若 Step 1 规划成功但 Step 2 中途中断（模拟超时/断流），v3_plan 断点已落盘，下轮直接复用规划不再重复跑 Step 1。"""
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    monkeypatch.setattr(brain_llm, "backoff", lambda _attempt: 0.0)
+    async with pool.acquire() as conn:
+        await _seed(conn, sealer)
+        now1 = datetime(2026, 11, 14, 16, 0, tzinfo=JST)
+        first = await review_hub.tidy_pending_sessions(conn, sealer, settings, now1, llm_transport=_llm([]))
+        assert len(first["done"]) == 1
+        sid = first["done"][0]
+
+        # 同一场次追加紧邻新录音切片（15:20–15:35），使同一 session 的 chunk_digest 变化、旧 clean 过期
+        await conn.execute(
+            """INSERT INTO day_recordings (client_id, device, started_at, ended_at, on_date, lang, transcript, flagged, created_by)
+               VALUES ('talk-1-part2', 'watch', $1, $2, $3, 'zh', $4, false, 'owner')""",
+            datetime(2026, 11, 14, 15, 20, tzinfo=JST), datetime(2026, 11, 14, 15, 35, tzinfo=JST), DAY,
+            sealer.seal("[15:22] 我：补充确认周五前把样机也一并寄过去。\n[15:24] 陈老师：好的，我收到后立刻复核。"),
+        )
+        await conn.execute("DELETE FROM settings WHERE key LIKE 'review.tidy:%' OR key LIKE 'review.auto_analyze:%'")
+
+        # 场景 1：Step 1 失败（网关 500）→ 必须记入 failed，不能把旧 clean 误报为 done，也不能拿旧 clean 跑剖析
+        def fail_plan(req: httpx.Request) -> httpx.Response:
+            return httpx.Response(500, json={"error": {"message": "upstream boom"}})
+
+        r_fail = await review_hub.tidy_pending_sessions(
+            conn, sealer, settings, datetime(2026, 11, 14, 17, 0, tzinfo=JST),
+            llm_transport=httpx.MockTransport(fail_plan),
+        )
+        assert r_fail["done"] == [] and r_fail["failed"] == [sid] and r_fail["analyzed"] == []
+
+        # 场景 2：Step 1 成功但 Step 2 抛出中断异常（模拟 20 分钟超时强杀）→ v3_plan 断点应已落盘
+        plan_calls: list[int] = []
+        step2_calls: list[int] = []
+        abort_step2 = [True]
+
+        def checkpoint_then_abort(req: httpx.Request) -> httpx.Response:
+            txt = req.content.decode()
+            if "【整场原始听写稿】" in txt:
+                plan_calls.append(1)
+                return _llm([]).handler(req)
+            if "（以下为需要精洗输出的原始行）" in txt:
+                step2_calls.append(1)
+                if abort_step2[0]:
+                    raise RuntimeError("simulated SIGTERM mid-step2")
+            return _llm([]).handler(req)
+
+        r_abort = await review_hub.tidy_pending_sessions(
+            conn, sealer, settings, datetime(2026, 11, 14, 17, 5, tzinfo=JST),
+            llm_transport=httpx.MockTransport(checkpoint_then_abort),
+        )
+        assert r_abort["done"] == [] and r_abort["failed"] == [sid] and len(plan_calls) == 1
+        saved_partial = json.loads(sealer.open(await conn.fetchval("SELECT clean_sealed FROM recording_sessions WHERE id = $1", sid)))
+        assert isinstance(saved_partial.get("v3_plan"), dict) and saved_partial["v3_plan"].get("sections")
+        assert not transcript_clean.tidy_complete(saved_partial)
+
+        # 下一轮恢复正常：直接复用已落盘的 v3_plan，不再重跑 Step 1（plan_calls 仍为 1），顺利完成精洗与剖析
+        abort_step2[0] = False
+        r_ok = await review_hub.tidy_pending_sessions(
+            conn, sealer, settings, datetime(2026, 11, 14, 17, 10, tzinfo=JST),
+            llm_transport=httpx.MockTransport(checkpoint_then_abort),
+        )
+        assert r_ok["done"] == [sid] and r_ok["failed"] == [] and len(plan_calls) == 1 and len(step2_calls) >= 2
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_clean_owner_hint_matches_live_portraits_before_expiry_sweep(pool, clean, settings, monkeypatch):
+    from datetime import timedelta
+    from hakoniwa import clock, portrait
+
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    monkeypatch.setattr(clock, "now", lambda *a, **kw: datetime(2026, 11, 14, 22, 10, tzinfo=JST))
+    hints = []
+    model = _llm([])
+
+    def capture(req):
+        for msg in json.loads(req.content)["messages"]:
+            hints.extend(re.findall(r"【录音主人背景线索】([^\n]+)", msg["content"]))
+        return model.handle_request(req)
+
+    async with pool.acquire() as conn:
+        await _seed(conn, sealer)
+        for age, kind, marker in [(14, "focus", "正好十四天"), (15, "state", "已经失效"),
+                                  (16, "focus", "旧焦点"), (60, "want", "长期想法"), (0, "health", "不可作线索")]:
+            await conn.execute("""INSERT INTO portrait_items(facet,text,quotes,status,seen_at,created_on)
+                                  VALUES ($1,$2,$3,'confirmed',$4,$4)""",
+                               kind, sealer.seal(marker), sealer.seal("[]"), DAY - timedelta(days=age))
+        items = await portrait.listing(conn, sealer, DAY)
+        assert {r["text"] for r in items} == {"正好十四天", "长期想法", "不可作线索"}
+        sessions = await review_hub.sync_recording_sessions(conn, sealer, settings, DAY)
+        sid = next(s["id"] for s in sessions if s["session_kind"] != "noise")
+        await review_hub.clean_recording_session(conn, sealer, settings, sid, llm_transport=httpx.MockTransport(capture))
+        assert hints and set(hints) == {"正好十四天；长期想法"}

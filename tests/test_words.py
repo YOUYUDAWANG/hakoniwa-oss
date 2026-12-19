@@ -41,7 +41,7 @@ def test_one_hand_has_one_name_however_it_is_written():
 
 def test_every_state_says_whether_it_waits_for_the_user_and_whether_it_is_over():
     awaiting = {k for k, v in words.DELIVERABLE_STATES.items() if v.awaiting}
-    assert awaiting == {"ready", "ready_unreviewed", "needs_fix", "conflict_blocked", "failed"}
+    assert awaiting == {"ready", "ready_unreviewed"}
     # 已上线、撤回了、不要了的算了结，不再当成「交回来等你看」的
     assert words.OPEN_STATES == set(words.DELIVERABLE_STATES) - {"deployed", "reverted", "discarded"}
     for state, w in words.DELIVERABLE_STATES.items():
@@ -53,23 +53,18 @@ def test_every_state_says_whether_it_waits_for_the_user_and_whether_it_is_over()
 def test_pages_do_not_keep_their_own_copies():
     space_api = (STATIC / "space" / "space-api.js").read_text(encoding="utf-8")
     drawer = (STATIC / "space" / "workshop-drawer.js").read_text(encoding="utf-8")
-    preview = (STATIC / "views" / "os-preview-win.js").read_text(encoding="utf-8")
-    curtain = (STATIC / "views" / "curtain-words.js").read_text(encoding="utf-8")
-    for name, src in (("space-api.js", space_api), ("workshop-drawer.js", drawer), ("os-preview-win.js", preview)):
+    for name, src in (("space-api.js", space_api), ("workshop-drawer.js", drawer)):
         assert "from '../words.js'" in src, f"{name} 没有从统一的表拿字"
     # 页面代码里不再写手的名字（新空间的 space-api.js 末尾有一段演示数据，不算）
-    for name, src in (("workshop-drawer.js", drawer), ("os-preview-win.js", preview), ("curtain-words.js", curtain)):
-        for label in set(words.HAND_LABELS.values()) | {"Codex CLI", "Codex 验证手"}:
-            assert f"'{label}'" not in src, f"{name} 里又写了一份手的名字：{label}"
+    for label in set(words.HAND_LABELS.values()) | {"Codex CLI", "Codex 验证手"}:
+        assert f"'{label}'" not in drawer, f"workshop-drawer.js 里又写了一份手的名字：{label}"
     assert "const HAND_LABELS" not in space_api and "function stateLabelOf" not in space_api
-    assert "CODER_HAND_LABELS" not in preview
     # 几个决定的按钮：从表里拿，不再有「合并上线 / 退回重改 / 丢弃分支」
-    for name, src in (("workshop-drawer.js", drawer), ("os-preview-win.js", preview)):
-        for key in ("merge", "revise", "discard"):
-            assert f"DELIVERABLE_ACTIONS.{key}" in src, f"{name} 的「{words.DELIVERABLE_ACTIONS[key]}」没有从表里拿"
-        body = src.split("\n\n", 1)[1]
-        for old in ("合并上线", "退回重改", "丢弃分支"):
-            assert old not in body, f"{name} 里还有旧说法：{old}"
+    for key in ("merge", "revise", "discard"):
+        assert f"DELIVERABLE_ACTIONS.{key}" in drawer, f"workshop-drawer.js 的「{words.DELIVERABLE_ACTIONS[key]}」没有从表里拿"
+    body = drawer.split("\n\n", 1)[1]
+    for old in ("合并上线", "退回重改", "丢弃分支"):
+        assert old not in body, f"workshop-drawer.js 里还有旧说法：{old}"
 
 
 def test_page_helpers_follow_the_same_rules_as_the_backend():
@@ -112,9 +107,8 @@ def test_checks_and_review_are_said_the_same_way_on_both_sides():
     assert got["review"] == [list(words.review_words(v, rv)) for v, rv in cases]
     assert got["checks"] == [words.checks_words(45), words.checks_words(3, 2), words.checks_words(0)]
     # 检查计数统一用这张表，不再各写「通过 N 项测试」「N 项通过 · 0 跳过」
-    for name in ("views/os-preview-win.js", "space/workshop-drawer.js"):
-        src = (STATIC / name).read_text(encoding="utf-8")
-        assert "checksWords(" in src and "项测试" not in src and "项通过 ·" not in src, name
+    src = (STATIC / "space/workshop-drawer.js").read_text(encoding="utf-8")
+    assert "checksWords(" in src and "项测试" not in src and "项通过 ·" not in src
 
 
 def test_each_step_has_both_ways_of_saying_it_and_pages_share_them():
@@ -132,11 +126,10 @@ def test_each_step_has_both_ways_of_saying_it_and_pages_share_them():
     assert "交回来了" in words.RUN_STEP_WORDS["completed"]["now"] and "交回来了" in words.RUN_STEP_WORDS["completed"]["log"]
     for key in ("test_gate_pass", "test_gate_fail", "review_missed", "review_done", "failed"):
         assert words.RUN_STEP_WORDS[key]["now"].rstrip("。") == words.RUN_STEP_WORDS[key]["log"], key
-    curtain = (STATIC / "views" / "curtain-words.js").read_text(encoding="utf-8")
     drawer = (STATIC / "space" / "workshop-drawer.js").read_text(encoding="utf-8")
-    assert "describeRunStep(" in curtain and "describeRunStep(" in drawer
-    for own in ("正在写代码", "正在改代码", "正在跑测试", "开始改", "检查过了：", "交回来了"):   # 两边都不再自己写步骤的句子
-        assert own not in curtain.split("\n\n", 1)[1] and own not in drawer, own
+    assert "describeRunStep(" in drawer
+    for own in ("正在写代码", "正在改代码", "正在跑测试", "开始改", "检查过了：", "交回来了"):   # 不再自己写步骤的句子
+        assert own not in drawer, own
     if shutil.which("node") is None:
         pytest.skip("要本机的 node")
     script = (

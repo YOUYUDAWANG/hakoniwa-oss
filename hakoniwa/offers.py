@@ -1,4 +1,4 @@
-"""助手的回答形式：一句话 + 最多三个能直接执行的选项（用户 2026-11-10 决定，docs/plans/nijika-music-options-20261110.md）。
+"""虹夏的回答形式：一句话 + 最多三个能直接执行的选项（用户 2026-11-10 决定，docs/plans/nijika-music-options-20261110.md）。
 
 选项是数据，不是文字：每个选项对应一个登记过的动作，网页端按动作名找到真正执行它的函数。
 没登记的动作、缺标签的选项在这里就丢掉，不交给网页；所以她给不出一个做不了的按钮。
@@ -16,6 +16,10 @@ from typing import Any
 import asyncpg
 
 from . import domains
+from .auth import Principal
+from .domain_action import ActionContext, ActionNotFound, flush_events_after_commit
+from .goal_step_actions import GOAL_STEP_UPDATE
+from .person_actions import PERSON_DONE_PROMISE, PERSON_LOG_CONTACT
 from .seal import Sealer
 
 MAX_OPTIONS = 3
@@ -122,14 +126,14 @@ async def mute(conn: asyncpg.Connection, kind: str, on: bool, who: str) -> None:
 
 
 async def held(conn: asyncpg.Connection, owner: str, kind: str, now: datetime) -> str:
-    """仅尊重用户显式点选的「别再提这个」静音；2026-11-23 取消连续忽略 3 次封 7 天的硬锁（年轮 ）。"""
+    """仅尊重用户显式点选的「别再提这个」静音；2026-11-23 取消连续忽略 3 次封 7 天的硬锁（年轮 ref）。"""
     if await conn.fetchval("SELECT value FROM settings WHERE key=$1", f"offers.mute.{kind}") == "on":
-        return "需求说明过别再提这个"
+        return "预期过别再提这个"
     return ""
 
 
 async def quiet(conn: asyncpg.Connection, owner: str, kind: str, now: datetime) -> str:
-    """仅尊重用户显式静音；2026-11-23 取消 10 分钟强制冷却与跨模块互斥锁（年轮 ）。"""
+    """仅尊重用户显式静音；2026-11-23 取消 10 分钟强制冷却与跨模块互斥锁（年轮 ref）。"""
     if kind not in UNSOLICITED:
         return ""
     return await held(conn, owner, kind, now)
@@ -397,7 +401,7 @@ async def execute_offer_action(
     if action not in ACTIONS or action.startswith("music."):
         raise OfferActionError("不支持这个顺手动作")
     act_actor = actor or owner
-    async with conn.transaction():
+    async with flush_events_after_commit(conn), conn.transaction():
         row = await conn.fetchrow("SELECT * FROM nijika_offers WHERE id=$1 AND owner=$2 FOR UPDATE", offer_id, owner)
         if row is None:
             raise LookupError("没有这条提议")
@@ -442,20 +446,19 @@ async def execute_offer_action(
 
         try:
             if action == "goal.step_done":
-                step_id = int(req_arg)
-                step_before = await conn.fetchrow("SELECT * FROM goal_steps WHERE id=$1 AND goal_id=$2 FOR UPDATE", step_id, target_id)
-                if step_before is None:
-                    raise OfferActionError("没有找到对应的子步骤")
-                if step_before["done"]:
-                    raise OfferActionError("这一步已经勾过了")
                 max_log_before = int(await conn.fetchval("SELECT coalesce(max(id), 0) FROM goal_logs WHERE goal_id=$1", target_id) or 0)
-                step_after = await domains._update_goal_step(conn, step_id, {"done": True}, today_, act_actor)  # noqa: SLF001
+                actx = ActionContext(caller="offer", principal=Principal(kind="owner", name=owner), today=today_, actor_override=act_actor)
+                res = await GOAL_STEP_UPDATE.run(
+                    conn, actx,
+                    {"step_id": req_arg, "expected_goal_id": target_id, "patch": {"done": True}, "require_undone": True},
+                )
+                step_after = res.data["step"]
                 new_log_id = await conn.fetchval(
                     "SELECT id FROM goal_logs WHERE goal_id=$1 AND id > $2 AND source='step' ORDER BY id DESC LIMIT 1",
                     target_id, max_log_before,
                 )
-                undo_spec = {"kind": "goal.step_done", "step_id": step_id, "log_id": int(new_log_id) if new_log_id else None}
-                summary = f"已勾掉步骤「{step_before['title'][:20]}」"
+                undo_spec = {"kind": "goal.step_done", "step_id": int(step_after["id"]), "log_id": int(new_log_id) if new_log_id else None}
+                summary = f"已勾掉步骤「{step_after['title'][:20]}」"
                 updated = {"step": step_after}
 
             elif action == "goal.log_progress":
@@ -514,46 +517,21 @@ async def execute_offer_action(
                 updated = {"journal": created}
 
             elif action == "person.log_contact":
-                p = await domains.get(conn, domains.COLLECTIONS["people"], target_id, sealer)
-                if not p:
-                    raise OfferActionError("没有找到这个人")
-                contact_kinds = {"消息", "电话", "见面", "邮件", "聊天", "通话", "微信", "LINE", "短信"}
-                if req_arg and req_arg not in contact_kinds:
-                    if "：" in req_arg or ":" in req_arg:
-                        sep = "：" if "：" in req_arg else ":"
-                        k_part, s_part = req_arg.split(sep, 1)
-                        k_clean = k_part.strip()
-                        c_kind = k_clean if k_clean in contact_kinds else "消息"
-                        c_summary = (s_part.strip() if k_clean in contact_kinds else req_arg)[:400]
-                    else:
-                        c_kind = "消息"
-                        c_summary = req_arg[:400]
-                else:
-                    c_kind = req_arg or "消息"
-                    c_summary = f"今天通过{c_kind}联系了{p['name']}"
-                created = await domains.create(
-                    conn, domains.COLLECTIONS["interactions"],
-                    {
-                        "person_id": target_id,
-                        "on_date": today_.isoformat(),
-                        "kind": c_kind,
-                        "summary": c_summary,
-                    },
-                    sealer, act_actor, "offer",
-                )
+                actx = ActionContext(caller="offer", principal=Principal(kind="owner", name=owner), today=today_, actor_override=act_actor, sealer=sealer)
+                res = await PERSON_LOG_CONTACT.run(conn, actx, {"person_id": target_id, "contact_arg": req_arg})
+                created = res.data["item"]
                 undo_spec = {"kind": "delete_row", "collection": "interactions", "row_id": created["id"]}
-                summary = f"已记下和{p['name']}的今日往来"
+                summary = f"已记下和{res.data['person_name']}的今日往来"
                 updated = {"interaction": created}
 
             elif action == "person.done_promise":
-                promise_id = int(req_arg)
-                pr = await domains.get(conn, domains.COLLECTIONS["promises"], promise_id, sealer)
-                if not pr or pr.get("person_id") != target_id:
-                    raise OfferActionError("没有找到这条约定")
-                if pr.get("done"):
-                    raise OfferActionError("这条约定已经标为完成了")
-                after = await domains.update(conn, domains.COLLECTIONS["promises"], promise_id, {"done": True}, sealer, actor=act_actor)
-                undo_spec = {"kind": "update_row", "collection": "promises", "row_id": promise_id, "data": {"done": False}}
+                actx = ActionContext(caller="offer", principal=Principal(kind="owner", name=owner), today=today_, actor_override=act_actor, sealer=sealer)
+                res = await PERSON_DONE_PROMISE.run(
+                    conn, actx,
+                    {"promise_id": req_arg, "expected_person_id": target_id, "done": True, "require_undone": True},
+                )
+                after = res.data["promise"]
+                undo_spec = {"kind": "update_row", "collection": "promises", "row_id": int(after["id"]), "data": {"done": False}}
                 summary = "已将约定标为兑现"
                 updated = {"promise": after}
 
@@ -585,7 +563,7 @@ async def execute_offer_action(
 
             else:
                 raise OfferActionError("未知动作")
-        except domains.Invalid as exc:
+        except (domains.Invalid, ActionNotFound) as exc:
             raise OfferActionError(str(exc)) from exc
 
         new_usage = {**usage, "domain": domain, "target_id": target_id, "undo": undo_spec, "undone": False}
@@ -593,15 +571,15 @@ async def execute_offer_action(
             "UPDATE nijika_offers SET outcome='adopted', action=$3, decided_at=now(), usage=$4 WHERE id=$1 AND owner=$2",
             offer_id, owner, action, new_usage,
         )
-        return {
-            "ok": True,
-            "needs_confirm": False,
-            "offer_id": offer_id,
-            "action": action,
-            "summary": summary,
-            "undoable": True,
-            "updated": updated,
-        }
+    return {
+        "ok": True,
+        "needs_confirm": False,
+        "offer_id": offer_id,
+        "action": action,
+        "summary": summary,
+        "undoable": True,
+        "updated": updated,
+    }
 
 
 async def undo_offer_action(
@@ -614,7 +592,7 @@ async def undo_offer_action(
 ) -> dict[str, Any]:
     """原地撤销刚才采纳的顺手动作（幂等校验，不跨用户越权）。"""
     act_actor = actor or owner
-    async with conn.transaction():
+    async with flush_events_after_commit(conn) as deferred, conn.transaction():
         row = await conn.fetchrow("SELECT * FROM nijika_offers WHERE id=$1 AND owner=$2 FOR UPDATE", offer_id, owner)
         if row is None:
             raise LookupError("没有这条提议")
@@ -628,12 +606,17 @@ async def undo_offer_action(
         kind = undo_spec.get("kind")
         if kind == "goal.step_done":
             step_id = int(undo_spec["step_id"])
-            await conn.execute(
-                "UPDATE goal_steps SET done=false, done_at=NULL, updated_at=now() WHERE id=$1",
+            gid = await conn.fetchval(
+                "UPDATE goal_steps SET done=false, done_at=NULL, updated_at=now() WHERE id=$1 RETURNING goal_id",
                 step_id,
             )
             if undo_spec.get("log_id"):
                 await domains.delete(conn, domains.COLLECTIONS["goal_logs"], int(undo_spec["log_id"]), actor=act_actor)
+            if gid is not None:
+                deferred.append(("resource_changed", {
+                    "collection": "goal_steps", "action": "goal_steps.update",
+                    "goal_id": int(gid), "step_id": step_id, "done": False,
+                }))
         elif kind == "delete_row":
             col = domains.get_collection(str(undo_spec["collection"]))
             await domains.delete(conn, col, int(undo_spec["row_id"]), actor=act_actor)
@@ -645,4 +628,4 @@ async def undo_offer_action(
 
         usage["undone"] = True
         await conn.execute("UPDATE nijika_offers SET usage=$3 WHERE id=$1 AND owner=$2", offer_id, owner, usage)
-        return {"ok": True, "already_undone": False, "offer_id": offer_id}
+    return {"ok": True, "already_undone": False, "offer_id": offer_id}

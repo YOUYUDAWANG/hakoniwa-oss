@@ -41,10 +41,11 @@ const version=e.snapshot().revision;assert.equal((await e.command('play',{songs:
   assert.equal(h.snapshot().queue[0].by,undefined);                       // 用户自己点的歌，带着标记进来也不算她排的
   listen(20);await h.command('next');
   assert.deepEqual({...reports[0],started_ms:0},{play_id:reports[0].play_id,song:{id:'a',title:'A',artist:'X',album:undefined,albumId:undefined,duration:100},
-    listened:20,position:20,duration:100,reason:'changed',resumed:false,queued_by:'user',started_by:'user',started_ms:0});
+    listened:20,position:20,duration:100,reason:'changed',resumed:false,queued_by:'user',started_by:'user',started_ms:0,
+    play_source:'',rec_batch:''});                                      // 没说是从哪儿点开的：留空，不猜
   assert.ok(reports[0].started_ms>0);
   listen(95);a.dispatchEvent(new Event('ended'));
-  assert.equal(reports.length,2);assert.equal(reports[1].reason,'ended');assert.equal(reports[1].position,100);assert.equal(reports[1].listened,95);
+  assert.equal(reports.length,2);assert.equal(reports[1].reason,'ended');assert.equal(reports[1].position,95);assert.equal(reports[1].listened,95);
   assert.equal(a.paused,true);                                           // 队列放完，停下
   await h.command('enqueue',{song:{id:'c',duration:100}},{by:'nijika'});h.flushSave();
   assert.equal(h.snapshot().queue[2].by,'nijika');                        // 她排的带标记
@@ -74,9 +75,53 @@ const version=e.snapshot().revision;assert.equal((await e.command('play',{songs:
   d.currentTime=0;await z.command('resume');z.flush();assert.equal(r4[0].resumed,false);
   d.currentTime=40;await z.command('resume');z.flush();assert.equal(r4[1].resumed,true);
   console.log('music engine: play history reports passed');
+
+// 这一听是从哪儿来的、属于她哪一批（迁移 208）：跟着歌进队列、存进本地、放完报上去
+{
+  const reports=[]; let n=0; const store={value:{},getItem(k){return this.value[k]??null},setItem(k,v){this.value[k]=v}};
+  const e=createMusicEngine({audio:new Audio(),storage:store,report:r=>reports.push(r),uid:()=>`p${++n}`});
+  // 电台推来的：服务端在歌上写了批次和来处，没说从哪一页点开 → 按来处算
+  await e.command('play',{songs:[{id:'r1',title:'R',duration:100,radioStation:'radar',recBatch:'b-radio',recSurface:'radio'},{id:'r2',duration:100,radioStation:'radar',recBatch:'b-radio',recSurface:'radio'}]});
+  assert.equal(e.snapshot().queue[0].playSource,'radio');
+  // 在电台里给一首在线歌换了音源：还是电台推来的这一首，来处和批次要留着，不然这次收听就对不上那批推荐
+  await e.command('replace_song',{targetId:'r2',song:{id:'r2-other-source',title:'R2',duration:101}});
+  const swapped=e.snapshot().queue.find(s=>s.id==='r2-other-source');
+  assert.deepEqual([swapped.playSource,swapped.recBatch,swapped.recSurface],['radio','b-radio','radio']);
+  assert.deepEqual([e.snapshot().queue[0].recBatch,e.snapshot().queue[0].recSurface],['b-radio','radio']);
+  // 页面点开的：页面标了来处就按页面的；标记留在队列里，刷新恢复后还在
+  await e.command('play',{songs:[{id:'l1',duration:100,playSource:'library'},{id:'s1',duration:100,playSource:'search',recBatch:'b-old',recSurface:'foryou_daily'}]});
+  assert.deepEqual(e.snapshot().queue.map(s=>s.playSource),['library','search']);   // 页面说了从哪儿点开的，就听页面的
+  assert.equal(e.snapshot().queue[1].recBatch,'b-old');                           // 批次照样带着，按批次对账不受影响
+  e.flushSave();
+  const restored=createMusicEngine({audio:new Audio(),storage:store,report:()=>{}});
+  assert.deepEqual(restored.snapshot().queue.map(s=>s.playSource),['library','search']);
+  // 她排进来接着放的（快放完时她续的，来处记的是 pick）：算她排的
+  await e.command('append_picks',{songs:[{id:'n1',duration:100,recBatch:'b-pick',recSurface:'pick'},{id:'n2',duration:100,recBatch:'b-nj',recSurface:'nijika'}]},{by:'nijika'});
+  assert.deepEqual(e.snapshot().queue.slice(-2).map(s=>s.playSource),['nijika','nijika']);
+  // 来路不对的值不进队列：不是文字、太长都收掉
+  await e.command('enqueue',{song:{id:'x1',duration:100,recBatch:{bad:1},recSurface:42,playSource:['no']}});
+  const bad=e.snapshot().queue.find(s=>s.id==='x1');
+  assert.equal(bad.recBatch,undefined);assert.equal(bad.recSurface,undefined);assert.equal(bad.playSource,undefined);
+  // 切歌时报上去：来处和批次原样带回（正在放的 l1 是从曲库点开的）
+  const a=e.audio;a.currentTime=0;a.dispatchEvent(new Event('timeupdate'));
+  for(let t=1;t<=30;t++){a.currentTime=t;a.dispatchEvent(new Event('timeupdate'));}
+  await e.command('next');
+  const last=reports[reports.length-1];
+  assert.equal(last.song.id,'l1');
+  assert.deepEqual([last.play_source,last.rec_batch],['library','']);
+  // 老版本存下的队列里没有这些标记：照常能放，报上去的是空串
+  const old=[];const o=createMusicEngine({audio:new Audio(),storage:{getItem:(k)=>k==='hakoniwa.music.v1'?JSON.stringify({queue:[{id:'o1',title:'O',duration:100}],index:0,position:0}):null,setItem(){}},report:r=>old.push(r),uid:()=>'p-old'});
+  assert.equal(o.current().id,'o1');
+  await o.command('resume');                                            // 刷新后是停着的，像平时一样点一下播放
+  const b=o.audio;b.currentTime=0;b.dispatchEvent(new Event('timeupdate'));
+  for(let t=1;t<=30;t++){b.currentTime=t;b.dispatchEvent(new Event('timeupdate'));}
+  o.flush();                                                            // 听了一会儿关掉页面
+  assert.equal(old.length,1);
+  assert.deepEqual([old[0].play_source,old[0].rec_batch],['','']);       // 老队列里没有这些标记：报空串，后端照样收
+}
 }
 
-// 助手接着排歌（2026-11-10）：空队列时也可正常排队待播（不自动起播）；区分 user 与 nijika 标记，单次不截断 20 首
+// 虹夏接着排歌（2026-11-10）：空队列时也可正常排队待播（不自动起播）；区分 user 与 nijika 标记，单次不截断 20 首
 {
   const a=new Audio(),h=createMusicEngine({audio:a});
   const emptyRes=await h.command('append_picks',{songs:[{id:'p0'}]},{by:'nijika'});
@@ -240,7 +285,7 @@ const version=e.snapshot().revision;assert.equal((await e.command('play',{songs:
 }
 
 {
-  // 2026-11-12 队列里调顺序：只动还没放的，谁排的标记跟着歌走；放过的、正在放的挪不动
+  // 播放列表里拖拽调顺序：谁排的标记跟着歌走，跨当前播放位置挪动时自动同步当前播放索引不打断播放
   const a=new Audio(),h=createMusicEngine({audio:a});
   await h.command('play',{songs:[{id:'u1'},{id:'u2'},{id:'u3'},{id:'u4'}],index:1});
   await h.command('append_picks',{songs:[{id:'p1'}]},{by:'nijika'});
@@ -248,9 +293,70 @@ const version=e.snapshot().revision;assert.equal((await e.command('play',{songs:
   assert.deepEqual(h.snapshot().queue.map(s=>s.id+(s.by?'*':'')),['u1','u2','p1*','u3','u4']);assert.equal(h.current().id,'u2');
   await h.command('move',{from:2,to:4});
   assert.deepEqual(h.snapshot().queue.map(s=>s.id),['u1','u2','u3','u4','p1']);
-  for(const bad of [{from:0,to:3},{from:3,to:1},{from:1,to:3},{from:9,to:2},{from:2,to:2},{from:'x',to:3}])await h.command('move',bad);
+  // 把前面放过的 u1 挪到 u2 后面：正在放的 u2 索引从 1 变成 0，播放不中断
+  await h.command('move',{from:0,to:2});
+  assert.deepEqual(h.snapshot().queue.map(s=>s.id),['u2','u3','u1','u4','p1']);assert.equal(h.current().id,'u2');assert.equal(h.snapshot().index,0);
+  await h.command('move',{from:2,to:0});
+  assert.deepEqual(h.snapshot().queue.map(s=>s.id),['u1','u2','u3','u4','p1']);assert.equal(h.current().id,'u2');assert.equal(h.snapshot().index,1);
+  for(const bad of [{from:-1,to:2},{from:9,to:2},{from:2,to:2},{from:'x',to:3}])await h.command('move',bad);
   assert.deepEqual(h.snapshot().queue.map(s=>s.id),['u1','u2','u3','u4','p1']);assert.equal(h.current().id,'u2');assert.equal(a.paused,false);
   console.log('music engine: queue reorder passed');
+}
+
+// 2026-11-26：有状态的随机播放开关（开启打乱后续、关闭原地恢复原专辑/列表顺序且不打断当前歌）、play_now 插队不清空列表、replace_song 原地换源、previous 一键回上一首
+{
+  const a = new Audio();
+  const h = createMusicEngine({ audio: a });
+  const album = ['a1', 'a2', 'a3', 'a4', 'a5', 'a6'].map((id) => ({
+    id, title: id, artistId: 'ar-1', onlineAlbumId: 'qq:alb1', onlineCover: 'online:qq:alb1', duration: 180,
+  }));
+  await h.command('play', { songs: album, index: 1 });
+  assert.equal(h.current().artistId, 'ar-1');
+  assert.equal(h.current().onlineAlbumId, 'qq:alb1');
+  assert.equal(h.current().onlineCover, 'online:qq:alb1');
+  assert.equal(h.meta().shuffled, false);
+
+  // 开启随机播放：当前歌及已放过的保持原位，状态变为 shuffled=true；切一首再关闭随机，立即恢复原列表顺序且不重新 load 当前歌
+  await h.command('shuffle');
+  assert.equal(h.meta().shuffled, true);
+  assert.equal(h.current().id, 'a2');
+  await h.command('next');
+  const playingBeforeUnshuffle = h.current().id;
+  let loads = 0;
+  const origLoad = a.load.bind(a);
+  a.load = () => { loads++; origLoad(); };
+  await h.command('shuffle');
+  assert.equal(h.meta().shuffled, false);
+  assert.equal(h.current().id, playingBeforeUnshuffle, '关闭随机播放不得打断当前正在放的歌');
+  assert.equal(loads, 0, '关闭随机播放不得触发音频重载');
+  assert.deepEqual(h.snapshot().queue.map((s) => s.id), ['a1', 'a2', 'a3', 'a4', 'a5', 'a6'], '关闭随机播放后完整恢复原专辑曲序');
+
+  // 点击专辑「随机」直接带 shuffled=true + unshuffledSongs 入队，关闭随机同样恢复原专辑顺序
+  await h.command('play', { songs: [...album].reverse(), shuffled: true, unshuffledSongs: album, index: 0 });
+  assert.equal(h.meta().shuffled, true);
+  assert.equal(h.current().id, 'a6');
+  await h.command('shuffle');
+  assert.equal(h.meta().shuffled, false);
+  assert.deepEqual(h.snapshot().queue.map((s) => s.id), ['a1', 'a2', 'a3', 'a4', 'a5', 'a6']);
+  assert.equal(h.current().id, 'a6');
+  assert.equal(h.snapshot().index, 5);
+
+  // 搜索点单首 play_now：插到当前播放位置后立即播放，绝不清空原有播放列表
+  await h.command('jump', { index: 1 }); // 当前 a2
+  await h.command('play_now', { song: { id: 'online:qq:new1', title: '搜到的新歌' } });
+  assert.equal(h.current().id, 'online:qq:new1');
+  assert.deepEqual(h.snapshot().queue.map((s) => s.id), ['a1', 'a2', 'online:qq:new1', 'a3', 'a4', 'a5', 'a6']);
+
+  // 切源 replace_song：原地替换目标曲目版本，不清空播放列表
+  await h.command('replace_song', { targetId: 'online:qq:new1', song: { id: 'online:kuwo:new1', title: '搜到的新歌（酷我源）' } });
+  assert.equal(h.current().id, 'online:kuwo:new1');
+  assert.deepEqual(h.snapshot().queue.map((s) => s.id), ['a1', 'a2', 'online:kuwo:new1', 'a3', 'a4', 'a5', 'a6']);
+
+  // previous：哪怕已经播放超过 3 秒，只要前面有上一首，点一下直接回上一首（不再卡在当前歌开头）
+  a.currentTime = 42;
+  await h.command('previous');
+  assert.equal(h.current().id, 'a2');
+  console.log('music engine: stateful shuffle, play_now, replace_song and direct previous passed');
 }
 
 {
@@ -267,7 +373,7 @@ const version=e.snapshot().revision;assert.equal((await e.command('play',{songs:
   assert.equal(h.current().id,'a');assert.equal(h.snapshot().sleep,null);assert.equal(h.snapshot().status,'paused');   // 没有接下一首
   await h.command('sleep',{minutes:30});await h.command('sleep',{});assert.equal(h.snapshot().sleep,null);              // 取消
   await h.command('sleep',{minutes:-3});assert.equal(h.snapshot().sleep,null);
-  // 用户点了「让助手挑着放」：歌带她的标记，播放算用户点的
+  // 用户点了「让虹夏挑着放」：歌带她的标记，播放算用户点的
   const reports=[];const b=new Audio(),g=createMusicEngine({audio:b,report:r=>reports.push(r)});
   await g.command('play',{songs:[{id:'p1',duration:100,why:'开场'},{id:'p2',duration:100}],mark:'nijika'});
   assert.deepEqual(g.snapshot().queue.map(s=>[s.id,s.by,s.why]),[['p1','nijika','开场'],['p2','nijika',undefined]]);
@@ -279,7 +385,7 @@ const version=e.snapshot().revision;assert.equal((await e.command('play',{songs:
 // 看 MV（2026-11-16）：音频暂停、改看 MV 时，看了的秒数记到这首这一次播放上；看完了换歌时记成放完
 {
   const reports=[], scrobbled=[]; const a=new Audio();
-  const m=createMusicEngine({audio:a,report:r=>reports.push(r),scrobble:id=>scrobbled.push(id)});
+  const m=createMusicEngine({audio:a,report:r=>reports.push(r),scrobble:s=>scrobbled.push(s.id)});
   await m.command('play',{songs:[{id:'v',duration:200},{id:'w',duration:200},{id:'z',duration:200}]});
   a.currentTime=0;a.dispatchEvent(new Event('timeupdate'));for(let t=1;t<=10;t++){a.currentTime=t;a.dispatchEvent(new Event('timeupdate'));}
   await m.command('pause');
@@ -299,7 +405,34 @@ const version=e.snapshot().revision;assert.equal((await e.command('play',{songs:
   console.log('music engine: MV watch time credited to the play');
 }
 
-// Safari 估错 Ogg 时长时用曲库秒数，并回调催 WebM（）
+// 本地歌目录时长过期时，不能在半途被在线流的补偿逻辑切掉。
+for (const suffix of ['flac','mp3','m4a']) {
+  const a = new Audio(), h = createMusicEngine({audio:a});
+  await h.command('play',{songs:[{id:'edit',duration:100,suffix},{id:'next'}]});
+  a.duration=200;
+  assert.equal(h.snapshot().duration,200);
+  await h.command('seek',{seconds:140});
+  a.dispatchEvent(new Event('timeupdate')); a.dispatchEvent(new Event('waiting'));
+  assert.equal(a.currentTime,140); assert.equal(h.current().id,'edit');
+  a.dispatchEvent(new Event('ended')); assert.equal(h.current().id,'next');
+}
+// Reproduce a FLAC reporting ~4:53 at the end of a ~4:42 song.
+{
+  const a = new Audio(), reports = [];
+  a.duration = 282.293333;
+  const h = createMusicEngine({audio: a, report: (r) => reports.push(r)});
+  await h.command('play', {songs: [{id: 'flac-late-clock', duration: 282.29, suffix: 'flac'}]});
+  a.currentTime = 293.04;
+  a.dispatchEvent(new Event('timeupdate'));
+  assert.equal(h.progress().time, a.duration);
+  assert.equal(h.progress().position, a.duration);
+  assert.equal(h.snapshot().position, a.duration);
+  assert.equal(h.snapshot().duration, a.duration);
+  a.dispatchEvent(new Event('ended'));
+  assert.equal(reports.at(-1).position, 293.04); // Keep diagnostic end position.
+}
+
+// Safari 估错 Ogg 时长时用曲库秒数，并回调催 WebM（ref）
 {
   const suspects=[]; const a=new Audio(); a.duration=266;
   const h=createMusicEngine({audio:a,onSuspectDuration:(song,got,want)=>suspects.push({id:song.id,got,want})});
@@ -497,4 +630,76 @@ const version=e.snapshot().revision;assert.equal((await e.command('play',{songs:
     if (prevSess === undefined) delete globalThis.sessionStorage; else globalThis.sessionStorage = prevSess;
     if (prevLoc === undefined) delete globalThis.localStorage; else globalThis.localStorage = prevLoc;
   }
+}
+
+// 整专顺播保留 MC，开启随机时把 MC 从后续队列踢掉；关闭随机后恢复完整专辑顺序
+{
+  const { isNonSongTrack } = await import('../hakoniwa/static/space/music-library-list.js');
+  const a = new Audio();
+  const eng = createMusicEngine({ audio: a, shouldExcludeOnShuffle: isNonSongTrack });
+  const album = [
+    { id: 's1', title: 'シリウスの心臓', duration: 299 },
+    { id: 'mc1', title: 'MC1', duration: 126 },
+    { id: 's2', title: '霞がついてくる', duration: 240 },
+    { id: 'mc2', title: 'MC12I SCREAM LIVE', duration: 264 },
+    { id: 's3', title: 'ラピスのお人形', duration: 250 },
+  ];
+  await eng.command('play', { songs: album, index: 0 });
+  assert.deepEqual(eng.snapshot().queue.map((s) => s.id), ['s1', 'mc1', 's2', 'mc2', 's3'], '整专顺序播放保留 MC');
+
+  await eng.command('shuffle');
+  const shufIds = eng.snapshot().queue.map((s) => s.id);
+  assert.equal(shufIds[0], 's1');
+  assert.deepEqual(shufIds.slice(1).sort(), ['s2', 's3'], '开启随机后后续队列踢掉 MC');
+
+  // 随机状态下续加载分页也过滤掉 MC
+  await eng.command('extend', {
+    songs: [{ id: 'mc3', title: 'MC3', duration: 90 }, { id: 's4', title: '帰り路', duration: 260 }],
+    scatter: true,
+  });
+  assert.equal(eng.snapshot().queue.some((s) => s.id === 'mc3'), false, '随机续加不得混入 MC');
+  assert.equal(eng.snapshot().queue.some((s) => s.id === 's4'), true);
+
+  // 关闭随机恢复完整专辑顺序（MC 回到原位）
+  await eng.command('shuffle');
+  const restoredIds = eng.snapshot().queue.map((s) => s.id);
+  assert.deepEqual(restoredIds.slice(0, 5), ['s1', 'mc1', 's2', 'mc2', 's3'], '关闭随机恢复整专顺序含 MC');
+  console.log('music engine: shuffle excludes MC/non-songs while preserving sequential album order passed');
+}
+
+// A large browser estimate or stale queue duration must never replace verified
+// source samples, and the reply for the previous song can't change this song.
+{
+ const a = new Audio(), probes = new Map(), suspects = [];
+ const h = createMusicEngine({audio:a, sourceDurationFor: s => new Promise(resolve => probes.set(s.id, resolve)),
+   onSuspectDuration:(s,got,expected)=>suspects.push([s.id,got,expected])});
+ await h.command('play', {songs:[{id:'previous',suffix:'flac',duration:99},{id:'opus-source',suffix:'opus',duration:0}]});
+ await h.command('next');
+ a.duration=1695.42;
+ probes.get('previous')({seconds:99,source:'audio_stream'});
+ await new Promise(r=>setTimeout(r,0));
+ assert.equal(h.snapshot().duration,1695.42);
+ probes.get('opus-source')({seconds:320.329,source:'audio_stream'});
+ await new Promise(r=>setTimeout(r,0));
+ assert.equal(h.snapshot().duration,320.329);
+ assert.deepEqual(suspects,[['opus-source',1695.42,320.329]]);
+}
+
+// An explicit Play Next stays next when toggling shuffle off, even after reload.
+{
+  const store={value:{},getItem(k){return this.value[k]??null},setItem(k,v){this.value[k]=v}};
+  const engine=createMusicEngine({audio:new Audio(),storage:store});
+  await engine.command('play',{songs:['a','b','c'].map(id=>({id}))});
+  await engine.command('shuffle');
+  await engine.command('play_next',{song:{id:'picked'}});
+  assert.equal(engine.snapshot().queue[1].id,'picked');
+  await engine.command('enqueue',{song:{id:'tail'}});
+  engine.flushSave();
+  const restored=createMusicEngine({audio:new Audio(),storage:store});
+  await restored.command('play_next',{song:{id:'last-pick'}});
+  await restored.command('shuffle');
+  assert.deepEqual(restored.snapshot().queue.map(song=>song.id),['a','last-pick','picked','b','c','tail']);
+  assert.equal(restored.current().id,'a');
+  await restored.command('next');
+  assert.equal(restored.current().id,'last-pick');
 }

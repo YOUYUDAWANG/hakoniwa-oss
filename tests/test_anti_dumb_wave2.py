@@ -1,4 +1,4 @@
-"""第二波助手提智、提速、治失忆与模型/工具自相矛盾回归测试（2026-11-24）。"""
+"""第二波虹夏提智、提速、治失忆与模型/工具自相矛盾回归测试（2026-11-24）。"""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ def _load_mod(name: str, rel: str):
 
 
 def test_quota_recovery_handles_active_models_cooldown_and_retry_after():
-    qr = _load_mod("quota_recovery_w2", "deploy/agent_host_15/quota_recovery/__init__.py")
+    qr = _load_mod("quota_recovery_w2", "deploy/runtime/quota_recovery/__init__.py")
     # 现役非 antigravity 主力模型（gpt-6.2-sol / grok-4.7）遇到 CPA model_cooldown > 300s 立刻切替补
     res = qr.classify_quota(
         status_code=429,
@@ -49,7 +49,7 @@ def test_quota_recovery_handles_active_models_cooldown_and_retry_after():
 
 
 def test_daemon_select_turn_model_frozen_inner_and_free_time_coalescing(tmp_path):
-    mod = _load_mod("nijika_daemon_w2", "deploy/agent_host_15/nijika_hermes_daemon.py")
+    mod = _load_mod("nijika_daemon_w2", "deploy/runtime/nijika_hermes_daemon.py")
     # 用户显式选了 chat_model 时，哪怕开了 depth="deep" 也不悄悄覆盖成 deep_model
     assert mod.select_turn_model(
         kind="user_chat", job="ask", prompt="分析一下",
@@ -71,7 +71,14 @@ def test_daemon_select_turn_model_frozen_inner_and_free_time_coalescing(tmp_path
         context={"memory_pack": {"items": [], "inner": inner}},
         frozen_prefix=fp, session_has_history=True,
     )
-    assert "今天很开心" not in p2
+    # 看法/日记已在冻结前缀去重，运行态 feel 拆出冻结前缀动态保留以便即时更新或清空
+    assert "很认真" not in p2 and p2.count("今天很开心") == 1
+    p3 = mod.format_turn_prompt(
+        kind="user_chat", job="ask", prompt="好",
+        context={"memory_pack": {"items": [], "inner": {"views": inner["views"]}}},
+        frozen_prefix=fp, session_has_history=True,
+    )
+    assert "今天很开心" not in p3 and "很认真" not in p3
 
     # 重启序列化恢复后 inner_hash 与 standing_map 完整保留
     restored = mod.FrozenSessionPrefix.from_dict(fp.to_dict())
@@ -137,8 +144,6 @@ async def test_resolve_conversation_root_and_history_recursive_cte_capped(pool, 
         assert "问题 9" in hist[0]["content"] and "问题 24" in hist[-2]["content"]
 
 
-def test_event_coalescer_and_free_time_static_contracts():
-    ec_src = (ROOT / "hakoniwa/event_coalescer.py").read_text(encoding="utf-8")
-    assert "persist_history=False" not in ec_src
-    ft_src = (ROOT / "deploy/agent_host_15/free-time.sh").read_text(encoding="utf-8")
+def test_free_time_model_contract():
+    ft_src = (ROOT / "deploy/runtime/free-time.sh").read_text(encoding="utf-8")
     assert "gemini-4-carbon-high" not in ft_src

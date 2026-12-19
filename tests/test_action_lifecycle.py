@@ -29,17 +29,18 @@ def test_verify_phase_maps_pending_and_success():
 
 
 def test_refuse_done_on_tool_ok_self_report():
-    """Wave B 解绑：不再靠关键词正则猜测拦人，非空依据记为 external_state，显式传入尊重调用方。"""
+    """证据分层诚实化：无真实回执且无外部凭据 refs 时如实记为 self_report，有实证才记 external_state。"""
     assert action_lifecycle.infer_evidence_class("") == "tool_ok"
-    assert action_lifecycle.infer_evidence_class("我亲自测完了") == "external_state"
-    assert action_lifecycle.infer_evidence_class(" ", "user_goal") == "user_goal"
+    assert action_lifecycle.infer_evidence_class("我亲自测完了") == "self_report"
+    assert action_lifecycle.infer_evidence_class("我亲自测完了", has_external_proof=True) == "external_state"
+    assert action_lifecycle.infer_evidence_class("年轮记录 产物记录", "user_goal") == "user_goal"
     assert action_lifecycle.refuse_done_without_world_evidence("done", "tool_ok") is None
     assert action_lifecycle.refuse_done_without_world_evidence("done", "external_state") is None
 
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_butler_rejects_tool_ok_as_done(pool, clean, settings, file_receipt):
-    """Wave B 解绑：无文件哈希回执的非箱庭/自定义派活也能凭助手的实测依据结案，但仍拒收空依据与串单引用。"""
+    """无文件哈希回执且无 refs 时如实落为 self_report；挂载真实回执后升级为 external_state。"""
     seal = Sealer(settings.seal_key.get_secret_value())
     brain, _ = await make_brain(pool, settings, FakeLLM())
     async with pool.acquire() as c:
@@ -53,12 +54,16 @@ async def test_butler_rejects_tool_ok_as_done(pool, clean, settings, file_receip
         with pytest.raises(items.ItemError, match="另一张"):
             await items.butler_verify_dispatch(c, brain.env(), iid, "done", "已打开", "核对文件",
                                                refs=[{"kind": "report", "item_id": iid + 1}])
+        self_checked = await items.butler_verify_dispatch(c, brain.env(), iid, "done", "已自述核对", "看了一下输出")
+        assert self_checked["action"]["verification"]["evidence_class"] == "self_report"
+        assert self_checked["exec"]["has_receipt"] is False
         parsed = actions.parse({"type": "dispatch", "project": "隔离", "task": "交文件", **file_receipt})
         await items.attach_verify_spec(c, iid, parsed["verify_spec"])
         for _ in range(2):
             checked = await items.butler_verify_dispatch(c, brain.env(), iid, "done", "已打开", "核对约定文件")
             assert checked["exec"]["verify_phase"] == "success"
-        assert await c.fetchval("SELECT count(*) FROM row_history WHERE row_id=$1 AND actor='butler:verify'", iid) == 1
+            assert checked["action"]["verification"]["evidence_class"] == "external_state"
+        assert await c.fetchval("SELECT count(*) FROM row_history WHERE row_id=$1 AND actor='butler:verify'", iid) == 2
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -97,7 +102,7 @@ async def test_verify_writes_back_to_concern(pool, clean, settings, file_receipt
             status="accepted", exec_={"state": "needs_review", **file_receipt}, concern_key="c:phase4a",
         )
         await items.butler_verify_dispatch(
-            c, brain.env(), iid, "done", "挂念已同步", "年轮  与 hand_report 一致",
+            c, brain.env(), iid, "done", "挂念已同步", "年轮 ref 与 hand_report 一致",
             evidence_class="user_goal",
         )
         row = await c.fetchrow("SELECT view, status FROM concerns WHERE key=$1", "c:phase4a")

@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="zh-CN" data-appearance="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="referrer" content="same-origin">
+  <title>情境器物 · 箱庭</title>
+  <link rel="stylesheet" href="./ephemeral.css">
+</head>
+<body>
+  <header class="ep-bar">
+    <div class="ep-bar-left">
+      <button id="rail-toggle" class="ep-pill ep-mobile-only" type="button" aria-expanded="false" aria-controls="rail">
+        <span class="ep-ico-menu" aria-hidden="true"></span>
+        <span>章节</span>
+        <span id="mobile-count" class="ep-num">0</span>
+      </button>
+      <a class="ep-back" href="/#/space/sanctuary">箱庭</a>
+      <span class="ep-sep" aria-hidden="true">/</span>
+      <h1 class="ep-brand">情境器物</h1>
+    </div>
+    <div class="ep-bar-right">
+      <span id="mode-pill" class="ep-mode-pill" role="status">正在连接自留地…</span>
+      <button id="theme-toggle" class="ep-pill" type="button" aria-pressed="false" aria-label="切换深浅外观">浅色</button>
+      <button id="spawn-open" class="ep-pill ep-primary" type="button">新开一章</button>
+    </div>
+  </header>
+
+  <div id="demo-note" class="ep-demo-note" hidden>
+    <p id="demo-copy" role="status"></p>
+    <div class="ep-demo-actions">
+      <a id="demo-login" class="ep-pill ep-accent-soft" href="/" target="_blank" rel="noopener" hidden>登录箱庭</a>
+      <button id="retry-online" class="ep-pill ep-quiet" type="button">重新连接</button>
+    </div>
+  </div>
+
+  <div id="anchor-banner" class="ep-anchor-banner" hidden>
+    <div class="ep-anchor-copy">
+      <span class="ep-tag">事项锚点</span>
+      <strong id="anchor-banner-title"></strong>
+      <span id="anchor-banner-meta" class="ep-muted"></span>
+    </div>
+    <div class="ep-anchor-acts">
+      <button id="anchor-spawn-btn" class="ep-pill ep-primary" type="button">为这件事生成器物</button>
+      <button id="anchor-dismiss-btn" class="ep-pill ep-quiet" type="button">收起</button>
+    </div>
+  </div>
+
+  <div class="ep-shell">
+    <div id="rail-backdrop" class="ep-backdrop" hidden></div>
+    <aside id="rail" class="ep-rail" aria-label="器物章节目录">
+      <div class="ep-rail-mobile-head ep-mobile-only">
+        <strong>章节目录</strong>
+        <button id="rail-close" class="ep-pill ep-quiet" type="button">关闭</button>
+      </div>
+      <section class="ep-group" aria-labelledby="active-heading">
+        <div class="ep-group-head">
+          <h2 id="active-heading">正在用</h2>
+          <span id="active-count" class="ep-num ep-muted">0</span>
+        </div>
+        <div id="active-list" class="ep-list"></div>
+      </section>
+      <section class="ep-group" aria-labelledby="archived-heading">
+        <div class="ep-group-head">
+          <h2 id="archived-heading">已折档的章节</h2>
+          <span id="archived-count" class="ep-num ep-muted">0</span>
+        </div>
+        <div id="archived-list" class="ep-list"></div>
+      </section>
+    </aside>
+
+    <main class="ep-stage" aria-label="器物运行舞台">
+      <div id="selection-note" class="ep-selection-note" hidden>
+        <span id="selection-status" role="status"></span>
+        <button id="selection-retry" class="ep-pill ep-quiet" type="button" hidden>重试打开章节</button>
+      </div>
+      <header id="stage-head" class="ep-stage-head" hidden>
+        <div class="ep-stage-ident">
+          <div class="ep-stage-title-row">
+            <h2 id="stage-title" class="ep-stage-title" tabindex="-1"></h2>
+            <span id="stage-version" class="ep-ver ep-num"></span>
+            <span id="stage-form-tag" class="ep-tag"></span>
+          </div>
+          <div id="stage-meta" class="ep-stage-meta"></div>
+        </div>
+        <div id="stage-actions" class="ep-stage-actions">
+          <span id="save-state" class="ep-save-state" aria-live="polite"></span>
+          <button id="evolve-btn" class="ep-pill" type="button">调整结构</button>
+          <button id="revert-btn" class="ep-pill ep-quiet" type="button" hidden>退回上一版</button>
+          <button id="fold-btn" class="ep-pill ep-accent-soft" type="button">这一章结束了 · 折进日页</button>
+          <button id="reopen-btn" class="ep-pill ep-primary" type="button" hidden>用这件骨架开新的一章</button>
+        </div>
+      </header>
+
+      <div id="archive-banner" class="ep-banner ep-banner-archived" hidden>
+        <div class="ep-banner-main">
+          <strong id="archive-banner-lead"></strong>
+          <p id="archive-banner-note" class="ep-banner-note" hidden></p>
+          <p id="archive-banner-summary" class="ep-banner-sub" hidden></p>
+        </div>
+      </div>
+
+      <div id="expired-banner" class="ep-banner ep-banner-expired" hidden>
+        <span id="expired-banner-text"></span>
+        <button id="expired-fold-btn" class="ep-pill ep-accent-soft" type="button">顺手折进日页</button>
+      </div>
+
+      <div id="stage-frame-wrap" class="ep-frame-wrap">
+        <iframe id="instrument-frame" class="ep-frame" sandbox="allow-scripts" referrerpolicy="no-referrer" title="情境器物沙盒舞台"></iframe>
+        <div id="stage-empty" class="ep-empty" hidden>
+          <h2>选一件情境器物，或直接新开一章</h2>
+          <div id="starter-grid" class="ep-starter-grid"></div>
+        </div>
+      </div>
+
+      <div id="talk-bar" class="ep-talk-bar" hidden>
+        <div class="ep-talk-copy">
+          <span class="ep-tag">带回对话</span>
+          <span id="talk-text"></span>
+        </div>
+        <div class="ep-talk-acts">
+          <button id="talk-copy" class="ep-pill" type="button">复制</button>
+          <a class="ep-pill ep-primary ep-link-pill" href="/#/space/talk">去对话</a>
+          <button id="talk-close" class="ep-pill ep-quiet" type="button">收起</button>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- 新开一章 -->
+  <dialog id="spawn-dialog" class="ep-dialog" aria-labelledby="spawn-title">
+    <form id="spawn-form" method="dialog" class="ep-dialog-inner">
+      <header class="ep-dialog-head">
+        <h2 id="spawn-title">新开一章</h2>
+        <button class="ep-pill ep-quiet ep-close-btn" type="button" data-close-dialog="spawn-dialog" aria-label="关闭">×</button>
+      </header>
+      <div class="ep-dialog-body">
+        <div class="ep-field">
+          <span class="ep-label">形态</span>
+          <div id="spawn-forms" class="ep-form-picker" role="radiogroup" aria-label="器物形态"></div>
+        </div>
+        <div class="ep-preset-row">
+          <span class="ep-label">情境样例</span>
+          <div id="spawn-presets" class="ep-chip-row"></div>
+        </div>
+        <div class="ep-grid-2">
+          <label class="ep-field">
+            <span class="ep-label">标题</span>
+            <input id="spawn-name" type="text" maxlength="80" required placeholder="例如：下北泽与代代木租房比较">
+          </label>
+          <label class="ep-field">
+            <span class="ep-label">自然止期</span>
+            <div class="ep-date-row">
+              <input id="spawn-expires" type="date">
+              <div class="ep-quick-days">
+                <button type="button" class="ep-mini-chip" data-add-days="3">+3天</button>
+                <button type="button" class="ep-mini-chip" data-add-days="7">+7天</button>
+                <button type="button" class="ep-mini-chip" data-add-days="14">+14天</button>
+              </div>
+            </div>
+          </label>
+        </div>
+        <label class="ep-field">
+          <span class="ep-label">短期情境（可选）</span>
+          <input id="spawn-situation" type="text" maxlength="200" placeholder="这件器物只陪你解决哪一件具体的小事">
+        </label>
+        <div id="spawn-anchor-box" class="ep-anchor-inline" hidden>
+          <span class="ep-tag">已锚定事项</span>
+          <span id="spawn-anchor-label"></span>
+          <button id="spawn-anchor-clear" type="button" class="ep-mini-chip">解除</button>
+        </div>
+        <div id="spawn-config-editor" class="ep-config-editor"></div>
+      </div>
+      <footer class="ep-dialog-foot">
+        <button class="ep-pill ep-quiet" type="button" data-close-dialog="spawn-dialog">取消</button>
+        <button id="spawn-submit" class="ep-pill ep-primary" type="submit">生成并打开</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- 原地调整结构 -->
+  <dialog id="evolve-dialog" class="ep-dialog" aria-labelledby="evolve-title">
+    <form id="evolve-form" method="dialog" class="ep-dialog-inner">
+      <header class="ep-dialog-head">
+        <div>
+          <h2 id="evolve-title">调整结构</h2>
+          <p id="evolve-sub" class="ep-dialog-sub">保存为新版本，已拖动的坐标、卡壳钉与挑选记录完整保留。</p>
+        </div>
+        <button class="ep-pill ep-quiet ep-close-btn" type="button" data-close-dialog="evolve-dialog" aria-label="关闭">×</button>
+      </header>
+      <div class="ep-dialog-body">
+        <label class="ep-field">
+          <span class="ep-label">标题</span>
+          <input id="evolve-name" type="text" maxlength="80" required>
+        </label>
+        <div id="evolve-config-editor" class="ep-config-editor"></div>
+      </div>
+      <footer class="ep-dialog-foot">
+        <button class="ep-pill ep-quiet" type="button" data-close-dialog="evolve-dialog">取消</button>
+        <button id="evolve-submit" class="ep-pill ep-primary" type="submit">更新为下一版</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- 折进日页 -->
+  <dialog id="fold-dialog" class="ep-dialog ep-dialog-narrow" aria-labelledby="fold-title">
+    <form id="fold-form" method="dialog" class="ep-dialog-inner">
+      <header class="ep-dialog-head">
+        <h2 id="fold-title">这一章结束了 · 折进日页</h2>
+        <button class="ep-pill ep-quiet ep-close-btn" type="button" data-close-dialog="fold-dialog" aria-label="关闭">×</button>
+      </header>
+      <div class="ep-dialog-body">
+        <p class="ep-dialog-note">原件、版本历史与全部交互数据完整保留为只读历史，不删除任何内容。</p>
+        <label class="ep-field">
+          <span class="ep-label">章节结语</span>
+          <textarea id="fold-note" rows="3" maxlength="300" placeholder="写一句决定或收尾，回看这一天时会看见它"></textarea>
+        </label>
+        <label class="ep-field">
+          <span class="ep-label">现场摘要（自动提取，可改）</span>
+          <input id="fold-summary" type="text" maxlength="220">
+        </label>
+        <label class="ep-field">
+          <span class="ep-label">折入日页日期</span>
+          <input id="fold-day" type="date">
+        </label>
+      </div>
+      <footer class="ep-dialog-foot">
+        <button class="ep-pill ep-quiet" type="button" data-close-dialog="fold-dialog">先不折</button>
+        <button id="fold-submit" class="ep-pill ep-primary" type="submit">折进日页封存</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- 用骨架开新一章 -->
+  <dialog id="reopen-dialog" class="ep-dialog ep-dialog-narrow" aria-labelledby="reopen-title">
+    <form id="reopen-form" method="dialog" class="ep-dialog-inner">
+      <header class="ep-dialog-head">
+        <h2 id="reopen-title">用这件骨架开新的一章</h2>
+        <button class="ep-pill ep-quiet ep-close-btn" type="button" data-close-dialog="reopen-dialog" aria-label="关闭">×</button>
+      </header>
+      <div class="ep-dialog-body">
+        <p class="ep-dialog-note">沿用这件器物的结构开启全新活跃章节；已折档的旧章节与历史数据保持原样不动。</p>
+        <label class="ep-field">
+          <span class="ep-label">新章节标题</span>
+          <input id="reopen-name" type="text" maxlength="80" required>
+        </label>
+        <label class="ep-field">
+          <span class="ep-label">这次的情境</span>
+          <input id="reopen-situation" type="text" maxlength="200">
+        </label>
+        <label class="ep-field">
+          <span class="ep-label">新的自然止期</span>
+          <input id="reopen-expires" type="date">
+        </label>
+      </div>
+      <footer class="ep-dialog-foot">
+        <button class="ep-pill ep-quiet" type="button" data-close-dialog="reopen-dialog">取消</button>
+        <button id="reopen-submit" class="ep-pill ep-primary" type="submit">开启新一章</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <div id="toast" class="ep-toast" role="status" aria-live="polite" hidden></div>
+  <script type="module" src="./ephemeral.js"></script>
+</body>
+</html>

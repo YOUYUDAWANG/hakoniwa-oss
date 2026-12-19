@@ -134,85 +134,74 @@ try {
   if (sseClients.size < 1) fails.push('EventSource 未连上 /api/space/stream');
   const start = await posture(page);
 
-  // 1. 后台画好一张曲绘：不换页，浮「去看看」，没有 null
+  // 1. 后台画好一张曲绘：不换页，且不再弹出「某某已更新」小浮条打扰（用户 2026-11-26 决定）
   sseWrite('resource_changed', { collection: 'atelier', work_id: 5 });
   await page.waitForTimeout(500);
   let p = await posture(page);
   let c = await chip(page);
   if (p !== start) fails.push(`后台改了画桌却换了页：${start} → ${p}`);
-  if (c.hidden !== false || !c.go) fails.push(`后台改动没浮出「去看看」：${JSON.stringify(c)}`);
-  if (/null/.test(c.text)) fails.push(`浮条里出现了 null：${c.text}`);
+  if (c.hidden !== true) fails.push(`后台改动不应弹出更新小浮条：${JSON.stringify(c)}`);
 
-  // 2. 没开口，她一轮里改了日历：也不换页
+  // 2. 没开口，她一轮里改了日历：也不换页、不弹更新浮条
   sseWrite('resource_changed', { run: 7, ui: { kind: 'page', page: 'calendar', date: '2026-11-18' } });
   await page.waitForTimeout(500);
   p = await posture(page);
+  c = await chip(page);
   if (p !== start) fails.push(`没开口她改了日历就换了页：${start} → ${p}`);
+  if (c.hidden !== true) fails.push(`没开口的变更不应弹出更新小浮条：${JSON.stringify(c)}`);
 
-  // 3. 他在气泡里开了口，她这一轮改了日历：带过去
+  // 3. 他在气泡里开了口，她这一轮改了日历：带过去，且不弹更新浮条
   await page.evaluate(() => fetch('/api/chat/bubble', { method: 'POST', body: '{}' }).catch(() => null));
   sseWrite('resource_changed', { run: 8, ui: { kind: 'page', page: 'calendar', date: '2026-11-18' } });
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset?.posture === 'calendar', null, { timeout: 4000 }).catch(() => null);
   p = await posture(page);
   if (p !== 'calendar') fails.push(`开口后她这一轮改了日历，没带过去（现在 ${p}）`);
 
-  // 4. 开口以后又来一张后台曲绘：照样不换页；点「去看看」才去画桌
+  // 4. 开口以后又来一张后台曲绘：照样不换页、也不弹更新小浮条
   sseWrite('resource_changed', { collection: 'atelier', work_id: 6 });
   await page.waitForTimeout(500);
   p = await posture(page);
   c = await chip(page);
   if (p !== 'calendar') fails.push(`开口后的后台改动又把页面换走了：${p}`);
-  if (!c.go) fails.push(`后台改动没给「去看看」：${JSON.stringify(c)}`);
-  await page.evaluate(() => [...document.querySelectorAll('.sp-recent-change button')].find((b) => b.textContent === '去看看')?.click());
-  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset?.posture === 'atelier', null, { timeout: 4000 }).catch(() => null);
-  p = await posture(page);
-  if (p !== 'atelier') fails.push(`点「去看看」没去画桌（现在 ${p}）`);
+  if (c.hidden !== true) fails.push(`开口后的后台改动不应弹出更新小浮条：${JSON.stringify(c)}`);
 
-  // 5. 他自己刚在这一页存了一笔账，紧跟着来的「记录变了」：不浮「助手改了…」
-  await page.evaluate(() => document.querySelector('.sp-recent-x')?.click());
+  // 5. 他自己刚在这一页存了一笔账 / 日程 / 系统重排：均静默不弹浮条
   await page.evaluate(() => fetch('/api/c/transactions', { method: 'POST', body: '{}' }).catch(() => null));
   sseWrite('resource_changed', { collection: 'transactions' });
-  await page.waitForTimeout(500);
+  await page.waitForTimeout(300);
   c = await chip(page);
-  if (c.hidden === false && /助手/.test(c.text)) fails.push(`自己记的账被说成是她改的：${c.text}`);
-  // 日历存在 /api/space/calendar/events：自己加的日程同样不说成是她
-  await page.evaluate(() => document.querySelector('.sp-recent-x')?.click());
+  if (c.hidden !== true) fails.push(`自己记账后弹了更新浮条：${c.text}`);
   await page.evaluate(() => fetch('/api/space/calendar/events', { method: 'POST', body: '{}' }).catch(() => null));
   sseWrite('resource_changed', { collection: 'calendar_events' });
-  await page.waitForTimeout(500);
+  await page.waitForTimeout(300);
   c = await chip(page);
-  if (c.hidden === false && /助手/.test(c.text)) fails.push(`自己加的日程被说成是她改的：${c.text}`);
-  // 存完台面跟着重排（desk_patch）：也不说成「助手改了台面」
+  if (c.hidden !== true) fails.push(`自己加日程后弹了更新浮条：${c.text}`);
   sseWrite('desk_patch', { cards: [{ id: 'c9', kind: 'note', title: '跟着重排', body: '' }], cartridge: 'sunlit', curated_by: 'system' });
-  await page.waitForTimeout(500);
+  await page.waitForTimeout(300);
   c = await chip(page);
-  if (c.hidden === false && /助手/.test(c.text)) fails.push(`存完以后台面重排被说成是她改的：${c.text}`);
-  // 过了很久，系统自己重排台面（actor=system）：照样不说成是她
-  await page.evaluate(() => { window.__hkSelfWriteAt = 0; document.querySelector('.sp-recent-x')?.click(); });
+  if (c.hidden !== true) fails.push(`台面重排后弹了更新浮条：${c.text}`);
+  await page.evaluate(() => { window.__hkSelfWriteAt = 0; });
   sseWrite('desk_patch', { cards: [{ id: 'c10', kind: 'note', title: '系统重排', body: '' }], cartridge: 'sunlit', actor: 'system', curated_by: 'system' });
-  await page.waitForTimeout(500);
+  await page.waitForTimeout(300);
   c = await chip(page);
-  if (c.hidden === false && /助手/.test(c.text)) fails.push(`系统自己重排台面被说成是她改的：${c.text}`);
+  if (c.hidden !== true) fails.push(`系统重排台面后弹了更新浮条：${c.text}`);
 
-  // 6. 断线重连：服务端连上先发一份当前台面用来同步，即使是她摆的旧版本也不说「助手改了台面」
-  await page.evaluate(() => document.querySelector('.sp-recent-x')?.click());
+  // 6. 断线重连 & 新版本台面推送：数据静默更新，不抢页、不弹更新浮条
   const before = await posture(page);
   for (const res of [...sseClients]) { try { res.end(); } catch { /* */ } sseClients.delete(res); }
   const t1 = Date.now();
   while (sseClients.size < 1 && Date.now() - t1 < 9000) await new Promise((r) => setTimeout(r, 100));
   if (sseClients.size < 1) fails.push('断线后 EventSource 没重连上（夹具问题）');
   await page.waitForTimeout(200);
-  sseWrite('desk_patch', { version: 1, cards: [{ id: 'c11', kind: 'note', title: '中午摆的', body: '' }], cartridge: 'sunlit', actor: 'nijika', curated_by: 'nijika' });   // 和页面已知的那份同一版
-  await page.waitForTimeout(500);
-  c = await chip(page);
-  if (c.hidden === false && /台面/.test(c.text)) fails.push(`重连后服务端重发的旧台面被说成「助手改了台面」：${c.text}`);
+  sseWrite('desk_patch', { version: 1, cards: [{ id: 'c11', kind: 'note', title: '中午摆的', body: '' }], cartridge: 'sunlit', actor: 'nijika', curated_by: 'nijika' });
+  await page.waitForTimeout(300);
   if (await posture(page) !== before) fails.push('重连后服务端重发的旧台面把页面带走了');
-  // 7. 她真的又摆了一次（版本号往上走）：照样让他知道（刚开过口就带过去，没开口就浮条）
   sseWrite('desk_patch', { version: 9, cards: [{ id: 'c12', kind: 'note', title: '新摆的', body: '' }], cartridge: 'sunlit', actor: 'nijika', curated_by: 'nijika' });
-  await page.waitForTimeout(600);
+  await page.waitForTimeout(400);
   c = await chip(page);
-  const p7 = await posture(page);
-  if (!(p7 === 'desk' || (c.hidden === false && /台面/.test(c.text)))) fails.push(`她新摆了台面却什么提示都没有：posture ${p7}，浮条 ${JSON.stringify(c)}`);
+  const lastPatchVersion = await page.evaluate(() => Number(window.__hkLastDeskPatch?.version) || 0);
+  if (lastPatchVersion !== 9) fails.push(`台面新版本未静默同步：version=${lastPatchVersion}`);
+  if (c.hidden !== true) fails.push(`台面新版本不应弹出更新浮条：${JSON.stringify(c)}`);
 } finally {
   await browser.close();
   server.close();

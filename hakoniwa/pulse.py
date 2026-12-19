@@ -111,25 +111,23 @@ async def build(pool: asyncpg.Pool, nenrin: NenrinClient, sealer: Sealer, d: dat
 
     tensions: list[dict[str, Any]] = []
 
-    # 1. 目标停滞或投入脱节
+    # 1. 目标进展（中性客观，不下羞耻标签）
     if goals and (stuck_goals or progressed_7d == 0):
-        late_cnt = sum(1 for g in stuck_goals if g["late"])
-        severity = "high" if late_cnt > 0 else "info"
         parts = []
         for g in stuck_goals[:4]:
             if g["late"] and g["days_left"] is not None:
-                tag = f"已超期 {-g['days_left']} 天"
+                tag = f"预定日期已过 {-g['days_left']} 天"
             elif g.get("overdue_steps", 0) > 0:
-                tag = f"{g['overdue_steps']} 步已过截止"
+                tag = f"{g['overdue_steps']} 步需核对日期"
             elif g["days_quiet"] is not None:
                 tag = f"{g['days_quiet']} 天无新记录"
             else:
-                tag = "从未记进展"
+                tag = "近期无新记录"
             parts.append(f"{g['title']}（{tag}）")
         tensions.append({
             "kind": "goal_stall",
-            "severity": severity,
-            "title": f"{len(goals)} 个进行中目标里，近 7 天有记录的 {progressed_7d} 个，{len(stuck_goals)} 个需核对记录或期限",
+            "severity": "info",
+            "title": f"{len(goals)} 个进行中目标里，近 7 天有记录的 {progressed_7d} 个，{len(stuck_goals)} 个可顺手核对",
             "detail": ("；".join(parts) if parts else "近 7 天没有目标进展记录") + "。缺少记录不代表没有实际行动。",
             "action": "",
             "href": "#/goals",
@@ -153,32 +151,30 @@ async def build(pool: asyncpg.Pool, nenrin: NenrinClient, sealer: Sealer, d: dat
             "href": "#/projects",
         })
 
-    # 3. 待办积压
+    # 3. 待确认事项（降噪中性，不记「积压」账）
     if len(waiting_stale) >= 3 or len(waiting) >= 8:
-        severity = "high" if (len(waiting_stale) >= 5 or len(waiting) >= 12) else "warn"
         top_proj = sorted(waiting_by_proj.items(), key=lambda x: -x[1])[:4]
         tensions.append({
             "kind": "waiting_backlog",
-            "severity": severity,
-            "title": f"年轮里有 {len(waiting)} 条待办等你处理，其中 {len(waiting_stale)} 条已积压超 {WAITING_STALE_DAYS} 天",
+            "severity": "info",
+            "title": f"年轮里有 {len(waiting)} 条待确认项，可按需挑一两条处理",
             "detail": "分布：" + "、".join(f"{k} {v} 条" for k, v in top_proj),
             "action": "",
             "href": f"#/chat?brief={morning_brief['id']}" if morning_brief else "#/",
         })
 
-    # 4. 答应别人的事逾期或临期
+    # 4. 答应别人的事临近或已过预定日
     if due_promises:
         overdue = [p for p in due_promises if (p["in_days"] or 0) < 0]
-        severity = "high" if overdue else "warn"
         details = []
         for p in due_promises[:3]:
             d_cnt = p["in_days"] or 0
-            when = f"已逾期 {-d_cnt} 天" if d_cnt < 0 else ("今天到期" if d_cnt == 0 else f"{d_cnt} 天后到期")
+            when = f"预定日期已过 {-d_cnt} 天" if d_cnt < 0 else ("今天" if d_cnt == 0 else f"{d_cnt} 天后")
             details.append(f"答应{p['person'] or '对方'}「{p['what']}」（{when}）")
         tensions.append({
             "kind": "promise_overdue",
-            "severity": severity,
-            "title": f"有 {len(due_promises)} 件答应别人的事{'已逾期' if overdue else ' 3 天内到期'}",
+            "severity": "warn",
+            "title": f"有 {len(due_promises)} 件答应别人的事{'已过预定日' if overdue else ' 3 天内临近'}",
             "detail": "；".join(details),
             "action": "",
             "href": "#/people",
@@ -230,20 +226,18 @@ async def build(pool: asyncpg.Pool, nenrin: NenrinClient, sealer: Sealer, d: dat
             "href": "#/finance",
         })
 
-    # 8. 健康复查到期或近期睡眠明显透支
+    # 8. 健康复查临近或近期睡眠偏短（中性陈述，不标红施压）
     if health_due or (sleep_avg_7d is not None and sleep_avg_7d < 6.0):
-        overdue_h = [h for h in health_due if h["in_days"] < 0]
-        severity = "high" if (overdue_h or (sleep_avg_7d is not None and sleep_avg_7d < 5.5)) else "warn"
         h_parts = []
         for h in health_due[:3]:
-            when = f"已逾期 {-h['in_days']} 天" if h["in_days"] < 0 else ("今天到期" if h["in_days"] == 0 else f"{h['in_days']} 天后到期")
+            when = f"预定日期已过 {-h['in_days']} 天" if h["in_days"] < 0 else ("今天" if h["in_days"] == 0 else f"{h['in_days']} 天后")
             h_parts.append(f"{h['title']}（{when}）")
         if sleep_avg_7d is not None and sleep_avg_7d < 6.0:
-            h_parts.append(f"近 7 天平均睡眠仅 {sleep_avg_7d} 小时")
+            h_parts.append(f"近 7 天平均睡眠 {sleep_avg_7d} 小时（偏短）")
         tensions.append({
             "kind": "health_rhythm",
-            "severity": severity,
-            "title": "身心状态提醒：" + ("；".join(h_parts[:2])),
+            "severity": "warn",
+            "title": "身心状态：" + ("；".join(h_parts[:2])),
             "detail": "；".join(h_parts),
             "action": "",
             "href": "#/health",

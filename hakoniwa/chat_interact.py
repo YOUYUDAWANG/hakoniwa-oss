@@ -2,19 +2,20 @@
 
 收口全部四类对话内结构化交互能力（供 hakoniwa_chat_interact MCP、plain_chat HTTP、living_desk 兼容委托与设置保险箱共用）：
 1. choice / widget：单选、多选（multi）、多题问卷向导（form），支持内联与居中弹窗呈现；
-2. secret / secret_request：双向零知识密码/令牌录入，默认「仅本次回合有效、agent_host_15 用完即焚」，可选勾选顺便封存入保险箱；
+2. secret / secret_request：双向零知识密码/令牌录入，默认「仅本次回合有效、WSL 用完即焚」，可选勾选顺便封存入保险箱；
 3. suggestions：对话回复后的轻量备选答复（点击直发或填入输入框微调，继续发言后自动收起）；
 4. approval / confirm：将待拍板的 butler_items（含高风险操作）直接拉进对话内居中拍板弹窗。
 
 零知识物理底线：
 - 密钥明文绝不写入 chat_messages、butler_runs、audit_log、nijika_inbox.content 或提示词历史；
-- 一次性递交在 chat_secret_deliveries 加密短存（15 分钟 TTL），agent_host_15 认领本人回合时原子读取并立刻清空 value_sealed；
+- 一次性递交在 chat_secret_deliveries 加密短存（15 分钟 TTL），WSL 认领本人回合时原子读取并立刻清空 value_sealed；
 - 保险箱列表接口仅返回名称、中文标签与更新时间，绝不返回任何明文。
 """
 
 from __future__ import annotations
 
 import json
+import math
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -23,7 +24,7 @@ from urllib.parse import urlparse
 
 import asyncpg
 
-from . import clock, confirm_cards
+from . import clock, confirm_cards, task_reliability
 from .auth import Principal
 from .seal import Sealer
 
@@ -35,10 +36,11 @@ SECRET_MAX_CHARS = 16_000
 
 WIDGET_STYLES = ("default", "primary", "danger")
 WIDGET_MODES = ("single", "multi", "form")
-CARD_TYPES = ("widget", "secret_request", "suggestions", "approval")
+CARD_TYPES = ("widget", "secret_request", "suggestions", "approval", "place_map", "task_card", "task_receipt", "unbacked_promise")
+PLACE_MAP_MAX_PLACES = 12
 HIGH_RISK_ACTIONS = frozenset({
     "dispatch", "dev_merge", "dev_revert", "dev_discard", "delete",
-    "schedule_delete", "merge_people", "invite", "mail_send",
+    "schedule_delete", "merge_people", "invite", "mail_send", "cinema_maintain",
 })
 
 
@@ -83,6 +85,12 @@ def normalize_secret_name(raw_name: str, fallback_label: str = "") -> str:
     return f"SECRET_{secrets.token_hex(3).upper()}"
 
 
+def _raw_opt_val(val: Any, limit: int = 160) -> str:
+    """保留上游选项值原样（含连续空格），仅剔除换行符以防跨行错位。"""
+    s = str(val if val is not None else "").replace("\r", "").replace("\n", " ")
+    return s[:limit] if s.strip() else ""
+
+
 def _normalize_options(raw_opts: Any, *, field_label: str = "widget.options") -> list[dict[str, Any]]:
     opts = raw_opts if isinstance(raw_opts, list) else []
     if not (1 <= len(opts) <= 8):
@@ -92,13 +100,13 @@ def _normalize_options(raw_opts: Any, *, field_label: str = "widget.options") ->
     for idx, item in enumerate(opts):
         if isinstance(item, str):
             lbl = _one_line(item, 48)
-            val = lbl
+            val = _raw_opt_val(item, 160) or lbl
             desc = ""
             style = "default"
             recommended = False
         elif isinstance(item, dict):
             lbl = _one_line(item.get("label") or item.get("title") or "", 48)
-            val = _one_line(item.get("value") or lbl, 160)
+            val = _raw_opt_val(item.get("value"), 160) or lbl
             desc = _one_line(item.get("description") or item.get("hint") or "", 120)
             raw_st = str(item.get("style") or "default").strip().lower()
             style = raw_st if raw_st in WIDGET_STYLES else "default"
@@ -168,6 +176,8 @@ def build_widget_card(
                 "multi": bool(raw_q.get("multi") or raw_q.get("is_multi_select")),
                 "allow_custom": bool(raw_q.get("allow_custom", True)),
             }
+            if raw_q.get("required") is False:
+                q_entry["required"] = False
             q_help = _one_line(raw_q.get("help_text") or raw_q.get("hint") or "", 160)
             if q_help:
                 q_entry["help_text"] = q_help
@@ -302,16 +312,143 @@ def build_suggestions_card(
     }
 
 
+def _coerce_coord(raw: Any, *, lo: float, hi: float, field: str) -> float:
+    if isinstance(raw, bool) or raw is None or raw == "":
+        raise ValueError(f"place_map 缺少有效坐标 {field}")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"place_map 坐标 {field} 必须是数字") from exc
+    if not math.isfinite(val) or val < lo or val > hi:
+        raise ValueError(f"place_map 坐标 {field} 超出合法范围（{lo} 到 {hi}）")
+    return round(val, 6)
+
+
+def _normalize_place_entry(raw: Any, idx: int) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"place_map 第 {idx + 1} 个地点格式不合法")
+    name = _one_line(raw.get("name") or raw.get("title") or raw.get("label") or "", 80)
+    if not name:
+        raise ValueError(f"place_map 第 {idx + 1} 个地点缺少名称 name")
+    lat = _coerce_coord(raw.get("lat") if raw.get("lat") is not None else raw.get("latitude"), lo=-85.0, hi=85.0, field="lat")
+    raw_lon = raw.get("lon")
+    if raw_lon is None:
+        raw_lon = raw.get("lng") if raw.get("lng") is not None else raw.get("longitude")
+    lon = _coerce_coord(raw_lon, lo=-180.0, hi=180.0, field="lon")
+    if abs(lat) < 1e-6 and abs(lon) < 1e-6:
+        raise ValueError(f"place_map 第 {idx + 1} 个地点坐标无效（0, 0）")
+    pid = _clean_id(raw.get("id") or f"p{idx + 1}", "p")
+    entry: dict[str, Any] = {
+        "id": pid,
+        "name": name,
+        "lat": lat,
+        "lon": lon,
+    }
+    address = _one_line(raw.get("address") or raw.get("area") or "", 140)
+    if address:
+        entry["address"] = address
+    note = _one_line(raw.get("note") or raw.get("description") or raw.get("hint") or "", 180)
+    if note:
+        entry["note"] = note
+    tag = _one_line(raw.get("tag") or raw.get("category") or raw.get("kind") or "", 24)
+    if tag:
+        entry["tag"] = tag
+    if raw.get("primary") is True:
+        entry["primary"] = True
+    clean_url = _clean_https_url(raw.get("url") or "")
+    if clean_url:
+        entry["url"] = clean_url
+    return entry
+
+
+def build_place_map_card(
+    *,
+    title: str = "",
+    subtitle: str = "",
+    places: Any = None,
+    lat: Any = None,
+    lon: Any = None,
+    address: str = "",
+    note: str = "",
+    tag: str = "",
+    url: str = "",
+    zoom: Any = None,
+    show_home: bool = True,
+    card_id: str = "",
+) -> dict[str, Any]:
+    """校验并构造通用真实地理底图地点卡片（1-12 个核实标点，可选叠加本人正式家参照点，绝不写入用户私密坐标）。"""
+    raw_list: list[Any] = []
+    if lat is not None or lon is not None:
+        raw_list.append({
+            "id": "p1",
+            "name": title or "推荐地点",
+            "lat": lat,
+            "lon": lon,
+            "address": address,
+            "note": note,
+            "tag": tag,
+            "url": url,
+            "primary": True,
+        })
+    if isinstance(places, list):
+        raw_list.extend(places)
+    if not raw_list:
+        raise ValueError("place_map 需要提供核实后的经纬度（lat/lon 或 places 列表）")
+    if len(raw_list) > PLACE_MAP_MAX_PLACES:
+        raise ValueError(f"place_map 最多展示 {PLACE_MAP_MAX_PLACES} 个地点标点")
+
+    norm: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_coords: set[tuple[str, float, float]] = set()
+    for idx, item in enumerate(raw_list):
+        entry = _normalize_place_entry(item, idx)
+        coord_key = (entry["name"], round(entry["lat"], 5), round(entry["lon"], 5))
+        if coord_key in seen_coords:
+            continue
+        seen_coords.add(coord_key)
+        if entry["id"] in seen_ids:
+            entry["id"] = f"p{len(norm) + 1}_{idx + 1}"
+        seen_ids.add(entry["id"])
+        norm.append(entry)
+    if not norm:
+        raise ValueError("place_map 至少需要 1 个有效地点标点")
+    if not any(p.get("primary") for p in norm):
+        norm[0]["primary"] = True
+
+    clean_title = _one_line(title or norm[0]["name"], 120)
+    clean_sub = _one_line(subtitle, 180)
+    out: dict[str, Any] = {
+        "type": "place_map",
+        "id": _clean_id(card_id, "map"),
+        "title": clean_title,
+        "places": norm,
+        "show_home": bool(show_home),
+    }
+    if clean_sub:
+        out["subtitle"] = clean_sub
+    if zoom is not None and not isinstance(zoom, bool) and str(zoom).strip() != "":
+        try:
+            zv = float(zoom)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("place_map 的 zoom 必须是数字") from exc
+        if not math.isfinite(zv) or zv < 3.0 or zv > 18.0:
+            raise ValueError("place_map 的 zoom 需在 3 到 18 之间")
+        out["zoom"] = round(zv, 2)
+    return out
+
+
 def is_high_risk_item(item: dict[str, Any]) -> bool:
     action = item.get("action") if isinstance(item.get("action"), dict) else {}
     atype = str(action.get("type") or "")
     kind = str(item.get("kind") or "")
-    return atype in HIGH_RISK_ACTIONS or kind in ("派活", "结案") or bool(item.get("due"))
+    return atype in HIGH_RISK_ACTIONS or kind in ("派活", "结案") or bool(item.get("due")) or task_reliability.is_high_impact(item)
 
 
 def build_approval_card(item: dict[str, Any], *, card_id: str = "") -> dict[str, Any]:
     """基于已存在的 butler_items 构造对话内拍板卡片（真源仍在 butler_items，不另造第二套审批）。"""
     iid = int(item["id"])
+    hi_reason = task_reliability.high_impact_reason(item) or ""
+    hi = is_high_risk_item(item)
     return {
         "type": "approval",
         "id": _clean_id(card_id or f"appr_{iid}", "appr"),
@@ -321,7 +458,9 @@ def build_approval_card(item: dict[str, Any], *, card_id: str = "") -> dict[str,
         "did": _one_line(item.get("did") or "", 200),
         "why": _one_line(item.get("why") or "", 200),
         "due": item.get("due"),
-        "high_risk": is_high_risk_item(item),
+        "high_risk": hi,
+        "high_impact_reason": hi_reason,
+        "can_allow_24h": not hi,
         "options": list(item.get("options") or [])[:4],
         "state": "open" if item.get("status") == "open" else str(item.get("status") or "decided"),
     }
@@ -333,28 +472,93 @@ def _match_single_option(
     *,
     allow_custom: bool,
 ) -> tuple[str, str]:
+    exact_val = _raw_opt_val(raw_val, 400)
     clean_val = _one_line(raw_val, 400)
     if not clean_val:
         raise ValueError("所选内容不能为空")
     matched = next(
+        (o for o in opts if isinstance(o, dict) and _raw_opt_val(o.get("value"), 400) == exact_val),
+        None,
+    ) or next(
         (o for o in opts if isinstance(o, dict) and _one_line(o.get("value") or "", 160) == clean_val),
         None,
     )
     if matched is not None:
-        return clean_val, _one_line(matched.get("label") or clean_val, 120)
+        kept_val = _raw_opt_val(matched.get("value"), 400) or exact_val
+        return kept_val, _one_line(matched.get("label") or clean_val, 120)
     if not allow_custom:
         raise ValueError("这张选项卡不支持自定义输入，请从给定选项中点选")
-    return clean_val, clean_val[:120]
+    return exact_val, clean_val[:120]
+
+
+def _visible_choices(opts: list[dict[str, Any]], values: list[str], labels: list[str]) -> str:
+    """Render the choices from the displayed card, not from opaque option IDs."""
+    entries = []
+    for value, label in zip(values, labels):
+        matches = [o for o in opts if isinstance(o, dict) and _raw_opt_val(o.get("value"), 400) == value]
+        if not matches:  # custom answer validated by _match_single_option
+            entries.append(_one_line(value, 400))
+            continue
+        desc = _one_line(matches[0].get("description"), 120) if len(matches) == 1 else ""
+        entries.append(f"{label}〔选项说明：{desc}〕" if desc else label)
+    return "、".join(entries)
+
+
+def widget_outline(parts: list[dict[str, Any]], text: str) -> str:
+    """Display one ordinary visible choice only when the direct parent's complete echo agrees."""
+    cards = [p for p in parts if p.get("type") == "widget" and p.get("state") == "answered"]
+    if len(cards) != 1 or cards[0].get("t3_target") or cards[0].get("relayed_consent_id"):
+        return ""
+    card = cards[0]
+    mode, chosen = card.get("mode"), card.get("chosen")
+    title = _one_line(card.get("prompt"), 200)
+    if not title or not chosen or mode not in WIDGET_MODES:
+        return ""
+    question = card
+    if mode == "form":
+        questions = card.get("questions")
+        if not isinstance(questions, list) or len(questions) != 1 or not isinstance(questions[0], dict):
+            return ""
+        question = questions[0]
+        echo = f"（关于「{title}」，我的选择如下）\n- {question.get('prompt')}：{chosen}"
+    else:
+        verb = "我多选了" if mode == "multi" else "我选"
+        echo = f"（就「{title}」{verb}：{chosen}）"
+    options = question.get("options")
+    if text != echo or not isinstance(options, list):
+        return ""
+    matches = [o for o in options if isinstance(o, dict) and o.get("label") and o.get("description")
+               and chosen == f"{o.get('label')}〔选项说明：{o['description']}〕"]
+    if len(matches) != 1:
+        return ""
+    label, desc = matches[0]["label"], matches[0]["description"]
+    if mode != "single":
+        saved = card.get("answers")
+        if mode == "form":
+            if not isinstance(saved, dict) or len(saved) != 1:
+                return ""
+            saved = saved.get(question.get("id"))
+        if not isinstance(saved, dict) or saved.get("labels", [saved.get("label")]) != [label]:
+            return ""
+    answer = f"{label}·{desc}"
+    if len(answer) > 12:
+        return ""
+    return f"{title[:10]} · {answer}"
 
 
 def resolve_widget_submission(card: dict[str, Any], body: dict[str, Any]) -> tuple[str, str, dict[str, Any] | None]:
     """校验并整理 single / multi / form 选项卡提交 → (chosen摘要, 用户消息正文, 结构化answers)。"""
     mode = str(card.get("mode") or "single").strip().lower()
     prompt_txt = str(card.get("prompt") or "").strip()
+    ordinary = not card.get("t3_target") and not card.get("relayed_consent_id")
 
     if mode == "form" and isinstance(card.get("questions"), list) and card["questions"]:
+        title = _one_line(prompt_txt, 200) if ordinary else prompt_txt[:40]
+        all_optional = all(isinstance(q, dict) and q.get("required") is False for q in card["questions"])
         raw_answers = body.get("answers")
-        if not isinstance(raw_answers, dict) or not raw_answers:
+        if raw_answers is None and all_optional:
+            raw_answers = {}
+        if not isinstance(raw_answers, dict) or (not raw_answers and not all_optional):
             raise ValueError("多题选择框需要提供每道题的回答 answers")
         structured: dict[str, Any] = {}
         summary_parts: list[str] = []
@@ -367,11 +571,14 @@ def resolve_widget_submission(card: dict[str, Any], body: dict[str, Any]) -> tup
             q_opts = q.get("options") if isinstance(q.get("options"), list) else []
             q_multi = bool(q.get("multi"))
             q_custom = q.get("allow_custom", True) is not False
+            q_required = q.get("required", True) is not False
             ans = raw_answers.get(qid)
             if q_multi:
                 raw_list = ans if isinstance(ans, list) else ([ans] if isinstance(ans, str) and ans.strip() else [])
-                vals = [_one_line(x, 240) for x in raw_list if str(x or "").strip()]
+                vals = [_raw_opt_val(x, 240) for x in raw_list if str(x or "").strip()]
                 if not vals:
+                    if not q_required:
+                        continue
                     raise ValueError(f"请至少为「{q_prompt[:24]}」选一项")
                 labels: list[str] = []
                 out_vals: list[str] = []
@@ -381,39 +588,51 @@ def resolve_widget_submission(card: dict[str, Any], body: dict[str, Any]) -> tup
                         out_vals.append(ev)
                         labels.append(el)
                 structured[qid] = {"values": out_vals, "labels": labels}
-                joined = "、".join(labels)
+                joined = _visible_choices(q_opts, out_vals, labels) if ordinary else "、".join(labels)
                 summary_parts.append(joined)
                 reply_lines.append(f"- {q_prompt}：{joined}")
             else:
                 if not isinstance(ans, str) or not ans.strip():
+                    if not q_required:
+                        continue
                     raise ValueError(f"请先回答「{q_prompt[:24]}」")
                 ev, el = _match_single_option(q_opts, ans, allow_custom=q_custom)
                 structured[qid] = {"value": ev, "label": el}
-                val_tail = "" if ev == el else f"〔{ev[:60]}〕"
-                summary_parts.append(el)
-                reply_lines.append(f"- {q_prompt}：{el}{val_tail}")
-        chosen_summary = " / ".join(summary_parts)[:180]
-        header = f"（关于「{prompt_txt[:40]}」，我的选择如下）" if prompt_txt else "（我的选择如下）"
+                shown = _visible_choices(q_opts, [ev], [el]) if ordinary else el
+                val_tail = "" if ordinary or ev == el else f"〔{ev[:60]}〕"
+                summary_parts.append(shown)
+                reply_lines.append(f"- {q_prompt}：{shown}{val_tail}")
+        if not structured:
+            if all_optional:
+                header = f"（关于「{title}」，选填项全部留空提交）" if prompt_txt else "（选填项全部留空提交）"
+                return "已提交（选填留空）", header, {}
+            raise ValueError("请至少回答其中一道题")
+        summary = " / ".join(summary_parts)
+        chosen_summary = "多项选择，详见回答" if ordinary and len(summary) > 180 else summary[:180]
+        header = f"（关于「{title}」，我的选择如下）" if prompt_txt else "（我的选择如下）"
         return chosen_summary, f"{header}\n" + "\n".join(reply_lines), structured
 
     opts = card.get("options") if isinstance(card.get("options"), list) else []
     allow_custom = card.get("allow_custom", True) is not False
 
     if mode == "multi":
+        title = _one_line(prompt_txt, 200) if ordinary else prompt_txt[:40]
         raw_vals = body.get("values")
         if not isinstance(raw_vals, list):
-            single_v = _one_line(body.get("value") or "", 400)
+            single_v = _raw_opt_val(body.get("value"), 400)
             raw_vals = [single_v] if single_v else []
-        custom_txt = _one_line(body.get("custom") or "", 240)
-        picked: list[str] = [_one_line(x, 240) for x in raw_vals if str(x or "").strip()]
+        custom_txt = _raw_opt_val(body.get("custom"), 240)
+        picked: list[str] = [_raw_opt_val(x, 240) for x in raw_vals if str(x or "").strip()]
         if custom_txt and custom_txt not in picked:
             picked.append(custom_txt)
-        min_sel = max(1, int(card.get("min_select") or 1))
+        min_sel = 0 if card.get("required") is False else max(1, int(card.get("min_select") or 1))
         max_sel = int(card.get("max_select") or 0)
         if len(picked) < min_sel:
             raise ValueError(f"请至少选择 {min_sel} 项")
         if max_sel > 0 and len(picked) > max_sel:
             raise ValueError(f"最多只能选择 {max_sel} 项")
+        if not picked and card.get("required") is False:
+            return "已提交（选填留空）", (f"（关于「{title}」，选填留空提交）" if prompt_txt else "（选填留空提交）"), {"values": [], "labels": []}
         labels = []
         values = []
         for v in picked[:10]:
@@ -421,6 +640,10 @@ def resolve_widget_submission(card: dict[str, Any], body: dict[str, Any]) -> tup
             if ev not in values:
                 values.append(ev)
                 labels.append(el)
+        if ordinary:
+            visible = _visible_choices(opts, values, labels)
+            summary = visible if len(visible) <= 160 else f"共 {len(values)} 项，详见回答"
+            return summary, (f"（就「{title}」我多选了：{visible}）" if title else visible), {"values": values, "labels": labels}
         chosen_summary = "、".join(labels)[:160]
         tail_pairs = [
             f"{el}〔{ev[:50]}〕" if ev != el else el
@@ -433,12 +656,22 @@ def resolve_widget_submission(card: dict[str, Any], body: dict[str, Any]) -> tup
         )
         return chosen_summary, user_text, {"values": values, "labels": labels}
 
-    # 默认单选（完全兼容旧版协议）
-    chosen_val = _one_line(body.get("value") or "", 400)
+    # 默认单选（完全兼容旧版协议，同时支持单题选填留空提交）
+    chosen_val = _raw_opt_val(body.get("value"), 400)
+    if not chosen_val and card.get("required") is False:
+        return "已提交（选填留空）", (f"（关于「{prompt_txt[:40]}」，选填留空提交）" if prompt_txt else "（选填留空提交）"), None
     ev, eff_lbl = _match_single_option(opts, chosen_val, allow_custom=allow_custom)
-    val_tail = "" if ev == eff_lbl else f"〔{ev[:80]}〕"
-    user_text = f"（就「{prompt_txt[:40]}」我选：{eff_lbl}{val_tail}）" if prompt_txt else f"{eff_lbl}{val_tail}"
-    return eff_lbl, user_text, None
+    if ordinary:
+        # An opaque option ID is not part of the answer the person saw.
+        shown = _visible_choices(opts, [ev], [eff_lbl])
+        chosen_summary = shown if len(shown) <= 180 else "一项选择，详见回答"
+        visible_question = _one_line(prompt_txt, 200)
+    else:
+        chosen_summary = eff_lbl
+        shown = eff_lbl if ev == eff_lbl else f"{eff_lbl}〔{ev[:80]}〕"
+        visible_question = prompt_txt[:40]
+    user_text = f"（就「{visible_question}」我选：{shown}）" if visible_question else shown
+    return chosen_summary, user_text, None
 
 
 # ---------- 零知识一次性密钥递交 + 保险箱管理 ----------
@@ -541,7 +774,7 @@ async def create_secret_delivery(
     save_to_vault: bool = False,
     actor: str = "owner",
 ) -> dict[str, Any]:
-    """创建一次性加密递交记录（15 分钟过期，agent_host_15 认领后立刻擦除）；仅当 save_to_vault=True 时同时封存入保险箱。"""
+    """创建一次性加密递交记录（15 分钟过期，WSL 认领后立刻擦除）；仅当 save_to_vault=True 时同时封存入保险箱。"""
     clean_val = (plaintext or "").strip()
     if not clean_val:
         raise ValueError("密钥内容不能为空")
@@ -617,7 +850,7 @@ async def consume_secret_deliveries(
     *,
     run_id: int | None = None,
 ) -> list[dict[str, Any]]:
-    """agent_host_15 认领本人对话任务时原子消费一次性递交：解密出值后立刻清空数据库密文列，并顺手清扫过期行。"""
+    """WSL 认领本人对话任务时原子消费一次性递交：解密出值后立刻清空数据库密文列，并顺手清扫过期行。"""
     clean_ids = [str(x).strip() for x in (delivery_ids or []) if str(x or "").strip()][:6]
     await conn.execute(
         """DELETE FROM chat_secret_deliveries
@@ -663,7 +896,7 @@ async def consume_secret_deliveries(
     return out
 
 
-# ---------- 助手 MCP 统一对话交互入口 ----------
+# ---------- 虹夏 MCP 统一对话交互入口 ----------
 
 async def nijika_interact_op(
     st: Any,
@@ -692,13 +925,22 @@ async def nijika_interact_op(
     items: Any = None,
     item_id: int = 0,
     card_id: str = "",
+    places: Any = None,
+    lat: Any = None,
+    lon: Any = None,
+    address: str = "",
+    note: str = "",
+    tag: str = "",
+    zoom: Any = None,
+    show_home: bool = True,
     run_id: int | None = None,
     today_fn: Any = None,
 ) -> dict[str, Any]:
-    """统一执行 hakoniwa_chat_interact：支持 choice / secret / suggestions / confirm。"""
+    """统一执行 hakoniwa_chat_interact：支持 choice / secret / suggestions / confirm / place_map。"""
     act = (op or "").strip().lower()
     req_run = int(run_id) if (who.kind == "owner" and run_id and int(run_id) > 0) else None
 
+    end_turn_reason = ""
     if act in ("choice", "widget"):
         card = build_widget_card(
             prompt=(prompt or title or "").strip(),
@@ -712,6 +954,7 @@ async def nijika_interact_op(
             dismiss_on_move_on=dismiss_on_move_on,
         )
         need_sealed = False
+        end_turn_reason = "awaiting_user_selection"
         note = "已向对话发送选择框；等待用户点选或提交。"
     elif act in ("secret", "secret_request"):
         card = build_secret_request_card(
@@ -726,6 +969,7 @@ async def nijika_interact_op(
             default_save=default_save,
         )
         need_sealed = True
+        end_turn_reason = "awaiting_user_selection"
         note = "已向对话发送零知识安全输入框；用户填写后将经安全临时文件直达你本机并在回合结束自动销毁，明文不进对话。"
     elif act in ("suggestions", "quick_replies"):
         card = build_suggestions_card(items=items or options, card_id=card_id)
@@ -736,9 +980,27 @@ async def nijika_interact_op(
             raise ValueError("confirm 需要提供已创建的待定事项编号 item_id")
         need_sealed = True
         card = None
+        end_turn_reason = "awaiting_user_selection"
         note = "已将待拍板事项挂载到当前对话，用户可在对话内直接弹窗查看依据并拍板。"
+    elif act in ("place_map", "map", "place"):
+        card = build_place_map_card(
+            title=(title or label or prompt or "").strip(),
+            subtitle=(description or help_text or "").strip(),
+            places=places,
+            lat=lat,
+            lon=lon,
+            address=address,
+            note=note,
+            tag=tag,
+            url=url,
+            zoom=zoom,
+            show_home=show_home,
+            card_id=card_id,
+        )
+        need_sealed = False
+        note = "已向对话附加真实地理底图地点卡片，用户可直接查看准确标点、离家方位距离、放大缩放并主动点导航。"
     else:
-        raise ValueError("op 只能是 choice（单选/多选/多题弹窗）、secret（零知识密码框）、suggestions（轻量备选回复）或 confirm（高风险拍板弹窗）")
+        raise ValueError("op 只能是 choice（单选/多选/多题弹窗）、secret（零知识密码框）、suggestions（轻量备选回复）、confirm（高风险拍板弹窗）或 place_map（真实地图地点卡）")
 
     async with st.pool.acquire() as conn:
         if not who.can("write"):
@@ -755,4 +1017,7 @@ async def nijika_interact_op(
         saved = await push_card_fn(
             conn, st.sealer, getattr(st, "brain", None), rid, card, caller_kind=who.kind,
         )
-    return {"ok": True, "run_id": rid, "card": saved, "note": note}
+    out_res: dict[str, Any] = {"ok": True, "run_id": rid, "card": saved, "note": note}
+    if end_turn_reason:
+        out_res["end_turn_reason"] = end_turn_reason
+    return out_res

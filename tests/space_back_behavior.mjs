@@ -129,17 +129,23 @@ try {
   }
 
   const tabs = await page.evaluate(() => [...document.querySelectorAll('.sp-posture-tab')].map((t) => t.getAttribute('aria-label')));
-  assert.deepEqual(tabs, ['台面', '听歌', '对话', '经济', '复盘', '项目', '机器', '自留地', '日历', '邮箱', '看图', '画桌', '放映厅', '成长']);
+  assert.deepEqual(tabs, ['台面', '对话', '工坊', '日历', '经济', '项目', '复盘', '画桌', '机器', '成长']);
   assert.equal(await where(), 'desk');
 
   const origin = await hashAndHistory();
   assert.equal(origin.hash, '#/space/desk', '进来就把当前页写进地址');
-  const pages = ['economy', 'review', 'projects', 'fleet', 'music', 'sanctuary', 'talk', 'calendar', 'mail', 'gallery'];
+  const pages = ['economy', 'review', 'projects', 'fleet', 'growth', 'talk', 'workshop', 'calendar', 'atelier'];
   for (const id of pages) {
     await go('desk');
     await go(id);
     if (id === 'talk') {
-      await page.waitForFunction(() => document.activeElement?.classList?.contains('ask-input'), null, { timeout: 3000 });
+      await page.waitForSelector('.ask-input');
+      await page.waitForTimeout(50);
+      assert.notEqual(
+        await page.evaluate(() => document.activeElement?.classList?.contains('ask-input') || false),
+        true,
+        '切进对话页不得自动把光标锁进输入框',
+      );
     }
     await escBack();
     await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'desk');
@@ -150,16 +156,53 @@ try {
   assert.equal(afterLoop.hash, '#/space/desk', '每一页 Esc 回台面后地址也回到台面');
   assert.ok(afterLoop.history <= origin.history + 1, `Esc 退回走浏览器后退，不让历史越积越多：${origin.history} → ${afterLoop.history}`);
 
-  await go('music');
-  await go('talk');
+  await go('calendar');
+  // 回归：按数字键 2 进对话时 preventDefault（避免 WKWebView 警报音），且不被输入框捕捉
+  const prevented = await page.evaluate(() => {
+    const ev = new KeyboardEvent('keydown', { key: '2', cancelable: true, bubbles: true });
+    return window.dispatchEvent(ev) === false && ev.defaultPrevented;
+  });
+  assert.equal(prevented, true, '数字键切页应 preventDefault 避免 WKWebView 响铃');
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'talk');
+  await page.waitForSelector('.ask-input');
+  await page.waitForTimeout(50);
+  assert.notEqual(
+    await page.evaluate(() => document.activeElement?.classList?.contains('ask-input') || false),
+    true,
+    '按 2 进入对话后不得自动抢焦点到输入框',
+  );
+  assert.equal(await page.locator('.ask-input').inputValue(), '', '按 2 进对话不得把字符漏打进输入框');
+  await page.locator('.ask-input').click();
   await page.waitForFunction(() => document.activeElement?.classList?.contains('ask-input'));
   await page.keyboard.press('Escape');
   await page.waitForTimeout(150);
-  assert.equal(await where(), 'talk', '整页对话的输入框有焦点时，Esc 不离开这一页');
+  assert.equal(await where(), 'talk', '整页对话的输入框有焦点时，第一下 Esc 只失焦不离开这一页');
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'calendar');
+  assert.equal(await where(), 'calendar', '台面 → 日历 → 整页对话，失焦后再按 Esc 应回日历');
   await escBack();
-  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'music');
-  assert.equal(await where(), 'music', '台面 → 听歌 → 整页对话，第一次 Esc 应回听歌');
-  await escBack();
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'desk');
+
+  // 回归：按 2 进对话后不点鼠标、不按 Esc，直接按 4 / 1 立刻跳出；用左右键进出也顺畅不被捕获
+  await page.keyboard.press('2');
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'talk');
+  await page.waitForSelector('.ask-input');
+  await page.waitForTimeout(50);
+  await page.keyboard.press('4');
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'calendar');
+  await page.keyboard.press('1');
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'desk');
+  await page.keyboard.press('ArrowRight');
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'talk');
+  await page.keyboard.press('ArrowRight');
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'workshop');
+  await page.keyboard.press('ArrowRight');
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'calendar');
+  await page.keyboard.press('ArrowLeft');
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'workshop');
+  await page.keyboard.press('ArrowLeft');
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'talk');
+  await page.keyboard.press('ArrowLeft');
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'desk');
 
   await go('economy');
@@ -175,53 +218,6 @@ try {
   await page.waitForTimeout(150);
   assert.equal(await where(), 'desk');
   assert.deepEqual(await hashAndHistory(), onDesk);
-
-  await go('music');
-  await page.locator('.sp-vinyl-pod .sp-chip-btn', { hasText: '接下来' }).click();
-  await page.waitForFunction(() => document.querySelector('.spm-root')?.hasAttribute('data-right-open'));
-  await blurFields();
-  await page.keyboard.press('Escape');
-  await page.waitForFunction(() => !document.querySelector('.spm-root')?.hasAttribute('data-right-open'));
-  assert.equal(await page.evaluate(() => document.querySelector('.spm-root')?.getAttribute('data-mode')), 'clean');
-  assert.equal(await where(), 'music', '右栏开着时第一次 Esc 只关右栏');
-  await escBack();
-  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'desk');
-
-  await go('music');
-  await page.locator('.sp-vinyl-pod .sp-chip-btn', { hasText: '曲库' }).click();
-  await page.waitForFunction(() => document.querySelector('.spm-root')?.getAttribute('data-mode') === 'library');
-  await blurFields();
-  for (let i = 0; i < 3; i += 1) {
-    const before = await page.evaluate(() => ({
-      mode: document.querySelector('.spm-root')?.getAttribute('data-mode') || '',
-      right: Boolean(document.querySelector('.spm-root')?.hasAttribute('data-right-open')),
-    }));
-    if (before.mode === 'clean' && !before.right) break;
-    await page.keyboard.press('Escape');
-    await page.waitForFunction((prev) => {
-      const root = document.querySelector('.spm-root');
-      const mode = root?.getAttribute('data-mode') || '';
-      const right = Boolean(root?.hasAttribute('data-right-open'));
-      return mode !== prev.mode || right !== prev.right;
-    }, before);
-    const after = await page.evaluate(() => ({
-      mode: document.querySelector('.spm-root')?.getAttribute('data-mode') || '',
-      right: Boolean(document.querySelector('.spm-root')?.hasAttribute('data-right-open')),
-      posture: document.querySelector('.hk-space-root')?.dataset.posture || '',
-    }));
-    assert.equal(after.posture, 'music');
-    if (before.right) {
-      assert.equal(after.right, false);
-      assert.equal(after.mode, before.mode);
-    } else {
-      assert.equal(after.mode, 'clean');
-    }
-  }
-  assert.equal(await page.evaluate(() => document.querySelector('.spm-root')?.getAttribute('data-mode')), 'clean');
-  assert.equal(await where(), 'music');
-  assert.equal(await page.evaluate(() => location.hash), '#/space/music');
-  await escBack();
-  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'desk');
 
   await go('economy');
   await page.evaluate(() => {
@@ -249,14 +245,14 @@ try {
   await escBack();
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'desk');
 
-  await go('sanctuary');
-  await page.locator('.sp-chat-toggle').click();
+  await go('growth');
+  await page.locator('.sp-sidechat-pill').click();
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.classList.contains('is-chat-summoned'));
   await page.waitForFunction(() => document.activeElement?.classList?.contains('sp-omni-input'));
   await page.keyboard.insertText('这句话先别发出去');
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => !document.querySelector('.hk-space-root')?.classList.contains('is-chat-summoned'));
-  assert.equal(await where(), 'sanctuary', '说话栏开着时第一次 Esc 只收起说话栏');
+  assert.equal(await where(), 'growth', '说话栏开着时第一次 Esc 只收起说话栏');
   await escBack();
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'desk');
 
@@ -298,17 +294,17 @@ try {
   await page.waitForFunction(() => !document.querySelector('dialog.sp-settings[open]'));
   assert.equal(await where(), 'desk');
 
-  await go('music');
-  await page.locator('.sp-vinyl-pod .sp-chip-btn', { hasText: '接下来' }).click();
-  await page.waitForFunction(() => document.querySelector('.spm-root')?.hasAttribute('data-right-open'));
+  await go('growth');
+  await page.locator('.sp-sidechat-pill').click();
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.classList.contains('is-chat-summoned'));
   await blurFields();
   await page.keyboard.press('Escape');
   await page.waitForTimeout(200);
-  assert.equal(await page.evaluate(() => document.querySelector('.spm-root')?.hasAttribute('data-right-open')), true, '改绑之后 Esc 不再关右栏');
-  assert.equal(await where(), 'music');
+  assert.equal(await page.evaluate(() => document.querySelector('.hk-space-root')?.classList.contains('is-chat-summoned')), true, '改绑之后 Esc 不再收起说话栏');
+  assert.equal(await where(), 'growth');
   await page.keyboard.press('u');
-  await page.waitForFunction(() => !document.querySelector('.spm-root')?.hasAttribute('data-right-open'));
-  assert.equal(await where(), 'music', '改绑后的键第一次只关右栏');
+  await page.waitForFunction(() => !document.querySelector('.hk-space-root')?.classList.contains('is-chat-summoned'));
+  assert.equal(await where(), 'growth', '改绑后的键第一次只收起说话栏');
   await page.keyboard.press('u');
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'desk');
   assert.equal(await page.evaluate(() => location.hash), '#/space/desk');
@@ -331,10 +327,43 @@ try {
   await page.waitForFunction(() => document.documentElement.dataset.spaceReady || document.documentElement.dataset.spaceError, null, { timeout: 20000 });
   assert.equal(await where(), 'economy', '刷新停在当前页，不掉回台面');
   await page.goto(`http://127.0.0.1:${port}/back-harness.html?fixture=1#/space/calendar`, { waitUntil: 'domcontentloaded' });
-  await page.waitForFunction(() => document.documentElement.dataset.spaceReady || document.documentElement.dataset.spaceError, null, { timeout: 20000 });
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'calendar' || document.documentElement.dataset.spaceError, null, { timeout: 20000 });
   assert.equal(await where(), 'calendar');
   await go('economy');
   assert.equal(await page.evaluate(() => location.hash), '#/space/economy', '从日历的地址进来再切页，地址跟着变');
+
+  await page.evaluate(async () => {
+    const { resetBindings } = await import('/static/space/space-shortcuts.js');
+    resetBindings();
+  });
+  // 成长已独立为顶级启动台页：全屏下第一下 Esc 只退出全屏，非全屏无来处时留在当前页；从台面切进成长后按 Esc 退回台面。
+  await page.goto(`http://127.0.0.1:${port}/back-harness.html?fixture=1&direct=growth#/space/growth`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => document.documentElement.dataset.spaceReady || document.documentElement.dataset.spaceError);
+  assert.equal(await where(), 'growth');
+  const before = await hashAndHistory();
+  await page.locator('.sp-fullscreen-btn').click();
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.classList.contains('is-fullscreen'));
+  // 回归：全屏下打开并排小夏（历史抽屉展开 + 输入框聚焦），第一下 Esc 应一步收起整个并排栏且不退出全屏
+  await page.locator('.sp-sidechat-pill').click();
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.classList.contains('is-chat-summoned'));
+  await page.waitForFunction(() => {
+    const bubble = document.querySelector('.sp-omni-dock .sp-chat-bubble');
+    return Boolean(bubble && !bubble.hidden);
+  });
+  await page.waitForFunction(() => document.activeElement?.classList?.contains('sp-omni-input'));
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('.hk-space-root')?.classList.contains('is-chat-summoned'), null, { timeout: 5000 });
+  assert.equal(await page.evaluate(() => document.querySelector('.hk-space-root')?.classList.contains('is-fullscreen')), true, '全屏收起并排小夏后不应顺带退出全屏');
+  assert.equal(await where(), 'growth', '全屏收起并排小夏后仍停在当前页');
+  await escBack();
+  await page.waitForFunction(() => !document.fullscreenElement && !document.querySelector('.hk-space-root')?.classList.contains('is-fullscreen'));
+  assert.equal(await where(), 'growth', '全屏下第二下 Esc 才退出全屏');
+  assert.deepEqual(await hashAndHistory(), before);
+  await go('desk');
+  await go('growth');
+  await escBack();
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'desk');
+  assert.equal((await hashAndHistory()).hash, '#/space/desk', '从台面进入成长后按 Esc 退回台面');
 
   assert.deepEqual(errors, []);
   console.log('ok space back');

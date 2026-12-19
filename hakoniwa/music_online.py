@@ -12,22 +12,28 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
+import random
+import re
 import sqlite3
 import stat
 import time
 import unicodedata
 import urllib.parse as U
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import httpx
+from starlette.background import BackgroundTask
 from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route
 
-from . import music, music_match, music_title_clean
+from . import clock, http_core, music, music_bring, music_match, music_remux, music_title_clean, streams
 
 PROVIDERS: tuple[tuple[str, str], ...] = (
     ("netease", "网易云音乐"),
@@ -57,8 +63,114 @@ _TICKETS_CAP = 500
 _RESOLVED_CAP = 500
 _TICKETS: OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = OrderedDict()
 _RESOLVED: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+_RESOLVE_FLIGHTS: dict[tuple[int, str, str], asyncio.Task[dict[str, Any]]] = {}
 _COVER_URLS: OrderedDict[str, str] = OrderedDict()
 _COVER_URL_CAP = 8000
+_FMP4_PATCHES_CAP = 512
+_FMP4_PATCHES: OrderedDict[str, tuple[tuple[int, int], ...]] = OrderedDict()
+_BYTE_RANGE_RE = re.compile(r"^bytes=(\d+)-(\d*)$", re.IGNORECASE | re.ASCII)
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE | re.ASCII)
+
+
+def _parse_byte_range(header: str | None) -> tuple[int, int | None] | None:
+    if not header:
+        return None
+    m = _BYTE_RANGE_RE.fullmatch(header.strip())
+    if not m:
+        return None
+    lo = int(m.group(1))
+    hi = int(m.group(2)) if m.group(2) else None
+    if hi is not None and hi < lo:
+        return None
+    return lo, hi
+
+
+def _parse_content_range(header: str | None) -> tuple[int, int, str] | None:
+    if not header:
+        return None
+    m = _CONTENT_RANGE_RE.fullmatch(header.strip())
+    if not m:
+        return None
+    lo, hi = int(m.group(1)), int(m.group(2))
+    if hi < lo:
+        return None
+    return lo, hi, m.group(3)
+
+
+def _put_fmp4_patch(ticket: str, patches: tuple[tuple[int, int], ...]) -> None:
+    if not ticket:
+        return
+    _FMP4_PATCHES[ticket] = patches
+    _FMP4_PATCHES.move_to_end(ticket)
+    while len(_FMP4_PATCHES) > _FMP4_PATCHES_CAP:
+        _FMP4_PATCHES.popitem(last=False)
+
+
+async def _fmp4_stream_body(
+    resp: httpx.Response,
+    ticket: str,
+    resp_start: int,
+    skip_until: int,
+    cleanup: Callable[[], Awaitable[None]],
+):
+    try:
+        cached = _FMP4_PATCHES.get(ticket)
+        if cached is not None:
+            _FMP4_PATCHES.move_to_end(ticket)
+            offset = resp_start
+            need_patch = bool(cached) and resp_start < cached[-1][0] + cached[-1][1]
+            async for chunk in resp.aiter_bytes():
+                if not chunk:
+                    continue
+                chunk_end = offset + len(chunk)
+                if chunk_end <= skip_until:
+                    offset = chunk_end
+                    continue
+                if need_patch:
+                    chunk = music_remux.apply_zero_ranges(chunk, offset, cached)
+                if offset < skip_until:
+                    chunk = chunk[skip_until - offset :]
+                yield chunk
+                offset = chunk_end
+            return
+
+        if resp_start != 0:
+            async for chunk in resp.aiter_bytes():
+                if chunk:
+                    yield chunk
+            return
+
+        buf = bytearray()
+        header_done = False
+        patches: tuple[tuple[int, int], ...] = ()
+        offset = 0
+        async for chunk in resp.aiter_bytes():
+            if not chunk:
+                continue
+            if not header_done:
+                buf += chunk
+                status = music_remux.fmp4_header_status(buf, limit=music_remux.FMP4_HEADER_MAX_BYTES)
+                if status is None:
+                    continue
+                header_done = True
+                patches = music_remux.fmp4_zero_duration_ranges(bytes(buf[:status])) if status > 0 else ()
+                _put_fmp4_patch(ticket, patches)
+                patched = music_remux.apply_zero_ranges(bytes(buf), 0, patches)
+                buf.clear()
+                if len(patched) > skip_until:
+                    yield patched[skip_until:]
+                offset = len(patched)
+                continue
+            patched = music_remux.apply_zero_ranges(chunk, offset, patches)
+            if offset + len(patched) > skip_until:
+                yield patched[max(0, skip_until - offset):]
+            offset += len(patched)
+
+        if not header_done and buf and len(buf) > skip_until:
+            # Truncated probes (e.g. Range: bytes=0-1) must not poison _FMP4_PATCHES.
+            yield bytes(buf[skip_until:])
+    finally:
+        await cleanup()
 
 
 class OnlineMusicError(Exception):
@@ -99,6 +211,19 @@ def _owner_hash(user: str) -> str:
     return hashlib.sha256(clean.encode("utf-8")).hexdigest()
 
 
+def _video_type(raw: dict[str, Any]) -> str:
+    """YouTube Music 网关在 extra 里带的视频类型（ATV 正式音频、OMV 上传的音乐视频、UGC 用户视频）。"""
+    if raw.get("videoType"):
+        return str(raw["videoType"])
+    extra = raw.get("extra")
+    if isinstance(extra, str) and extra.startswith("{"):
+        try:
+            extra = json.loads(extra)
+        except ValueError:
+            return ""
+    return str(extra.get("video_type") or "") if isinstance(extra, dict) else ""
+
+
 def normalize_track(raw: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
@@ -130,14 +255,15 @@ def normalize_track(raw: dict[str, Any]) -> dict[str, Any] | None:
     title = str(raw.get("title") or raw.get("name") or "").strip()
     artist = str(raw.get("artist") or "").strip()
     album = str(raw.get("album") or "").strip()
+    form = music_title_clean.work_form(title, _video_type(raw))
     if src == "youtube":
         artist = "、".join(dict.fromkeys(music_title_clean.clean_artist(a) for a in artist.split("、") if a.strip())) or artist
         # 视频标题（「【歌ってみた】歌名 / covered by 谁」）显示成干净的歌名；翻唱的留一个 (Cover)。找歌词时另按原始标题再洗一遍（带原唱）
         cleaned = music_title_clean.rule_clean(title, artist)
         if cleaned:
             shown = cleaned["title"] + (" (Cover)" if cleaned.get("cover") else "")
-            if not album or album == title:
-                album = shown          # 视频没有专辑，网关拿标题顶的：跟着换成干净的
+            if album == title:
+                album = shown          # 专辑和视频同名（单曲）：跟着换成干净的。没进专辑的视频网关给空，就留空，不拿歌名冒充专辑
             if not artist or artist == "YouTube Music":
                 artist = cleaned.get("performer") or artist
             title = shown
@@ -154,10 +280,12 @@ def normalize_track(raw: dict[str, Any]) -> dict[str, Any] | None:
         "sourceLabel": label,
         "availability": str(raw.get("availability") or "unknown"),
         "releaseDate": str(raw.get("releaseDate") or ""),
+        "form": form,
         "online": True,
     }
-    if raw.get("sourceAlbumId"):
-        out["onlineAlbumId"] = str(raw["sourceAlbumId"])
+    raw_aid = raw.get("sourceAlbumId") or raw.get("album-id") or raw.get("albumId")
+    if raw_aid is not None and str(raw_aid).strip() not in ("", "0"):
+        out["onlineAlbumId"] = str(raw_aid).strip()
     if raw.get("liked") is True or raw.get("starred") is True:
         out["starred"] = True      # 网关说账号里点过赞（YouTube Music）：红心要亮着，刷新后也一样
     return out
@@ -233,6 +361,18 @@ def read_key_file(key_path: str) -> str:
     return key
 
 
+def _is_loopback_url(url: str) -> bool:
+    try:
+        from urllib.parse import urlparse
+        host = (urlparse(url).hostname or "").strip().lower()
+        return host in ("127.0.0.1", "localhost", "::1")
+    except Exception:
+        return False
+
+
+_TRANSIENT_ONLINE_ERRORS = (httpx.PoolTimeout, httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadError)
+
+
 def _client_kw(url: str, proxy: str, key: str, user_hash: str, transport: httpx.AsyncBaseTransport | None, *, stream: bool = False) -> dict[str, Any]:
     headers = {
         "Authorization": f"Bearer {key}",
@@ -248,17 +388,20 @@ def _client_kw(url: str, proxy: str, key: str, user_hash: str, transport: httpx.
     if transport is not None:
         kw["transport"] = transport
     else:
-        kw["limits"] = httpx.Limits(max_connections=40, max_keepalive_connections=20, keepalive_expiry=60.0)
-        if proxy:
+        kw["limits"] = httpx.Limits(max_connections=40, max_keepalive_connections=20, keepalive_expiry=20.0)
+        if proxy and not _is_loopback_url(url):
             kw["proxy"] = proxy
     return kw
 
 
-def _shared_online_http(url: str, proxy: str, key: str, user_hash: str, *, stream: bool = False) -> httpx.AsyncClient:
+def _shared_online_http(url: str, proxy: str, key: str, user_hash: str, *, stream: bool = False, reset: bool = False) -> httpx.AsyncClient:
     key_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
     ck = (_loop_key(), url.rstrip("/"), proxy, key_hash, user_hash, stream)
+    if reset:
+        _SHARED_CLIENTS.pop(ck, None)
     hit = _SHARED_CLIENTS.get(ck)
     if hit is not None and not hit.is_closed:
+        music.scrub_http_pool(hit)
         _SHARED_CLIENTS.move_to_end(ck)
         return hit
     client = httpx.AsyncClient(**_client_kw(url, proxy, key, user_hash, None, stream=stream))
@@ -280,7 +423,7 @@ def local_library_rows(db_path: str) -> list[tuple[str, str, str]]:
     return [(str(sid), str(title or ""), str(artist or "")) for sid, title, artist in rows]
 
 
-COVER_SLOTS = 12                 # 对齐 workstation_3 网关 COVERS=12 并发
+COVER_SLOTS = 12                 # 对齐 Mac mini 网关 COVERS=12 并发
 COVER_RETRY = (0.4, 0.9, 1.6)    # 被限流后等多久再试
 _COVER_SEMS: dict[int, asyncio.Semaphore] = {}
 
@@ -292,15 +435,16 @@ def _cover_slots() -> asyncio.Semaphore:
     return _COVER_SEMS[loop]
 
 
-async def library_index(server: Any) -> music_match.Index | None:
+async def library_index(music_ctx: Any) -> music_match.Index | None:
     """同机曲库的索引（music_match）：判网上的歌曲库里有没有。读不到返回 None，调用方照原样走。"""
-    db_path = getattr(server.state.settings, "navidrome_db", "") or ""
+    st = getattr(music_ctx, "state", http_core.state)
+    db_path = getattr(st.settings, "navidrome_db", "") or ""
     if not db_path:
         return None
-    user = getattr(server.state.settings, "navidrome_user", "") or ""
+    user = getattr(st.settings, "navidrome_user", "") or ""
     if not user:
         try:
-            user = (await server._music_conf()).user or ""  # noqa: SLF001
+            user = (await music_ctx._music_conf()).user or ""  # noqa: SLF001
         except Exception:  # noqa: BLE001 拿不到用户名只是少了红心和播放次数，判同曲不受影响
             user = ""
     return await asyncio.to_thread(music_match.load, db_path, user)
@@ -352,11 +496,24 @@ class OnlineClient:
         await self.aclose()
 
     async def _call(self, method: str, path: str, **kw: Any) -> dict[str, Any]:
-        kw.setdefault("timeout", 35.0)
+        kw.setdefault("timeout", httpx.Timeout(35.0, connect=8.0))
+        can_retry = (not self._owns_http) and (method.upper() == "GET" or path == "/resolve")
         try:
             r = await self.http.request(method, path, **kw)
+        except _TRANSIENT_ONLINE_ERRORS as exc:
+            if can_retry:
+                self.http = _shared_online_http(self.url, self.proxy, self.key, self.user_hash, stream=False, reset=True)
+                try:
+                    r = await self.http.request(method, path, **kw)
+                except httpx.HTTPError as retry_exc:
+                    raise OnlineMusicError(f"在线音乐网关连不上：{type(retry_exc).__name__}") from retry_exc
+            else:
+                raise OnlineMusicError(f"在线音乐网关连不上：{type(exc).__name__}") from exc
         except httpx.HTTPError as exc:
             raise OnlineMusicError(f"在线音乐网关连不上：{type(exc).__name__}") from exc
+        finally:
+            if not self._owns_http:
+                music.scrub_http_pool(self.http)
         try:
             body = r.json()
         except ValueError:
@@ -395,27 +552,49 @@ class OnlineClient:
             _TICKETS.pop(cache_key, None)
             _TICKETS[cache_key] = hit
             return hit[1]
-        data = await self._call("POST", "/resolve", json={"ref": ref, "refresh": bool(force)}, timeout=42.0)
-        ticket = str(data.get("ticket") or "")
-        if not ticket:
-            raise OnlineMusicError("在线音乐网关没有返回播放票据")
-        exp = float(data.get("expires") or (now + TICKET_TTL))
-        _TICKETS.pop(cache_key, None)
-        _TICKETS[cache_key] = (min(exp, now + TICKET_TTL), data)
-        while len(_TICKETS) > _TICKETS_CAP:
-            _TICKETS.pop(next(iter(_TICKETS)), None)
-        _RESOLVED.pop(cache_key, None)
-        _RESOLVED[cache_key] = {
-            "id": f"online:{ref}",
-            "resolver": data.get("resolver") or "",
-            "resolvedSource": data.get("resolvedSource"),
-            "attribution": data.get("attribution") or {},
-            "codec": data.get("codec") or "",
-            "bitrate": data.get("bitrate") or 0,
-        }
-        while len(_RESOLVED) > _RESOLVED_CAP:
-            _RESOLVED.pop(next(iter(_RESOLVED)), None)
-        return data
+        flight_key = (_loop_key(), self.user_hash, ref)
+        if not force:
+            existing_task = _RESOLVE_FLIGHTS.get(flight_key)
+            if existing_task is not None and not existing_task.done():
+                return await asyncio.shield(existing_task)
+
+        async def _do_resolve() -> dict[str, Any]:
+            data = await self._call("POST", "/resolve", json={"ref": ref, "refresh": bool(force)}, timeout=42.0)
+            ticket = str(data.get("ticket") or "")
+            if not ticket:
+                raise OnlineMusicError("在线音乐网关没有返回播放票据")
+            now_done = time.time()
+            exp = float(data.get("expires") or (now_done + TICKET_TTL))
+            _TICKETS.pop(cache_key, None)
+            _TICKETS[cache_key] = (min(exp, now_done + TICKET_TTL), data)
+            _FMP4_PATCHES.pop(ticket, None)
+            while len(_TICKETS) > _TICKETS_CAP:
+                _TICKETS.pop(next(iter(_TICKETS)), None)
+            _RESOLVED.pop(cache_key, None)
+            _RESOLVED[cache_key] = {
+                "id": f"online:{ref}",
+                "resolver": data.get("resolver") or "",
+                "resolvedSource": data.get("resolvedSource"),
+                "attribution": data.get("attribution") or {},
+                "codec": data.get("codec") or "",
+                "bitrate": data.get("bitrate") or 0,
+            }
+            while len(_RESOLVED) > _RESOLVED_CAP:
+                _RESOLVED.pop(next(iter(_RESOLVED)), None)
+            return data
+
+        if force:
+            return await _do_resolve()
+        def _cleanup_flight(t: asyncio.Task[dict[str, Any]], fk: tuple[int, str, str] = flight_key) -> None:
+            if _RESOLVE_FLIGHTS.get(fk) is t:
+                _RESOLVE_FLIGHTS.pop(fk, None)
+            if not t.cancelled():
+                t.exception()
+
+        task = asyncio.create_task(_do_resolve())
+        _RESOLVE_FLIGHTS[flight_key] = task
+        task.add_done_callback(_cleanup_flight)
+        return await asyncio.shield(task)
 
     def resolved_info(self, song_id: str) -> dict[str, Any] | None:
         if not music.is_online_id(song_id):
@@ -438,31 +617,171 @@ class OnlineClient:
                 if owns_stream
                 else _shared_online_http(self.url, self.proxy, self.key, self.user_hash, stream=True)
             )
-            hdrs = {"Range": range_header} if range_header else {}
+            hdrs = {"Accept-Encoding": "identity"}
+            if range_header:
+                hdrs["Range"] = range_header
             try:
                 req = stream_http.build_request("GET", "/stream", params={"ticket": ticket}, headers=hdrs)
                 r = await stream_http.send(req, stream=True, follow_redirects=False)
+            except _TRANSIENT_ONLINE_ERRORS as exc:
+                if not owns_stream:
+                    stream_http = _shared_online_http(self.url, self.proxy, self.key, self.user_hash, stream=True, reset=True)
+                    try:
+                        req = stream_http.build_request("GET", "/stream", params={"ticket": ticket}, headers=hdrs)
+                        r = await stream_http.send(req, stream=True, follow_redirects=False)
+                    except httpx.HTTPError as retry_exc:
+                        raise OnlineMusicError(f"在线音频流连接失败：{type(retry_exc).__name__}") from retry_exc
+                else:
+                    await stream_http.aclose()
+                    raise OnlineMusicError(f"在线音频流连接失败：{type(exc).__name__}") from exc
             except httpx.HTTPError as exc:
                 if owns_stream:
                     await stream_http.aclose()
                 raise OnlineMusicError(f"在线音频流连接失败：{type(exc).__name__}") from exc
             ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
             if r.status_code in (200, 206) and (ctype.startswith("audio/") or ctype == "application/octet-stream"):
+                enc = (r.headers.get("content-encoding") or "").strip().lower()
+                has_encoding = bool(enc and enc != "identity")
+                if has_encoding and r.status_code == 206:
+                    await r.aclose()
+                    try:
+                        req_full = stream_http.build_request(
+                            "GET", "/stream", params={"ticket": ticket}, headers={"Accept-Encoding": "identity"}
+                        )
+                        r = await stream_http.send(req_full, stream=True, follow_redirects=False)
+                    except httpx.HTTPError as exc:
+                        if owns_stream:
+                            await stream_http.aclose()
+                        raise OnlineMusicError(f"在线音频流连接失败：{type(exc).__name__}") from exc
+                    ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+                    enc = (r.headers.get("content-encoding") or "").strip().lower()
+                    has_encoding = bool(enc and enc != "identity")
+                    if not (r.status_code == 200 and (ctype.startswith("audio/") or ctype == "application/octet-stream")):
+                        code = r.status_code
+                        await r.aclose()
+                        if owns_stream:
+                            await stream_http.aclose()
+                        raise OnlineMusicError(f"在线曲目暂时放不了（HTTP {code}）")
+                allowed_hdrs = (
+                    ("content-type",)
+                    if has_encoding
+                    else ("content-type", "content-length", "content-range", "accept-ranges")
+                )
                 keep = {
                     k: v for k, v in r.headers.items()
-                    if k.lower() in ("content-type", "content-length", "content-range", "accept-ranges")
+                    if k.lower() in allowed_hdrs
                 }
-
-                async def body(resp: httpx.Response = r, client: httpx.AsyncClient = stream_http, close_client: bool = owns_stream):
+                can_inspect_fmp4 = (not has_encoding) and (ctype in ("audio/mp4", "application/octet-stream"))
+                parsed_req = _parse_byte_range(range_header) if can_inspect_fmp4 else None
+                skip_until = 0
+                if (
+                    can_inspect_fmp4
+                    and ticket not in _FMP4_PATCHES
+                    and r.status_code == 206
+                    and parsed_req is not None
+                    and 0 < parsed_req[0] < music_remux.FMP4_HEADER_MAX_BYTES
+                ):
+                    req_lo, req_hi = parsed_req
+                    await r.aclose()
+                    zero_range = f"bytes=0-{req_hi}" if req_hi is not None else "bytes=0-"
                     try:
-                        async for chunk in resp.aiter_bytes():
-                            yield chunk
-                    finally:
-                        await resp.aclose()
-                        if close_client:
-                            await client.aclose()
+                        req0 = stream_http.build_request(
+                            "GET", "/stream", params={"ticket": ticket},
+                            headers={"Accept-Encoding": "identity", "Range": zero_range},
+                        )
+                        r2 = await stream_http.send(req0, stream=True, follow_redirects=False)
+                    except httpx.HTTPError as exc:
+                        if owns_stream:
+                            await stream_http.aclose()
+                        raise OnlineMusicError(f"在线音频流连接失败：{type(exc).__name__}") from exc
+                    ctype2 = (r2.headers.get("content-type") or "").split(";")[0].strip().lower()
+                    enc2 = (r2.headers.get("content-encoding") or "").strip().lower()
+                    has_enc2 = bool(enc2 and enc2 != "identity")
+                    cr2 = _parse_content_range(r2.headers.get("content-range")) if r2.status_code == 206 else None
+                    if (
+                        r2.status_code == 206
+                        and not has_enc2
+                        and (ctype2.startswith("audio/") or ctype2 == "application/octet-stream")
+                        and cr2 is not None
+                        and cr2[0] == 0
+                        and req_lo <= cr2[1]
+                    ):
+                        r = r2
+                        ctype = ctype2
+                        skip_until = req_lo
+                        keep = {
+                            "content-type": r2.headers.get("content-type", ctype2),
+                            "content-range": f"bytes {req_lo}-{cr2[1]}/{cr2[2]}",
+                            "content-length": str(cr2[1] - req_lo + 1),
+                        }
+                        if ar := r2.headers.get("accept-ranges"):
+                            keep["accept-ranges"] = ar
+                    elif r2.status_code == 200 and (ctype2.startswith("audio/") or ctype2 == "application/octet-stream"):
+                        r = r2
+                        ctype = ctype2
+                        has_encoding = has_enc2
+                        can_inspect_fmp4 = (not has_encoding) and (ctype in ("audio/mp4", "application/octet-stream"))
+                        keep = {
+                            k: v for k, v in r2.headers.items()
+                            if k.lower() in (("content-type",) if has_encoding else allowed_hdrs)
+                        }
+                    else:
+                        code = r2.status_code
+                        if code == 416 or (cr2 is not None and req_lo > cr2[1]):
+                            await r2.aclose()
+                            if owns_stream:
+                                await stream_http.aclose()
+                            hdrs_416 = {"Cache-Control": "no-store"}
+                            if cr2 is not None:
+                                hdrs_416["Content-Range"] = f"bytes */{cr2[2]}"
+                            return Response(status_code=416, headers=hdrs_416)
+                        detail = ""
+                        async for chunk in r2.aiter_bytes():
+                            detail = chunk[:300].decode("utf-8", "replace")
+                            break
+                        await r2.aclose()
+                        if owns_stream:
+                            await stream_http.aclose()
+                        if attempt == 0 and code in (403, 404, 409, 410):
+                            _TICKETS.pop((self.user_hash, ref), None)
+                            _FMP4_PATCHES.pop(ticket, None)
+                            data = await self.resolve_stream(ref, force=True)
+                            continue
+                        raise OnlineMusicError(f"在线曲目暂时放不了（HTTP {code}）：{detail[:120]}")
 
-                return StreamingResponse(body(), status_code=r.status_code, headers=keep | {"Cache-Control": "no-store"})
+                async def _cleanup_online_stream(resp: httpx.Response = r, client: httpx.AsyncClient = stream_http, close_client: bool = owns_stream) -> None:
+                    await resp.aclose()
+                    if close_client:
+                        await client.aclose()
+                    else:
+                        music.scrub_http_pool(client)
+
+                single_or_full = (range_header is None) or (parsed_req is not None)
+                resp_start: int | None = None
+                if can_inspect_fmp4 and single_or_full:
+                    if r.status_code == 200:
+                        resp_start = 0
+                    elif r.status_code == 206:
+                        cr_now = _parse_content_range(r.headers.get("content-range"))
+                        resp_start = cr_now[0] if cr_now is not None else None
+
+                if resp_start is not None:
+                    stream_gen = _fmp4_stream_body(r, ticket, resp_start, skip_until, _cleanup_online_stream)
+                else:
+                    async def body():
+                        try:
+                            async for chunk in r.aiter_bytes():
+                                yield chunk
+                        finally:
+                            await _cleanup_online_stream()
+                    stream_gen = body()
+
+                return StreamingResponse(
+                    stream_gen,
+                    status_code=r.status_code,
+                    headers=keep | {"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+                    background=BackgroundTask(_cleanup_online_stream),
+                )
             detail = (await r.aread())[:300].decode("utf-8", "replace")
             code = r.status_code
             await r.aclose()
@@ -470,6 +789,7 @@ class OnlineClient:
                 await stream_http.aclose()
             if attempt == 0 and code in (403, 404, 409, 410):
                 _TICKETS.pop((self.user_hash, ref), None)
+                _FMP4_PATCHES.pop(ticket, None)
                 data = await self.resolve_stream(ref, force=True)
                 continue
             raise OnlineMusicError(f"在线曲目暂时放不了（HTTP {code}）：{detail[:120]}")
@@ -536,20 +856,22 @@ class OnlineClient:
                 out[k] = raw[k]
         return out
 
-    async def home(self) -> dict[str, Any]:
+    async def home(self, *, refresh: bool = False) -> dict[str, Any]:
         async def soft(path: str, params: dict[str, Any]) -> dict[str, Any]:
             try:
-                return self._norm_cloud_page(await self._call("GET", path, params=params, timeout=22.0))
+                req_params = {**params, "refresh": "1"} if refresh and params.get("kind") != "fm" else params
+                return self._norm_cloud_page(await self._call("GET", path, params=req_params, timeout=22.0))
             except OnlineMusicError as exc:
                 return {"tracks": [], "items": [], "requiresLogin": "netease" if exc.status == 401 else None, "error": str(exc)}
 
-        st, pl, alb, sng, daily, mine = await asyncio.gather(
+        st, pl, alb, sng, daily, mine, fm = await asyncio.gather(
             self.status(),
             soft("/cloud", {"kind": "playlists", "category": "推荐"}),
             soft("/cloud", {"kind": "new-albums", "area": "JP"}),
             soft("/cloud", {"kind": "new-songs", "area": "JP"}),
             soft("/cloud", {"kind": "daily"}),
             soft("/cloud", {"kind": "my-playlists"}),
+            soft("/cloud", {"kind": "fm", "batches": "2"}),
         )
         ne_on = bool(st["accounts"].get("netease", {}).get("loggedIn"))
         if not ne_on:
@@ -557,11 +879,14 @@ class OnlineClient:
                 daily = {"tracks": [], "items": [], "requiresLogin": "netease"}
             if not mine.get("tracks") and not mine.get("items"):
                 mine = {"tracks": [], "items": [], "requiresLogin": "netease"}
+            if not fm.get("tracks") and not fm.get("items"):
+                fm = {"tracks": [], "items": [], "requiresLogin": "netease"}
         return {
             "available": True,
             "accounts": st["accounts"],
             "providers": st["providers"],
             "daily": daily,
+            "fm": fm,
             "myPlaylists": mine,
             "playlists": pl,
             "newAlbums": alb,
@@ -580,6 +905,12 @@ class OnlineClient:
             gw_params = {"kind": k[4:], "id": ident}
             if params.get("q"):
                 gw_params["q"] = " ".join(str(params["q"]).split())[:150]   # 不是 YouTube 来源的歌起电台：按「歌名 歌手」找
+            if params.get("mix"):
+                gw_params["mix"] = "1"          # 私人电台往下接：在账号的「マイ ミックス 1」里接着放
+            if params.get("after"):
+                gw_params["after"] = str(params["after"])[:20]   # 今日精选 / 新发现「换一批」：在那张 mix 里从这首往下接
+            if str(params.get("refresh") or "").strip().lower() in ("1", "true", "yes"):
+                gw_params["refresh"] = "1"
             try:
                 raw = await self._call("GET", "/ytm", params=gw_params)
             except OnlineMusicError as exc:
@@ -618,7 +949,7 @@ class OnlineClient:
             if k == "wiki":
                 return await self._call("GET", "/cloud-wiki", params={"id": ident})
             cloud_params: dict[str, Any] = {"kind": k, "offset": offset}
-            for opt in ("area", "category", "mode", "submode", "id"):
+            for opt in ("area", "category", "mode", "submode", "id", "batches", "refresh"):
                 if params.get(opt):
                     cloud_params[opt] = params[opt]
             raw = await self._call("GET", "/cloud", params=cloud_params)
@@ -717,26 +1048,8 @@ def _parse_job_target(b: dict[str, Any]) -> tuple[str, str]:
     return batch, key
 
 
-async def report_ytm_listen(oc: "OnlineClient | None", song_id: str) -> bool:
-    """听过一首 YouTube Music 来源的歌（过半或满四分钟）：记进账号的 YouTube Music 收听记录，
-    那边的推荐才会跟着在箱庭里听的歌变（用户 2026-11-17 同意回写）。别的音源和曲库的歌不记；记不成不影响播放。"""
-    parts = str(song_id or "").split(":", 2)
-    if len(parts) != 3 or parts[:2] != ["online", "youtube"] or not parts[2]:
-        if oc is not None:
-            await oc.aclose()
-        return False
-    if oc is None:
-        return False
-    try:
-        async with oc:
-            out = await oc._call("POST", "/ytm-history", json={"id": parts[2]}, timeout=12.0)
-        return bool(out.get("ok"))
-    except Exception:
-        return False
-
-
 # ---- 网上搜到的歌直接加进歌单：曲库里还没有的先入库，入完再加（迁移 120） ----
-# 和「助手带来的」（music_bring.sync）同一种做法：打开歌单、听歌页时顺手对一遍入库任务，不另起定时任务。
+# 和「虹夏带来的」（music_bring.sync）同一种做法：打开歌单、听歌页时顺手对一遍入库任务，不另起定时任务。
 STAR_WAIT = "@starred"      # 去处不是歌单：点了红心的在线歌，入完库给曲库那首点红心（music_feedback.like_ingest 记的）
 WAIT_GIVE_UP_DAYS = 7
 WAIT_STUCK = {"needs_metadata": "要先在「入库任务」里核对标签", "paused": "入库暂停了，在「入库任务」里继续"}
@@ -756,7 +1069,8 @@ async def playlist_waits(conn: Any, owner: str, playlist_id: str) -> list[dict[s
     """这张歌单还在等入库的、和没入成的（他点「不加了」之前一直列着）。"""
     rows = await conn.fetch(
         """SELECT id, title, artist, status, message, created_at FROM music_playlist_waits
-           WHERE owner=$1 AND playlist_id=$2 AND status IN ('waiting','failed') ORDER BY id""", owner, playlist_id)
+           WHERE (owner=$1 OR ($1='owner' AND owner LIKE 'owner:%'))
+             AND playlist_id=$2 AND status IN ('waiting','failed') ORDER BY id""", owner, playlist_id)
     return [{"id": r["id"], "title": r["title"], "artist": r["artist"], "status": r["status"], "message": r["message"],
              "since": r["created_at"].isoformat()} for r in rows]
 
@@ -765,8 +1079,12 @@ async def cancel_playlist_wait(conn: Any, owner: str, playlist_id: str, wait_id:
     """不加进这张歌单了（歌照样入库）。"""
     done = await conn.fetchval(
         """UPDATE music_playlist_waits SET status='cancelled', updated_at=now()
-           WHERE id=$1 AND owner=$2 AND playlist_id=$3 AND status IN ('waiting','failed') RETURNING id""", wait_id, owner, playlist_id)
+           WHERE id=$1 AND (owner=$2 OR ($2='owner' AND owner LIKE 'owner:%'))
+             AND playlist_id=$3 AND status IN ('waiting','failed') RETURNING id""", wait_id, owner, playlist_id)
     return done is not None
+
+
+_SETTLING_WAIT_IDS: set[int] = set()
 
 
 async def settle_playlist_waits(conn: Any, oc: OnlineClient, client: Any, db_path: str, owner: str, *, jobs_timeout: float = 8.0) -> int:
@@ -774,7 +1092,7 @@ async def settle_playlist_waits(conn: Any, oc: OnlineClient, client: Any, db_pat
     oc 用完就关。曲库还没索引好、歌单这会儿加不进去的，留着下次再对。"""
     rows = await conn.fetch(
         """SELECT id, playlist_id, ref, title, artist, created_at, message FROM music_playlist_waits
-           WHERE owner=$1 AND status='waiting' ORDER BY id""", owner)
+           WHERE (owner=$1 OR ($1='owner' AND owner LIKE 'owner:%')) AND status='waiting' ORDER BY id""", owner)
     if not rows:
         await oc.aclose()
         return 0
@@ -789,79 +1107,188 @@ async def settle_playlist_waits(conn: Any, oc: OnlineClient, client: Any, db_pat
         row = lib.find(title, artist) if lib else None
         return str(row["id"]) if row else ""
 
-    async def note(row_id: int, status: str, message: str, library_id: str = "") -> None:
-        await conn.execute(
-            "UPDATE music_playlist_waits SET status=$2, message=$3, library_id=$4, updated_at=now() WHERE id=$1",
+    async def note(row_id: int, status: str, message: str, library_id: str = "") -> bool:
+        updated = await conn.fetchval(
+            """UPDATE music_playlist_waits
+                  SET status=$2, message=$3, library_id=$4, updated_at=now()
+                WHERE id=$1 AND status='waiting'
+            RETURNING id""",
             row_id, status, message[:200], library_id)
+        return updated is not None
 
     added = 0
+    settled_events: list[dict[str, Any]] = []
     for r in rows:
-        j = jobs.get(r["ref"])
-        status = str((j or {}).get("status") or "")
-        sid = ""
-        if status == "complete" or j is None:
-            # 入完了；或者任务早就不在最近的列表里（入过很久了、别处入的）：按歌名和歌手在曲库里找
-            sid = str((j or {}).get("libraryId") or "") \
-                or (in_library(j.get("title"), j.get("artist")) if j else "") \
-                or in_library(r["title"], r["artist"])
-        if sid:
-            try:
-                await client.song(sid)                          # 曲库真的认得这首了才算
-            except music.MusicError:
-                continue
-            try:
-                if r["playlist_id"] == STAR_WAIT:
-                    await client.star(sid, True, "id")
-                else:
-                    await client.playlist_add(r["playlist_id"], [sid])
-            except music.MusicError as exc:
-                await note(r["id"], "waiting", f"入好了，但这会儿没加进歌单：{exc}")
-                continue
-            await note(r["id"], "added", "", sid)
-            added += 1
-        elif status in ("failed", "excluded"):
-            why = str((j or {}).get("error") or (j or {}).get("controlReason") or "").strip()
-            await note(r["id"], "failed", why or ("入库撤回了" if status == "excluded" else "入库没成"))
-        elif status in WAIT_STUCK:
-            if r["message"] != WAIT_STUCK[status]:
-                await note(r["id"], "waiting", WAIT_STUCK[status])
-        elif j is None and (time.time() - r["created_at"].timestamp()) > WAIT_GIVE_UP_DAYS * 86400:
-            await note(r["id"], "failed", f"等了 {WAIT_GIVE_UP_DAYS} 天，入库任务里找不到这首了")
-        elif r["message"]:
-            await note(r["id"], "waiting", "")                 # 之前卡住、现在又走起来了
+        rid = int(r["id"])
+        if rid in _SETTLING_WAIT_IDS:
+            continue
+        _SETTLING_WAIT_IDS.add(rid)
+        try:
+            j = jobs.get(r["ref"])
+            status = str((j or {}).get("status") or "")
+            sid = ""
+            if status == "complete" or j is None:
+                # 入完了；或者任务早就不在最近的列表里（入过很久了、别处入的）：按歌名和歌手在曲库里找
+                sid = str((j or {}).get("libraryId") or "") \
+                    or (in_library(j.get("title"), j.get("artist")) if j else "") \
+                    or in_library(r["title"], r["artist"])
+            if sid:
+                try:
+                    await client.song(sid)                          # 曲库真的认得这首了才算
+                except music.MusicError:
+                    continue
+                # 远端写入前先核对用户是否刚取消，避免已取消项复活并重复写入歌单
+                still_waiting = await conn.fetchval(
+                    "SELECT 1 FROM music_playlist_waits WHERE id=$1 AND status='waiting'", rid)
+                if not still_waiting:
+                    continue
+                try:
+                    if r["playlist_id"] == STAR_WAIT:
+                        await client.star(sid, True, "id")
+                    else:
+                        await client.playlist_add(r["playlist_id"], [sid])
+                except music.MusicError as exc:
+                    await note(rid, "waiting", f"入好了，但这会儿没加进歌单：{exc}")
+                    continue
+                if not await note(rid, "added", "", sid):
+                    continue
+                added += 1
+                settled_events.append({
+                    "collection": "music_star" if r["playlist_id"] == STAR_WAIT else "music_playlist",
+                    "song_id": sid,
+                    "online_id": f"online:{r['ref']}",
+                    "playlist_id": r["playlist_id"],
+                    "starred": r["playlist_id"] == STAR_WAIT,
+                })
+            elif status in ("failed", "excluded"):
+                why = str((j or {}).get("error") or (j or {}).get("controlReason") or "").strip()
+                await note(rid, "failed", why or ("入库撤回了" if status == "excluded" else "入库没成"))
+            elif status in WAIT_STUCK:
+                if r["message"] != WAIT_STUCK[status]:
+                    await note(rid, "waiting", WAIT_STUCK[status])
+            elif j is None and (time.time() - r["created_at"].timestamp()) > WAIT_GIVE_UP_DAYS * 86400:
+                await note(rid, "failed", f"等了 {WAIT_GIVE_UP_DAYS} 天，入库任务里找不到这首了")
+            elif r["message"]:
+                await note(rid, "waiting", "")                 # 之前卡住、现在又走起来了
+        finally:
+            _SETTLING_WAIT_IDS.discard(rid)
     if added > 0:
         music_match.forget()
+        try:
+            for ev in settled_events:
+                streams.publish_space_event("resource_changed", ev)
+        except Exception:
+            pass
     return added
 
 
-async def _online_for_server(server: Any) -> OnlineClient | None:
+# ytm-home 每日轮换与「换一批」会话态：owner -> (day_iso, bump, active_excluded_ids, current_head_ids)
+_YTM_HOME_STATE: dict[str, tuple[str, int, set[str], set[str]]] = {}
+
+
+def _advance_ytm_home_state(
+    prev: tuple[str, int, set[str], set[str]] | None,
+    *,
+    day_key: str,
+    is_refresh: bool,
+) -> tuple[int, set[str]]:
+    """计算本次 ytm-home 轮换使用的 (bump, excluded_head_ids)。
+    - 跨天时重置；
+    - 非 refresh 读请求保持当前 (bump, excluded_ids) 稳定，不抹掉已换批排除记录；
+    - refresh=1 时把上一批展示的头部曲目并入 excluded_ids 并递增 bump。"""
+    if not prev or prev[0] != day_key:
+        return 0, set()
+    _, bump, excluded, current_heads = prev
+    if not is_refresh:
+        return bump, set(excluded)
+    next_excluded = excluded | current_heads
+    if len(next_excluded) > 80:
+        next_excluded = set(current_heads)
+    return bump + 1, next_excluded
+
+
+def _rotate_ytm_home_sections(
+    page: dict[str, Any],
+    *,
+    day_key: str,
+    bump: int = 0,
+    recent_ids: set[str] | None = None,
+    avoided_ids: set[str] | None = None,
+    seen_head_ids: set[str] | None = None,
+) -> set[str]:
+    """让 YouTube Music 首页推荐栏每天自然轮换、点「换一批」立竿见影换新：
+    - 剔除用户标记不喜欢的歌（仅当剔除后仍有曲目时）；
+    - 优先把未在近期听过、未在上一批头部露面的歌排在前面，按 (day_key, section, bump) 稳定打散；
+    - 同一天未点刷新时顺序稳定，跨天自动换一批，点 refresh=1 时 bump 递增并跳过刚展示过的头部曲目。"""
+    sections = page.get("sections")
+    if not isinstance(sections, list):
+        return set()
+    recent = recent_ids or set()
+    avoided = avoided_ids or set()
+    seen = seen_head_ids or set()
+    new_heads: set[str] = set()
+    for sec in sections:
+        if not isinstance(sec, dict):
+            continue
+        tracks = sec.get("tracks")
+        if not isinstance(tracks, list) or len(tracks) <= 1:
+            continue
+        kept = [t for t in tracks if isinstance(t, dict) and str(t.get("id") or "") not in avoided]
+        if not kept:
+            kept = [t for t in tracks if isinstance(t, dict)]
+        fresh_unseen: list[dict[str, Any]] = []
+        fresh_seen: list[dict[str, Any]] = []
+        recently_played: list[dict[str, Any]] = []
+        for t in kept:
+            sid = str(t.get("id") or "")
+            if sid in recent:
+                recently_played.append(t)
+            elif sid in seen:
+                fresh_seen.append(t)
+            else:
+                fresh_unseen.append(t)
+        sec_title = str(sec.get("title") or "")
+        for idx, bucket in enumerate((fresh_unseen, fresh_seen, recently_played)):
+            if len(bucket) > 1:
+                seed_src = f"{day_key}|{sec_title}|{bump}|{idx}".encode("utf-8")
+                rng = random.Random(int(hashlib.sha256(seed_src).hexdigest()[:16], 16))
+                rng.shuffle(bucket)
+        reordered = fresh_unseen + fresh_seen + recently_played
+        sec["tracks"] = reordered
+        for t in reordered[:6]:
+            sid = str(t.get("id") or "")
+            if sid:
+                new_heads.add(sid)
+    return new_heads
+
+
+async def _online_for_server(music_ctx: Any) -> OnlineClient | None:
+    st = getattr(music_ctx, "state", http_core.state)
     user = ""
     try:
-        conf = await server._music_conf()
+        conf = await music_ctx._music_conf()
         user = conf.user
     except Exception:
         user = ""
-    return OnlineClient.from_settings(server.state.settings, user, getattr(server.state, "online_transport", None))
+    return OnlineClient.from_settings(st.settings, user, getattr(st, "online_transport", None))
 
 
-def routes() -> list[Route]:
-    from . import server
-
-    server.register_error(OnlineMusicError, 502, "music_online")
-    api = server.api
+def routes(music_ctx: Any) -> list[Route]:
+    http_core.register_error(OnlineMusicError, 502, "music_online")
+    api = http_core.api
 
     async def online_status(request: Request, who: Any) -> Response:
-        oc = await _online_for_server(server)
+        oc = await _online_for_server(music_ctx)
         if oc is None:
-            return server._json(200, {"available": False, "providers": [], "accounts": {}})
+            return http_core._json(200, {"available": False, "providers": [], "accounts": {}})
         async with oc:
-            return server._json(200, await oc.status())
+            return http_core._json(200, await oc.status())
 
     async def online_login(request: Request, who: Any) -> Response:
-        oc = await _online_for_server(server)
+        oc = await _online_for_server(music_ctx)
         if oc is None:
-            return server._json(409, {"error": "online_off", "detail": "在线音乐服务未配置"})
-        b = await server._body(request)
+            return http_core._json(409, {"error": "online_off", "detail": "在线音乐服务未配置"})
+        b = await http_core._body(request)
         provider = str(b.get("provider") or "netease").strip().lower()
         op = str(b.get("op") or b.get("action") or "").strip().lower()
         action = {"start": "create"}.get(op, op)
@@ -869,36 +1296,71 @@ def routes() -> list[Route]:
         async with oc:
             res = await oc.login_op(provider, action, challenge)
         if action in ("logout", "sync") or (action == "check" and res.get("status") == "connected"):
-            await server.audit(who, "music_online_login", {"provider": provider, "action": action}, {"status": res.get("status") or "logged_out"})
-        return server._json(200, res)
+            await http_core.audit(who, "music_online_login", {"provider": provider, "action": action}, {"status": res.get("status") or "logged_out"})
+        return http_core._json(200, res)
 
     async def online_home(request: Request, who: Any) -> Response:
-        oc = await _online_for_server(server)
+        oc = await _online_for_server(music_ctx)
         if oc is None:
-            return server._json(200, {"available": False, "providers": [], "accounts": {}, "playlists": {"items": []}, "newAlbums": {"items": []}, "newSongs": {"tracks": []}})
+            return http_core._json(200, {"available": False, "providers": [], "accounts": {}, "playlists": {"items": []}, "newAlbums": {"items": []}, "newSongs": {"tracks": []}, "fm": {"tracks": []}})
+        refresh = str(request.query_params.get("refresh") or "").strip().lower() in ("1", "true", "yes")
         async with oc:
-            home = await oc.home()
-        lib = await library_index(server)
-        for part in ("newSongs", "daily"):
+            home = await oc.home(refresh=refresh)
+        if hasattr(music_ctx, "settle_playlist_waits_soon"):
+            owner = music_ctx.music_owner(who) if hasattr(music_ctx, "music_owner") else who.actor
+            music_ctx.settle_playlist_waits_soon(owner)
+        lib = await library_index(music_ctx)
+        for part in ("newSongs", "daily", "fm"):
             if lib and isinstance(home.get(part), dict) and home[part].get("tracks"):
                 home[part]["tracks"] = music_match.prefer_library(home[part]["tracks"], lib)
-        return server._json(200, home)
+        return http_core._json(200, home)
 
     async def online_browse(request: Request, who: Any) -> Response:
-        oc = await _online_for_server(server)
+        oc = await _online_for_server(music_ctx)
         if oc is None:
-            return server._json(409, {"error": "online_off", "detail": "在线音乐服务未配置"})
+            return http_core._json(409, {"error": "online_off", "detail": "在线音乐服务未配置"})
         kind = str(request.query_params.get("kind") or "playlists")
         params = {k: v for k, v in request.query_params.items() if k != "kind"}
         async with oc:
             page = await oc.browse(kind, params)
         # 歌单、日推、专辑、歌手热门里曲库已经有的歌换成曲库那一首：放曲库那份，红心点在曲库那首上，不再入库一份重复的
-        lib = await library_index(server)
+        lib = await library_index(music_ctx)
         if lib and isinstance(page, dict):
             for holder in [page, *(page.get("sections") or [])]:
                 if isinstance(holder, dict) and holder.get("tracks"):
                     holder["tracks"] = music_match.prefer_library(holder["tracks"], lib)
-        return server._json(200, page)
+        if kind.strip().lower() == "ytm-home" and isinstance(page, dict) and page.get("sections"):
+            owner = music_ctx.music_owner(who) if hasattr(music_ctx, "music_owner") else who.actor
+            day_key = clock.today().isoformat()
+            is_refresh = str(params.get("refresh") or "").strip().lower() in ("1", "true", "yes")
+            bump, excluded_heads = _advance_ytm_home_state(_YTM_HOME_STATE.get(owner), day_key=day_key, is_refresh=is_refresh)
+            recent_ids: set[str] = set()
+            avoided_ids: set[str] = set()
+            pool = getattr(http_core.state, "pool", None)
+            if pool is not None:
+                try:
+                    since = clock.now() - timedelta(days=3)
+                    async with pool.acquire() as conn:
+                        recent_rows = await conn.fetch(
+                            "SELECT DISTINCT song_id FROM music_plays WHERE owner=$1 AND started_at >= $2",
+                            owner, since)
+                        avoid_rows = await conn.fetch(
+                            "SELECT song_id FROM music_avoid WHERE owner=$1 AND (until_at IS NULL OR until_at > now())",
+                            owner)
+                    recent_ids = {str(r["song_id"]) for r in recent_rows if r["song_id"]}
+                    avoided_ids = {str(r["song_id"]) for r in avoid_rows if r["song_id"]}
+                except Exception:  # noqa: BLE001  查不到历史不拦首页返回
+                    pass
+            shown_now = _rotate_ytm_home_sections(
+                page,
+                day_key=day_key,
+                bump=bump,
+                recent_ids=recent_ids,
+                avoided_ids=avoided_ids,
+                seen_head_ids=excluded_heads,
+            )
+            _YTM_HOME_STATE[owner] = (day_key, bump, excluded_heads, shown_now)
+        return http_core._json(200, page)
 
     async def online_search(request: Request, who: Any) -> Response:
         q = " ".join(str(request.query_params.get("q") or "").split())[:150]
@@ -909,7 +1371,7 @@ def routes() -> list[Route]:
         except ValueError:
             offset = 0
         if not q:
-            return server._json(200, {"q": "", "local": {"songs": [], "albums": [], "artists": []}, "online": {"tracks": [], "albums": [], "artists": [], "playlists": [], "warnings": []}})
+            return http_core._json(200, {"q": "", "local": {"songs": [], "albums": [], "artists": []}, "online": {"tracks": [], "albums": [], "artists": [], "playlists": [], "warnings": []}})
 
         # local=0：页面已经单独取过曲库结果（先画出来），这次只要全网的
         want_local = sources in ("all", "local") and offset == 0 and kind in ("all", "local") and request.query_params.get("local") != "0"
@@ -919,15 +1381,15 @@ def routes() -> list[Route]:
 
         async def fetch_local() -> None:
             try:
-                conf = await server._music_conf()
+                conf = await music_ctx._music_conf()
                 if conf.ready:
-                    async with server._music_client(conf) as c:
+                    async with music_ctx._music_client(conf) as c:
                         local_data.update(await c.search(q))
             except Exception as exc:  # noqa: BLE001
                 local_data["error"] = str(exc)[:200] or type(exc).__name__
 
         async def fetch_online() -> None:
-            oc = await _online_for_server(server)
+            oc = await _online_for_server(music_ctx)
             if oc is None:
                 online_data["warnings"] = ["在线音乐服务未连接"]
                 online_data["available"] = False
@@ -946,83 +1408,85 @@ def routes() -> list[Route]:
             await asyncio.gather(*tasks)
 
         # 网上的歌曲库里已经有的标出来（music_match 同一套判法）：页面把它和曲库那首并成一条，红心点在曲库那首上
-        music_match.mark(online_data.get("tracks") or [], await library_index(server))
+        if online_data.get("tracks"):
+            music_match.mark(online_data["tracks"], await library_index(music_ctx))
 
-        return server._json(200, {"q": q, "local": local_data, "online": online_data})
+        return http_core._json(200, {"q": q, "local": local_data, "online": online_data})
 
     async def online_resolved(request: Request, who: Any) -> Response:
         sid = music.check_song_id(request.path_params["item_id"])
-        oc = await _online_for_server(server)
+        oc = await _online_for_server(music_ctx)
         if oc is None:
-            return server._json(200, {"resolved": None})
+            return http_core._json(200, {"resolved": None})
         info = oc.resolved_info(sid)
         await oc.aclose()
-        return server._json(200, {"resolved": info})
+        return http_core._json(200, {"resolved": info})
 
     async def online_prewarm(request: Request, who: Any) -> Response:
         """预先取好一首在线歌的播放票据（放进 _TICKETS），之后切到这首时流接口直接用，不用现场等网关解析。"""
         sid = music.check_song_id(request.path_params["item_id"])
         if not music.is_online_id(sid):
-            return server._json(200, {"ok": False, "reason": "not_online"})
-        oc = await _online_for_server(server)
+            return http_core._json(200, {"ok": False, "reason": "not_online"})
+        oc = await _online_for_server(music_ctx)
         if oc is None:
-            return server._json(200, {"ok": False, "reason": "online_off"})
+            return http_core._json(200, {"ok": False, "reason": "online_off"})
         async with oc:
             try:
                 await oc.resolve_stream(music.online_ref(sid))
             except OnlineMusicError as exc:
-                return server._json(200, {"ok": False, "reason": "unresolved", "detail": str(exc)[:160]})
-        return server._json(200, {"ok": True})
+                return http_core._json(200, {"ok": False, "reason": "unresolved", "detail": str(exc)[:160]})
+        return http_core._json(200, {"ok": True})
 
     async def ingest_jobs(request: Request, who: Any) -> Response:
-        oc = await _online_for_server(server)
+        oc = await _online_for_server(music_ctx)
         if oc is None:
-            return server._json(200, {"available": False, "summary": {}, "jobs": []})
+            return http_core._json(200, {"available": False, "summary": {}, "jobs": []})
         try:
             limit = max(20, min(1000, int(request.query_params.get("limit") or 300)))
         except ValueError:
             limit = 300
         async with oc:
             data = await oc.workflow_jobs(limit)
-        server.settle_playlist_waits_soon(who.actor)        # 看入库进度时顺手把入完的加进歌单
-        lib = await library_index(server)
+        owner = music_ctx.music_owner(who) if hasattr(music_ctx, "music_owner") else who.actor
+        music_ctx.settle_playlist_waits_soon(owner)            # 看入库进度时顺手把入完的加进歌单
+        lib = await library_index(music_ctx)
         for j in data.get("jobs") or []:
             if j.get("status") == "complete" and not j.get("libraryId") and lib:
                 hit = lib.find(j.get("title"), j.get("artist"))
                 if hit:
                     j["libraryId"] = str(hit["id"])
-        return server._json(200, {"available": True, "summary": data.get("summary") or {}, "jobs": data.get("jobs") or []})
+        return http_core._json(200, {"available": True, "summary": data.get("summary") or {}, "jobs": data.get("jobs") or []})
 
     async def ingest_youtube_plan(request: Request, who: Any) -> Response:
-        oc = await _online_for_server(server)
+        oc = await _online_for_server(music_ctx)
         if oc is None:
-            return server._json(409, {"error": "online_off", "detail": "入库服务未连接"})
+            return http_core._json(409, {"error": "online_off", "detail": "入库服务未连接"})
         url = str(request.query_params.get("url") or "").strip()
         if not url:
             raise ValueError("请粘贴 YouTube 链接")
         async with oc:
             plan = await oc.youtube_plan(url)
-        lib = await library_index(server)
+        lib = await library_index(music_ctx)
         hit = lib.find(plan.get("name"), plan.get("artist"), plan.get("duration")) if lib else None
         dup = str(hit["id"]) if hit else ""
-        return server._json(200, {"ok": True, "plan": plan, "alreadyInLibrary": bool(dup), "libraryId": dup or ""})
+        return http_core._json(200, {"ok": True, "plan": plan, "alreadyInLibrary": bool(dup), "libraryId": dup or ""})
 
     async def ingest_submit(request: Request, who: Any) -> Response:
-        oc = await _online_for_server(server)
+        oc = await _online_for_server(music_ctx)
         if oc is None:
-            return server._json(409, {"error": "online_off", "detail": "入库服务未连接"})
-        b = await server._body(request)
+            return http_core._json(409, {"error": "online_off", "detail": "入库服务未连接"})
+        b = await http_core._body(request)
         kind = str(b.get("kind") or ("album" if b.get("album_id") else "youtube" if (b.get("youtube_url") or b.get("url")) else "track")).strip().lower()
         force = bool(b.get("force", False))
         labels = b.get("labels") if isinstance(b.get("labels"), dict) else {}
-        db_path = getattr(server.state.settings, "navidrome_db", "") or ""
+        db_path = getattr(http_core.state.settings, "navidrome_db", "") or ""
         if not force and kind in ("track", "youtube"):
             check_title = str(labels.get("name") or labels.get("title") or b.get("title") or "").strip()
             check_artist = str(labels.get("artist") or b.get("artist") or "").strip()
-            lib = await library_index(server) if check_title and check_artist and db_path else None
+            lib = await library_index(music_ctx) if check_title and check_artist and db_path else None
             hit = lib.find(check_title, check_artist, b.get("duration")) if lib else None
             if hit:
-                return server._json(200, {"ok": False, "duplicate": True, "libraryId": str(hit["id"]),
+                return http_core._json(200, {"ok": False, "duplicate": True, "libraryId": str(hit["id"]),
                                           "detail": f"曲库里已有《{check_title}》- {check_artist}，确定还要入库可点「仍然入库」"})
 
         payload: dict[str, Any] = {"force": force}
@@ -1052,23 +1516,26 @@ def routes() -> list[Route]:
                 res = await oc.workflow_submit(payload)
         except OnlineMusicError as exc:
             if exc.status == 409 and "同名同歌手" in str(exc):
-                return server._json(200, {"ok": False, "duplicate": True, "detail": str(exc)})
+                return http_core._json(200, {"ok": False, "duplicate": True, "detail": str(exc)})
             raise
         wait_id = None
         if playlist_id and payload.get("ref"):
-            async with server.state.pool.acquire() as conn:
-                wait_id = await wait_for_playlist(conn, who.actor, playlist_id, payload["ref"],
+            owner = music_ctx.music_owner(who) if hasattr(music_ctx, "music_owner") else who.actor
+            async with http_core.state.pool.acquire() as conn:
+                wait_id = await wait_for_playlist(conn, owner, playlist_id, payload["ref"],
                                                   str(labels.get("name") or labels.get("title") or b.get("title") or ""),
                                                   str(labels.get("artist") or b.get("artist") or ""))
-        await server.audit(who, "music_ingest_submit", {"kind": kind, "force": force, "playlist": playlist_id or None},
+            if hasattr(music_ctx, "settle_playlist_waits_soon"):
+                music_ctx.settle_playlist_waits_soon(owner, follow_up=True)
+        await http_core.audit(who, "music_ingest_submit", {"kind": kind, "force": force, "playlist": playlist_id or None},
                            {"queued": res.get("queued"), "batch": res.get("batch"), "wait": wait_id})
-        return server._json(200, {"ok": True, **res, **({"wait": wait_id} if wait_id else {})})
+        return http_core._json(200, {"ok": True, **res, **({"wait": wait_id} if wait_id else {})})
 
     async def ingest_control(request: Request, who: Any) -> Response:
-        oc = await _online_for_server(server)
+        oc = await _online_for_server(music_ctx)
         if oc is None:
-            return server._json(409, {"error": "online_off", "detail": "入库服务未连接"})
-        b = await server._body(request)
+            return http_core._json(409, {"error": "online_off", "detail": "入库服务未连接"})
+        b = await http_core._body(request)
         batch, key = _parse_job_target(b)
         action = str(b.get("action") or "").strip().lower()
         reason = str(b.get("reason") or "").strip()[:120]
@@ -1076,14 +1543,14 @@ def routes() -> list[Route]:
             raise ValueError("操作只能是 pause / resume / exclude")
         async with oc:
             res = await oc.workflow_control(batch, key, action, reason)
-        await server.audit(who, "music_ingest_control", {"batch": batch, "key": key, "action": action}, {"ok": True})
-        return server._json(200, {"ok": True, **res})
+        await http_core.audit(who, "music_ingest_control", {"batch": batch, "key": key, "action": action}, {"ok": True})
+        return http_core._json(200, {"ok": True, **res})
 
     async def ingest_retry(request: Request, who: Any) -> Response:
-        oc = await _online_for_server(server)
+        oc = await _online_for_server(music_ctx)
         if oc is None:
-            return server._json(409, {"error": "online_off", "detail": "入库服务未连接"})
-        b = await server._body(request)
+            return http_core._json(409, {"error": "online_off", "detail": "入库服务未连接"})
+        b = await http_core._body(request)
         batch, key = _parse_job_target(b)
         raw_meta = b.get("metadata") if isinstance(b.get("metadata"), dict) else {}
         clean_meta = {
@@ -1094,8 +1561,8 @@ def routes() -> list[Route]:
         reset_source = bool(b.get("reset_source", False))
         async with oc:
             res = await oc.workflow_retry(batch, key, clean_meta or None, reset_source)
-        await server.audit(who, "music_ingest_retry", {"batch": batch, "key": key, "reset_source": reset_source}, {"ok": True})
-        return server._json(200, {"ok": True, **res})
+        await http_core.audit(who, "music_ingest_retry", {"batch": batch, "key": key, "reset_source": reset_source}, {"ok": True})
+        return http_core._json(200, {"ok": True, **res})
 
     return [
         Route("/api/music/online/status", api("read")(online_status)),

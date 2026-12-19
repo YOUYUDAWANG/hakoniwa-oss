@@ -1,20 +1,11 @@
 // 云端搜索和云端发现点一遍（由 tests/test_music_online_ui.py 起一个接了假曲库和假在线网关的真服务后调用）。
 // 用法：node tests/music_online_sweep.mjs <base> [截图目录]   最后一行输出 JSON：{errors, checks}
-import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
+import { launchChromium } from './_playwright_helper.mjs';
 
-const require = createRequire(import.meta.url);
-function loadChromium() {
-  const tries = ['playwright-core', 'playwright'];
-  const cache = path.join(process.env.HOME || '', '.bun/install/cache');
-  if (fs.existsSync(cache)) for (const d of fs.readdirSync(cache).filter((x) => /^playwright(-core)?@/.test(x)).sort().reverse()) tries.push(path.join(cache, d));
-  for (const t of tries) { try { return require(t).chromium; } catch { /* 下一个 */ } }
-  throw new Error('找不到 playwright-core');
-}
 const [, , BASE, SHOTS] = process.argv;
-const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-const b = await loadChromium().launch({ executablePath: fs.existsSync(CHROME) ? CHROME : undefined });
+const b = await launchChromium();
 const errors = []; const checks = {};
 const ctx = await b.newContext({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
 const p = await ctx.newPage();
@@ -68,7 +59,11 @@ await clickText('.spm-src-tab', '^酷我'); await p.waitForTimeout(300);
 list = await rows();
 checks.filterBySource = list.length === 1 && list[0].id === 'online:kuwo:268650423';
 await clickText('.spm-src-tab', '^全部'); await p.waitForTimeout(200);
-await clickText('.spm-src-tab.spm-merge', '合并同曲'); await p.waitForTimeout(300);
+const mergeToggle = p.getByRole('button', { name: '合并同曲' });
+await mergeToggle.focus();
+await p.keyboard.press('Space');
+checks.spaceActivatesFilter = await mergeToggle.getAttribute('aria-pressed') === 'false'
+  && await mergeToggle.evaluate(node => node === document.activeElement);
 checks.unmerged = (await rows()).length >= 5;
 await clickText('.spm-src-tab.spm-merge', '合并同曲'); await p.waitForTimeout(300);
 checks.noRefetchOnFilter = searchRequests === before;

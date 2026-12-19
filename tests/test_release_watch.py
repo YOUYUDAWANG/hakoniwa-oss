@@ -1,6 +1,6 @@
 """上线管线的善后：丢了的回报重放、线上版本对账（hakoniwa/release_watch.py，2026-11-15）。
 
-审查读代码确认的：cloud_server 上回报没送到时存进 pending-reports/，但只有 Mac 下一次派活时才重放，线上有一份 11-12 的回执一直没传上去；
+审查读代码确认的：OCI 上回报没送到时存进 pending-reports/，但只有 Mac 下一次派活时才重放，线上有一份 11-12 的回执一直没传上去；
 GitHub 推送失败只打一句，没有任何地方对账线上版本、GitHub main、发布仓；dev-report 被拒收和连不上都是退出码 1，
 拒收的单子每次派活都重传、永远失败。
 """
@@ -325,3 +325,75 @@ async def test_run_once_does_nothing_outside_the_live_directory(tmp_path):
 
     out = await release_watch.run_once(None, apply, (Rejected,), app_dir=tmp_path)
     assert out == {"skipped": "这里不是线上目录"}
+
+
+def _commit_files(seed: Path, files: dict[str, str], msg: str) -> str:
+    for rel_path, body in files.items():
+        target = seed / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body, encoding="utf-8")
+        _git(seed, "add", rel_path)
+    _git(seed, "commit", "-qm", msg)
+    _git(seed, "push", "-q", "origin", "HEAD:main")
+    return _git(seed, "rev-parse", "HEAD")
+
+
+def test_non_oci_only_commits_ahead_do_not_trigger_deploy_drift(tmp_path, monkeypatch):
+    """GitHub main 仅多出非 OCI 路径改动（如 deploy/mac、clients、含中文名 docs）时不报 deploy_drift，也不占锁。"""
+    _bare, seed, rel, app, pending, one = _setup(tmp_path)
+    mac_sha = _commit_files(
+        seed,
+        {
+            "deploy/mac/music-audio-sync.py": "print('mac-only')\n",
+            "clients/ios/App.swift": "// swift\n",
+            "docs/中文说明.md": "# 说明\n",
+        },
+        "mac-and-ios-only",
+    )
+    locked: list[str] = []
+    real_lock = release_watch._lock
+
+    def spy_lock(app_dir, cmd, who):
+        locked.append(cmd)
+        return real_lock(app_dir, cmd, who)
+
+    monkeypatch.setattr(release_watch, "_lock", spy_lock)
+    out = _check(app, rel, pending)
+    assert out["skipped"] == ""
+    assert out["problems"] == []
+    assert out.get("non_oci_only") is True
+    assert out["github_main"] == mac_sha
+    assert out["live"] == one[:7]
+    assert locked == []
+
+    # 但若存在真实未收拾干净或拒收回执，仍必须正常报错
+    (pending / "rejected").mkdir()
+    (pending / "rejected" / "rel-9-1.json").write_text("{}", encoding="utf-8")
+    out_with_rej = _check(app, rel, pending)
+    assert len(out_with_rej["problems"]) == 1 and "rel-9-1.json" in out_with_rej["problems"][0]
+
+
+def test_mixed_or_oci_commits_and_diff_error_still_trigger_deploy_drift(tmp_path, monkeypatch):
+    """只要 live..main 中混入任意 OCI 路径（或 diff 失败），仍必须严格报「仓库比线上新，还没部署」。"""
+    _bare, seed, rel, app, pending, one = _setup(tmp_path)
+    _commit_files(seed, {"deploy/mac/music-audio-sync.py": "v1\n"}, "mac-only")
+    # diff 失败时宁报不漏
+    real_git = release_watch._git
+
+    def fail_diff(repo, *args, timeout=release_watch.GIT_TIMEOUT):
+        if args and args[0] == "diff":
+            return subprocess.CompletedProcess(args, 1, "", "fatal: bad object")
+        return real_git(repo, *args, timeout=timeout)
+
+    monkeypatch.setattr(release_watch, "_git", fail_diff)
+    out_err = _check(app, rel, pending)
+    assert len(out_err["problems"]) == 1 and "仓库比线上新，还没部署" in out_err["problems"][0]
+
+    # 恢复 git 后再叠一个改了 OCI 服务/systemd 文件的提交：必须报警
+    monkeypatch.setattr(release_watch, "_git", real_git)
+    srv_sha = _commit_files(seed, {"deploy/hakoniwa.service": "[Service]\n"}, "oci-service")
+    out_srv = _check(app, rel, pending)
+    assert len(out_srv["problems"]) == 1
+    assert "仓库比线上新，还没部署" in out_srv["problems"][0]
+    assert one[:7] in out_srv["problems"][0] and srv_sha[:7] in out_srv["problems"][0]
+    assert not out_srv.get("non_oci_only")

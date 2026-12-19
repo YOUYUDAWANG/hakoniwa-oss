@@ -1,4 +1,4 @@
-"""新对话页的后端（hakoniwa/plain_chat.py，/api/chat/*）：一段一段的对话，只和助手说话。
+"""新对话页的后端（hakoniwa/plain_chat.py，/api/chat/*）：一段一段的对话，只和虹夏说话。
 
 2026-11-15 这一页最初有一条「云端直接调模型回答」的链路，用户当天说不要第二个大脑，那条链路和只测它的用例一起删了。
 事件缓冲、订阅、断线续接、停下、落库、进程重启后重新盯上这些通用机制，现在都用她的那一轮来测。
@@ -27,8 +27,8 @@ import pytest
 import pytest_asyncio
 from PIL import Image
 
-from hakoniwa import daytalk, nenrin, nijika_bridge, plain_chat, server
-from hakoniwa.auth import create_key
+from hakoniwa import chat_interact, daytalk, nenrin, nijika_bridge, plain_chat, server
+from hakoniwa.auth import Principal, create_key
 from hakoniwa import confirm_cards as butler_items
 from hakoniwa.brain.llm import PUBLIC_REPLY_UNAVAILABLE, save_config
 from hakoniwa.chat_bridge_runtime import ButlerOff, clean_chat_input
@@ -41,8 +41,8 @@ from fakes import FakeNenrin
 
 class Gateway:
     def __init__(self):
-        self.calls: list[dict] = []          # 流式的生成请求：这一页不该再有
-        self.title_calls: list[dict] = []    # 非流式的（起标题）
+        self.calls: list[dict] = []          # 非起标题的生成请求：这一页不该再有
+        self.title_calls: list[dict] = []    # 起标题请求（llm.py 默认走 stream=True）
         self.model_hits = 0
         self.slot_hits = 0
         self.models = ["claude-sonnet-5-5", "gpt-5.5", "deep-1"]
@@ -66,7 +66,9 @@ class Gateway:
         if request.url.path != "/v1/chat/completions":
             return httpx.Response(404, text="not here")
         body = json.loads(request.content)
-        if body.get("stream"):
+        msgs = body.get("messages") or []
+        is_title = bool(msgs) and msgs[0].get("role") == "system" and msgs[0].get("content") == plain_chat.TITLE_SYSTEM
+        if not is_title:
             self.calls.append(body)
             return httpx.Response(500, text="这一页不该直接要模型生成")
         self.title_calls.append(body)
@@ -90,7 +92,7 @@ class FakeBrain:
         self.fail: Exception | None = None
         self.cancel_ends = True          # cancel 以后这一轮当场变成 cancelled；False = 她还在做手上那一步
 
-    async def start(self, job, trigger, text="", thread_id=None, depth="auto", context=None):
+    async def start(self, job, trigger, text="", thread_id=None, depth="auto", context=None, *, delivered=None):
         if self.fail is not None:
             raise self.fail
         async with self.pool.acquire() as c:
@@ -243,12 +245,12 @@ async def test_first_message_goes_to_her_pushes_progress_persists_encrypted_and_
         mid = job.message_id
         # 交给 brain 的：和整页对话同一个入口；就是他的原话，这段对话里她还没答过，所以另起一段会话
         assert s1 == {"run": rid, "job": "ask", "trigger": "owner", "text": "东京塔有多高？", "thread_id": None, "depth": "auto",
-                      "context": {"reply_form": "page", "chat_thread_id": tid, "_caller_scopes": s1["context"]["_caller_scopes"]}, "chat_model": None}
+                      "context": {"reply_form": "page", "chat_thread_id": tid, "origin_message_id": job.user_id, "_caller_scopes": s1["context"]["_caller_scopes"]}, "chat_model": None}
         assert "sealed" in s1["context"]["_caller_scopes"]
 
         # 等的时候：她说的那句、在做哪一步、已经做了几步，各是各的字段
         first = await latest(job, {"status": "正在想…"})
-        assert first == {"message_id": mid, "said": "", "status": "正在想…", "text": "", "steps": [], "steers": [], "ops": [], "screen": False}
+        assert first == {"message_id": mid, "said": "", "status": "正在想…", "text": "", "steps": [], "steers": [], "ops": []}
         async with server.state.pool.acquire() as c:   # 第一份快照出来时，这一轮的编号已经记在消息上了
             row = await c.fetchrow("SELECT speaker, model, status, run_id FROM chat_messages WHERE id=$1", mid)
         assert dict(row) == {"speaker": "nijika", "model": "deep-1", "status": "streaming", "run_id": rid} and job.run_id == rid
@@ -353,6 +355,56 @@ async def test_title_falls_back_to_the_first_words_when_the_model_cannot_name_it
         assert (await ac.get(f"/api/chat/threads/{tid}")).json()["thread"]["title"] == "箱根行程"
 
 
+@pytest.mark.asyncio(loop_scope="session")
+async def test_navigation_map_on_done_and_read_only_history(pool, chat_clean, settings, monkeypatch):
+    async with running(settings, monkeypatch, Gateway()) as ac:
+        fake = use_fake_brain(monkeypatch)
+        tid = await new_thread(ac)
+        search = "**東京駅**\n\n- [地图导航](https://www.google.com/maps/search/?api=1&query=東京駅+東京都)"
+        nav = "**東京駅** · 丸之内\n\n[步行导航](https://www.google.com/maps/dir/?api=1&destination=35.681,139.767&travelmode=walking)"
+        first = done_message(await turn(ac, fake, tid, "车站在哪", answer=search))
+        assert first["parts"] == [{"type": "text", "text": search}]
+        second = done_message(await turn(ac, fake, tid, "给个落点", parent=first["id"], answer=nav))
+        card = second["parts"][-1]
+        assert card["type"] == "place_map" and card["places"][0]["lat"] == 35.681
+        history = (await ac.get(f"/api/chat/threads/{tid}")).json()["messages"]
+        assert history[-1]["parts"][0] == second["parts"][0]
+        assert history[-1]["parts"][-1]["places"] == [dict(card["places"][0], name="東京駅")]
+        assert history[1]["parts"][0]["text"] == search
+        assert history[1]["parts"][-1]["title"] == "東京駅"
+        async with pool.acquire() as con:
+            for mid in (first["id"], second["id"]):
+                raw = await con.fetchval("SELECT parts FROM chat_messages WHERE id=$1", mid)
+                assert "place_map" not in plain_chat.http_core.state.sealer.open(raw)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_place_map_travels_through_claim_and_completion_once(pool, chat_clean, settings, monkeypatch):
+    monkeypatch.setattr(plain_chat, "NIJIKA_POLL", 0.01)
+    async with running(settings, monkeypatch, Gateway()) as ac:
+        async with pool.acquire() as con:
+            await con.execute("UPDATE nijika_bridge_state SET host='wsl-nijika', last_seen_at=now() WHERE id=1")
+        brain, seal = server.state.brain, server.state.sealer
+        tid = await new_thread(ac)
+        request = say(ac, tid, "东京站怎么走？")
+        await until(lambda: plain_chat._jobs and newest_job().run_id is not None)
+        claimed = (await nijika_bridge.poll_and_claim(pool, seal, host="wsl-nijika", wait_sec=0, lane="chat"))["task"]
+        receipt = await chat_interact.nijika_interact_op(
+            server.state, Principal(kind="key", name="agent:nijika", scopes=frozenset({"write"})),
+            op="place_map", title="东京站", lat=35.681, lon=139.767,
+            push_card_fn=nijika_bridge.push_inline_card, busy_run_fn=nijika_bridge.get_busy_run_id,
+        )
+        assert receipt["run_id"] == claimed["run_id"] and not receipt.get("end_turn_reason")
+        await nijika_bridge.complete_task(pool, seal, brain, {
+            "task_id": claimed["task_id"], "run_id": claimed["run_id"], "status": "done",
+            "reply": "[步行导航](https://www.google.com/maps/dir/?api=1&destination=35.681,139.767)",
+        })
+        live = done_message(await read(request))
+        saved = (await ac.get(f"/api/chat/threads/{tid}")).json()["messages"][-1]
+        for msg in (live, saved):
+            assert [p for p in msg["parts"] if p["type"] == "place_map"] == [receipt["card"]]
+
+
 # ---------- 2. 分支：接的是这一支上她最近的那一轮；重新生成是兄弟 ----------
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -371,14 +423,18 @@ async def test_each_branch_continues_her_own_run_and_regenerate_makes_a_sibling(
         r2 = fake.starts[1]["run"]
         assert ev2[0][2]["user"]["parent_id"] is None and fake.starts[1]["thread_id"] is None and fake.starts[1]["text"] == "第二版问题乙"
 
+        assert fake.starts[1]["context"]["branch_reset"] is True
+
         # 在新分支上接着问：接的是新分支上她的那一轮
         ev3 = await turn(ac, fake, tid, "追问丙", answer="追问的回答", parent=a2)
+        assert not fake.starts[2]["context"].get("branch_reset")
         assert fake.starts[2]["thread_id"] == r2 != r1 and ev3[0][2]["user"]["parent_id"] == a2
 
         # 重新生成：同一条 user 下多一条兄弟 assistant，start 里 user 是 null；把那一句再交给她一次，接的还是那一句之前的那一轮
         regen = asyncio.create_task(ac.post(f"/api/chat/messages/{a2}/regenerate", json={}))
         s4 = await started(fake, 4)
         assert s4["text"] == "第二版问题乙" and s4["thread_id"] is None
+        assert s4["context"]["origin_message_id"] == u2 != ev3[0][2]["user"]["id"]
         fake.finish(s4["run"], answer="重新生成的回答")
         ev4 = await read(regen)
         a2b = ev4[0][2]["assistant"]
@@ -444,7 +500,7 @@ async def test_the_model_picked_here_is_her_chat_model(pool, chat_clean, setting
         async with server.state.pool.acquire() as c:
             await save_config(c, server.state.sealer, {"model_chat": "claude-sonnet-5-5"}, "owner:test")
             await c.execute("INSERT INTO settings(key, value, updated_by) VALUES ('chat.default_model', 'olive-2', 'owner:old')")   # 旧版留下的键：不再读
-        assert (await ac.get("/api/chat/models")).json()["default"] == "claude-sonnet-5-5"     # 设置页里的「助手对话模型」就是它
+        assert (await ac.get("/api/chat/models")).json()["default"] == "claude-sonnet-5-5"     # 设置页里的「虹夏对话模型」就是它
         assert gw.model_hits == 1                                                               # 五分钟内只问网关一次
 
         tid = await new_thread(ac)
@@ -569,6 +625,33 @@ async def test_chat_models_hides_foreign_slots_and_resolves_default_slot(pool, c
         assert down_j["default_meta"]["display_name"] == "默认模型"
 
 
+@pytest.mark.asyncio(loop_scope="session")
+async def test_hg_slot_model_chat_not_overwritten_by_temp_chat_pick(pool, chat_clean, settings, monkeypatch):
+    """HG 托管模式（llm.model_chat = slot/*）下，在对话框临时选单模型只影响本轮，绝不永久覆盖全局槽位绑定。"""
+    gw = Gateway()
+    gw.models = ["claude-sonnet-5-5", "gpt-5.5", "slot/hakoniwa-chat"]
+    gw.slots = [
+        {"id": "slot/hakoniwa-chat", "system": "箱庭", "label": "主对话", "kind": "chat",
+         "model": "claude-sonnet-5-5", "fallbacks": ["gpt-5.5"], "enabled": True},
+    ]
+    async with running(settings, monkeypatch, gw) as ac:
+        fake = use_fake_brain(monkeypatch)
+        async with server.state.pool.acquire() as c:
+            await save_config(c, server.state.sealer, {"model_chat": "slot/hakoniwa-chat"}, "owner:test")
+        tid = await new_thread(ac)
+        # 临时选裸模型 gpt-5.5 发一句：本轮上下文带 chat_model=gpt-5.5，但全局 settings 仍保持 slot/hakoniwa-chat
+        ev = await turn(ac, fake, tid, "试一下单模型", model="gpt-5.5")
+        assert ev[0][2]["assistant"]["model"] == "gpt-5.5"
+        assert fake.starts[0]["context"]["chat_model"] == "gpt-5.5"
+        async with server.state.pool.acquire() as c:
+            global_model = await c.fetchval("SELECT value FROM settings WHERE key='llm.model_chat'")
+        assert global_model == "slot/hakoniwa-chat"
+        # 下一轮不传 model：仍然回到 slot/hakoniwa-chat，不残留临时模型
+        ev2 = await turn(ac, fake, tid, "回到默认", parent=done_message(ev)["id"])
+        assert ev2[0][2]["assistant"]["model"] == "slot/hakoniwa-chat"
+        assert "chat_model" not in fake.starts[1]["context"]
+
+
 # ---------- 4. 附件 ----------
 
 def _png(size=(3000, 1500), mode="RGB", color=(200, 30, 30)) -> bytes:
@@ -605,6 +688,46 @@ async def upload(ac, name: str, raw: bytes) -> httpx.Response:
 
 
 @pytest.mark.asyncio(loop_scope="session")
+async def test_old_media_revalidates_after_session_revocation(pool, chat_clean, settings, monkeypatch):
+    """会话仍有效才可返回 304。原链接不因作品不变而永远跳过登录检查。"""
+    from hakoniwa import atelier
+    from test_oauth import _owner_session
+
+    gateway = Gateway()
+    async with running(settings, monkeypatch, gateway, owner=False) as ac:
+        session = await _owner_session(pool, settings)
+        ac.cookies.set("hk_session", session)
+        ac.headers["Origin"] = settings.origin
+        raw = _png((32, 64), "RGB", (12, 34, 56))
+        image = (await upload(ac, "回报.png", raw)).json()["file"]
+        note = (await upload(ac, "回报.txt", b"fixture")).json()["file"]
+        async with pool.acquire() as c:
+            art = await atelier.store_image(c, raw, actor="owner:test", role="result",
+                                            sealer=server.state.sealer, blob_dir=settings.blob_dir)
+            await c.execute("""INSERT INTO music_song_art(song_id,variant,title,status,atelier_image_id)
+                               VALUES ('test-cache','song-auto','合成缓存回归','ready',$1)""", art["id"])
+        urls = [f"/api/chat/files/{image['id']}", f"/api/chat/files/{note['id']}", art["url"],
+                art["url"] + "?thumb=1", "/api/music/song-art/test-cache/image?v=song-auto"]
+        validators = {}
+        for url in urls:
+            res = await ac.get(url)
+            assert res.status_code == 200 and res.content
+            assert res.headers["cache-control"] == "private, no-cache, must-revalidate"
+            assert res.headers["cdn-cache-control"] == "no-store"
+            validators[url] = {"If-None-Match": res.headers["etag"]}
+            cached = await ac.get(url, headers=validators[url])
+            assert cached.status_code == 304 and not cached.content
+        # 另一处撤回会话，浏览器还带着旧 cookie 和缓存校验值。
+        await server.state.passkeys.logout(session)
+        for url in urls:
+            assert (await ac.get(url, headers=validators[url])).status_code == 401
+        ac.cookies.set("hk_session", await _owner_session(pool, settings))
+        for url in urls:
+            assert (await ac.get(url)).status_code == 200
+        assert not gateway.calls
+
+
+@pytest.mark.asyncio(loop_scope="session")
 async def test_image_and_document_attachments_are_stored_encrypted_and_handed_to_her(pool, chat_clean, settings, monkeypatch):
     gw = Gateway()
     async with running(settings, monkeypatch, gw) as ac:
@@ -616,7 +739,9 @@ async def test_image_and_document_attachments_are_stored_encrypted_and_handed_to
         assert img["kind"] == "image" and img["mime"] == "image/jpeg" and img["name"] == "照片.png" and img["chars"] == 0 and img["size"] > 0
         got = await ac.get(f"/api/chat/files/{img['id']}")
         assert got.status_code == 200 and got.headers["content-type"] == "image/jpeg" and len(got.content) == img["size"]
-        assert got.headers["cache-control"] == "private, max-age=31536000, immutable"
+        assert got.headers["cache-control"] == "private, no-cache, must-revalidate"
+        cached = await ac.get(f"/api/chat/files/{img['id']}", headers={"If-None-Match": got.headers["etag"]})
+        assert cached.status_code == 304 and not cached.content
         with Image.open(io.BytesIO(got.content)) as im:
             assert im.format == "JPEG" and im.size == (2000, 1000)
         from hakoniwa import blobstore
@@ -692,7 +817,35 @@ async def test_image_and_document_attachments_are_stored_encrypted_and_handed_to
         # 只有图片的一句也能发：brain 不收空话，用一句说明顶上
         ev2 = await turn(ac, fake, tid, "", parent=done_message(ev)["id"], files=[alpha["id"]])
         assert ev2[0][2]["user"]["parts"] == [{"type": "image", "file_id": alpha["id"], "name": "logo.png"}]
-        assert fake.starts[1]["text"] == "（只发了附件：logo.png）" and fake.starts[1]["context"]["chat_file_ids"] == [alpha["id"]]
+        assert fake.starts[1]["text"] == "" and fake.starts[1]["context"]["chat_file_ids"] == [alpha["id"]]
+        # 另一轮之后，模型用保留下来的编号重新取源文本，无须重放上轮材料。
+        from hakoniwa.auth import Principal
+        from hakoniwa import nijika_mcp
+        bridge = Principal("key", "test-bridge", frozenset({"nijika", "read", "sealed"}))
+        async def reread(who, file_id):
+            return await nijika_mcp.nijika_recall_op(server.state, who, query="", file_id=file_id, seg_start=3, seg_end=8)
+
+        retrieved = await reread(bridge, fake.starts[0]["context"]["chat_file_ids"][1])
+        assert retrieved["excerpt"] == memo[3:8] and retrieved["ref"] == "chat_file:" + txt["id"]
+        # 使用原 MCP 传输格式取图。文本和 structuredContent 中均不含图片字节。
+        async with pool.acquire() as c:
+            cred = await create_key(c, "reread-fixture", ["nijika", "read", "sealed"])
+        response = await ac.post("/mcp", headers={"Authorization": f"Bearer {cred}", "Accept": "application/json, text/event-stream"},
+            json={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hakoniwa_nijika_recall",
+                  "arguments":{"query":"","file_id":img["id"]}}})
+        recalled = response.json()["result"]
+        picture = next(part for part in recalled["content"] if part["type"] == "image")
+        assert base64.b64decode(picture["data"]) == got.content and picture["mimeType"] == img["mime"]
+        assert picture["data"] not in json.dumps(recalled["structuredContent"])
+        assert picture["data"] not in next(part["text"] for part in recalled["content"] if part["type"] == "text")
+        assert (await reread(bridge, "missing"))["error"] == "missing_source"
+        with pytest.raises(PermissionError):
+            await reread(Principal("key", "limited", frozenset({"nijika", "read"})), txt["id"])
+        with monkeypatch.context() as restricted:
+            from unittest.mock import AsyncMock
+            restricted.setattr(nijika_bridge, "active_turn_context", AsyncMock(return_value={"scope":"work"}))
+            with pytest.raises(PermissionError):
+                await reread(bridge, txt["id"])
         # 重新生成带附件的那一句：文件照样带上
         regen = asyncio.create_task(ac.post(f"/api/chat/messages/{done_message(ev)['id']}/regenerate", json={}))
         s3 = await started(fake, 3)
@@ -833,8 +986,30 @@ async def test_after_a_restart_her_turn_is_watched_again_instead_of_being_cut(po
         await plain_chat.shutdown()
         await asyncio.wait_for(task, 5)
         await plain_chat.startup(server.state.pool)
+        # 重启后取消请求本身抛异常：必须返回 502 且库里绝不能偷改成 stopped
+        orig_cancel = fake.cancel
+
+        async def detached_boom(run_id):
+            raise RuntimeError("detached cancel failed")
+
+        fake.cancel = detached_boom
+        bad_detached = await ac.post(f"/api/chat/messages/{mid2}/stop")
+        assert bad_detached.status_code == 502 and bad_detached.json()["error"] == "cancel_failed"
+        async with server.state.pool.acquire() as c:
+            assert await c.fetchval("SELECT status FROM chat_messages WHERE id=$1", mid2) == "streaming"
+
+        # 恢复 cancel 但后台仍在跑：返回 202 stopping 且库里保持 streaming
+        fake.cancel = orig_cancel
+        fake.cancel_ends = False
+        pending_detached = await ac.post(f"/api/chat/messages/{mid2}/stop")
+        assert pending_detached.status_code == 202 and pending_detached.json()["stopped"] is False
+        async with server.state.pool.acquire() as c:
+            assert await c.fetchval("SELECT status FROM chat_messages WHERE id=$1", mid2) == "streaming"
+
+        # 后台确认取消后：返回 200 且落成 stopped
+        fake.cancel_ends = True
         assert (await ac.post(f"/api/chat/messages/{mid2}/stop")).json() == {"ok": True}
-        assert fake.cancels == [rid2]
+        assert fake.cancels == [rid2, rid2]
         async with server.state.pool.acquire() as c:
             assert await c.fetchval("SELECT status FROM chat_messages WHERE id=$1", mid2) == "stopped"
 
@@ -924,7 +1099,7 @@ async def test_stop_cancels_her_run_and_keeps_what_was_already_said(pool, chat_c
         ev2 = await turn(ac, fake, tid, "接着讲", parent=mid)
         assert fake.starts[1]["thread_id"] == rid and names(ev2)[-1] == "done"
 
-        # 她还在做手上那一步、一时停不下来：这条消息不干等，过了宽限就按停下收尾
+        # 她还在做手上那一步、一时停不下来：绝不伪造 stopped，返回 202 stopping 且库里保持 streaming，直到后台真正退出
         monkeypatch.setattr(plain_chat, "NIJIKA_STOP_GRACE", 0.05)
         fake.cancel_ends = False
         task = say(ac, tid, "再讲一个")
@@ -933,10 +1108,87 @@ async def test_stop_cancels_her_run_and_keeps_what_was_already_said(pool, chat_c
         job3 = newest_job()
         fake.live(rid3, phase="tool", active_tool={"label": "查记录"})
         await latest(job3, {"status": "正在查记录…"})
-        assert (await ac.post(f"/api/chat/messages/{job3.message_id}/stop")).json() == {"ok": True}
+        stopping_res = await ac.post(f"/api/chat/messages/{job3.message_id}/stop")
+        assert stopping_res.status_code == 202
+        body3 = stopping_res.json()
+        assert body3["ok"] is True and body3["stopped"] is False and body3["status"] == "stopping" and body3["cancel_requested"] is True
         assert fake.cancels == [rid, rid3] and fake.runs[rid3]["status"] == "running"
+        async with server.state.pool.acquire() as c:
+            assert await c.fetchval("SELECT status FROM chat_messages WHERE id=$1", job3.message_id) == "streaming"
+        # 直到后台真正退出为 cancelled，消息才落成 stopped 并推 done
+        fake.runs[rid3].update(status="cancelled", answer="", live=None)
+        plain_chat.nudge_run(rid3)
         ev = await read(task)
         assert names(ev)[-1] == "done" and done_message(ev)["status"] == "stopped" and done_message(ev)["parts"] == []
+
+        # 取消请求抛异常（根本没送达后台）：绝不能 4 秒后假装已停止，必须返回 502 且消息保持 streaming
+        async def boom_cancel(run_id):
+            raise RuntimeError("bridge cancel broken")
+
+        orig_cancel = fake.cancel
+        fake.cancel = boom_cancel
+        task4 = say(ac, tid, "再试一次取消失败")
+        rid4 = (await started(fake, 4))["run"]
+        await until(lambda: len(plain_chat._jobs) == 4)
+        job4 = newest_job()
+        fake.live(rid4, phase="tool", active_tool={"label": "核对账单"})
+        await latest(job4, {"status": "正在核对账单…"})
+        failed_stop = await ac.post(f"/api/chat/messages/{job4.message_id}/stop")
+        assert failed_stop.status_code == 502
+        failed_body = failed_stop.json()
+        assert failed_body["ok"] is False and failed_body["stopped"] is False and failed_body["error"] == "cancel_failed"
+        async with server.state.pool.acquire() as c:
+            assert await c.fetchval("SELECT status FROM chat_messages WHERE id=$1", job4.message_id) == "streaming"
+        # 恢复 cancel 后可以真正停下
+        fake.cancel = orig_cancel
+        fake.cancel_ends = True
+        ok_stop = await ac.post(f"/api/chat/messages/{job4.message_id}/stop")
+        assert ok_stop.status_code == 200 and ok_stop.json() == {"ok": True}
+        ev4 = await read(task4)
+        assert names(ev4)[-1] == "done" and done_message(ev4)["status"] == "stopped"
+
+        # brain.cancel() 返回 False（未抛出异常但后台仍在 running）：绝不能报 202 stopping，必须返回 502！
+        async def false_cancel(run_id):
+            return False
+
+        fake.cancel = false_cancel
+        task5 = say(ac, tid, "测试取消返回False")
+        rid5 = (await started(fake, 5))["run"]
+        await until(lambda: len(plain_chat._jobs) == 5)
+        job5 = newest_job()
+        fake.live(rid5, phase="tool", active_tool={"label": "查账"})
+        await latest(job5, {"status": "正在查账…"})
+        # 并发连点两次，都应拿到 502 而不互相清空
+        r5a, r5b = await asyncio.gather(
+            ac.post(f"/api/chat/messages/{job5.message_id}/stop"),
+            ac.post(f"/api/chat/messages/{job5.message_id}/stop"),
+        )
+        assert r5a.status_code == 502 and r5b.status_code == 502
+        assert r5a.json()["ok"] is False and r5a.json()["stopped"] is False
+        async with server.state.pool.acquire() as c:
+            assert await c.fetchval("SELECT status FROM chat_messages WHERE id=$1", job5.message_id) == "streaming"
+        fake.cancel = orig_cancel
+        assert (await ac.post(f"/api/chat/messages/{job5.message_id}/stop")).status_code == 200
+        await read(task5)
+
+        # 重启后 detached run 已经是 failed / done：点停绝不把 failed 写成 stopped，绝不丢掉 done 的正文！
+        for real_state, real_ans, expect_status in (("failed", "", "failed"), ("done", "这是完整回答内容", "done")):
+            task_d = say(ac, tid, f"重启测试-{real_state}")
+            rid_d = (await started(fake, len(fake.starts) + 1))["run"]
+            await until(lambda: any(j.run_id == rid_d for j in plain_chat._jobs.values()))
+            mid_d = next(mid for mid, j in plain_chat._jobs.items() if j.run_id == rid_d)
+            await latest(plain_chat._jobs[mid_d], {"status": "正在想…"})
+            await plain_chat.shutdown()
+            await asyncio.wait_for(task_d, 5)
+            await plain_chat.startup(server.state.pool)
+            fake.runs[rid_d].update(status=real_state, answer=real_ans, error=("执行失败" if real_state == "failed" else ""), live=None)
+            res_d = await ac.post(f"/api/chat/messages/{mid_d}/stop")
+            assert res_d.status_code == 200 and res_d.json()["stopped"] is False and res_d.json()["status"] == expect_status
+            async with server.state.pool.acquire() as c:
+                row_d = await c.fetchrow("SELECT status, parts, error FROM chat_messages WHERE id=$1", mid_d)
+            assert row_d["status"] == expect_status
+            if real_state == "done":
+                assert "这是完整回答内容" in server.state.sealer.open(row_d["parts"])
 
         # 盯着她的任务意外没了（还没开始跑就被取消）：也要落成 stopped，不能一直是 streaming
         tid2 = await new_thread(ac)
@@ -954,6 +1206,161 @@ async def test_stop_cancels_her_run_and_keeps_what_was_already_said(pool, chat_c
         last = parse(lost.terminal[1])[0]
         assert last[1] == "done" and last[2]["message"]["status"] == "stopped"
 
+        # B7: stop arrives while _start_nijika waits on _runs_lock -> MUST abort before calling brain.start!
+        starts_before = len(fake.starts)
+        async with plain_chat._runs_lock:
+            t_lock = say(ac, tid, "卡在锁前的消息")
+            await until(lambda: any(j.run_id is None and not j.finished for j in plain_chat._jobs.values()))
+            lock_job = next(j for j in plain_chat._jobs.values() if j.run_id is None and not j.finished)
+            stop_while_locked = asyncio.create_task(ac.post(f"/api/chat/messages/{lock_job.message_id}/stop"))
+            await until(lambda: lock_job.stop_requested)
+        res_lock_stop = await stop_while_locked
+        assert res_lock_stop.status_code == 200 and res_lock_stop.json() == {"ok": True}
+        assert len(fake.starts) == starts_before
+        ev_lock = await read(t_lock)
+        assert ev_lock[-1][2]["message"]["status"] == "stopped"
+        async with server.state.pool.acquire() as c:
+            assert await c.fetchval("SELECT status FROM chat_messages WHERE id=$1", lock_job.message_id) == "stopped"
+
+        # B8: observer exits (CancelledError while run_id is still running) while /stop is waiting ->
+        # MUST NOT fabricate 200 {"ok": True}! Must fall through to detached brain reconciliation (202 stopping).
+        monkeypatch.setattr(plain_chat, "STOP_WAIT", 1.0)
+        monkeypatch.setattr(plain_chat, "NIJIKA_STOP_GRACE", 1.0)
+        async def accept_only_cancel(rid_arg):
+            fake.cancels.append(rid_arg)
+            return True
+
+        fake.cancel = accept_only_cancel
+        t_obs = say(ac, tid, "观察者退出测试")
+        rid_obs = (await started(fake, len(fake.starts) + 1))["run"]
+        await until(lambda: any(j.run_id == rid_obs for j in plain_chat._jobs.values()))
+        obs_job = next(j for j in plain_chat._jobs.values() if j.run_id == rid_obs)
+        await latest(obs_job, {"status": "正在想…"})
+        stop_waiter = asyncio.create_task(ac.post(f"/api/chat/messages/{obs_job.message_id}/stop"))
+        await until(lambda: obs_job.cancel_sent)
+        obs_job.task.cancel()
+        res_obs = await stop_waiter
+        assert res_obs.status_code == 202 and res_obs.json()["stopped"] is False and res_obs.json()["status"] == "stopping"
+        async with server.state.pool.acquire() as c:
+            assert await c.fetchval("SELECT status FROM chat_messages WHERE id=$1", obs_job.message_id) == "streaming"
+        fake.cancel = orig_cancel
+        await asyncio.wait_for(t_obs, 5)
+        fake.runs[rid_obs]["status"] = "cancelled"
+        res_obs_done = await ac.post(f"/api/chat/messages/{obs_job.message_id}/stop")
+        assert res_obs_done.status_code == 200 and res_obs_done.json() == {"ok": True}
+
+        # Finding #1 (B8): brain.start() returned run_id=777, job.run_id set, observer cancelled BEFORE
+        # chat_messages.run_id was written (DB row still has run_id IS NULL) ->
+        # /stop MUST use known_run_id (backfill DB, call brain.cancel(777), return 202 stopping), NEVER fake 200 stopped!
+        async with server.state.pool.acquire() as c:
+            rid_ghost = await c.fetchval(
+                "INSERT INTO butler_runs(job, trigger, model) VALUES ('ask', 'owner', 'hermes-nijika') RETURNING id"
+            )
+            u_r = await c.fetchval(
+                "INSERT INTO chat_messages(thread_id, role, speaker, parts) VALUES ($1, 'user', 'user', $2) RETURNING id",
+                tid2, server.state.sealer.seal(json.dumps([{"type": "text", "text": "窗口测试"}])),
+            )
+            a_r = await c.fetchval(
+                "INSERT INTO chat_messages(thread_id, parent_id, role, speaker, model, status) VALUES ($1, $2, 'assistant', 'nijika', 'deep-1', 'streaming') RETURNING id",
+                tid2, u_r,
+            )
+        fake.runs[rid_ghost] = {"id": rid_ghost, "status": "running", "live": {"phase": "thinking"}, "answer": "", "error": ""}
+        fake.cancel = accept_only_cancel
+        ghost_job = plain_chat.Job(
+            message_id=a_r, thread_id=tid2, user_id=u_r, model="deep-1", actor="owner:dev",
+            pool=server.state.pool, sealer=server.state.sealer, trigger="owner", scopes=(), run_id=rid_ghost,
+        )
+        ghost_job.close()  # observer exited without finalizing while DB run_id is still NULL
+        plain_chat._jobs[a_r] = ghost_job
+        cancels_before = list(fake.cancels)
+        res_ghost = await ac.post(f"/api/chat/messages/{a_r}/stop")
+        assert res_ghost.status_code == 202 and res_ghost.json()["stopped"] is False and res_ghost.json()["status"] == "stopping"
+        assert fake.cancels == [*cancels_before, rid_ghost]
+        async with server.state.pool.acquire() as c:
+            row_ghost = await c.fetchrow("SELECT status, run_id FROM chat_messages WHERE id=$1", a_r)
+        assert row_ghost["status"] == "streaming" and row_ghost["run_id"] == rid_ghost
+        fake.cancel = orig_cancel
+
+        # P0-1 (B8): DB already has chat_messages.run_id committed, observer cancelled while job.run_id is still None ->
+        # MUST NOT finalize to stopped; MUST keep streaming and /stop MUST call brain.cancel(rid_p01)!
+        async with server.state.pool.acquire() as c:
+            rid_p01 = await c.fetchval(
+                "INSERT INTO butler_runs(job, trigger, model) VALUES ('ask', 'owner', 'hermes-nijika') RETURNING id"
+            )
+            u_p01 = await c.fetchval(
+                "INSERT INTO chat_messages(thread_id, role, speaker, parts) VALUES ($1, 'user', 'user', $2) RETURNING id",
+                tid2, server.state.sealer.seal(json.dumps([{"type": "text", "text": "P0-1窗口"}])),
+            )
+            a_p01 = await c.fetchrow(
+                "INSERT INTO chat_messages(thread_id, parent_id, role, speaker, model, status, run_id) VALUES ($1, $2, 'assistant', 'nijika', 'deep-1', 'streaming', $3) RETURNING *",
+                tid2, u_p01, rid_p01,
+            )
+        fake.runs[rid_p01] = {"id": rid_p01, "status": "running", "live": {"phase": "thinking"}, "answer": "", "error": ""}
+        fake.cancel = accept_only_cancel
+        p01_job = plain_chat.Job(
+            message_id=a_p01["id"], thread_id=tid2, user_id=u_p01, model="deep-1", actor="owner:dev",
+            pool=server.state.pool, sealer=server.state.sealer, trigger="owner", scopes=(), run_id=None,
+        )
+        plain_chat._jobs[a_p01["id"]] = p01_job
+        assert await plain_chat.chat_stop.detach_if_started(p01_job) is True
+        assert p01_job.run_id == rid_p01 and p01_job.closed
+        cancels_p01 = list(fake.cancels)
+        res_p01 = await ac.post(f"/api/chat/messages/{a_p01['id']}/stop")
+        assert res_p01.status_code == 202 and fake.cancels == [*cancels_p01, rid_p01]
+        async with server.state.pool.acquire() as c:
+            assert await c.fetchval("SELECT status FROM chat_messages WHERE id=$1", a_p01["id"]) == "streaming"
+
+        # P0-2 (B8): Another client stops streaming message BEFORE _launch() runs ->
+        # _start_nijika MUST see DB status='stopped' and abort with 0 brain.start calls!
+        async with server.state.pool.acquire() as c:
+            u_p02 = await c.fetchval(
+                "INSERT INTO chat_messages(thread_id, role, speaker, parts) VALUES ($1, 'user', 'user', $2) RETURNING id",
+                tid2, server.state.sealer.seal(json.dumps([{"type": "text", "text": "P0-2提前停"}])),
+            )
+            a_p02 = await c.fetchrow(
+                "INSERT INTO chat_messages(thread_id, parent_id, role, speaker, model, status) VALUES ($1, $2, 'assistant', 'nijika', 'deep-1', 'streaming') RETURNING *",
+                tid2, u_p02,
+            )
+        res_p02 = await ac.post(f"/api/chat/messages/{a_p02['id']}/stop")
+        assert res_p02.status_code == 200 and res_p02.json() == {"ok": True}
+        starts_p02 = len(fake.starts)
+        p02_job = plain_chat._launch(
+            thread={"id": tid2}, user=None, assistant=plain_chat._message(server.state.sealer, a_p02),
+            user_id=u_p02, model="deep-1", who=who,
+        )
+        await asyncio.wait_for(p02_job.settled.wait(), 3)
+        assert len(fake.starts) == starts_p02
+        async with server.state.pool.acquire() as c:
+            row_p02 = await c.fetchrow("SELECT status, run_id FROM chat_messages WHERE id=$1", a_p02["id"])
+        assert row_p02["status"] == "stopped" and row_p02["run_id"] is None
+
+        # P1-1 (B8): Transient exception in _watch_nijika (brain.result disconnect) while run_id is active ->
+        # MUST NOT mark message failed; MUST keep streaming so /stop still cancels the live backend run!
+        orig_result = fake.result
+        p11_rid_holder: dict[str, int] = {}
+
+        async def flaky_result(rid_arg):
+            if rid_arg == p11_rid_holder.get("rid"):
+                raise RuntimeError("transient connection reset")
+            return await orig_result(rid_arg)
+
+        fake.result = flaky_result
+        t_p11 = say(ac, tid, "P1-1瞬时异常")
+        rid_p11 = (await started(fake, len(fake.starts) + 1))["run"]
+        p11_rid_holder["rid"] = rid_p11
+        await until(lambda: any(j.run_id == rid_p11 for j in plain_chat._jobs.values()))
+        p11_job = next(j for j in plain_chat._jobs.values() if j.run_id == rid_p11)
+        await asyncio.wait_for(p11_job.observer_closed.wait(), 3)
+        assert not p11_job.settled.is_set()
+        async with server.state.pool.acquire() as c:
+            assert await c.fetchval("SELECT status FROM chat_messages WHERE id=$1", p11_job.message_id) == "streaming"
+        fake.result = orig_result
+        cancels_p11 = list(fake.cancels)
+        res_p11 = await ac.post(f"/api/chat/messages/{p11_job.message_id}/stop")
+        assert res_p11.status_code == 202 and fake.cancels == [*cancels_p11, rid_p11]
+        await asyncio.wait_for(t_p11, 5)
+        fake.cancel = orig_cancel
+
 
 # ---------- 7. 没叫成、她那一轮没跑通 ----------
 
@@ -969,7 +1376,7 @@ async def test_failures_become_a_failed_message_with_plain_words(pool, chat_clea
         assert names(ev) == ["start", "error"]
         msg = ev[-1][2]["message"]
         assert msg["status"] == "failed" and msg["speaker"] == "nijika" and msg["parts"] == []
-        assert msg["error"] == "没叫到助手：管家没开，或者模型网关没配好（设置页）"
+        assert msg["error"] == "没叫到小夏：管家没开，或者模型网关没配好（设置页）"
         async with server.state.pool.acquire() as c:
             row = await c.fetchrow("SELECT status, error, run_id, finished_at FROM chat_messages WHERE id=$1", msg["id"])
             assert (row["status"], row["error"], row["run_id"]) == ("failed", msg["error"], None) and row["finished_at"] is not None
@@ -990,9 +1397,9 @@ async def test_failures_become_a_failed_message_with_plain_words(pool, chat_clea
 
         # 一小时轮数到上限、brain 嫌太长、意料之外的异常：都落成 failed、推 error，不悄悄丢，也不把内部报错原文给他
         ev, m = await outcome("再来", fail=ButlerOff("一小时内已经跑了 40 轮，歇一会儿"))
-        assert names(ev) == ["start", "error"] and m["error"] == "没叫到助手：一小时内已经跑了 40 轮，歇一会儿"
+        assert names(ev) == ["start", "error"] and m["error"] == "没叫到小夏：一小时内已经跑了 40 轮，歇一会儿"
         ev, m = await outcome("太长", fail=ValueError("一次超过 10 万字了，拆开或存成文件"))
-        assert names(ev) == ["start", "error"] and m["error"] == "没叫到助手：一次超过 10 万字了，拆开或存成文件"
+        assert names(ev) == ["start", "error"] and m["error"] == "没叫到小夏：一次超过 10 万字了，拆开或存成文件"
         ev, m = await outcome("炸一下", fail=RuntimeError("kaboom"))
         assert names(ev) == ["start", "error"] and "箱庭这边出错" in m["error"] and "kaboom" not in json.dumps(ev, ensure_ascii=False)
 
@@ -1012,11 +1419,11 @@ async def test_failures_become_a_failed_message_with_plain_words(pool, chat_clea
         task = say(ac, tid, "查一下")
         rid = (await started(fake, 3))["run"]
         fake.runs[rid]["tool_log"].append({"label": "查记录", "ok": True})
-        fake.finish(rid, status="failed", error="等待助手书房响应超时：她那边 4 分钟没有任何进展")
+        fake.finish(rid, status="failed", error="等待虹夏书房响应超时：她那边 4 分钟没有任何进展")
         ev = await read(task)
         assert names(ev)[-1] == "error"
         m = done_message(ev)
-        assert m["status"] == "failed" and m["error"] == "这一轮没跑通：等待助手书房响应超时：她那边 4 分钟没有任何进展。你的话已经收到，可以再说一遍。"
+        assert m["status"] == "failed" and m["error"] == "这一轮没跑通：等待虹夏书房响应超时：她那边 4 分钟没有任何进展。你的话已经收到，可以再说一遍。"
         assert m["parts"] == [{"type": "tool", "label": "查记录", "ok": True, "steps": [{"label": "查记录", "ok": True}]}]
         async with server.state.pool.acquire() as c:
             assert await c.fetchval("SELECT run_id FROM chat_messages WHERE id=$1", m["id"]) == rid
@@ -1075,7 +1482,10 @@ async def test_what_he_says_while_she_is_answering_is_steered_into_the_same_run(
             await c.execute("UPDATE butler_runs SET pending_steer='还有吃饭的' WHERE id=$1", rid)
         assert (await ac.post(f"/api/chat/messages/{mid}/steer", json={"text": "  "})).status_code == 400
         assert (await ac.post(f"/api/chat/messages/{mid}/steer", json={"text": "字" * (plain_chat.MAX_TEXT + 1)})).status_code == 400
-        # 4001 字的插话不再被拒（与 MAX_TEXT 抬高一致）；这里不真插，免得搅乱后面的 parts 断言
+        # 队列拒绝不是已答完。原有插话保留，客户端不能把本次补充自动变成一次新发。
+        rejected = await ac.post(f"/api/chat/messages/{mid}/steer", json={"text": "字" * 4001})
+        assert rejected.status_code == 409 and rejected.json()["error"] == "steer_unconfirmed"
+        assert await pending() == "还有吃饭的" and len(fake.starts) == 1
 
         fake.runs[rid]["tool_log"].append({"label": "查记录", "ok": True})
         fake.finish(rid, answer="这个月 48,620，上个月 54,920。")
@@ -1088,7 +1498,8 @@ async def test_what_he_says_while_she_is_answering_is_steered_into_the_same_run(
 
         # 这一轮已经结束：再插话是 409，页面改成发新的一句；没有这条、不是回答的 404
         r = await ac.post(f"/api/chat/messages/{mid}/steer", json={"text": "晚了"})
-        assert r.status_code == 409 and r.json()["detail"] == "这一轮已经不在跑了，直接发新的一句吧"
+        assert r.status_code == 409 and r.json()["error"] == "reply_finished"
+        assert r.json()["detail"] == "这一轮已经不在跑了，直接发新的一句吧"
         assert (await ac.post("/api/chat/messages/999/steer", json={"text": "x"})).status_code == 404
         assert (await ac.post(f"/api/chat/messages/{ev[0][2]['user']['id']}/steer", json={"text": "x"})).status_code == 404
 
@@ -1151,7 +1562,7 @@ async def test_what_she_did_shows_up_as_parts_and_item_state_is_read_fresh(pool,
         ]
         ops = [{"type": "page", "slug": "focus-card"},
                {"type": "goto", "page": "calendar", "label": "日历", "date": "2026-11-20"},
-               {"type": "goto", "page": "rhythm", "label": "身心节律"},
+               {"type": "goto", "page": "review", "tab": "rhythm", "label": "复盘"},
                {"type": "items", "items": [{"id": did, "title": "周五 15:00 看牙", "state": "done", "can_undo": True},
                                            {"id": ask, "title": "要不要顺便约洗牙", "state": "ask", "can_undo": False}]}]   # 派给执行手的不在这里显示
         assert (await latest(job, {"ops": ops}))["text"] == ""                # 她还在做的时候就看得到
@@ -1168,12 +1579,24 @@ async def test_what_she_did_shows_up_as_parts_and_item_state_is_read_fresh(pool,
             await c.execute("UPDATE butler_items SET status='accepted', decided_at=now() WHERE id=$1", ask)
         fresh = (await ac.get(f"/api/chat/threads/{tid}")).json()["messages"][-1]["parts"]
         assert fresh[-1] == {"type": "items", "items": [{"id": did, "title": "周五 15:00 看牙", "state": "undone", "can_undo": False}]}
+        # 缓冲还在，另一端已撤销/决定。完整重连、只补末帧都必须与原对话一致。
+        buffered = list(job.events)
+        replay = parse((await ac.get(f"/api/chat/messages/{mid}/events?after=0")).text)
+        assert [(n, k) for n, k, _ in replay] == [(n, parse(frame)[0][1]) for n, frame in buffered]
+        assert next(d["ops"] for _, kind, d in replay if kind == "nijika") == fresh[2:]
+        assert done_message(replay)["parts"] == fresh
+        tail = parse((await ac.get(f"/api/chat/messages/{mid}/events?after=999")).text)
+        assert names(tail) == ["done"] and done_message(tail)["parts"] == fresh
         async with server.state.pool.acquire() as c:
             stored = json.loads(seal.open(await c.fetchval("SELECT parts FROM chat_messages WHERE id=$1", mid)))
             assert stored[2:] == ops                                          # 库里存的还是当时的样子，状态以 butler_items 为准
             await c.execute("DELETE FROM butler_items WHERE id=$1", did)
         gone = (await ac.get(f"/api/chat/threads/{tid}")).json()["messages"][-1]["parts"]
         assert [p["type"] for p in gone] == ["tool", "text", "page", "goto", "goto"]   # 一件都不剩时整条 items 不留
+        replay = parse((await ac.get(f"/api/chat/messages/{mid}/events?after=0")).text)
+        assert next(d["ops"] for _, kind, d in replay if kind == "nijika") == gone[2:]
+        assert done_message(replay)["parts"] == gone
+        assert job.events == buffered   # 读时刷新，不回写原缓冲
 
 
 # ---------- 8. 真的 brain 和桥：附件、模型、进度、回执、停下 ----------
@@ -1185,7 +1608,7 @@ async def test_a_turn_through_the_real_brain_and_bridge_with_attachments(pool, c
     gw = Gateway()
     async with running(settings, monkeypatch, gw) as ac:
         async with server.state.pool.acquire() as c:
-            await c.execute("UPDATE nijika_bridge_state SET host='agent_host_15-nijika', last_seen_at=now() WHERE id=1")
+            await c.execute("UPDATE nijika_bridge_state SET host='wsl-nijika', last_seen_at=now() WHERE id=1")
         brain, seal = server.state.brain, server.state.sealer
         img = (await upload(ac, "发票.png", _png((600, 300)))).json()["file"]
         raw_img = (await ac.get(f"/api/chat/files/{img['id']}")).content
@@ -1203,7 +1626,7 @@ async def test_a_turn_through_the_real_brain_and_bridge_with_attachments(pool, c
         await latest(job, {"status": "正在想…"})
 
         # 家里认领：正文后面带着文档的字（不占用户正文上限），图片在上下文里，模型是他在这一页选的那个
-        claimed = (await nijika_bridge.poll_and_claim(pool, seal, host="agent_host_15-nijika", wait_sec=0, lane="chat"))["task"]
+        claimed = (await nijika_bridge.poll_and_claim(pool, seal, host="wsl-nijika", wait_sec=0, lane="chat"))["task"]
         assert claimed is not None and claimed["run_id"] == rid and claimed["kind"] == "user_chat"
         assert claimed["prompt"].startswith("帮我看看这两份") and f"【附件：合同.txt】\n{memo}" in claimed["prompt"] and len(claimed["prompt"]) > 6000
         ctx = claimed["context"]
@@ -1255,6 +1678,21 @@ async def test_a_turn_through_the_real_brain_and_bridge_with_attachments(pool, c
             assert await c.fetchval("SELECT status FROM chat_messages WHERE id=$1", job2.message_id) == "stopped"
         assert names(await read(task))[-1] == "done" and gw.calls == []
 
+        # 第二句已存在时重答第一句，来源在回答、run、收件箱上必须一致，不能拿最新一句。
+        retry = asyncio.create_task(ac.post(f"/api/chat/messages/{job.message_id}/regenerate", json={}))
+        await until(lambda: newest_job().message_id > job2.message_id and newest_job().run_id is not None)
+        again = newest_job()
+        async with pool.acquire() as c:
+            link = await c.fetchrow(
+                """SELECT a.parent_id, r.origin_message_id, i.origin_message_id AS inbox_mid
+                   FROM chat_messages a JOIN butler_runs r ON r.id=a.run_id
+                   JOIN nijika_inbox i ON i.run_id=r.id AND i.task_kind='user_chat'
+                   WHERE a.id=$1""", again.message_id,
+            )
+        assert (await ac.post(f"/api/chat/messages/{again.message_id}/stop")).json() == {"ok": True}
+        await read(retry)
+        assert job.user_id != job2.user_id and tuple(link) == (job.user_id,) * 3
+
 
 # ---------- 9. 只有本人 ----------
 
@@ -1280,6 +1718,76 @@ async def test_only_the_owner_can_use_this_page(pool, chat_clean, settings, monk
         async with server.state.pool.acquire() as c:
             assert await c.fetchval("SELECT count(*) FROM chat_messages") == 0 and await c.fetchval("SELECT count(*) FROM chat_threads") == 1
             assert await c.fetchval("SELECT count(*) FROM butler_runs") == 0
+
+
+# ---------- 等回复：有用的第一段和离开后的真实回报 ----------
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize("ending", ["saved_away", "saved_with_reader", "stopped", "save_failed"])
+async def test_long_chat_returns_only_after_verified_save(pool, chat_clean, settings, monkeypatch, ending):
+    from hakoniwa import notify
+
+    pushed = []
+
+    async def capture_push(*args, **kwargs):
+        pushed.append(kwargs)
+        return {"sent": 0}
+
+    monkeypatch.setattr(notify, "push", capture_push)
+    async with running(settings, monkeypatch, Gateway()) as ac:
+        fake = use_fake_brain(monkeypatch)
+        tid = await new_thread(ac)
+        req = say(ac, tid, "查合成记录")
+        rid = (await started(fake, 1))["run"]
+        await until(lambda: plain_chat._jobs and newest_job().run_id == rid and bool(newest_job().subscribers))
+        job = newest_job()
+        job.started -= plain_chat.LONG_TURN + 1
+        # 真实快照区分状态和回答：工具阶段的草稿不能当成有用首答。
+        fake.live(rid, phase="tool", said="我先核对记录。", partial_text="这句内部草稿不能展示")
+        await latest(job, {"said": "我先核对记录。", "text": ""})
+        fake.live(rid, phase="responding", partial_text="第一条证据：两个编号不同。")
+        await latest(job, {"text": "第一条证据：两个编号不同。"})
+        assert job.terminal is None and not pushed
+        if ending != "saved_with_reader":
+            req.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await req
+            assert not job.subscribers
+
+        # 令 PostgreSQL UPDATE（不是模型调用）失败，检查落库失败能否误报完成。
+        if ending == "save_failed":
+            async with pool.acquire() as c:
+                await c.execute("""
+                    CREATE FUNCTION test_no_chat_commit() RETURNS trigger LANGUAGE plpgsql AS
+                    $$ BEGIN RAISE EXCEPTION 'synthetic chat write failure'; END $$;
+                    CREATE TRIGGER test_no_chat_commit BEFORE UPDATE OF finished_at ON chat_messages
+                    FOR EACH ROW EXECUTE FUNCTION test_no_chat_commit();
+                """)
+        try:
+            fake.finish(rid, status="cancelled" if ending == "stopped" else "done", answer="最终结果：两个编号不能合并。")
+            await asyncio.wait_for(asyncio.shield(job.task), 5)
+        finally:
+            if ending == "save_failed":
+                async with pool.acquire() as c:
+                    await c.execute("DROP TRIGGER test_no_chat_commit ON chat_messages; DROP FUNCTION test_no_chat_commit();")
+
+        async with pool.acquire() as c:
+            unread = await c.fetchval("SELECT unread_at IS NOT NULL FROM chat_threads WHERE id=$1", tid)
+            stored = await c.fetchval("SELECT status FROM chat_messages WHERE id=$1", job.message_id)
+        assert unread == (ending == "saved_away")
+        assert len(pushed) == int(ending == "saved_away")
+        assert stored == ("streaming" if ending == "save_failed" else "stopped" if ending == "stopped" else "done")
+        if ending == "save_failed":
+            assert parse(job.terminal[1])[0][1] == "error"
+            assert "没能存下来" in parse(job.terminal[1])[0][2]["message"]["error"]
+        if ending == "saved_away":
+            assert pushed[0]["url"] == f"/#/space/talk?thread={tid}"
+            assert notify.public_push_copy(pushed[0]["template"]) == ("箱庭", "这段对话有新回复，进来看看。")
+            got = (await ac.get(f"/api/chat/threads/{tid}")).json()
+            assert [m["parts"][0]["text"] for m in got["messages"] if m["id"] == job.message_id] == ["最终结果：两个编号不能合并。"]
+            assert got["thread"]["unread"] is False
+        elif ending == "saved_with_reader":
+            assert done_message(await read(req))["id"] == job.message_id
 
 
 # ---------- 对话列表：分页、归档、改名、搜索 ----------
@@ -1320,6 +1828,28 @@ async def test_thread_list_pages_archives_renames_and_searches_decrypted_text(po
         assert [t["id"] for t in hit] == [b] and "咖喱" in hit[0]["hit"]
         assert (await ac.get("/api/chat/threads", params={"q": "今晚吃"})).json()["threads"][0]["id"] == b   # 他自己说的话也搜得到
         assert (await ac.get("/api/chat/threads", params={"q": "不存在的词"})).json() == {"threads": [], "more": False}
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_archived_search_keeps_tied_title_and_message_results(pool, chat_clean, settings, monkeypatch):
+    async with running(settings, monkeypatch, Gateway()) as ac:
+        older, newer, active = await new_thread(ac), await new_thread(ac), await new_thread(ac)
+        seal = server.state.sealer
+        async with pool.acquire() as c:
+            await c.execute("""UPDATE chat_threads SET archived = TRUE, updated_at='2026-12-01T00:00:00Z'
+                                WHERE id=ANY($1::bigint[])""", [older, newer])
+            await c.execute("UPDATE chat_threads SET title=$1 WHERE id=ANY($2::bigint[])", seal.seal("桦木展签"), [newer, active])
+            await c.execute("""INSERT INTO chat_messages(thread_id,role,parts,status) VALUES ($1,'user',$2,'done')""",
+                            older, seal.seal(json.dumps([{"type":"text","text":"旧委托：桦木展签"}], ensure_ascii=False)))
+        query = {"archived": 1, "q": "桦木", "limit": 1}
+        first = (await ac.get("/api/chat/threads", params=query)).json()
+        assert [item["id"] for item in first["threads"]] == [newer] and first["more"]
+        cursor = first["threads"][0]["updated_at"]
+        next_page = (await ac.get("/api/chat/threads", params={**query, "before": cursor, "before_id": newer})).json()
+        assert [item["id"] for item in next_page["threads"]] == [older] and not next_page["more"]
+        assert "旧委托" in next_page["threads"][0]["hit"]
+        assert (await ac.get("/api/chat/threads", params={**query, "before": cursor})).json()["threads"] == []
+        assert [item["id"] for item in (await ac.get("/api/chat/threads", params={"q":"桦木"})).json()["threads"]] == [active]
 
 
 # ---------- 停服务、启动 ----------
@@ -1430,8 +1960,8 @@ def test_her_status_words_follow_the_whole_page_chat():
 
 
 def test_what_he_said_is_handed_over_as_is():
-    assert plain_chat._said_to_her([{"type": "text", "text": "  看看这个\n谢谢 "}, {"type": "image", "file_id": "a", "name": "a.png"}]) == ("看看这个\n谢谢", ["a"])
-    assert plain_chat._said_to_her([{"type": "image", "file_id": "a", "name": "a.png"}, {"type": "file", "file_id": "b", "name": "b.pdf"}]) == ("（只发了附件：a.png、b.pdf）", ["a", "b"])
+    assert plain_chat._said_to_her([{"type": "text", "text": "  看看这个\n谢谢 "}, {"type": "image", "file_id": "a", "name": "a.png"}]) == ("  看看这个\n谢谢 ", ["a"])
+    assert plain_chat._said_to_her([{"type": "image", "file_id": "a", "name": "a.png"}, {"type": "file", "file_id": "b", "name": "b.pdf"}]) == ("", ["a", "b"])
     assert plain_chat._said_to_her([]) == ("", [])
 
 
@@ -1478,6 +2008,31 @@ def test_text_files_in_japanese_and_chinese_encodings_are_read():
         plain_chat.prepare_file("a.txt", b"\x00\x01\x02binary\x00")
 
 
+def test_prepare_image_opaque_rgba_uses_jpeg_and_real_alpha_uses_png():
+    """全不透明 RGBA/LA 截图（如 macOS/Chrome 截图 alpha 全 255）走 JPEG，真含透明像素的 PNG 保留 PNG。"""
+    opaque_rgba = _png((320, 200), mode="RGBA", color=(32, 128, 220, 255))
+    data_opaque, mime_opaque, text_opaque, cut_opaque = plain_chat.prepare_file("screenshot.png", opaque_rgba)
+    assert mime_opaque == "image/jpeg" and text_opaque == "" and cut_opaque is False
+    assert data_opaque[:2] == b"\xff\xd8"
+
+    opaque_la_buf = io.BytesIO()
+    Image.new("LA", (120, 80), (140, 255)).save(opaque_la_buf, format="PNG")
+    data_la, mime_la, _, _ = plain_chat.prepare_file("gray.png", opaque_la_buf.getvalue())
+    assert mime_la == "image/jpeg" and data_la[:2] == b"\xff\xd8"
+
+    real_alpha = Image.new("RGBA", (120, 80), (32, 128, 220, 255))
+    real_alpha.putpixel((0, 0), (32, 128, 220, 0))
+    alpha_buf = io.BytesIO()
+    real_alpha.save(alpha_buf, format="PNG")
+    data_alpha, mime_alpha, _, _ = plain_chat.prepare_file("transparent.png", alpha_buf.getvalue())
+    assert mime_alpha == "image/png" and data_alpha[:8] == b"\x89PNG\r\n\x1a\n"
+
+    jpeg_buf = io.BytesIO()
+    Image.new("RGB", (120, 80), (200, 100, 50)).save(jpeg_buf, format="JPEG", quality=92)
+    data_jpg, mime_jpg, _, _ = plain_chat.prepare_file("photo.jpg", jpeg_buf.getvalue())
+    assert mime_jpg == "image/jpeg" and data_jpg[:2] == b"\xff\xd8"
+
+
 @pytest.mark.asyncio(loop_scope="session")
 async def test_answering_her_question_card_continues_the_conversation_she_asked_in(pool, chat_clean, settings, monkeypatch):
     """计划阶段 2.1（回归）：在「等你定」的卡片上回答她的提问，以前每答一次就起一轮不挂在任何对话上的新轮，
@@ -1503,7 +2058,11 @@ async def test_answering_her_question_card_continues_the_conversation_she_asked_
         assert r.json()["thread"] == tid and r.json()["run"] == fake.starts[1]["run"]
         start = fake.starts[1]
         assert "你之前主动问我" in start["text"] and "镰仓" in start["text"]
+        assert "原问题相关背景：" not in start["text"]   # why/context/detail 都为空时不拼空标签
+        assert "hakoniwa_nijika_action" not in start["text"]
         assert start["thread_id"] == asked_run   # 她那边接着同一个会话
+        assert start["context"]["chat_thread_id"] == tid
+        assert not start["context"].get("main_thread")
         fake.finish(start["run"], answer="好，那就镰仓。")
         async with pool.acquire() as c:
             await until_db(c, "SELECT status='done' FROM chat_messages WHERE run_id=$1", start["run"])
@@ -1512,6 +2071,74 @@ async def test_answering_her_question_card_continues_the_conversation_she_asked_
         assert [r["role"] for r in rows] == ["user", "assistant", "user", "assistant"]
         assert plain_chat._parts(sealer, rows[2]["parts"])[0]["text"] == "镰仓"   # 存的是他的原话
         assert done_message(events)["status"] == "done"
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_answering_card_in_main_thread_routes_main_and_carries_card_context(pool, chat_clean, settings, monkeypatch):
+    """2026-12-01 回归（timing:slow_turn:1963 / 卡片 #691）：
+    1) 回落进「虹夏」主对话的叩问卡必须带 chat_thread_id + main_thread=True，避免被 WSL 误当旁路另起冷会话；
+    2) action.context 为空时回退拼入 why/detail 与卡片编号、来源年轮及自动结案回执，且不再诱骗前台调后台工具；
+    3) 组装后的提示词仍可被 clean_chat_input 与 daytalk._said 精确还原出设计约定与问题标题。"""
+    from hakoniwa import chat_bridge_runtime, daytalk
+    from hakoniwa.seal import Sealer
+
+    class _FakeNenrin:
+        async def facts(self, categories=None):
+            return [{"id": 5019, "version": 1, "project": "Hibi", "category": "next", "text": "待用户真机复验"}]
+
+        async def write_fact(self, **kwargs):
+            return {"fact": {"id": 5064, "version": 1}}
+
+    async with running(settings, monkeypatch, Gateway()) as ac:
+        real = server.state.brain
+        fake = use_fake_brain(monkeypatch)
+        real_env = real.env
+
+        def _env_with_nenrin():
+            e = real_env()
+            e.nenrin = _FakeNenrin()
+            return e
+
+        fake.env = _env_with_nenrin
+        sealer: Sealer = server.state.sealer
+        async with pool.acquire() as c:
+            item_id = await c.fetchval(
+                """INSERT INTO butler_items(run_id, key, mode, kind, title, why, detail, action, basis, concern_key, status)
+                   VALUES (NULL, 'nenrin:5019:hibi-iphone-input', 'suggested', '叩问', $1, $2, $3, $4, 5019, 'hibi:chat-input', 'open')
+                   RETURNING id""",
+                sealer.seal("在 iPhone 上试一下箱庭聊天"),
+                sealer.seal("新版已经装好了，试着打一行字、收起键盘，看看画面还会不会往上跳。"),
+                sealer.seal("12-01 主线包已装入真机 iPhone 17 Pro。"),
+                sealer.seal(json.dumps({"type": "inquire", "options": ["都顺手了", "还有地方不顺"]}, ensure_ascii=False)),
+            )
+        r = await ac.post(f"/api/butler/items/{item_id}/reply", json={"answer": "还有地方不顺"})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        main_tid = body["thread"]
+        assert isinstance(main_tid, int) and main_tid > 0
+        start = fake.starts[0]
+        assert start["context"]["chat_thread_id"] == main_tid
+        assert start["context"]["main_thread"] is True
+        assert start["context"]["replied_item_id"] == item_id
+        prompt = start["text"]
+        assert "原问题相关背景：新版已经装好了，试着打一行字、收起键盘" in prompt
+        assert "12-01 主线包已装入真机 iPhone 17 Pro。" in prompt
+        assert f"卡片 #{item_id}" in prompt
+        assert "key=nenrin:5019:hibi-iphone-input" in prompt
+        assert "关联心事=hibi:chat-input" in prompt
+        assert "来源年轮 ref" in prompt
+        assert "该卡片已由系统记为已回答" in prompt
+        assert "年轮 ref 已自动结案并记为 ref" in prompt
+        assert "hakoniwa_nijika_action" not in prompt
+        assert "hakoniwa_nijika_note" not in prompt
+        assert "hakoniwa_goal_steps" not in prompt
+        parsed = chat_bridge_runtime.clean_chat_input(prompt)
+        assert parsed["display_input"] == "还有地方不顺"
+        assert parsed["context_question"] == "在 iPhone 上试一下箱庭聊天"
+        assert daytalk._said(prompt) == ("还有地方不顺", "在 iPhone 上试一下箱庭聊天")
+        fake.finish(start["run"], answer="嗯，那这版先不算过，哪一下最明显？")
+        async with pool.acquire() as c:
+            await until_db(c, "SELECT status='done' FROM chat_messages WHERE run_id=$1", start["run"])
 
 
 async def until_db(conn, sql: str, *args, timeout: float = 3.0) -> None:
@@ -1580,7 +2207,7 @@ async def test_bubble_and_full_page_share_one_conversation(pool, chat_clean, set
         ev3 = await read(t3)
         assert ev3[0][2]["thread"]["id"] != tid
 
-        # 次对话超过 30 分钟没说话：回到常驻主对话「助手」（tid），不再碎成第三段；点名了哪一段就接哪一段
+        # 次对话超过 30 分钟没说话：回到常驻主对话「虹夏」（tid），不再碎成第三段；点名了哪一段就接哪一段
         async with pool.acquire() as c:
             await c.execute("UPDATE chat_threads SET updated_at = now() - interval '2 hours'")
         t4 = bubble(ac, "早")
@@ -1604,17 +2231,17 @@ async def test_bubble_and_full_page_share_one_conversation(pool, chat_clean, set
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_bubble_and_page_agree_on_the_current_thread(pool, chat_clean, settings, monkeypatch):
-    """2026-11-23（ / ）：常驻主对话「助手」一直留着，气泡平时默认落在「助手」里（不再每半小时碎成无名新会话）；
+    """2026-11-23（ref / ref）：常驻主对话「虹夏」一直留着，气泡平时默认落在「虹夏」里（不再每半小时碎成无名新会话）；
     当他显式新开一段次对话（fresh=True 或在次对话里刚聊过）时，30 分钟内气泡与整页都跟着这段次对话；
-    次对话闲置超过 30 分钟后，气泡下一句自动回到主对话「助手」，整页仍认他最后开口的那段。"""
+    次对话闲置超过 30 分钟后，气泡下一句自动回到主对话「虹夏」，整页仍认他最后开口的那段。"""
     async with running(settings, monkeypatch, Gateway()) as ac:
         fake = use_fake_brain(monkeypatch)
         assert (await ac.get("/api/chat/current")).json() == {"thread": None, "spoken_at": None, "fresh": False}
         cur_with_main = (await ac.get("/api/chat/current", params={"main": "1"})).json()
         main_id = cur_with_main["main_thread"]["id"]
-        assert cur_with_main["main_thread"]["title"] == "助手" and cur_with_main["main_thread"]["pin"] == "main"
+        assert cur_with_main["main_thread"]["title"] == "小夏" and cur_with_main["main_thread"]["pin"] == "main"
 
-        # 平时直接从气泡开口：默认落进常驻主对话「助手」，且过了两小时主对话依旧常驻不过期
+        # 平时直接从气泡开口：默认落进常驻主对话「虹夏」，且过了两小时主对话依旧常驻不过期
         t0 = bubble(ac, "晚上吃什么")
         fake.finish((await started(fake, 1))["run"], answer="去吃热乎的拉面吧。")
         assert (await read(t0))[0][2]["thread"]["id"] == main_id
@@ -1630,7 +2257,7 @@ async def test_bubble_and_page_agree_on_the_current_thread(pool, chat_clean, set
         cur = (await ac.get("/api/chat/current")).json()
         assert cur["thread"]["id"] == tid and cur["fresh"] is True and cur["spoken_at"]
 
-        # 她在主对话「助手」里先开口：当前这段次对话不变，气泡的下一句还接次对话 tid
+        # 她在主对话「虹夏」里先开口：当前这段次对话不变，气泡的下一句还接次对话 tid
         async with pool.acquire() as c:
             her = await plain_chat.post_from_her(c, server.state.sealer, text="郭子豪请你进他的工作空间。")
         assert her["thread_id"] == main_id and her["thread_id"] != tid
@@ -1645,7 +2272,7 @@ async def test_bubble_and_page_agree_on_the_current_thread(pool, chat_clean, set
         assert (await read(t3))[0][2]["thread"]["id"] != tid
         assert (await ac.get("/api/chat/current")).json()["thread"]["id"] == tid
 
-        # 次对话闲置两小时后：气泡不再凭空碎出新无名会话，而是自动落回常驻主对话「助手」
+        # 次对话闲置两小时后：气泡不再凭空碎出新无名会话，而是自动落回常驻主对话「虹夏」
         async with pool.acquire() as c:
             await c.execute("UPDATE chat_threads SET updated_at = now() - interval '2 hours' WHERE id = $1", tid)
         cur = (await ac.get("/api/chat/current")).json()
@@ -1655,27 +2282,27 @@ async def test_bubble_and_page_agree_on_the_current_thread(pool, chat_clean, set
         assert (await read(t4))[0][2]["thread"]["id"] == main_id
 
 
-# ---------- 唯一顶置主对话「助手」与撤掉旧 3 个常驻位（2026-11-23， / ） ----------
+# ---------- 唯一顶置主对话「虹夏」与撤掉旧 3 个常驻位（2026-11-23，ref / ref） ----------
 
 def test_pin_for_text_retired_all_auto_routing_goes_to_main():
     assert plain_chat.pin_for_text("nenrin fact.created 年轮待办 · 箱庭 收件箱存量") is None
-    assert plain_chat.pin_for_text("github push example_org/mercari-restock-manager main") is None
+    assert plain_chat.pin_for_text("github push example-owner/mercari-restock-manager main") is None
     assert plain_chat.pin_for_text("音栖 新歌单同步好了") is None
     from hakoniwa import event_coalescer
-    assert event_coalescer._topic(["github push example_org/alife", "nenrin fact.created 年轮待办 · 箱庭"]) is None
+    assert event_coalescer._topic(["github push example-owner/alife", "nenrin fact.created 年轮待办 · 箱庭"]) is None
 
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_pinned_threads_retires_three_legacy_pins_and_promotes_main_nijika(pool, chat_clean, settings, monkeypatch):
     seal = server.state.sealer
-    # 先在库里摆上旧版的 3 个项目常驻位（含真实聊天消息）和旧的「助手找你」，验证迁移零丢数据且就地升级为「助手」
+    # 先在库里摆上旧版的 3 个项目常驻位（含真实聊天消息）和旧的「虹夏找你」，验证迁移零丢数据且就地升级为「虹夏」
     async with pool.acquire() as c:
         old_mercari = await c.fetchval("INSERT INTO chat_threads(title, pin_key) VALUES ($1, 'mercari') RETURNING id", seal.seal("煤炉"))
         await c.execute(
             "INSERT INTO chat_messages(thread_id, role, speaker, parts, status) VALUES ($1, 'user', 'user', $2, 'done')",
             old_mercari, seal.seal(json.dumps([{"type": "text", "text": "看下煤炉库存"}], ensure_ascii=False)),
         )
-        old_her = await c.fetchval("INSERT INTO chat_threads(title) VALUES ($1) RETURNING id", seal.seal("助手找你"))
+        old_her = await c.fetchval("INSERT INTO chat_threads(title) VALUES ($1) RETURNING id", seal.seal("虹夏找你"))
         await c.execute(
             "INSERT INTO settings(key, value, updated_by) VALUES ('chat.her_thread', $1, 'nijika') "
             "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
@@ -1685,18 +2312,18 @@ async def test_pinned_threads_retires_three_legacy_pins_and_promotes_main_nijika
         fake = use_fake_brain(monkeypatch)
         plain = await new_thread(ac)
         page = (await ac.get("/api/chat/threads", params={"pins": "1"})).json()
-        assert [(t["title"], t["pin"], t["id"]) for t in page["pinned"]] == [("助手", "main", old_her)]
+        assert [(t["title"], t["pin"], t["id"]) for t in page["pinned"]] == [("小夏", "main", old_her)]
         regular_ids = [t["id"] for t in page["threads"]]
         assert old_mercari in regular_ids and plain in regular_ids
         assert all(t["pin"] is None for t in page["threads"])
         # 旧常驻位里的消息毫发无损
         mercari_msgs = (await ac.get(f"/api/chat/threads/{old_mercari}")).json()["messages"]
         assert len(mercari_msgs) == 1 and mercari_msgs[0]["parts"][0]["text"] == "看下煤炉库存"
-        # 无论带不带旧 topic，她主动开口一律落进唯一主对话「助手」
+        # 无论带不带旧 topic，她主动开口一律落进唯一主对话「虹夏」
         async with pool.acquire() as c:
             told = await plain_chat.post_from_her(c, seal, text="新歌单同步好了。", topic="music")
         assert told["thread_id"] == old_her
-        # 主对话「助手」不可改名、不可归档，且【验收】探针也不会把它误归档
+        # 主对话「虹夏」不可改名、不可归档，且【验收】探针也不会把它误归档
         assert (await ac.patch(f"/api/chat/threads/{old_her}", json={"title": "别的"})).status_code == 400
         assert (await ac.patch(f"/api/chat/threads/{old_her}", json={"archived": True})).status_code == 400
         task = asyncio.create_task(ac.post(f"/api/chat/threads/{old_her}/messages", json={"parent_id": None, "text": "今天想随便聊聊"}))
@@ -1704,16 +2331,6 @@ async def test_pinned_threads_retires_three_legacy_pins_and_promotes_main_nijika
         assert s["context"].get("main_thread") is True and "pinned_topic" not in s["context"]
         fake.finish(s["run"], answer="嗯！我在呢，慢慢跟我说。")
         await read(task)
-
-
-def test_snapshot_says_when_she_is_on_her_screen():
-    """计划阶段 6.5：她这一步在用自己电脑的浏览器或桌面时，快照带 screen=true，页面在这一句下面放她屏幕的小画面。"""
-    def run(phase, name):
-        return {"live": {"phase": phase, "active_tool": {"name": name, "label": "打开网页"}}, "tool_log": []}
-    assert plain_chat.nijika_snapshot(1, run("tool", "browser_navigate"))["screen"] is True
-    assert plain_chat.nijika_snapshot(1, run("tool", "computer_click"))["screen"] is True
-    assert plain_chat.nijika_snapshot(1, run("tool", "hakoniwa_list"))["screen"] is False
-    assert plain_chat.nijika_snapshot(1, run("responding", "browser_navigate"))["screen"] is False   # 工具做完了就收起
 
 
 async def test_her_progress_is_pushed_not_waited_for(pool, chat_clean, settings, monkeypatch):
@@ -1812,7 +2429,7 @@ async def test_global_search_includes_nenrin_decisions_and_survives_nenrin_down(
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_proactive_post_from_her_attaches_items_mentions_and_hydrates_legacy_plain_text(pool, chat_clean, settings, monkeypatch):
-    """助手主动消息就地挂拍板卡与跳转入口：
+    """虹夏主动消息就地挂拍板卡与跳转入口：
     1. nijika_bridge 完成无 run_id 的后台主动回合时，post_from_her 自动关联 [claimed_at, 完成] 窗口内 run_id IS NULL 的
        butler_items 写入 items 部件，并附加 page_mentions（已有未结内联拍板卡时不重复加 decide，其它如 mail 保留）；
        读回经 _fresh_items 后随 butler_items 状态变化自动更新（已拍板/已撤销），不改写库里原始快照；
@@ -1833,10 +2450,10 @@ async def test_proactive_post_from_her_attaches_items_mentions_and_hydrates_lega
                 c, sealer, task_kind="scheduled_job", sender="schedule", job="mail_check",
                 prompt="检查主邮箱并汇报", context={"tell": True}, priority="normal",
             )
-            claimed = (await nijika_bridge.poll_and_claim(pool, sealer, host="agent_host_15-test", wait_sec=0, lane="bg"))["task"]
+            claimed = (await nijika_bridge.poll_and_claim(pool, sealer, host="wsl-test", wait_sec=0, lane="bg"))["task"]
             assert claimed is not None and claimed["task_id"] == task_id and claimed["run_id"] is None
 
-            # 3) 助手在该后台回合窗口内新建 1 条待拍板卡 + 1 条已直接归档记录（均 run_id IS NULL）
+            # 3) 虹夏在该后台回合窗口内新建 1 条待拍板卡 + 1 条已直接归档记录（均 run_id IS NULL）
             win_ask = await butler_items.create(
                 c, sealer, run_id=None, key="proactive-win-ask", mode="suggested", kind="待办",
                 title="把 30TB 网盘待办结掉", why="主邮箱刚收到扣款成功回执", action={"type": "note"}, status="open",
@@ -1928,9 +2545,181 @@ async def test_proactive_post_from_her_attaches_items_mentions_and_hydrates_lega
 
 
 @pytest.mark.asyncio(loop_scope="session")
+async def test_music_mention_reload_and_new_reply_pipeline(pool, chat_clean, settings, monkeypatch):
+    """回归（2026-12-02 01:04 原截图）：
+    1. 旧消息已落库带误推断 mention:music 时，重载（含分页截断 parent 不在窗口内）和 SSE 重连均不展示「去『听歌』看看」；
+    2. 旧消息无结构化元数据时，重载不从闲聊正文补出 mention:music；
+    3. 用户明确要求打开听歌的旧消息、以及结构化 goto:music 的旧消息重载仍保留入口。"""
+    original_reply = (
+        "对，拿掉鼓棒、呆毛和下北泽，也该听得出是我。排练要散架了，我会直接把大家拢回来；"
+        "可波奇缩起来的时候，我不会非要她当场解释自己怎么了。还有 STARRY，我平时不把姐姐挂在嘴边，"
+        "但真到了要选往哪儿走的时候，那家店对我有多重要，是藏不住的。\n\n"
+        "我刚才拿听歌来证明自己，恰好就做反了。你在说我哪里不像，我该留在这句话上跟你聊，而不是赶紧掏个道具出来。"
+    )
+    async with running(settings, monkeypatch, Gateway()) as ac:
+        sealer = server.state.sealer
+        async with server.state.pool.acquire() as c:
+            tid = await plain_chat.her_thread(c, sealer)
+            # 场景 A：已落库的 12-02 01:04 同款误挂 mention:music 旧消息
+            u_casual = await c.fetchval(
+                "INSERT INTO chat_messages(thread_id, role, speaker, parts, status, finished_at) VALUES ($1,'user','user',$2,'done',now()) RETURNING id",
+                tid, plain_chat._seal_parts(sealer, [{"type": "text", "text": "你刚才拿听歌证明自己反而不像你"}]),
+            )
+            a_casual_stored = await c.fetchval(
+                "INSERT INTO chat_messages(thread_id, parent_id, role, speaker, parts, status, finished_at) VALUES ($1,$2,'assistant','nijika',$3,'done',now()) RETURNING id",
+                tid, u_casual, plain_chat._seal_parts(sealer, [
+                    {"type": "text", "text": original_reply},
+                    {"type": "mention", "page": "music", "label": "听歌"},
+                ]),
+            )
+            # 场景 B：更早纯文本历史消息（无 mention 元数据）含「听歌」
+            a_legacy_plain = await c.fetchval(
+                "INSERT INTO chat_messages(thread_id, parent_id, role, speaker, parts, status, finished_at) VALUES ($1,$2,'assistant','nijika',$3,'done',now()) RETURNING id",
+                tid, u_casual, plain_chat._seal_parts(sealer, [{"type": "text", "text": original_reply}]),
+            )
+            # 场景 C：用户明确要求打开听歌（存库 mention:music）→ 重载应保留
+            u_explicit = await c.fetchval(
+                "INSERT INTO chat_messages(thread_id, parent_id, role, speaker, parts, status, finished_at) VALUES ($1,$2,'user','user',$3,'done',now()) RETURNING id",
+                tid, a_legacy_plain, plain_chat._seal_parts(sealer, [{"type": "text", "text": "帮我打开听歌页"}]),
+            )
+            a_explicit = await c.fetchval(
+                "INSERT INTO chat_messages(thread_id, parent_id, role, speaker, parts, status, finished_at) VALUES ($1,$2,'assistant','nijika',$3,'done',now()) RETURNING id",
+                tid, u_explicit, plain_chat._seal_parts(sealer, [
+                    {"type": "text", "text": "好，这就带你过去。"},
+                    {"type": "mention", "page": "music", "label": "听歌"},
+                ]),
+            )
+            # 场景 D：结构化播放工具成功生成的 goto:music → 即使闲聊字面不提也必须保留
+            a_goto = await c.fetchval(
+                "INSERT INTO chat_messages(thread_id, parent_id, role, speaker, parts, status, finished_at) VALUES ($1,$2,'assistant','nijika',$3,'done',now()) RETURNING id",
+                tid, u_casual, plain_chat._seal_parts(sealer, [
+                    {"type": "text", "text": "给你把这首排进队列了。"},
+                    {"type": "goto", "page": "music", "label": "听歌"},
+                ]),
+            )
+
+        # 1) 全量加载线程
+        msgs = (await ac.get(f"/api/chat/threads/{tid}")).json()["messages"]
+        by_id = {m["id"]: m for m in msgs}
+        assert [p for p in by_id[a_casual_stored]["parts"] if p.get("page") == "music"] == []
+        assert [p for p in by_id[a_legacy_plain]["parts"] if p.get("page") == "music"] == []
+        assert [(p["type"], p["page"]) for p in by_id[a_explicit]["parts"] if p.get("page") == "music"] == [("mention", "music")]
+        assert [(p["type"], p["page"]) for p in by_id[a_goto]["parts"] if p.get("page") == "music"] == [("goto", "music")]
+
+        # 2) SSE 重连单条已结束的旧消息（无父消息同窗）：闲聊去误挂 music，明确听歌请求跨库查父消息仍保留 mention:music
+        r_casual = await ac.get(f"/api/chat/messages/{a_casual_stored}/events")
+        assert r_casual.status_code == 200 and '"page": "music"' not in r_casual.text and '"page":"music"' not in r_casual.text
+        r_explicit = await ac.get(f"/api/chat/messages/{a_explicit}/events")
+        assert r_explicit.status_code == 200 and ('"page": "music"' in r_explicit.text or '"page":"music"' in r_explicit.text)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_fleet_and_similar_mention_reload_hydration_and_new_reply_pipeline(pool, chat_clean, settings, monkeypatch):
+    """回归（2026-12-02 23:26 截图 task-2693-1）：
+    1. 历史已落库带误挂 mention:fleet / mention:economy 时，重载与 SSE 重连均过滤掉且不改写原库记录；
+    2. 老纯文本历史含「额度查询修复」时，重载不补出 mention:fleet；
+    3. 新主动消息（post_from_her）与新回复（nijika_final）不误挂 fleet；
+    4. 用户明确要求打开机器页、助手认真指向箱庭机器页、以及结构化 goto:fleet 重载与 SSE 重连均保留。"""
+    screenshot_2326_reply = (
+        "17:51 发这条消息时，额度查询修复 308b780 还没上线。211 项测试通过、代码推到了 GitHub，"
+        "但消息里明确写着还在等审批。到 18:00 有没有上，光凭截图看不出来。\n\n"
+        "我刚让后台对部署记录，分开查两件事：308b780 当时有没有上线，以及「普通审批转给我」的改动当时有没有生效。"
+        "你先不用回「批准」，别拿截图里的旧提示当现在的状态。"
+    )
+    async with running(settings, monkeypatch, Gateway()) as ac:
+        sealer = server.state.sealer
+        async with server.state.pool.acquire() as c:
+            tid = await plain_chat.her_thread(c, sealer)
+            u_shot = await c.fetchval(
+                "INSERT INTO chat_messages(thread_id, role, speaker, parts, status, finished_at) VALUES ($1,'user','user',$2,'done',now()) RETURNING id",
+                tid, plain_chat._seal_parts(sealer, [{"type": "text", "text": "17:51 截图里的额度查询修复上线了吗"}]),
+            )
+            # 场景 A：已落库带误挂 mention:fleet（原 23:26 截图真实落库形态）
+            a_fleet_stored = await c.fetchval(
+                "INSERT INTO chat_messages(thread_id, parent_id, role, speaker, parts, status, finished_at) VALUES ($1,$2,'assistant','nijika',$3,'done',now()) RETURNING id",
+                tid, u_shot, plain_chat._seal_parts(sealer, [
+                    {"type": "text", "text": screenshot_2326_reply},
+                    {"type": "mention", "page": "fleet", "label": "机器"},
+                ]),
+            )
+            raw_before = await c.fetchval("SELECT parts FROM chat_messages WHERE id=$1", a_fleet_stored)
+            # 场景 B：老纯文本历史（无 structured meta）含「额度查询修复」
+            a_fleet_legacy_plain = await c.fetchval(
+                "INSERT INTO chat_messages(thread_id, parent_id, role, speaker, parts, status, finished_at) VALUES ($1,$2,'assistant','nijika',$3,'done',now()) RETURNING id",
+                tid, u_shot, plain_chat._seal_parts(sealer, [{"type": "text", "text": screenshot_2326_reply}]),
+            )
+            # 场景 C：同类已落库误挂 mention:economy（日常词「经济实惠」）
+            a_econ_stored = await c.fetchval(
+                "INSERT INTO chat_messages(thread_id, parent_id, role, speaker, parts, status, finished_at) VALUES ($1,$2,'assistant','nijika',$3,'done',now()) RETURNING id",
+                tid, u_shot, plain_chat._seal_parts(sealer, [
+                    {"type": "text", "text": "这个方案经济实惠，光看图看不出差在哪。"},
+                    {"type": "mention", "page": "economy", "label": "经济"},
+                    {"type": "mention", "page": "gallery", "label": "看图"},
+                ]),
+            )
+            # 场景 D：用户明确要求打开机器页（存库 mention:fleet）→ 重载和 SSE 重连保留
+            u_explicit_fleet = await c.fetchval(
+                "INSERT INTO chat_messages(thread_id, parent_id, role, speaker, parts, status, finished_at) VALUES ($1,$2,'user','user',$3,'done',now()) RETURNING id",
+                tid, a_econ_stored, plain_chat._seal_parts(sealer, [{"type": "text", "text": "帮我打开机器页"}]),
+            )
+            a_explicit_fleet = await c.fetchval(
+                "INSERT INTO chat_messages(thread_id, parent_id, role, speaker, parts, status, finished_at) VALUES ($1,$2,'assistant','nijika',$3,'done',now()) RETURNING id",
+                tid, u_explicit_fleet, plain_chat._seal_parts(sealer, [
+                    {"type": "text", "text": "好，点下面就能看各台主机状态。"},
+                    {"type": "mention", "page": "fleet", "label": "机器"},
+                ]),
+            )
+            # 场景 E：助手认真指向箱庭机器页 → 重载保留
+            a_real_pointer = await c.fetchval(
+                "INSERT INTO chat_messages(thread_id, parent_id, role, speaker, parts, status, finished_at) VALUES ($1,$2,'assistant','nijika',$3,'done',now()) RETURNING id",
+                tid, u_shot, plain_chat._seal_parts(sealer, [
+                    {"type": "text", "text": "各台主机的实时心跳和额度条都在机器页里，你可以过去核一眼。"},
+                    {"type": "mention", "page": "fleet", "label": "机器"},
+                ]),
+            )
+            # 场景 F：结构化工具成功生成的 goto:fleet → 重载保留
+            a_goto_fleet = await c.fetchval(
+                "INSERT INTO chat_messages(thread_id, parent_id, role, speaker, parts, status, finished_at) VALUES ($1,$2,'assistant','nijika',$3,'done',now()) RETURNING id",
+                tid, u_shot, plain_chat._seal_parts(sealer, [
+                    {"type": "text", "text": "已经切过去看负载了。"},
+                    {"type": "goto", "page": "fleet", "label": "机器"},
+                ]),
+            )
+            # 场景 G：新主动消息落库（post_from_her）不误挂 fleet
+            posted = await plain_chat.post_from_her(c, sealer, text=screenshot_2326_reply, thread_id=tid)
+            assert posted is not None
+            posted_mid = posted["message_id"]
+
+        msgs = (await ac.get(f"/api/chat/threads/{tid}")).json()["messages"]
+        by_id = {m["id"]: m for m in msgs}
+        assert [p for p in by_id[a_fleet_stored]["parts"] if p.get("page") == "fleet"] == []
+        assert [p for p in by_id[a_fleet_legacy_plain]["parts"] if p.get("page") == "fleet"] == []
+        assert [p for p in by_id[a_econ_stored]["parts"] if p.get("type") == "mention"] == []
+        assert [p for p in by_id[posted_mid]["parts"] if p.get("type") == "mention"] == []
+        assert [(p["type"], p["page"]) for p in by_id[a_explicit_fleet]["parts"] if p.get("page") == "fleet"] == [("mention", "fleet")]
+        assert [(p["type"], p["page"]) for p in by_id[a_real_pointer]["parts"] if p.get("page") == "fleet"] == [("mention", "fleet")]
+        assert [(p["type"], p["page"]) for p in by_id[a_goto_fleet]["parts"] if p.get("page") == "fleet"] == [("goto", "fleet")]
+
+        # 原库密文记录不得被改写
+        async with server.state.pool.acquire() as c:
+            assert await c.fetchval("SELECT parts FROM chat_messages WHERE id=$1", a_fleet_stored) == raw_before
+
+        # SSE 重连：误挂 fleet 被滤掉，明确请求打开机器页跨库查父消息仍保留
+        r_shot = await ac.get(f"/api/chat/messages/{a_fleet_stored}/events")
+        assert r_shot.status_code == 200 and '"page": "fleet"' not in r_shot.text and '"page":"fleet"' not in r_shot.text
+        r_exp = await ac.get(f"/api/chat/messages/{a_explicit_fleet}/events")
+        assert r_exp.status_code == 200 and ('"page": "fleet"' in r_exp.text or '"page":"fleet"' in r_exp.text)
+
+
+@pytest.mark.asyncio(loop_scope="session")
 async def test_multiline_trailing_silent_sentinel_blocks_post_complete_and_her_unread(pool, chat_clean, settings, monkeypatch):
     """回归：多行独白/核查小结末行独立带显式静默哨兵时，post_from_her 与 complete_task 不落主对话、不标未读、不推手机、不记 reach；
     同时历史已落库的同类未读消息不会被 her_unread 展示在台面角落；allow_silence=False 与自然语句绝不误杀。"""
+    from unittest.mock import AsyncMock
+    from hakoniwa import event_coalescer
+
+    # The real-time router can enqueue a life reminder between two test jobs.
+    monkeypatch.setattr(event_coalescer, "dispatch_life_transitions", AsyncMock(return_value={"dispatched": 0}))
     sample_731 = "我这边刚探过，接口已经回 200 了，六秒出头，慢但没断。按约定这种恢复不用叫你。\n\n（不打扰）"
     sample_651 = "他今晚还在把账理清楚，歌也还放着。转存还在建目录，文件一个都没开始搬，这会儿问他只会变成进度汇报。\n\n（不打扰）"
     trailing_variants = (
@@ -1967,7 +2756,7 @@ async def test_multiline_trailing_silent_sentinel_blocks_post_complete_and_her_u
                     c, sealer, task_kind="scheduled_job", sender="schedule", job=f"silent_check_{idx}",
                     prompt="后台巡检", context={"tell": True}, priority="normal",
                 )
-            claimed = (await nijika_bridge.poll_and_claim(pool, sealer, host="agent_host_15-test", wait_sec=0, lane="bg"))["task"]
+            claimed = (await nijika_bridge.poll_and_claim(pool, sealer, host="wsl-test", wait_sec=0, lane="bg"))["task"]
             assert claimed is not None and claimed["task_id"] == task_id
             done = await nijika_bridge.complete_task(
                 pool, sealer, server.state.brain,
@@ -1997,3 +2786,76 @@ async def test_multiline_trailing_silent_sentinel_blocks_post_complete_and_her_u
             unread = await plain_chat.her_unread(c, sealer)
             assert unread is not None and unread["thread_id"] == normal["thread_id"]
             assert "接口已经恢复 200 了" in unread["first"]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_late_background_result_says_which_question_it_answers(pool, chat_clean, settings, monkeypatch):
+    """问 A、没等结果又问 B、A 的结果晚到：仍按时间排在末尾，但带上回的是哪一句，她下一轮看得到；中间没再开口就不标。"""
+    async with running(settings, monkeypatch, Gateway()):
+        sealer = server.state.sealer
+        async with server.state.pool.acquire() as c:
+            tid = await c.fetchval("INSERT INTO chat_threads(title) VALUES ($1) RETURNING id", sealer.seal("两件事"))
+            run_a = await c.fetchval("INSERT INTO butler_runs(job, trigger, model, status) VALUES ('ask', 'user', 'hermes-nijika', 'done') RETURNING id")
+
+            async def say(role, speaker, text, parent, run_id=None):
+                return await c.fetchval(
+                    "INSERT INTO chat_messages(thread_id, parent_id, role, speaker, parts, status, run_id) VALUES ($1,$2,$3,$4,$5,'done',$6) RETURNING id",
+                    tid, parent, role, speaker, plain_chat._seal_parts(sealer, [{"type": "text", "text": text}]), run_id)
+
+            ask_a = await say("user", "user", "帮我查下这个月电费", None)
+            ack_a = await say("assistant", "nijika", "我看看", ask_a, run_a)
+
+            async def post(text):
+                told = await plain_chat.post_from_her(c, sealer, text=text, thread_id=tid, items_run_id=run_a, allow_streaming_thread=True)
+                row = await c.fetchrow("SELECT parent_id, parts FROM chat_messages WHERE id=$1", told["message_id"])
+                return told["message_id"], row["parent_id"], plain_chat._parts(sealer, row["parts"])  # noqa: SLF001
+
+            first_id, parent, parts = await post("电费是 6200 円。")
+            assert parent == ack_a and not [p for p in parts if p["type"] == "reply_to"]
+
+            ask_b = await say("user", "user", "下周三有什么安排", first_id)
+            ack_b = await say("assistant", "nijika", "下周三空着。", ask_b)
+            _, parent, parts = await post("对了，水费也扣过了。")
+            assert parent == ack_b
+            assert [p for p in parts if p["type"] == "reply_to"] == [{"type": "reply_to", "message_id": ask_a, "text": "帮我查下这个月电费"}]
+
+            rows = await plain_chat._path(c, await c.fetchval("SELECT max(id) FROM chat_messages WHERE thread_id=$1", tid))
+            heard = plain_chat._proactive_turns_since_chained(sealer, rows, None)  # noqa: SLF001
+            assert heard[-1]["content"] == "对了，水费也扣过了。"
+            assert "我看看" not in [m["content"] for m in heard]
+            assert heard[-1]["role"] == "assistant"
+            assert heard[-1]["display_metadata"]["reply_to"] == ask_a
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_desk_kit_send_freezes_the_reader_view_across_bridge_and_reload(pool, chat_clean, settings, monkeypatch):
+    from hakoniwa import sanctuary
+
+    async with running(settings, monkeypatch, Gateway()) as ac:
+        seal = server.state.sealer
+        async with pool.acquire() as conn:
+            await conn.execute("UPDATE nijika_bridge_state SET host='lab',last_seen_at=now() WHERE id=1")
+            kit = await sanctuary.create_creation(conn, slug="board-test", kind="mini_tool", title="读书",
+                placement="desk", widget_type="checklist", widget_spec={"title":"读书", "items":[{"id":"read","label":"读完"}]})
+        tid = await new_thread(ac)
+        reader = {"checked":{"read":True}}
+        scope = {"area":"desk","object":"kit:board-test"}
+        task = say(ac, tid, "按刚才这项继续", scope=scope, kit_snapshot={
+            "slug":kit["slug"], "id":kit["id"], "version":kit["version"], "state":reader})
+        await until(lambda: plain_chat._jobs and newest_job().run_id is not None)
+        async with pool.acquire() as conn:
+            await sanctuary.kv_set(conn, seal, kit["id"], "kit_state", '{"checked":{"read":false}}')
+            await sanctuary.update_creation(conn, kit["id"], base_version=1, title="新版")
+            with pytest.raises(sanctuary.SanctuaryVersionConflict):
+                await sanctuary.update_creation(conn, kit["id"], base_version=1, title="旧版迟到")
+        claim = (await nijika_bridge.poll_and_claim(pool, seal, host="lab", wait_sec=0, lane="chat"))["task"]
+        focus = claim["context"]["focus_context"]
+        assert (focus["reader_state"], focus["version"]) == (reader, 1)
+        assert "reader_state" not in await pool.fetchval("SELECT payload::text FROM nijika_inbox WHERE id=$1",claim["task_id"])
+        assert "reader_state" not in claim["prompt"]
+        await nijika_bridge.complete_task(pool, seal, server.state.brain, {
+            "task_id":claim["task_id"], "run_id":claim["run_id"], "status":"done", "reply":"继续"})
+        await read(task)
+        msg = await pool.fetchrow("SELECT parts,focus FROM chat_messages WHERE thread_id=$1 AND role='user'", tid)
+        assert plain_chat._parts(seal, msg["parts"]) == [{"type":"text","text":"按刚才这项继续"}]
+        assert json.loads(seal.open(msg["focus"])) == focus

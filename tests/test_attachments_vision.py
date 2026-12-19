@@ -37,7 +37,7 @@ def _make_blank_pdf_bytes(pages: int = 6) -> bytes:
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_image_ingest_encrypts_compressed_jpeg_and_skips_non_image(pool, clean, settings):
-    model = FakeLLM(["サインカード 助手 SSP 1枚"])
+    model = FakeLLM(["サインカード 虹夏 SSP 1枚"])
     brain, _ = await make_brain(pool, settings, model)
     try:
         img_meta = await attachments.ingest(
@@ -45,7 +45,7 @@ async def test_image_ingest_encrypts_compressed_jpeg_and_skips_non_image(pool, c
             brain.sealer,
             brain,
             "owner",
-            "助手签卡_2400px.png",
+            "虹夏签卡_2400px.png",
             _make_png_bytes(2400, 1500),
         )
         md_meta = await attachments.ingest(
@@ -80,7 +80,7 @@ async def test_image_ingest_encrypts_compressed_jpeg_and_skips_non_image(pool, c
             assert len(loaded) == 1
             item = loaded[0]
             assert item["attachment_id"] == img_meta["id"]
-            assert item["filename"] == "助手签卡_2400px.png"
+            assert item["filename"] == "虹夏签卡_2400px.png"
             assert item["mime"] == "image/jpeg"
             raw_jpeg = base64.b64decode(item["b64"])
             with Image.open(io.BytesIO(raw_jpeg)) as decoded_im:
@@ -102,7 +102,7 @@ async def test_pure_illustration_without_text_uses_fallback_while_empty_text_sti
             brain.sealer,
             brain,
             "owner",
-            "示例街区夕阳插画.png",
+            "下北泽夕阳插画.png",
             _make_png_bytes(1200, 900, (255, 160, 120)),
         )
         assert pure_art["method"] == "视觉识别"

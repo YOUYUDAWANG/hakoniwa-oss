@@ -1,4 +1,4 @@
-"""助手唯一主脑合一测试（Phase 1A 受控 MCP 手脚 / 1B 常驻反向流式桥与多手聚齐回叫 / 1C 后台心智单轨化 / Phase 3 感知 ingest）。"""
+"""虹夏唯一主脑合一测试（Phase 1A 受控 MCP 手脚 / 1B 常驻反向流式桥与多手聚齐回叫 / 1C 后台心智单轨化 / Phase 3 感知 ingest）。"""
 
 from __future__ import annotations
 
@@ -85,7 +85,7 @@ async def test_nijika_scope_and_all_ten_mcp_tools(pool, clean, settings, monkeyp
 
     async with pool.acquire() as c:
         reader_key = await create_key(c, "ro-only", ["read"])
-        nijika_key = await create_key(c, "agent-host-15-nijika", ["nijika"])
+        nijika_key = await create_key(c, "wsl-nijika", ["nijika"])
         writer_key = await create_key(c, "ext-agent", ["write"])
 
     with TestClient(server.build_app(s), client=("127.0.0.1", 5000)) as tc:
@@ -100,7 +100,7 @@ async def test_nijika_scope_and_all_ten_mcp_tools(pool, clean, settings, monkeyp
         r_st = tc.get("/api/nijika/bridge/status", headers={"Authorization": f"Bearer {nijika_key}"})
         assert r_st.status_code == 200 and r_st.json()["online"] is False
 
-        # 2) 模拟一个正在由 agent_host_15 助手处理的对话轮次（busy_run_id 自动绑定测试）
+        # 2) 模拟一个正在由 WSL 虹夏处理的对话轮次（busy_run_id 自动绑定测试）
         def _seed_busy_chat_run() -> int:
             async def _inner() -> int:
                 today_iso = server.today().isoformat()
@@ -121,7 +121,7 @@ async def test_nijika_scope_and_all_ten_mcp_tools(pool, clean, settings, monkeyp
                         job="ask",
                     )
                 claimed = await nijika_bridge.poll_and_claim(
-                    server.state.pool, server.state.sealer, host="agent_host_15-nijika", session_id="sess-1", wait_sec=0
+                    server.state.pool, server.state.sealer, host="wsl-nijika", session_id="sess-1", wait_sec=0
                 )
                 assert claimed["task"]["task_id"] == tid and claimed["task"]["run_id"] == rid
                 # 同时留一条群友原话（用于核验把别人的话安到用户头上会被拒绝）与两篇相隔 >30 天的旧日记（用于 insight propose）
@@ -175,7 +175,7 @@ async def test_nijika_scope_and_all_ten_mcp_tools(pool, clean, settings, monkeyp
             "hakoniwa_nijika_concern",
             {
                 "op": "upsert",
-                "key": "agent_host_15:paper-deadline",
+                "key": "wsl:paper-deadline",
                 "title": "下周组会论文初稿进度",
                 "why": "这周提到还在补实验对比图",
                 "view": "周四前问一句图画完没",
@@ -189,7 +189,7 @@ async def test_nijika_scope_and_all_ten_mcp_tools(pool, clean, settings, monkeyp
         st_c3, out_c3 = mcp_call(tc, nijika_key, "hakoniwa_nijika_concern", {"op": "resolve", "concern_id": cid, "note": "实验图已补完"})
         assert st_c3 == "ok" and out_c3["concern"]["status"] == "closed"
         # 再留一条活跃挂念供 context 汇总核验
-        mcp_call(tc, nijika_key, "hakoniwa_nijika_concern", {"op": "upsert", "key": "agent_host_15:sleep", "title": "留意十一点后别打扰休息"})
+        mcp_call(tc, nijika_key, "hakoniwa_nijika_concern", {"op": "upsert", "key": "wsl:sleep", "title": "留意十一点后别打扰休息"})
 
         # 5) hakoniwa_nijika_portrait：解除 evening 锁 + 保留群友原话防冒用与空依据门禁 + 每日 PER_DAY=3 上限
         st_bad_q, out_bad_q = mcp_call(
@@ -267,7 +267,7 @@ async def test_nijika_scope_and_all_ten_mcp_tools(pool, clean, settings, monkeyp
         run_snap = tc.get(f"/api/butler/runs/{busy_rid}").json()
         assert any(it["id"] == out_rec["item"] and it["can_undo"] is True for it in run_snap["items"])
 
-        # 连续提 3 张待拍板卡（2 suggest + 1 inquire），第 4 张被  三件事上限拦截。
+        # 连续提 3 张待拍板卡（2 suggest + 1 inquire），第 4 张被 ref 三件事上限拦截。
         # 纯告知的 kind=提醒 不占名额，这三张用待办才计入上限。
         for idx, card_title in ((1, "提醒准备在留卡续签材料"), (2, "核对云服务器下月续费账单")):
             st_sg, out_sg = mcp_call(
@@ -365,7 +365,7 @@ async def test_nijika_scope_and_all_ten_mcp_tools(pool, clean, settings, monkeyp
         assert st_wd == "ok" and out_wd["ok"] is True
         assert out_wd["item"]["status"] == "expired" and out_wd["item"]["can_reopen"] is True
 
-        # keep_day 在非 evening 轮次（agent_host_15 任意时段整理日记）也能正常写入且校验原话
+        # keep_day 在非 evening 轮次（WSL 任意时段整理日记）也能正常写入且校验原话
         st_kd, out_kd = mcp_call(
             tc,
             nijika_key,
@@ -392,8 +392,8 @@ async def test_nijika_scope_and_all_ten_mcp_tools(pool, clean, settings, monkeyp
                 "parent_item_id": out_rec["item"],
                 "project": "人生",
                 "task": "检索后摇鼓点编配参考资料",
-                "to": "grok-build",
-                "mode": "research",
+                "to": "colab",
+                "mode": "check",
                 "done_when": "列出三首代表曲目与节拍型",
             },
         )
@@ -404,7 +404,7 @@ async def test_nijika_scope_and_all_ten_mcp_tools(pool, clean, settings, monkeyp
         def _deliver_hand_report() -> None:
             async def _inner() -> None:
                 async with server.state.pool.acquire() as conn:
-                    await hands.save_report(conn, server.state.sealer, hub_ev_id, "## 调研结果\n三首后摇代表曲目已整理。", "grok-build", "research")
+                    await hands.save_report(conn, server.state.sealer, hub_ev_id, "## 调研结果\n三首后摇代表曲目已整理。", "colab", "check")
             tc.portal.call(_inner)
 
         _deliver_hand_report()
@@ -528,7 +528,7 @@ async def test_nijika_scope_and_all_ten_mcp_tools(pool, clean, settings, monkeyp
                 "hakoniwa_nijika_brief",
                 {
                     "op": "deliver_making",
-                    "slug": "making:agent_host_15-essay-01",
+                    "slug": "making:wsl-essay-01",
                     "title": "深夜书房制物：小考察",
                     "body": "## 考察正文\n\n一段独立制物记录。",
                     "on_date": today_str,
@@ -544,8 +544,8 @@ async def test_nijika_scope_and_all_ten_mcp_tools(pool, clean, settings, monkeyp
             {
                 "op": "write_project_digest",
                 "project": "年轮",
-                "stage_summary": "唯一助手主脑桥接已完成服务端联调",
-                "recent_progress": ["受控手脚已收归助手专属权限域"],
+                "stage_summary": "唯一虹夏主脑桥接已完成服务端联调",
+                "recent_progress": ["受控手脚已收归虹夏专属权限域"],
                 "pending_decisions": [],
                 "evidence": [{"label": "联调记录", "text": "桥接接口与十项工具核验通过"}],
             },
@@ -582,7 +582,7 @@ async def test_nijika_scope_and_all_ten_mcp_tools(pool, clean, settings, monkeyp
         )
         assert st_in2 == "ok" and out_in2["ok"] is True, out_in2
 
-        # 10) hakoniwa_nijika_context 一次性汇总核验 + hakoniwa_note_to_nijika ()
+        # 10) hakoniwa_nijika_context 一次性汇总核验 + hakoniwa_note_to_nijika (ref)
         st_ctx, out_ctx = mcp_call(tc, nijika_key, "hakoniwa_nijika_context", {})
         assert st_ctx == "ok" and out_ctx["ok"] is True
         assert out_ctx["busy_run_id"] == busy_rid
@@ -590,7 +590,7 @@ async def test_nijika_scope_and_all_ten_mcp_tools(pool, clean, settings, monkeyp
         assert any(n["key"] == "drum-weekend" for n in out_ctx["butler_notes"])
         assert all(not n["key"].startswith("lesson:") for n in out_ctx["butler_notes"])
         assert any(n["key"] == "lesson:report" for n in out_ctx["learning"]["lessons"])
-        assert any(c["key"] == "agent_host_15:sleep" for c in out_ctx["heart_concerns"])
+        assert any(c["key"] == "wsl:sleep" for c in out_ctx["heart_concerns"])
         assert len(out_ctx["portrait"]["items"]) >= 3
         assert any(p["project"] == "年轮" for p in out_ctx["projects"])
 
@@ -614,9 +614,15 @@ async def test_nijika_scope_and_all_ten_mcp_tools(pool, clean, settings, monkeyp
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_bridge_poll_priority_sse_progress_cancel_and_complete(pool, clean, settings, monkeypatch):
+    from hakoniwa import event_coalescer
+
+    async def _no_transitions(*_a, **_k):
+        return {"dispatched": 0}
+
     fake = FakeNenrin()
     real_nenrin = nenrin.NenrinClient
     monkeypatch.setattr(server, "NenrinClient", lambda s: real_nenrin(s, transport=httpx.MockTransport(fake.handler)))
+    monkeypatch.setattr(event_coalescer, "dispatch_life_transitions", _no_transitions)
     s = settings.model_copy(update={"dev_owner": True})
     app = server.build_app(s)
 
@@ -643,7 +649,7 @@ async def test_bridge_poll_priority_sse_progress_cancel_and_complete(pool, clean
 
             claimed_kinds: list[str] = []
             for _ in range(5):
-                r = await ac.post("/api/nijika/bridge/poll", json={"host": "agent_host_15-nijika", "session_id": "s-prio", "wait_sec": 0}, headers=bh)
+                r = await ac.post("/api/nijika/bridge/poll", json={"host": "wsl-nijika", "session_id": "s-prio", "wait_sec": 0}, headers=bh)
                 assert r.status_code == 200
                 t = r.json()["task"]
                 assert t is not None
@@ -658,7 +664,7 @@ async def test_bridge_poll_priority_sse_progress_cancel_and_complete(pool, clean
             assert claimed_kinds == ["user_chat", "hand_callback", "agent_note", "scheduled_job", "offline_sync"]
 
             # 队列已空（仅剩 legacy_id 未被碰），验证 poll(wait_sec=0) 返回 task=None 且 legacy 仍完好无损
-            r_empty = await ac.post("/api/nijika/bridge/poll", json={"host": "agent_host_15-nijika", "wait_sec": 0}, headers=bh)
+            r_empty = await ac.post("/api/nijika/bridge/poll", json={"host": "wsl-nijika", "wait_sec": 0}, headers=bh)
             assert r_empty.json() == {"ok": True, "task": None}
             async with server.state.pool.acquire() as conn:
                 assert await conn.fetchval("SELECT bridge_status FROM nijika_inbox WHERE id=$1", legacy_id) == "pending"
@@ -667,7 +673,7 @@ async def test_bridge_poll_priority_sse_progress_cancel_and_complete(pool, clean
             # B) 长轮询实时内存唤醒：先挂起 poll(wait_sec=10)，50ms 后入队新任务，应在 1s 内立即唤醒返回
             t0 = _time.monotonic()
             poll_future = asyncio.create_task(
-                ac.post("/api/nijika/bridge/poll", json={"host": "agent_host_15-nijika", "session_id": "s-long", "wait_sec": 10}, headers=bh)
+                ac.post("/api/nijika/bridge/poll", json={"host": "wsl-nijika", "session_id": "s-long", "wait_sec": 10}, headers=bh)
             )
             await asyncio.sleep(0.05)
             async with server.state.pool.acquire() as conn:
@@ -680,11 +686,11 @@ async def test_bridge_poll_priority_sse_progress_cancel_and_complete(pool, clean
             await ac.post("/api/nijika/bridge/complete", json={"task_id": woke_tid, "status": "done", "reply": "收到"}, headers=bh)
 
             # C) 全链路：网页 POST /api/butler/run -> poll -> progress（流式打字机 + mcp_alife_* 中文标签）-> SSE /events -> complete
-            r_run = await ac.post("/api/butler/run", json={"job": "ask", "text": "助手，今天有什么安排？"})
+            r_run = await ac.post("/api/butler/run", json={"job": "ask", "text": "虹夏，今天有什么安排？"})
             assert r_run.status_code == 200
             run_id = int(r_run.json()["run"])
 
-            r_claim = await ac.post("/api/nijika/bridge/poll", json={"host": "agent_host_15-nijika", "session_id": "s-live", "wait_sec": 1}, headers=bh)
+            r_claim = await ac.post("/api/nijika/bridge/poll", json={"host": "wsl-nijika", "session_id": "s-live", "wait_sec": 1}, headers=bh)
             chat_task = r_claim.json()["task"]
             assert chat_task["run_id"] == run_id and chat_task["kind"] == "user_chat"
 
@@ -755,7 +761,7 @@ async def test_bridge_poll_priority_sse_progress_cancel_and_complete(pool, clean
             await driver
 
             joined_sse = "\n".join(sse_chunks)
-            assert TOOL_LABELS["hakoniwa_nijika_context"] in joined_sse  # "翻看助手随身上下文"
+            assert TOOL_LABELS["hakoniwa_nijika_context"] in joined_sse  # "翻看虹夏随身上下文"
             assert "event: delta" in joined_sse
             assert "event: done" in joined_sse
 
@@ -772,7 +778,7 @@ async def test_bridge_poll_priority_sse_progress_cancel_and_complete(pool, clean
             # D) cancel_requested 中断传递：前端点取消 -> 下一次 bridge/progress 收到 cancel_requested=True -> complete(cancelled)
             r_run2 = await ac.post("/api/butler/run", json={"job": "ask", "text": "写一篇很长的分析"})
             run_id2 = int(r_run2.json()["run"])
-            t2 = (await ac.post("/api/nijika/bridge/poll", json={"host": "agent_host_15-nijika", "wait_sec": 1}, headers=bh)).json()["task"]
+            t2 = (await ac.post("/api/nijika/bridge/poll", json={"host": "wsl-nijika", "wait_sec": 1}, headers=bh)).json()["task"]
             assert t2["run_id"] == run_id2
 
             c_resp = await ac.post(f"/api/butler/runs/{run_id2}/cancel")
@@ -809,7 +815,7 @@ async def test_online_routing_offline_honest_fallback_and_2h_schedule_single_tra
     app = server.build_app(s)
 
     async with pool.acquire() as c:
-        nijika_key = await create_key(c, "agent-host-15-main", ["nijika"])
+        nijika_key = await create_key(c, "wsl-main", ["nijika"])
         mcp_caller = await create_key(c, "aris-mcp", ["read", "write", "sealed"])
         await save_config(
             c,
@@ -826,8 +832,8 @@ async def test_online_routing_offline_honest_fallback_and_2h_schedule_single_tra
 
         transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 5000))
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
-            # 先 poll 一次让 agent_host_15 桥进入在线状态（last_seen_at = now()）
-            await ac.post("/api/nijika/bridge/poll", json={"host": "agent_host_15-nijika", "session_id": "sess-online", "wait_sec": 0}, headers=bh)
+            # 先 poll 一次让 WSL 桥进入在线状态（last_seen_at = now()）
+            await ac.post("/api/nijika/bridge/poll", json={"host": "wsl-nijika", "session_id": "sess-online", "wait_sec": 0}, headers=bh)
 
             # 准备一张 brought:* 主动带回卡、一张普通叩问卡，验证在线时它们全部统一进 nijika_inbox(user_chat)，不再走 8s 旧桥且不调本地 FakeLLM
             async with server.state.pool.acquire() as conn:
@@ -839,7 +845,7 @@ async def test_online_routing_offline_honest_fallback_and_2h_schedule_single_tra
                     mode="suggested",
                     kind="叩问",
                     title="昨晚那段吉他 riff 你听了吗？",
-                    why="助手昨晚从书房带来的分享",
+                    why="虹夏昨晚从书房带来的分享",
                     action={"type": "inquire", "options": []},
                     status="open",
                 )
@@ -864,7 +870,7 @@ async def test_online_routing_offline_honest_fallback_and_2h_schedule_single_tra
                     "web",
                 )
 
-            # 1) 专注右栏对话路由到 agent_host_15 桥
+            # 1) 专注右栏对话路由到 WSL 桥
             r_fc = await ac.post(
                 "/api/butler/run",
                 json={
@@ -874,7 +880,7 @@ async def test_online_routing_offline_honest_fallback_and_2h_schedule_single_tra
                 },
             )
             rid_fc = int(r_fc.json()["run"])
-            t_fc = (await ac.post("/api/nijika/bridge/poll", json={"host": "agent_host_15-nijika", "wait_sec": 0}, headers=bh)).json()["task"]
+            t_fc = (await ac.post("/api/nijika/bridge/poll", json={"host": "wsl-nijika", "wait_sec": 0}, headers=bh)).json()["task"]
             assert t_fc["run_id"] == rid_fc and "完成箱庭唯一主脑改造" in t_fc["prompt"]
             await ac.post("/api/nijika/bridge/complete", json={"task_id": t_fc["task_id"], "run_id": rid_fc, "status": "done", "reply": "下一步是跑通端到端测试。"}, headers=bh)
 
@@ -883,14 +889,14 @@ async def test_online_routing_offline_honest_fallback_and_2h_schedule_single_tra
             r_br = await ac.post(f"/api/butler/items/{brought_id}/reply", json={"answer": "听了！副歌进鼓那一下特别帅"})
             assert (_time.monotonic() - t_start) < 1.0
             rid_br = int(r_br.json()["run"])
-            t_br = (await ac.post("/api/nijika/bridge/poll", json={"host": "agent_host_15-nijika", "wait_sec": 0}, headers=bh)).json()["task"]
+            t_br = (await ac.post("/api/nijika/bridge/poll", json={"host": "wsl-nijika", "wait_sec": 0}, headers=bh)).json()["task"]
             assert t_br["run_id"] == rid_br and "副歌进鼓" in t_br["prompt"]
             await ac.post("/api/nijika/bridge/complete", json={"task_id": t_br["task_id"], "run_id": rid_br, "status": "done", "reply": "我就知道你会喜欢那一段！"}, headers=bh)
 
-            # 3) 普通卡片 /reply 路由到 agent_host_15 桥
+            # 3) 普通卡片 /reply 路由到 WSL 桥
             r_rp = await ac.post(f"/api/butler/items/{inq_id}/reply", json={"answer": "定在晚上八点"})
             rid_rp = int(r_rp.json()["run"])
-            t_rp = (await ac.post("/api/nijika/bridge/poll", json={"host": "agent_host_15-nijika", "wait_sec": 0}, headers=bh)).json()["task"]
+            t_rp = (await ac.post("/api/nijika/bridge/poll", json={"host": "wsl-nijika", "wait_sec": 0}, headers=bh)).json()["task"]
             assert t_rp["run_id"] == rid_rp and "晚上八点" in t_rp["prompt"]
             await ac.post("/api/nijika/bridge/complete", json={"task_id": t_rp["task_id"], "run_id": rid_rp, "status": "done", "reply": "好，记下周五晚八点排练。"}, headers=bh)
 
@@ -901,7 +907,7 @@ async def test_online_routing_offline_honest_fallback_and_2h_schedule_single_tra
             assert up.status_code == 200, up.text
             r_at = await ac.post("/api/butler/run", json={"job": "ask", "text": "这张小票帮我记一下", "attachments": [up.json()["id"]]})
             rid_at = int(r_at.json()["run"])
-            t_at = (await ac.post("/api/nijika/bridge/poll", json={"host": "agent_host_15-nijika", "wait_sec": 0}, headers=bh)).json()["task"]
+            t_at = (await ac.post("/api/nijika/bridge/poll", json={"host": "wsl-nijika", "wait_sec": 0}, headers=bh)).json()["task"]
             assert t_at["run_id"] == rid_at and "这张小票帮我记一下" in t_at["prompt"]
             assert "松屋 牛丼 980 日元" in t_at["prompt"] and "小票.md" in t_at["prompt"]
             await ac.post("/api/nijika/bridge/complete", json={"task_id": t_at["task_id"], "run_id": rid_at, "status": "done", "reply": "记好了。"}, headers=bh)
@@ -909,18 +915,18 @@ async def test_online_routing_offline_honest_fallback_and_2h_schedule_single_tra
             # 3.6) 从哪个入口说的，她就按哪种形态回（用户 2026-11-12：「用入口来区分形态」）。气泡入口带一句「短着回」，
             # 整页对话不加提示；不认识的值不带
             r_bb = await ac.post("/api/butler/run", json={"job": "ask", "text": "好听", "reply_form": "bubble"})
-            t_bb = (await ac.post("/api/nijika/bridge/poll", json={"host": "agent_host_15-nijika", "wait_sec": 0}, headers=bh)).json()["task"]
+            t_bb = (await ac.post("/api/nijika/bridge/poll", json={"host": "wsl-nijika", "wait_sec": 0}, headers=bh)).json()["task"]
             assert t_bb["run_id"] == int(r_bb.json()["run"]) and "气泡入口" in t_bb["prompt"] and "简明自然" in t_bb["prompt"]
             await ac.post("/api/nijika/bridge/complete", json={"task_id": t_bb["task_id"], "run_id": t_bb["run_id"], "status": "done", "reply": "对吧！"}, headers=bh)
             for form in ("page", "anything-else"):
                 r_pg = await ac.post("/api/butler/run", json={"job": "ask", "text": "讲讲这首歌", "reply_form": form})
-                t_pg = (await ac.post("/api/nijika/bridge/poll", json={"host": "agent_host_15-nijika", "wait_sec": 0}, headers=bh)).json()["task"]
+                t_pg = (await ac.post("/api/nijika/bridge/poll", json={"host": "wsl-nijika", "wait_sec": 0}, headers=bh)).json()["task"]
                 assert t_pg["run_id"] == int(r_pg.json()["run"]) and "入口发的" not in t_pg["prompt"]
                 await ac.post("/api/nijika/bridge/complete", json={"task_id": t_pg["task_id"], "run_id": t_pg["run_id"], "status": "done", "reply": "好。"}, headers=bh)
 
             assert len(llm.requests) == 0  # 在线期间云端本地模型 0 次调用！
 
-            # 4) 家里断网（last_seen_at 过期 40 秒 > 25 秒）：不再由云端旧大脑代答（2026-11-15 需求说明：「4 去掉 显示不在线」，）。
+            # 4) 家里断网（last_seen_at 过期 40 秒 > 25 秒）：不再由云端旧大脑代答（2026-11-15 需求：「4 去掉 显示不在线」，ref）。
             #    话照样排进她的队列（user_chat），云端模型 0 次调用；她回来以后认领到的就是这一句
             async with server.state.pool.acquire() as conn:
                 await conn.execute("UPDATE nijika_bridge_state SET last_seen_at = now() - interval '40 seconds' WHERE id = 1")
@@ -931,7 +937,7 @@ async def test_online_routing_offline_honest_fallback_and_2h_schedule_single_tra
             assert (await server.state.brain.result(offline_rid))["status"] == "running"
             assert len(llm.requests) == 0   # 没有云端替身
 
-            back = await ac.post("/api/nijika/bridge/poll", json={"host": "agent_host_15-nijika", "wait_sec": 0}, headers=bh)
+            back = await ac.post("/api/nijika/bridge/poll", json={"host": "wsl-nijika", "wait_sec": 0}, headers=bh)
             back_task = back.json()["task"]
             assert back_task is not None and back_task["kind"] == "user_chat" and back_task["run_id"] == offline_rid
             assert "明早买牛奶" in back_task["prompt"]
@@ -968,7 +974,7 @@ async def test_online_routing_offline_honest_fallback_and_2h_schedule_single_tra
                 )
             assert len(sched_rows) == 1 and sched_rows[0]["bridge_status"] == "pending"
 
-            # 清理刚才未跑的挂起 scheduled_job，模拟离线超过 3 小时（> 2h）：这一期先不跑、等她回来，不再由云端本地模型保底代跑（）
+            # 清理刚才未跑的挂起 scheduled_job，模拟离线超过 3 小时（> 2h）：这一期先不跑、等她回来，不再由云端本地模型保底代跑（ref）
             async with server.state.pool.acquire() as conn:
                 await conn.execute("DELETE FROM nijika_inbox WHERE task_kind = 'scheduled_job'")
                 await conn.execute("TRUNCATE butler_schedule")
@@ -1035,7 +1041,7 @@ async def test_multi_hand_parent_item_for_update_fanin_callback(pool, clean, set
         )
         await conn.execute("UPDATE butler_items SET parent_item_id = $1 WHERE id = ANY($2::bigint[])", parent_id, [c1, c2])
 
-        # 第 1 个子单交回报告：兄弟子单 c2 仍在途，严禁提前唤醒助手！
+        # 第 1 个子单交回报告：兄弟子单 c2 仍在途，严禁提前唤醒虹夏！
         assert await hands.save_report(conn, brain.sealer, "ev-fanin-1", "论文检索已完成 12 篇", "grok-build", "research") == c1
         cnt_after_first = await conn.fetchval("SELECT count(*) FROM nijika_inbox WHERE task_kind = 'hand_callback'")
         assert cnt_after_first == 0
@@ -1254,7 +1260,7 @@ async def test_dual_lane_bridge_isolation_and_served_model_recording(pool, clean
     app = server.build_app(s)
 
     async with pool.acquire() as c:
-        nijika_key = await create_key(c, "agent-host-15-dual-lane", ["nijika"])
+        nijika_key = await create_key(c, "wsl-dual-lane", ["nijika"])
 
     bh = {"Authorization": f"Bearer {nijika_key}"}
 
@@ -1262,7 +1268,7 @@ async def test_dual_lane_bridge_isolation_and_served_model_recording(pool, clean
         transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 5000))
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
             # 先上线心跳，并塞入一条高优后台验收单 hand_callback
-            await ac.post("/api/nijika/bridge/poll", json={"host": "agent_host_15-nijika", "session_id": "s-dual", "wait_sec": 0}, headers=bh)
+            await ac.post("/api/nijika/bridge/poll", json={"host": "wsl-nijika", "session_id": "s-dual", "wait_sec": 0}, headers=bh)
             async with server.state.pool.acquire() as conn:
                 bg_tid = await nijika_bridge.enqueue_task(
                     conn,
@@ -1273,23 +1279,23 @@ async def test_dual_lane_bridge_isolation_and_served_model_recording(pool, clean
                     prompt="验收后台交付单 #42",
                 )
 
-            # 发起一条日常短问（应标记 use_deep=False，且不再把最近 10 轮 history 塞进 bridge context）
+            # 发起一条日常短问（默认保持 use_deep=True 全思考力，且不再把最近 10 轮 history 塞进 bridge context）
             r_fast = await ac.post("/api/butler/run", json={"job": "ask", "text": "晚上吃什么好？"})
             rid_fast = int(r_fast.json()["run"])
 
             # 校验 lane 参数非法时返回 400
-            bad_lane = await ac.post("/api/nijika/bridge/poll", json={"host": "agent_host_15-nijika", "wait_sec": 0, "lane": "invalid"}, headers=bh)
+            bad_lane = await ac.post("/api/nijika/bridge/poll", json={"host": "wsl-nijika", "wait_sec": 0, "lane": "invalid"}, headers=bh)
             assert bad_lane.status_code == 400
 
-            # chat 车道只认领 user_chat，bg 车道只认领 hand_callback，互不抢单；默认全功率 use_deep=True
-            c_claim = (await ac.post("/api/nijika/bridge/poll", json={"host": "agent_host_15-nijika", "session_id": "s-dual", "wait_sec": 0, "lane": "chat"}, headers=bh)).json()["task"]
+            # chat 车道只认领 user_chat，bg 车道只认领 hand_callback，互不抢单；日常提问默认不暗降 use_deep
+            c_claim = (await ac.post("/api/nijika/bridge/poll", json={"host": "wsl-nijika", "session_id": "s-dual", "wait_sec": 0, "lane": "chat"}, headers=bh)).json()["task"]
             assert c_claim["kind"] == "user_chat" and c_claim["run_id"] == rid_fast
             assert c_claim["context"]["use_deep"] is True
             assert "history" not in c_claim["context"]
             assert "space_presence" in c_claim["context"]
             assert c_claim["context"]["conversation_root"] == rid_fast
 
-            b_claim = (await ac.post("/api/nijika/bridge/poll", json={"host": "agent_host_15-nijika", "session_id": "s-dual", "wait_sec": 0, "lane": "bg"}, headers=bh)).json()["task"]
+            b_claim = (await ac.post("/api/nijika/bridge/poll", json={"host": "wsl-nijika", "session_id": "s-dual", "wait_sec": 0, "lane": "bg"}, headers=bh)).json()["task"]
             assert b_claim["task_id"] == bg_tid and b_claim["kind"] == "hand_callback"
 
             # bg 认领后绝不能冲掉前台正在进行的聊天 busy_run_id！
@@ -1339,7 +1345,7 @@ async def test_dual_lane_bridge_isolation_and_served_model_recording(pool, clean
                     "run_id": rid_fast,
                     "session_id": "s-dual",
                     "status": "done",
-                    "reply": "去示例街区吃汤咖喱吧！",
+                    "reply": "去下北泽吃汤咖喱吧！",
                     "served_model": "gemini-4-carbon-low",
                     "usage": {"tokens_in": 1850, "tokens_out": 42},
                 },
@@ -1359,19 +1365,19 @@ async def test_dual_lane_bridge_isolation_and_served_model_recording(pool, clean
             # A fresh Hermes session still receives this UI conversation's prior turn.
             follow = await ac.post("/api/butler/run", json={"job": "ask", "text": "那个地方在哪？", "thread": rid_fast})
             follow_id = int(follow.json()["run"])
-            ftask = (await ac.post("/api/nijika/bridge/poll", json={"host": "agent_host_15-nijika", "session_id": "fresh-after-rollout", "wait_sec": 0, "lane": "chat"}, headers=bh)).json()["task"]
+            ftask = (await ac.post("/api/nijika/bridge/poll", json={"host": "wsl-nijika", "session_id": "fresh-after-rollout", "wait_sec": 0, "lane": "chat"}, headers=bh)).json()["task"]
             assert ftask["context"]["conversation_root"] == rid_fast
             # 2026-11-15 起这段历史放在任务上下文里（家里只在 Hermes session 为空时垫进正文），不再每轮拼进正文发两遍
             carried = json.dumps(ftask["context"]["recent_history"], ensure_ascii=False)
-            assert "晚上吃什么好" in carried and "示例街区吃汤咖喱" in carried
+            assert "晚上吃什么好" in carried and "下北泽吃汤咖喱" in carried
             assert "晚上吃什么好" not in ftask["prompt"] and "recent_history_sealed" not in ftask["context"]
             assert "验收后台交付单" not in ftask["prompt"] and "验收后台交付单" not in carried
-            await ac.post("/api/nijika/bridge/complete", json={"task_id": ftask["task_id"], "run_id": follow_id, "status": "done", "reply": "示例街区。"}, headers=bh)
+            await ac.post("/api/nijika/bridge/complete", json={"task_id": ftask["task_id"], "run_id": follow_id, "status": "done", "reply": "下北泽。"}, headers=bh)
 
             # 显式深想 depth="deep" 时，bridge context 标记 use_deep=True
             r_deep = await ac.post("/api/butler/run", json={"job": "ask", "text": "帮我想想下个月的重心", "depth": "deep"})
             rid_deep = int(r_deep.json()["run"])
-            deep_claim = (await ac.post("/api/nijika/bridge/poll", json={"host": "agent_host_15-nijika", "wait_sec": 0, "lane": "chat"}, headers=bh)).json()["task"]
+            deep_claim = (await ac.post("/api/nijika/bridge/poll", json={"host": "wsl-nijika", "wait_sec": 0, "lane": "chat"}, headers=bh)).json()["task"]
             assert deep_claim["run_id"] == rid_deep and deep_claim["context"]["use_deep"] is True
             await ac.post("/api/nijika/bridge/complete", json={"task_id": deep_claim["task_id"], "run_id": rid_deep, "status": "done", "reply": "好，我们分三条线梳理。", "served_model": "gemini-4-carbon-high"}, headers=bh)
 
@@ -1383,7 +1389,7 @@ async def test_wsl_daemon_dual_lane_nonblocking_digest_and_gearshift():
     import tempfile
     import time
 
-    daemon_file = Path(__file__).resolve().parents[1] / "deploy" / "agent_host_15" / "nijika_hermes_daemon.py"
+    daemon_file = Path(__file__).resolve().parents[1] / "deploy" / "runtime" / "nijika_hermes_daemon.py"
     spec = importlib.util.spec_from_file_location("nijika_hermes_daemon_testmod", daemon_file)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
@@ -1393,13 +1399,13 @@ async def test_wsl_daemon_dual_lane_nonblocking_digest_and_gearshift():
     lean_prompt = mod.format_turn_prompt(
         kind="user_chat",
         job="ask",
-        prompt="早安助手\n\n【此刻空间共处现场（仅供参考，自然接话即可，不必机械复读）】\n此刻 aki 正在书桌。",
+        prompt="早安虹夏\n\n【此刻空间共处现场（仅供参考，自然接话即可，不必机械复读）】\n此刻 aki 正在书桌。",
         context={
             "job": "ask",
             "thread_id": 1,
             "history": [{"role": "user", "content": "旧历史冗余副本"}],
             "space_presence": {"posture": "desk", "focus_card": {"id": "big-dup-json"}},
-            "music": {"session": {"id": "uuid-should-not-leak"}, "song": {"title": "青春コンプレックス", "artist": "示例乐队"}},
+            "music": {"session": {"id": "uuid-should-not-leak"}, "song": {"title": "青春コンプレックス", "artist": "結束バンド"}},
         },
         bg_digests=["[05:30 派单验收·dev] 已合入双车道加速补丁"],
     )
@@ -1410,20 +1416,20 @@ async def test_wsl_daemon_dual_lane_nonblocking_digest_and_gearshift():
     scoped_prompt = mod.format_turn_prompt(
         kind="user_chat", job="ask", prompt="这首歌叫什么？",
         context={"chat_scope": {"area": "music", "object": "song-a"},
-                 "music": {"song": {"title": "青春コンプレックス", "artist": "示例乐队"}}},
+                 "music": {"song": {"title": "青春コンプレックス", "artist": "結束バンド"}}},
         bg_digests=["无关后台工程摘要"],
     )
     assert "无关后台工程摘要" not in scoped_prompt
     assert "青春コンプレックス" in scoped_prompt
-    # 2026-11-15 查聊天慢：页面话题对话也留当前时间（原来整条脉搏去掉，「现在几点」都要先跑终端），台面上说话给整条
+    # 2026-11-15 查聊天慢：页面话题保留服务端时间；旧服务送来的全局脉搏也不能带到页面
     pulse = "[实时脉搏] 2026-11-15（周日）08:01 JST · 早上｜台面：morning · 待拍板 1 项｜今天日程：空｜3 天内到期：ChatGPT Team 明天续费"
     music_scoped = mod.format_turn_prompt(kind="user_chat", job="ask", prompt="这首歌叫什么？",
-                                          context={"chat_scope": {"area": "music", "object": "song-a"}, "pulse_header": pulse})
-    assert "08:01 JST" in music_scoped and "ChatGPT Team 明天续费" in music_scoped
+                                          context={"chat_scope": {"area": "music", "object": "song-a"}, "pulse_header": pulse, "page_clock": "08:01 JST"})
+    assert "08:01 JST" in music_scoped and "ChatGPT Team 明天续费" not in music_scoped
     desk_scoped = mod.format_turn_prompt(kind="user_chat", job="ask", prompt="今天日程上有什么？",
                                          context={"chat_scope": {"area": "desk", "object": "当下台面"}, "pulse_header": pulse})
-    assert "今天日程：空" in desk_scoped and "ChatGPT Team 明天续费" in desk_scoped
-    assert "mail_draft" in mod.USER_CHAT_AUTONOMY_RULE and "skill_view" not in mod.USER_CHAT_AUTONOMY_RULE
+    assert "今天日程：空" not in desk_scoped and "ChatGPT Team 明天续费" not in desk_scoped
+    assert "hakoniwa_nijika_t3" in mod.USER_CHAT_AUTONOMY_RULE and "skill_view" not in mod.USER_CHAT_AUTONOMY_RULE
 
     # 2) 校验真实 Unix Socket 双车道并发：慢速 hand_callback 绝不阻塞 user_chat，完成后单行摘要回流主脑且按需挂挡
     class FakeAgent:
@@ -1503,7 +1509,7 @@ async def test_wsl_daemon_dual_lane_nonblocking_digest_and_gearshift():
             t0 = _time.monotonic()
             chat1_evs = await _call_sock(
                 sock,
-                {"cmd": "run_turn", "task_id": 102, "run_id": 88, "kind": "user_chat", "job": "ask", "prompt": "助手在吗？"},
+                {"cmd": "run_turn", "task_id": 102, "run_id": 88, "kind": "user_chat", "job": "ask", "prompt": "虹夏在吗？"},
             )
             chat1_elapsed = _time.monotonic() - t0
             assert chat1_elapsed < 0.16, f"user_chat 被后台慢任务阻塞了 {chat1_elapsed:.3f}s"
@@ -1539,13 +1545,13 @@ async def test_wsl_daemon_dual_lane_nonblocking_digest_and_gearshift():
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_wsl_daemon_isolates_hermes_history_per_conversation_root():
-    """：不同 conversation_root 不共用 Hermes history；同一 root 续聊保留上文。"""
+    """ref：不同 conversation_root 不共用 Hermes history；同一 root 续聊保留上文。"""
     import importlib.util
     from pathlib import Path
     import tempfile
     import itertools
 
-    daemon_file = Path(__file__).resolve().parents[1] / "deploy" / "agent_host_15" / "nijika_hermes_daemon.py"
+    daemon_file = Path(__file__).resolve().parents[1] / "deploy" / "runtime" / "nijika_hermes_daemon.py"
     spec = importlib.util.spec_from_file_location("nijika_hermes_daemon_threads", daemon_file)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
@@ -1656,7 +1662,7 @@ async def test_wsl_daemon_free_time_gets_full_step_budget_and_callbacks_stay_qui
     from pathlib import Path
     import tempfile
 
-    daemon_file = Path(__file__).resolve().parents[1] / "deploy" / "agent_host_15" / "nijika_hermes_daemon.py"
+    daemon_file = Path(__file__).resolve().parents[1] / "deploy" / "runtime" / "nijika_hermes_daemon.py"
     spec = importlib.util.spec_from_file_location("nijika_hermes_daemon_budget", daemon_file)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
@@ -1727,7 +1733,7 @@ async def test_wsl_daemon_switches_to_spare_model_while_primary_quota_is_out_and
     from pathlib import Path
     import tempfile
 
-    daemon_file = Path(__file__).resolve().parents[1] / "deploy" / "agent_host_15" / "nijika_hermes_daemon.py"
+    daemon_file = Path(__file__).resolve().parents[1] / "deploy" / "runtime" / "nijika_hermes_daemon.py"
     spec = importlib.util.spec_from_file_location("nijika_hermes_daemon_health", daemon_file)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
@@ -1846,7 +1852,7 @@ async def test_retry_report_wakes_nijika_again_but_duplicate_does_not(pool, clea
         )
         tids = []
         for report in ("超时124，没有证据", "第二次拿到实际结果"):
-            await conn.execute("INSERT INTO hand_reports(item_id,hand,mode,body) VALUES($1,'cursor-cloud_server','check',$2)", iid, brain.sealer.seal(report))
+            await conn.execute("INSERT INTO hand_reports(item_id,hand,mode,body) VALUES($1,'cursor-oci','check',$2)", iid, brain.sealer.seal(report))
             tid = await nijika_bridge.on_hand_item_settled(conn, brain.sealer, iid, report_excerpt=report)
             assert tid is not None
             tids.append(tid)
@@ -1865,7 +1871,7 @@ async def test_auto_verify_does_not_race_hand_callback_and_skips_settled_verify_
     now_iso = datetime.now(timezone.utc).isoformat()
     async with pool.acquire() as conn:
         await nijika_bridge.ensure_state_row(conn)
-        await conn.execute("UPDATE nijika_bridge_state SET host='agent_host_15-nijika', last_seen_at=now() WHERE id=1")
+        await conn.execute("UPDATE nijika_bridge_state SET host='wsl-nijika', last_seen_at=now() WHERE id=1")
         iid = await butler_items.create(
             conn, brain.sealer, run_id=None, key="race:verify", mode="done", kind="派活",
             title="核查一封账单规则", why="", action={"type": "dispatch", "project": "箱庭", "task": "只读核查"},
@@ -1886,7 +1892,7 @@ async def test_auto_verify_does_not_race_hand_callback_and_skips_settled_verify_
         assert dup_enq is not None
         dup_tid, dup_rid = dup_enq
 
-        claimed_cb = await nijika_bridge.poll_and_claim(pool, brain.sealer, host="agent_host_15-nijika", wait_sec=0, lane="bg")
+        claimed_cb = await nijika_bridge.poll_and_claim(pool, brain.sealer, host="wsl-nijika", wait_sec=0, lane="bg")
         assert claimed_cb["task"] is not None and claimed_cb["task"]["task_id"] == cb_tid
         await butler_items.attach_verify_spec(conn, iid, file_receipt["verify_spec"])
         await butler_items.butler_verify_dispatch(conn, brain.env(), iid, "done", "已核实无误", "报告含完整命令与结果")
@@ -1897,7 +1903,7 @@ async def test_auto_verify_does_not_race_hand_callback_and_skips_settled_verify_
         assert desk_enq is not None
         desk_tid, desk_rid = desk_enq
 
-    next_claim = await nijika_bridge.poll_and_claim(pool, brain.sealer, host="agent_host_15-nijika", wait_sec=0, lane="bg")
+    next_claim = await nijika_bridge.poll_and_claim(pool, brain.sealer, host="wsl-nijika", wait_sec=0, lane="bg")
     # dup_tid 已被自动标 cancelled，直接认领到后面的 desk_tid
     assert next_claim["task"] is not None and next_claim["task"]["task_id"] == desk_tid
     async with pool.acquire() as conn:
@@ -1916,7 +1922,7 @@ async def test_wsl_daemon_splits_bg_prompt_modes_and_persists_priority_digests()
     from pathlib import Path
     import tempfile
 
-    daemon_file = Path(__file__).resolve().parents[1] / "deploy" / "agent_host_15" / "nijika_hermes_daemon.py"
+    daemon_file = Path(__file__).resolve().parents[1] / "deploy" / "runtime" / "nijika_hermes_daemon.py"
     spec = importlib.util.spec_from_file_location("nijika_hermes_daemon_modes", daemon_file)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
@@ -1965,14 +1971,14 @@ async def test_wsl_daemon_splits_bg_prompt_modes_and_persists_priority_digests()
         assert len(restored) == mod.MAX_PENDING_BG_DIGESTS
         assert any("自由时间·free_time" in x for x in restored)
 
-    # 主力与第一替补同时冷却时，切向在线替补 grok-4.7；未知/下线模型冷却时回落到默认健康替补 gpt-6.2-sol
+    # 主力与第一替补同时冷却时，切向在线替补 grok-4.7；未知/下线模型冷却时回落到默认替补链的第一个
     mh = mod.ModelHealth(probe=None)
     for m in ("gpt-6-sol", "gpt-6.2-sol"):
         mh.mark_cooling(m, "429")
     assert mh.pick("gpt-6-sol") == "grok-4.7"
     mh2 = mod.ModelHealth(probe=None)
     mh2.mark_cooling("retired-model-x", "model_not_found")
-    assert mh2.pick("retired-model-x") == "gpt-6.2-sol"
+    assert mh2.pick("retired-model-x") == mod.DEFAULT_FALLBACK_MODELS[0]
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -1986,7 +1992,7 @@ async def test_pulse_header_concern_to_say_and_savepoint_fault_tolerance(pool, c
     jst = ZoneInfo("Asia/Tokyo")
     fixed_now = datetime(2026, 11, 13, 16, 5, tzinfo=jst)
     try:
-        # 1) 写入助手自主想法 origin="self", key="thought:<slug>", 含 to_say 字段
+        # 1) 写入虹夏自主想法 origin="self", key="thought:<slug>", 含 to_say 字段
         res_c1 = await nijika_mcp.nijika_concern_op(
             st,
             OWNER,
@@ -2048,11 +2054,26 @@ async def test_pulse_header_concern_to_say_and_savepoint_fault_tolerance(pool, c
                     status="open",
                 )
 
+            from hakoniwa import media_shadow_events
             await conn.execute(
                 "INSERT INTO music_plays(owner, play_id, song_id, title, artist, reason, outcome, started_at, ended_at) "
-                "VALUES ('owner', 'play-pulse-1', 'song-1', '光の中へ', '示例乐队', 'ended', 'finished', $1, $2)",
+                "VALUES ('owner', 'play-pulse-1', 'song-1', '光の中へ', '結束バンド', 'ended', 'finished', $1, $2)",
                 fixed_now - timedelta(minutes=45),
                 fixed_now - timedelta(minutes=41),
+            )
+            await media_shadow_events.emit_music_play(
+                conn,
+                play_id="play-pulse-1",
+                song_id="song-1",
+                title="光の中へ",
+                artist="結束バンド",
+                reason="ended",
+                outcome="finished",
+                started_at=fixed_now - timedelta(minutes=45),
+                ended_at=fixed_now - timedelta(minutes=41),
+                owner="owner",
+                sealer=brain.sealer,
+                actor="fixture",
             )
 
             pulse = await nijika_bridge._build_pulse_header(conn, brain.env(), now_dt=fixed_now)
@@ -2063,7 +2084,7 @@ async def test_pulse_header_concern_to_say_and_savepoint_fault_tolerance(pool, c
             assert "心事：活跃 2 条" in pulse
             assert "深夜写完代码可以留十分钟听歌缓冲" in pulse
             assert "周末签卡上架节奏可以错开晚高峰" in pulse
-            assert "近2h听过：《光の中へ》 · 示例乐队" in pulse
+            assert "近2h听过：《光の中へ》 · 結束バンド" in pulse
             assert "enc:v1:" not in pulse and "gAAAAA" not in pulse
 
             # 超过 2 小时未听歌时不输出听歌段
@@ -2081,6 +2102,10 @@ async def test_pulse_header_concern_to_say_and_savepoint_fault_tolerance(pool, c
                 async with conn.transaction():
                     assert await nijika_bridge._safe_pulse_query(conn, lambda: conn.fetchval("SELECT 1 / 0")) is None
                     await conn.execute("DROP TABLE music_plays")
+                    # 切读 core events 纯事件投影后，即使移除 music_plays 脉搏仍可读到近 2h 听歌
+                    after_drop_music = await nijika_bridge._build_pulse_header(conn, brain.env(), now_dt=fixed_now)
+                    assert "近2h听过：《光の中へ》 · 結束バンド" in after_drop_music
+                    await conn.execute("DROP TABLE events CASCADE")
                     degraded_pulse = await nijika_bridge._build_pulse_header(conn, brain.env(), now_dt=fixed_now)
                     assert "[实时脉搏] 2026-11-13（周五）16:05 JST · 傍晚" in degraded_pulse
                     assert "心事：活跃 2 条" in degraded_pulse
@@ -2112,7 +2137,7 @@ async def test_user_chat_claim_attaches_images_and_pulse_without_bloating_inbox_
 
         async with pool.acquire() as conn:
             await nijika_bridge.ensure_state_row(conn)
-            await conn.execute("UPDATE nijika_bridge_state SET host='agent_host_15-nijika', last_seen_at=now() WHERE id=1")
+            await conn.execute("UPDATE nijika_bridge_state SET host='wsl-nijika', last_seen_at=now() WHERE id=1")
             chat_tid = await nijika_bridge.enqueue_chat(
                 conn,
                 brain.sealer,
@@ -2136,7 +2161,7 @@ async def test_user_chat_claim_attaches_images_and_pulse_without_bloating_inbox_
             assert '"images"' not in opened_payload
             assert payload_obj["context"]["attachment_ids"] == [att["id"]]
 
-        claimed_chat = await nijika_bridge.poll_and_claim(pool, brain.sealer, host="agent_host_15-nijika", wait_sec=0, lane="chat")
+        claimed_chat = await nijika_bridge.poll_and_claim(pool, brain.sealer, host="wsl-nijika", wait_sec=0, lane="chat")
         assert claimed_chat["task"] is not None
         c_ctx = claimed_chat["task"]["context"]
         assert c_ctx["attachment_ids"] == [att["id"]]
@@ -2150,7 +2175,7 @@ async def test_user_chat_claim_attaches_images_and_pulse_without_bloating_inbox_
         await nijika_bridge.complete_task(pool, brain.sealer, brain, {"task_id": chat_tid, "status": "done", "reply": "构图很稳"})
 
         # 非 user_chat 任务认领时同样带 pulse_header，但绝不附带多模态 images
-        claimed_bg = await nijika_bridge.poll_and_claim(pool, brain.sealer, host="agent_host_15-nijika", wait_sec=0, lane="bg")
+        claimed_bg = await nijika_bridge.poll_and_claim(pool, brain.sealer, host="wsl-nijika", wait_sec=0, lane="bg")
         assert claimed_bg["task"] is not None and claimed_bg["task"]["task_id"] == bg_tid
         bg_ctx = claimed_bg["task"]["context"]
         assert bg_ctx["pulse_header"].startswith("[实时脉搏]")
@@ -2173,8 +2198,8 @@ async def test_wsl_daemon_and_client_multimodal_signatures_local_image_cache_and
     from PIL import Image
 
     root = Path(__file__).resolve().parents[1]
-    daemon_spec = importlib.util.spec_from_file_location("nijika_hermes_daemon_mm", root / "deploy" / "agent_host_15" / "nijika_hermes_daemon.py")
-    client_spec = importlib.util.spec_from_file_location("nijika_bridge_client_mm", root / "deploy" / "agent_host_15" / "nijika_bridge_client.py")
+    daemon_spec = importlib.util.spec_from_file_location("nijika_hermes_daemon_mm", root / "deploy" / "runtime" / "nijika_hermes_daemon.py")
+    client_spec = importlib.util.spec_from_file_location("nijika_bridge_client_mm", root / "deploy" / "runtime" / "nijika_bridge_client.py")
     assert daemon_spec and daemon_spec.loader and client_spec and client_spec.loader
     dmod = importlib.util.module_from_spec(daemon_spec)
     cmod = importlib.util.module_from_spec(client_spec)
@@ -2222,7 +2247,7 @@ async def test_wsl_daemon_and_client_multimodal_signatures_local_image_cache_and
             saved_images=saved,
         )
         assert chat_formatted.startswith("[实时脉搏] 2026-11-13（周五）16:05 JST · 傍晚")
-        assert "会话实操备忘" in chat_formatted
+        assert "hakoniwa_nijika_t3" in chat_formatted and "hakoniwa_subconscious" in chat_formatted
         assert str(out_p) in chat_formatted
         assert sample_b64 not in chat_formatted
 
@@ -2306,7 +2331,7 @@ async def test_wsl_daemon_and_client_multimodal_signatures_local_image_cache_and
             socket_group=None,
         )
         fake_http = FakeBridgeHTTP()
-        bridge_cli = cmod.NijikaBridgeClient(http_client=fake_http, sock_path=sock_path, host="agent_host_15-test")
+        bridge_cli = cmod.NijikaBridgeClient(http_client=fake_http, sock_path=sock_path, host="wsl-test")
         await daemon.start()
         try:
             sock_res = await bridge_cli.execute_task(
@@ -2491,12 +2516,13 @@ async def test_chat_claim_skips_running_conversation_and_preserves_fifo(pool, cl
 
 
 @pytest.mark.asyncio
-async def test_parallel_hermes_chats_have_private_agents_and_histories(tmp_path):
+@pytest.mark.parametrize("same_thread_page", [False, True])
+async def test_parallel_hermes_chats_have_private_agents_and_histories(tmp_path, same_thread_page):
     import importlib.util
     import threading
     from pathlib import Path
 
-    source = Path(__file__).resolve().parents[1] / "deploy/agent_host_15/nijika_hermes_daemon.py"
+    source = Path(__file__).resolve().parents[1] / "deploy/runtime/nijika_hermes_daemon.py"
     spec = importlib.util.spec_from_file_location("parallel_daemon", source)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -2531,8 +2557,10 @@ async def test_parallel_hermes_chats_have_private_agents_and_histories(tmp_path)
     async def ask(tid, thread, prompt, main=False):
         writer = Writer()
         await daemon._handle_run_turn(writer, {"kind": "user_chat", "task_id": tid, "run_id": tid,
-            "context": {"conversation_root": thread, "chat_thread_id": thread, "main_thread": main},
-            "prompt": prompt})
+            "context": {"conversation_root": thread, "chat_thread_id": 1 if same_thread_page else thread,
+                        "main_thread": main or same_thread_page,
+                        **({"chat_scope": {"area": "workshop"}} if same_thread_page and not main else {})},
+            "prompt": prompt, "user_text_length": len(prompt)})
         done = writer.events[-1]
         assert done["status"] == "done"
         return done["session_id"]
@@ -2550,6 +2578,8 @@ async def test_parallel_hermes_chats_have_private_agents_and_histories(tmp_path)
         resume.set()
         main_sid = await long
     assert main_sid != side_sid
+    assert daemon.current_sid == main_sid
+    assert "side-marker" not in str(daemon.history)
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -2611,3 +2641,97 @@ async def test_complete_task_day_close_refreezes_yesterday_at_jst_midnight(pool,
         assert latest["counts"]["journal"] == 1
         assert latest["counts"]["events"] == 3
         assert any("昨日聊天日记已落库" in j["body"] for j in latest["page"]["journal"])
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_agent_note_trust_uses_authenticated_principal(pool, clean, settings, monkeypatch):
+    from types import SimpleNamespace
+    from hakoniwa import mcp_tools, nijika_mcp
+    from hakoniwa.auth import Principal
+    from hakoniwa.seal import Sealer
+
+    st = SimpleNamespace(pool=pool, sealer=Sealer(settings.seal_key.get_secret_value()))
+
+    async def read_as_active(conn, task_id):
+        monkeypatch.setattr(nijika_bridge, "current_mcp_turn_meta", lambda: {"task_id": task_id})
+        return await mcp_tools._active_turn_wake(conn)
+
+    for kind, scopes, trusted in (
+        ("owner", set(), True),
+        ("key", {"write", "sealed"}, True),
+        ("key", {"nijika"}, True),
+        ("key", {"write"}, False),
+    ):
+        who = Principal(kind, "agent", frozenset(scopes))
+        result = await nijika_mcp.note_to_nijika_op(st, who, sender="antigravity-t3", content="本地测试完成。")
+        async with pool.acquire() as c:
+            ctx = await c.fetchval("SELECT payload->'context' FROM nijika_inbox WHERE id=$1", result["task_id"])
+            assert (await read_as_active(c, result["task_id"]))["trusted_input"] is trusted
+        assert ctx["_caller_scopes"] == sorted(scopes)
+        assert ctx["wake"]["trusted_input"] is trusted
+
+    owner = Principal("owner", "test")
+    for source in ("mail", "web"):
+        assert nijika_bridge.build_wake_spec("agent_note", caller=owner, context={"source": source})["trusted_input"] is False
+    # 来源身份由 MCP 入口传入，任务上下文自己的声明无法提供该身份。
+    assert nijika_bridge.build_wake_spec(
+        "agent_note", sender="external", context={"actor": "key:external", "_caller_scopes": ["write", "sealed"]},
+    )["trusted_input"] is False
+
+    async with pool.acquire() as conn:
+        for source, principal in (("mail", owner), ("note", Principal("key", "external", frozenset({"write"})))):
+            task_id = await nijika_bridge.enqueue_task(
+                conn, st.sealer, task_kind="agent_note", sender="external", prompt="本地权限断言",
+                context={"source": source, "wake": {"trusted_input": True}}, caller=principal,
+            )
+            wake = await conn.fetchval("SELECT payload #> '{context,wake}' FROM nijika_inbox WHERE id=$1", task_id)
+            assert wake["trusted_input"] is False
+            assert (await read_as_active(conn, task_id))["trusted_input"] is False
+        await conn.execute("UPDATE nijika_inbox SET payload = '{}'::jsonb WHERE id=$1", task_id)
+        assert (await read_as_active(conn, task_id))["trusted_input"] is False
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_claim_obtains_persona_and_shared_facts_only_from_installed_thread(pool, clean, settings):
+    from hakoniwa.seal import Sealer
+
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    async with pool.acquire() as conn:
+        await nijika_bridge.enqueue_task(conn, sealer, task_kind="user_chat", prompt="普通消息",
+            context={"persona_card": {"name": "旧客户端显示标签"}, "shared_facts": [{"text": "旧显示材料"}]})
+    task = await nijika_bridge.claim_task(pool, sealer, host="accept", lane="chat")
+    assert task is not None
+    assert "persona_card" not in task["context"]
+    assert "shared_facts" not in task["context"]
+
+
+@pytest.mark.asyncio
+async def test_text_role_reply_skips_host_attachment_collectors(tmp_path, monkeypatch):
+    from deploy.runtime import nijika_hermes_daemon as runtime
+
+    class Agent:
+        model = "test"
+        session_id = "test"
+
+        def run_conversation(self, **kwargs):
+            return {"final_response": "今天读书。", "messages": []}
+
+    class Writer:
+        def write(self, data):
+            self.event = json.loads(data)
+
+        async def drain(self):
+            pass
+
+    seen = []
+    for name in ("collect_reply_images", "collect_reply_files"):
+        monkeypatch.setattr(runtime, name, lambda *a, **kw: seen.append(1) or [])
+    daemon = runtime.NijikaHermesDaemon(agent=Agent(), session_db=None, initial_session_id="primary",
+                                       main_session_file=tmp_path / "main.json",
+                                       persona_agent_factory=lambda *_, **__: Agent())
+    writer = Writer()
+    await daemon._handle_run_turn(writer, {"kind":"user_chat", "task_id":1, "run_id":1, "prompt":"打个招呼",
+        "context":{"persona_card":{"id":"card_" + "9"*24, "name":"栞"}, "chat_thread_id":4}})
+    assert writer.event["status"] == "done" and writer.event["reply"] == "今天读书。"
+    assert writer.event["reply_files"] == writer.event["reply_images"] == []
+    assert not seen

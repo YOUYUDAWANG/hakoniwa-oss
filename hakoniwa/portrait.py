@@ -1,12 +1,12 @@
-"""助手对用户的理解（2026-11-10 用户决定，方案 docs/plans/understand-me-20261110.md 阶段 B）。
+"""虹夏对用户的理解（2026-11-10 用户决定，方案 docs/plans/understand-me-20261110.md 阶段 B）。
 
-- 每条理解是一句话，必须带依据：需求说明过、写过的话。原话最好，转述意思也可以（用户 2026-11-10：「不一定就非要拿我原文的语句，
+- 每条理解是一句话，必须带依据：预期过、写过的话。原话最好，转述意思也可以（用户 2026-11-10：「不一定就非要拿我原文的语句，
   把意思抽出来就可以了」）。对得上原话的记成 talk / journal，对不上的记成 gist（转述）。一条依据都没有的写不进来。
   不把推测固化成用户的身份这件事，靠的是「提议要用户确认才算数」，不再靠逐字核对。
-- 状态：proposed（她提的，还没确认，不能当事实用）→ confirmed（需求说明对）/ corrected（需求说明不对，留着用户的纠正）/
-  dropped（需求说明别记这个）/ retired（过期了）。
+- 状态：proposed（她提的，还没确认，不能当事实用）→ confirmed（预期对）/ corrected（预期不对，留着用户的纠正）/
+  dropped（预期别记这个）/ retired（过期了）。
 - 理解会过期：「现在在意的事」「近况」「没聊完的话头」14 天没被新的话印证就失效；没人确认的提议 30 天后失效。
-- 两层（用户 2026-11-10）：这张表是深层理解，只给助手看，留在箱庭；share 是「可以给所有 agent 看」的开关，
+- 两层（用户 2026-11-10）：这张表是深层理解，只给虹夏看，留在箱庭；share 是「可以给所有 agent 看」的开关，
   人、健康、钱、亲密这几类程序禁止打开。写进年轮是阶段 D 的事，这里只存开关。"""
 
 from __future__ import annotations
@@ -86,15 +86,30 @@ async def _others_words(conn: asyncpg.Connection, sealer: Sealer, quotes: list[s
     return [q for q in quotes if _norm(q) and any(_norm(q) in t for t in theirs)]
 
 
-def reading(r: asyncpg.Record, sealer: Sealer) -> str:
+# 父行的 correction 是当时的回执，若对应的新说法后来又被否决，不再作为本人说法投影。
+# 旧库无可核对子行时沿用历史回执，不按日期、文字猜关联。调用处父行别名为 p。
+CURRENT_CORRECTION_SQL = """CASE WHEN p.status='corrected' AND NOT EXISTS (
+    SELECT 1 FROM portrait_items child WHERE child.corrects_id=p.id AND child.status<>'confirmed'
+) THEN p.correction END AS correction"""
+
+
+def reading(r: asyncpg.Record, sealer: Sealer, *, max_chars: int | None = None, include_prior: bool = True) -> str:
     words = sealer.open(r["text"])
-    if r["prior_text"]:
-        return f"他纠正了旧判断「{sealer.open(r['prior_text'])}」，当时他说：「{words}」。不要沿用旧判断，也不要补猜他现在的想法。"
+    if r.get("prior_text"):
+        if not include_prior:
+            return f"不要沿用旧判断。他纠正时说：「{words}」。"
+        context = f"他纠正了旧判断「{sealer.open(r['prior_text'])}」，当时他说：「{words}」。不要沿用旧判断，也不要补猜他现在的想法。"
+        # 旧判断不占用本人新原话的预算。若新原话仍放不下，由检索层按原规则整条跳过。
+        if max_chars is not None and len(context) > max_chars:
+            return f"不要沿用旧判断。他纠正时说：「{words}」。"
+        return context
     return words
 
 
-def _item(r: asyncpg.Record, sealer: Sealer) -> dict[str, Any]:
-    out: dict[str, Any] = {"id": r["id"], "facet": r["facet"], "facet_label": FACETS[r["facet"]][0], "basis": r["basis"], "text": reading(r, sealer),
+def _item(r: asyncpg.Record, sealer: Sealer, *, for_editor: bool = False) -> dict[str, Any]:
+    # 编辑面只能回填真正要保存的文字；旧判断及解释仅供上下文理解。
+    text = sealer.open(r["text"]) if for_editor else reading(r, sealer)
+    out: dict[str, Any] = {"id": r["id"], "facet": r["facet"], "facet_label": FACETS[r["facet"]][0], "basis": r["basis"], "text": text,
                            "quotes": json.loads(sealer.open(r["quotes"]) or "[]"), "status": r["status"], "share": r["share"],
                            "can_share": FACETS[r["facet"]][1] and r["facet"] in SHARE_SLOTS, "in_nenrin": r["nenrin_fact"] is not None, "seen_at": r["seen_at"].isoformat(), "created_at": r["created_at"].isoformat()}
     if r["correction"]:
@@ -112,15 +127,37 @@ async def expire(conn: asyncpg.Connection, today: date) -> int:
         if days:
             n += len(await conn.fetch("UPDATE portrait_items SET status='retired', updated_at=now() WHERE facet=$1 AND status = ANY($2::text[]) AND seen_at < $3 RETURNING id",
                                       facet, list(OPEN), today - timedelta(days=days)))
-    n += len(await conn.fetch("UPDATE portrait_items SET status='retired', updated_at=now() WHERE status='proposed' AND seen_at < $1 RETURNING id",
-                              today - timedelta(days=PROPOSED_DAYS)))
+    n += len(await conn.fetch(
+        "UPDATE portrait_items SET status='retired', updated_at=now() WHERE status='proposed' AND GREATEST(created_on, seen_at) < $1 RETURNING id",
+        today - timedelta(days=PROPOSED_DAYS),
+    ))
     return n
 
 
-async def listing(conn: asyncpg.Connection, sealer: Sealer, today: date, statuses: tuple[str, ...] = OPEN) -> list[dict[str, Any]]:
-    await expire(conn, today)
+def _is_expired_row(r: asyncpg.Record, today: date) -> bool:
+    """只读判断一条画像理解是否已超期（不写库；落库 retired 收敛在写操作 propose / 巡检 sync_shared）。"""
+    status = r["status"]
+    seen_at = r["seen_at"]
+    if seen_at is None:
+        return False
+    seen_d = seen_at.date() if hasattr(seen_at, "date") else seen_at
+    if status in OPEN:
+        days = FACETS.get(r["facet"], ("", False, 0))[2]
+        if days and seen_d < today - timedelta(days=days):
+            return True
+    if status == "proposed":
+        created_on = r["created_on"] if "created_on" in r else None
+        created_d = created_on.date() if hasattr(created_on, "date") else created_on
+        anchor = max(seen_d, created_d) if created_d is not None else seen_d
+        if anchor < today - timedelta(days=PROPOSED_DAYS):
+            return True
+    return False
+
+
+async def listing(conn: asyncpg.Connection, sealer: Sealer, today: date, statuses: tuple[str, ...] = OPEN,
+                  *, for_editor: bool = False) -> list[dict[str, Any]]:
     rows = await conn.fetch("SELECT * FROM portrait_with_source WHERE status = ANY($1::text[]) ORDER BY (status='confirmed') DESC, seen_at DESC, id DESC", list(statuses))
-    return [_item(r, sealer) for r in rows]
+    return [_item(r, sealer, for_editor=for_editor) for r in rows if not _is_expired_row(r, today)]
 
 
 async def get(conn: asyncpg.Connection, sealer: Sealer, item_id: int) -> dict[str, Any] | None:
@@ -137,7 +174,7 @@ async def propose(conn: asyncpg.Connection, sealer: Sealer, facet: str, text: st
         raise PortraitError(f"text 要有，不超过 {MAX_TEXT} 字：一句话，一条只说一件事")
     quotes = [q.strip() for q in (quotes or []) if isinstance(q, str) and q.strip()]
     if not 1 <= len(quotes) <= MAX_QUOTES or any(len(q) < 4 or len(q) > MAX_QUOTE for q in quotes):
-        raise PortraitError(f"quotes 要 1 到 {MAX_QUOTES} 条，每条 4 到 {MAX_QUOTE} 字：需求说明过的话，原话最好，转述意思也可以")
+        raise PortraitError(f"quotes 要 1 到 {MAX_QUOTES} 条，每条 4 到 {MAX_QUOTE} 字：预期过的话，原话最好，转述意思也可以")
     found, bad = await find_quotes(conn, sealer, quotes, today, tz)
     if stolen := await _others_words(conn, sealer, bad, today, tz):
         raise PortraitError("这些话在用户自己说过的话里找不到，是别人说的，不能当成用户的：" + "；".join(f"「{q[:40]}」" for q in stolen[:3]))
@@ -147,7 +184,7 @@ async def propose(conn: asyncpg.Connection, sealer: Sealer, facet: str, text: st
     for r in await conn.fetch("SELECT id, text, status FROM portrait_items WHERE facet=$1 AND status IN ('proposed','confirmed','dropped','corrected')", facet):
         if _norm(sealer.open(r["text"])) == same:
             if r["status"] in ("dropped", "corrected"):
-                raise PortraitError("需求说明过这条不对或别记，不要再提")
+                raise PortraitError("预期过这条不对或别记，不要再提")
             raise PortraitError(f"已经有一样的一条了（#{r['id']}），又被印证就用 portrait_seen")
     rid = await conn.fetchval(
         "INSERT INTO portrait_items(facet, text, quotes, status, seen_at, created_on, run_id) VALUES ($1, $2, $3, 'proposed', $4, $4, $5) RETURNING id",
@@ -186,10 +223,11 @@ async def propose_from_history(conn: asyncpg.Connection, sealer: Sealer, facet: 
     same = _norm(text)
     for r in await conn.fetch("SELECT id, text, status FROM portrait_items WHERE facet=$1 AND status IN ('proposed','confirmed','dropped','corrected')", facet):
         if _norm(sealer.open(r["text"])) == same:
-            raise PortraitError("需求说明过这条不对或别记，不要再提" if r["status"] in ("dropped", "corrected") else f"已经有一样的一条了（#{r['id']}）")
+            raise PortraitError("预期过这条不对或别记，不要再提" if r["status"] in ("dropped", "corrected") else f"已经有一样的一条了（#{r['id']}）")
+    latest_seen = max(date.fromisoformat(f["date"]) for f in found)
     rid = await conn.fetchval(
-        "INSERT INTO portrait_items(facet, text, quotes, status, seen_at, created_on, basis) VALUES ($1, $2, $3, 'proposed', $4, $4, 'history') RETURNING id",
-        facet, sealer.seal(text), sealer.seal(json.dumps(found, ensure_ascii=False)), today)
+        "INSERT INTO portrait_items(facet, text, quotes, status, seen_at, created_on, basis) VALUES ($1, $2, $3, 'proposed', $4, $5, 'history') RETURNING id",
+        facet, sealer.seal(text), sealer.seal(json.dumps(found, ensure_ascii=False)), latest_seen, today)
     return await get(conn, sealer, rid)  # type: ignore[return-value]
 
 
@@ -267,7 +305,7 @@ async def set_share(conn: asyncpg.Connection, sealer: Sealer, item_id: int, shar
     return await get(conn, sealer, item_id)  # type: ignore[return-value]
 
 
-# ---------- 可共享的画像进年轮（阶段 D，2026-11-10 需求说明：「四步都做」）----------
+# ---------- 可共享的画像进年轮（阶段 D，2026-11-10 需求：「四步都做」）----------
 # 确认过且用户打开共享的理解，写进年轮「用户画像与偏好」的身份槽位，所有 agent 开工时看得到。
 # 用户关掉共享、纠正、说别记，或条目过期：把年轮那条取代成当天到期的「已收回」。有时效的类别在年轮侧也带到期日，人生停了也会自己失效。
 # 年轮连不上或不收：不报错，本地状态不变，下一轮再试。类别按用户 2026-11-10 的决定：在意的事、有劲没劲、近况、想要的；困惑不进。
@@ -276,7 +314,7 @@ async def set_share(conn: asyncpg.Connection, sealer: Sealer, item_id: int, shar
 # 只有逐字原话（kind 为 said / talk / journal）才标 user_decision 并带上 source_quote。gist 转述、没有引文、以及程序生成的收回说明，都标 agent_report。
 # 收回若撞上当年写成 user_decision 的那条，年轮会拒绝用 agent_report 取代：不改标、不编引文，本地链接留着，等以后有真实原话再收。
 SHARE_PROJECT = "用户画像与偏好"
-SHARE_SLOTS = {"focus": "user.current_focus", "drive": "user.drive", "state": "user.state", "want": "user.want"}   # 「想要的」：用户 2026-11-10「也分发」（年轮 ）
+SHARE_SLOTS = {"focus": "user.current_focus", "drive": "user.drive", "state": "user.state", "want": "user.want"}   # 「想要的」：用户 2026-11-10「也分发」（年轮 ref）
 
 
 def _parse_duplicate_of(err_text: str) -> tuple[int, int] | None:
@@ -334,10 +372,10 @@ async def sync_shared(conn: asyncpg.Connection, sealer: Sealer, nenrin: Any, tod
                 quote = _verbatim_quote(quotes)
                 args: dict[str, Any] = {"project": SHARE_PROJECT, "category": "background",
                                         "source_kind": "agent_report",
-                                        "text": f"用户确认过的对他的理解（{label}）：{text}"[:600], "evidence_date": r["seen_at"].isoformat(),
+                                        "text": f"用户确认过的对他的理解（{label}）：{text}"[:900], "evidence_date": r["seen_at"].isoformat(),
                                         "slot": {"slot": SHARE_SLOTS[r["facet"]], "subject": "用户", "value": text},
                                         "until": (r["seen_at"] + timedelta(days=days)).isoformat() if days else None}
-                # 这是助手整理出的理解；原话是证据，不能把整段推断升级成用户决定。
+                # 这是虹夏整理出的理解；原话是证据，不能把整段推断升级成用户决定。
                 # 共享是可撤回的镜像，始终用 agent_report 以便关闭共享或过期时正常收回。
                 if quote:
                     args["source_quote"] = quote
@@ -392,7 +430,7 @@ async def block(conn: asyncpg.Connection, sealer: Sealer, today: date) -> str:
     if threads:
         parts += ["上次没聊完的："] + [f"- {x['text']}" for x in threads]
     if declined:
-        parts += ["需求说明过不对或别记的（不要再这么理解）："] + [f"- {t}" for t in declined]
+        parts += ["预期过不对或别记的（不要再这么理解）："] + [f"- {t}" for t in declined]
     for r in diaries:
         body = sealer.open(r["body"])
         tidy = body.split("整理：\n", 1)[1] if "整理：\n" in body else body

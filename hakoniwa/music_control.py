@@ -2,8 +2,9 @@
 import json
 import math
 import re
+from datetime import datetime
 
-from . import clock
+from . import clock, domain_registry
 
 ACTIONS = {'pause', 'resume', 'next', 'previous', 'seek', 'volume', 'play', 'enqueue', 'play_next', 'open'}
 PICK_POSITIONS = ('next', 'tail')
@@ -88,10 +89,12 @@ async def heartbeat(conn, sid, owner, snapshot, enabled):
         await conn.execute('''INSERT INTO music_sessions(id,owner,revision,enabled,snapshot) VALUES($1,$2,$3,$4,$5)
             ON CONFLICT(id) DO UPDATE SET revision=EXCLUDED.revision, enabled=EXCLUDED.enabled,
             snapshot=EXCLUDED.snapshot,updated_at=now()''',sid,owner,revision,bool(enabled),clean)
-        # 页面刚因 miss 打开：把短时寄存的听歌操纵/排歌落成待执行指令（）
+        # 页面刚因 miss 打开：把短时寄存的听歌操纵/排歌落成待执行指令（ref）
         if enabled:
-            from . import control_park
-            intent = control_park.claim(owner=owner, surface='music')
+            park_bridge = domain_registry.get_control_park()
+            intent = park_bridge.claim_fn(owner=owner, surface='music') if park_bridge else None
+            if not intent and park_bridge and isinstance(owner, str) and owner.startswith('owner:'):
+                intent = park_bridge.claim_fn(owner='owner', surface='music')
             if intent and intent['action'] in (ACTIONS | {'append_picks'}):
                 if intent['action'] == 'append_picks':
                     park_args = intent.get('args') or {}
@@ -153,15 +156,20 @@ def player_song(song):
         out['starred'] = True
     if song.get('online') is True or sid.startswith('online:'):
         out['online'] = True
+    # 这一首是她哪一批推给他的：网页放完报上来时带回来，推荐才知道自己推得准不准
+    for k, top in (('recBatch', 64), ('recSurface', 24)):
+        v = song.get(k)
+        if isinstance(v, str) and v.strip():
+            out[k] = v.strip()[:top]
     return out
 
 
 def _publish_music_miss(*, action: str, reason: str) -> None:
-    """听歌没连上 / 关了动手 / 没在放：让开着的 #/space 立刻看见（ / ）。"""
+    """听歌没连上 / 关了动手 / 没在放：让开着的 #/space 立刻看见（ref / ref）。"""
     from .streams import publish_space_event
 
     if reason in ('no_session', 'no_playback'):
-        # reason=control_miss：只切页，不另弹「她带你来了」（miss 自己会粘住）（）
+        # reason=control_miss：只切页，不另弹「她带你来了」（miss 自己会粘住）（ref）
         publish_space_event(
             'space_action',
             {'op': 'navigate', 'posture': 'music', 'reason': 'control_miss'},
@@ -177,7 +185,7 @@ async def push_picks(conn, songs, *, position='next', owner=None):
 
     position='next'（默认）：插在正在放的那首紧后面，下一首就是这批的第一首。
     position='tail'：加到队尾，排在已经排好的歌后面。
-    只打到 15 秒内还在报状态、并且开着「让助手排歌」的会话。没有这样的会话就不写命令。
+    只打到 15 秒内还在报状态、并且开着「让虹夏排歌」的会话。没有这样的会话就不写命令。
     同一事务里先作废还没送达的上一批，再写入这一批，避免两批一起抢「下一首」。
     没命中时不再静默：打开听歌并广播 space_control_miss，成功时立刻广播 music_picks 粘住。
     """
@@ -197,25 +205,26 @@ async def push_picks(conn, songs, *, position='next', owner=None):
         # 先找活着的会话（含关了动手的），好区分「没开页」「关了动手」
         if owner:
             row = await conn.fetchrow("""SELECT id, revision, enabled, snapshot FROM music_sessions
-                WHERE owner=$1 AND updated_at > now() - interval '30 seconds'
-                ORDER BY updated_at DESC LIMIT 1 FOR UPDATE""", owner)
+                WHERE (owner=$1 OR ($1='owner' AND owner LIKE 'owner:%'))
+                  AND updated_at > now() - interval '30 seconds'
+                ORDER BY enabled DESC, updated_at DESC LIMIT 1 FOR UPDATE""", owner)
         else:
             row = await conn.fetchrow("""SELECT id, revision, enabled, snapshot FROM music_sessions
                 WHERE updated_at > now() - interval '30 seconds'
-                ORDER BY updated_at DESC LIMIT 1 FOR UPDATE""")
+                ORDER BY enabled DESC, updated_at DESC LIMIT 1 FOR UPDATE""")
         if not row:
             try:
                 _publish_music_miss(action='append_picks', reason='no_session')
             except Exception:
                 pass
             args_park = {'songs': clean, 'next': position == 'next'}
-            if owner:
-                from . import control_park
-                control_park.park(owner=owner, surface='music', action='append_picks', args=args_park)
+            park_bridge = domain_registry.get_control_park() if owner else None
+            if park_bridge:
+                park_bridge.park_fn(owner=owner, surface='music', action='append_picks', args=args_park)
             return base | {
                 'note': '播放器没连上：已请打开听歌，连上后会自动排进',
                 'opened': True,
-                'parked': bool(owner),
+                'parked': bool(park_bridge),
             }
         if not row['enabled']:
             try:
@@ -247,7 +256,7 @@ async def push_picks(conn, songs, *, position='next', owner=None):
 
 
 async def push_control(conn, action, args=None, *, owner=None):
-    """agent_host_15 助手立刻控播放器：找 15 秒内还在报、且开着控制的会话，写入一条运输命令。
+    """WSL 虹夏立刻控播放器：找 15 秒内还在报、且开着控制的会话，写入一条运输命令。
 
     与 push_picks 一样不绑 butler run_id。无会话或关了「让她动手」时 queued=false，不装成功。
     """
@@ -258,25 +267,26 @@ async def push_control(conn, action, args=None, *, owner=None):
     async with conn.transaction():
         if owner:
             row = await conn.fetchrow("""SELECT id, revision, enabled, snapshot FROM music_sessions
-                WHERE owner=$1 AND updated_at > now() - interval '30 seconds'
-                ORDER BY updated_at DESC LIMIT 1 FOR UPDATE""", owner)
+                WHERE (owner=$1 OR ($1='owner' AND owner LIKE 'owner:%'))
+                  AND updated_at > now() - interval '30 seconds'
+                ORDER BY enabled DESC, updated_at DESC LIMIT 1 FOR UPDATE""", owner)
         else:
             row = await conn.fetchrow("""SELECT id, revision, enabled, snapshot FROM music_sessions
                 WHERE updated_at > now() - interval '30 seconds'
-                ORDER BY updated_at DESC LIMIT 1 FOR UPDATE""")
+                ORDER BY enabled DESC, updated_at DESC LIMIT 1 FOR UPDATE""")
         if not row:
-            # 没心跳：请开着的 #/space 切到听歌；指令短时寄存，连上后自动送出（ / ）
+            # 没心跳：请开着的 #/space 切到听歌；指令短时寄存，连上后自动送出（ref / ref）
             try:
                 _publish_music_miss(action=action, reason='no_session')
             except Exception:
                 pass
-            if owner:
-                from . import control_park
-                control_park.park(owner=owner, surface='music', action=action, args=clean_args)
+            park_bridge = domain_registry.get_control_park() if owner else None
+            if park_bridge:
+                park_bridge.park_fn(owner=owner, surface='music', action=action, args=clean_args)
             return base | {
                 'note': '播放器没连上：已请打开听歌，连上后会自动送出这条操纵',
                 'opened': True,
-                'parked': bool(owner),
+                'parked': bool(park_bridge),
             }
         if not row['enabled']:
             try:
@@ -346,14 +356,15 @@ def _clean_handoff(payload, *, tz: str | None = None) -> dict:
             cleaned_queue.append(s)
 
     if cleaned_queue:
-        if mapped_idx is None:
-            if clean_song is not None:
-                for idx_cand, q_item in enumerate(cleaned_queue):
-                    if q_item['id'] == clean_song['id']:
-                        mapped_idx = idx_cand
-                        break
-            if mapped_idx is None:
-                mapped_idx = max(0, min(raw_idx, len(cleaned_queue) - 1))
+        if clean_song is not None and (mapped_idx is None or cleaned_queue[mapped_idx]['id'] != clean_song['id']):
+            aligned_idx = next((idx_cand for idx_cand, q_item in enumerate(cleaned_queue) if q_item['id'] == clean_song['id']), None)
+            if aligned_idx is not None:
+                mapped_idx = aligned_idx
+            else:
+                cleaned_queue.append(clean_song)
+                mapped_idx = len(cleaned_queue) - 1
+        elif mapped_idx is None:
+            mapped_idx = max(0, min(raw_idx, len(cleaned_queue) - 1))
         queue_index = mapped_idx
         if clean_song is None and 0 <= queue_index < len(cleaned_queue):
             clean_song = cleaned_queue[queue_index]
@@ -392,8 +403,33 @@ async def get_handoff(conn) -> dict | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _should_ignore_idle_handoff_overwrite(existing: dict | None, incoming: dict, *, now_dt) -> bool:
+    """防止未播过歌的标签页/冷启动残留（paused 且 0:00）跨设备覆盖另一台设备真实听到的进度。"""
+    if not isinstance(existing, dict) or not existing.get('song'):
+        return False
+    if incoming.get('status') != 'paused' or float(incoming.get('position') or 0) > 0.5:
+        return False
+    if str(incoming.get('device') or '') == str(existing.get('device') or ''):
+        return False
+    existing_has_progress = existing.get('status') == 'playing' or float(existing.get('position') or 0) > 1.0
+    if not existing_has_progress:
+        return False
+    raw_ts = str(existing.get('updated_at') or '')
+    if raw_ts:
+        try:
+            prev_dt = datetime.fromisoformat(raw_ts)
+            if (now_dt - prev_dt).total_seconds() > 12 * 3600:
+                return False
+        except ValueError:
+            pass
+    return True
+
+
 async def save_handoff(conn, payload, *, actor: str, tz: str | None = None) -> dict:
     doc = _clean_handoff(payload, tz=tz)
+    existing = await get_handoff(conn)
+    if _should_ignore_idle_handoff_overwrite(existing, doc, now_dt=clock.now(tz)):
+        return existing  # type: ignore[return-value]
     await conn.execute(
         """INSERT INTO settings(key, value, updated_by)
            VALUES ($1, $2, $3)
@@ -403,4 +439,27 @@ async def save_handoff(conn, payload, *, actor: str, tz: str | None = None) -> d
         json.dumps(doc, ensure_ascii=False),
         str(actor or 'owner')[:80],
     )
+    if isinstance(payload, dict) and payload.get('pause_others') is True:
+        caller_sid = str(payload.get('session_id') or '').strip()
+        if caller_sid:
+            try:
+                others = await conn.fetch(
+                    """SELECT id, revision FROM music_sessions
+                       WHERE (owner = $1
+                              OR ($1 = 'owner' AND owner LIKE 'owner:%')
+                              OR ($1 LIKE 'owner:%' AND (owner = 'owner' OR owner LIKE 'owner:%')))
+                         AND id <> $2 AND enabled = true
+                         AND updated_at > now() - interval '60 seconds'""",
+                    str(actor or 'owner'),
+                    caller_sid,
+                )
+                for row in others:
+                    await conn.execute(
+                        """INSERT INTO music_commands(session_id, run_id, action, args, expected_revision)
+                           VALUES ($1, NULL, 'pause', '{}'::jsonb, $2)""",
+                        row['id'],
+                        row['revision'],
+                    )
+            except Exception:
+                pass
     return doc

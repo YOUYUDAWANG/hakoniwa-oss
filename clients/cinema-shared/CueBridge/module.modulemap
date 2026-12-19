@@ -1,0 +1,4 @@
+module CinemaCues {
+    header "CinemaCues.h"
+    export *
+}

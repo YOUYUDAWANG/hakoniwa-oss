@@ -115,8 +115,14 @@ def test_tidy_accepts_cross_language_fixes_and_rejects_wild_expansion():
     turns = [{"idx": 0, "speaker_label": "我", "text": long}]
     clean = tc.apply_tidy(_cleaned(turns), turns, {0: ""})
     assert "tidy" not in clean["turns"][0] and clean["tidy"]["missed"] == 1     # 不作数的那行照旧显示原话
-    # W2-1 常量核验（保留 V3 生效上限）
-    assert tc.LINE_CLIP == 2400 and tc.DIALOGUE_BATCH_CHARS == 14000 and tc.PLAN_MAX_TOKENS == 12288
+    # 精洗分批上限核验：单批 ≤5000 字 / ≤160 行，避免长场次塞成单批撑爆输出截断
+    assert (
+        tc.LINE_CLIP == 2400
+        and tc.DIALOGUE_BATCH_CHARS == 5000
+        and tc.DIALOGUE_BATCH_TURNS == 160
+        and tc.DIALOGUE_MAX_TOKENS == 16384
+        and tc.PLAN_MAX_TOKENS == 12288
+    )
 
 
 def test_cleaning_without_tidy_shows_no_tidy_fields():
@@ -186,3 +192,61 @@ def test_evaluate_clean_session_demotes_chatter_and_derives_clean_title():
     ev_real = tc.evaluate_clean_session(real_turns, clean_real, flagged=False)
     assert ev_real["recommended_kind"] == "substantive" and ev_real["show_in_day"] is True
     assert tc.derive_clean_title(clean_real) == "商定下周试点店铺的分工与库存风控方案"
+
+
+def test_dialogue_clean_splits_long_session_by_chars_and_turns_and_checkpoints_plan():
+    """600+ 行短句或 11k+ 字长场次须按字数与行数双向切批并发，不塞进单批触发截断；且 Step 1 规划产出后立即回调 on_plan 落盘。"""
+    import asyncio
+    import json
+    import httpx
+    from hakoniwa.brain import llm as brain_llm
+
+    cfg = brain_llm.Config(
+        kind="openai", base_url="https://mock.local", api_key="k",
+        model_deep="m-deep", model_fast="m-fast", enabled=True,
+    )
+    # 模拟线上 614 行短句录音（总字数约 11052 字，原 14000 字上限会把全 614 行塞成 1 批导致截断与 20m 超时）
+    turns = [
+        {"idx": i, "time_label": "14:00", "speaker_label": "我" if i % 2 == 0 else "对方", "is_self": i % 2 == 0, "text": f"第{i:03d}句讨论合作与分工细节的真实发言"}
+        for i in range(614)
+    ]
+    dialogue_batch_turn_counts: list[int] = []
+    truncated_once = [False]
+    plan_saved: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        msgs = json.loads(req.content).get("messages") or []
+        joined = "\n".join(str(m.get("content") or "") for m in msgs)
+        if "【整场原始听写稿】" in joined:
+            plan_body = {
+                "title": "长对话合作与分工",
+                "summary": "和对方围绕合作与分工进行了长时间讨论。",
+                "participants": [{"label": "我", "is_self": True, "clues": ""}, {"label": "对方", "is_self": False, "clues": ""}],
+                "fixes": [],
+                "sections": [{"from": 0, "to": 613, "kind": "topic", "keep": True, "title": "合作与分工"}],
+            }
+            return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": json.dumps(plan_body, ensure_ascii=False)}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 10}})
+        # Step 2 精洗批次：校验单批行数不超过 DIALOGUE_BATCH_TURNS
+        assert plan_saved, "Step 1 规划应在 Step 2 发起前就已通过 on_plan 落盘"
+        body_part = joined.split("（以下为需要精洗输出的原始行）", 1)[1]
+        lines = [ln for ln in body_part.splitlines() if ln.startswith("[")]
+        dialogue_batch_turn_counts.append(len(lines))
+        assert len(lines) <= tc.DIALOGUE_BATCH_TURNS
+        if not truncated_once[0]:
+            truncated_once[0] = True
+            return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": '{"sections":[{"title":"截断'}, "finish_reason": "length"}], "usage": {"prompt_tokens": 10, "completion_tokens": 10}})
+        first_idx = int(lines[0].split("]", 1)[0][1:])
+        last_idx = int(lines[-1].split("]", 1)[0][1:])
+        resp_body = {"sections": [{"title": "合作与分工", "from": first_idx, "to": last_idx, "entries": [{"speaker": "我", "is_self": True, "inferred": False, "time": "14:00", "idxs": [first_idx], "text": "精洗后的讨论内容。"}]}]}
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": json.dumps(resp_body, ensure_ascii=False)}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 10}})
+
+    async def on_plan(p: dict) -> None:
+        plan_saved.append(p)
+
+    clean, err = asyncio.run(tc.clean_session_v3(
+        turns=turns, on_d="2026-11-25", cfg=cfg, on_plan=on_plan, llm_transport=httpx.MockTransport(handler),
+    ))
+    assert err == "" and clean is not None and tc.tidy_complete(clean)
+    assert len(plan_saved) == 1
+    assert clean["tidy"]["batches"] >= 4 and clean["tidy"]["failed_batches"] == 0
+    assert truncated_once[0] is True and len(dialogue_batch_turn_counts) == clean["tidy"]["batches"] + 1

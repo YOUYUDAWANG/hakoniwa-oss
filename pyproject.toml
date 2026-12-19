@@ -1,6 +1,6 @@
 [project]
 name = "hakoniwa"
-version = "0.2.0"
+version = "0.3.0"
 description = "箱庭（Hakoniwa）：以人为中心、自托管的个人生活记录与个人智能中枢。"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -9,22 +9,36 @@ dependencies = [
   "starlette>=0.40",
   "uvicorn[standard]>=0.30",
   "asyncpg>=0.30",
-  "httpx>=0.27",
+  "httpx[http2]>=0.27",
   "socksio>=1.0",
   "pydantic-settings>=2.3",
+  "markdown-it-py>=4,<5",
   "pyjwt[crypto]>=2.9",
   "mcp>=2.3,<3",
   "anyio>=4",
+  "av>=14",
   "pypdfium2>=4.30,<6",
   "Pillow>=10.4",
   "webauthn>=2.2,<3",
   "pywebpush>=2.0",
   "yt-dlp>=2026.10.26",
+  "jieba==0.42.1",
+  "sudachipy>=0.7.0",
+  "sudachidict-core>=20261015",
+  "lemminflect>=0.2.3",
+  "wordfreq>=3.1.1",
+  "zstandard>=0.23.0",
+  "edge-tts>=7.2.0",
 ]
 
 [project.optional-dependencies]
-voice = ["numpy>=2", "scipy>=1.13", "sherpa-onnx>=1.12", "av>=13"]
-dev = ["pytest>=8", "pytest-asyncio>=0.24"]
+voice = ["numpy>=2", "scipy>=1.13", "sherpa-onnx>=1.12"]
+dev = [
+  "pytest>=8",
+  "pytest-asyncio>=0.24",
+  "hypothesis>=6.100",
+  "import-linter>=2.3",
+]
 
 [project.scripts]
 hakoniwa = "hakoniwa.cli:main"

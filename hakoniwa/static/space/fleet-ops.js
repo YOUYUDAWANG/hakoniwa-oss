@@ -20,6 +20,8 @@ const JOB_LABELS = {
 };
 const MANUAL_JOBS = ['morning', 'evening', 'weekly', 'monthly', 'yearly', 'backfill'];
 const RUN_STATUS = { running: ['运行中', 'is-warn'], done: ['已完成', 'is-ok'], failed: ['失败', 'is-bad'], cancelled: ['已停下', ''] };
+const JOB_STATE = { failed: ['没采到', 'is-bad'], stale: ['停了', 'is-bad'], waiting: ['待首次', 'is-warn'], ok: ['正常', 'is-ok'], off: ['未启用', ''] };
+const JOB_ORDER = { failed: 0, stale: 1, waiting: 2, ok: 3, off: 4 };
 const KIND_LABEL = { diary: '日记', essay: '随笔', note: '笔记', excerpt: '摘抄', chat: '对话' };
 const TABLE_LABEL = { journal: '日记', people: '人', life_events: '经历', conclusions: '结论', excerpts: '摘抄' };
 
@@ -35,10 +37,99 @@ async function pollRun(runId, onTick) {
   return { status: 'running', error: '仍在后台运行' };
 }
 
+function fmtDownAge(hours) {
+  if (hours == null || !Number.isFinite(Number(hours))) return '尚未收到同步数据';
+  const h = Math.max(1, Math.round(Number(hours)));
+  return h >= 48 ? `已 ${Math.floor(h / 24)} 天未同步（${h} 小时）` : `已 ${h} 小时未同步`;
+}
+
+function renderSourcesDownBlock(sourcesDown) {
+  if (!Array.isArray(sourcesDown) || !sourcesDown.length) return null;
+  const ul = el('ul', { class: 'sp-fops-list' }, ...sourcesDown.map((s) => {
+    const name = s.label || s.source || '未知来源';
+    return el('li', { class: 'sp-fops-row' },
+      el('div', { class: 'sp-fops-run-main' },
+        el('span', { class: 'sp-fops-name' }, name, el('span', { class: 'sp-fops-tag is-warn' }, '未同步')),
+        el('span', { class: 'sp-fops-warn num' }, fmtDownAge(s.hours))),
+      el('button', {
+        type: 'button', class: 'sp-fops-pill',
+        onclick: () => { location.hash = '#/space/settings?tab=connections'; },
+      }, '查看连接'));
+  }));
+  return el('div', { class: 'sp-fops-block sp-fops-sources-down' },
+    el('div', { class: 'sp-fops-subhead' },
+      el('span', { class: 'sp-fops-name' }, '采集源状态', el('span', { class: 'sp-fops-tag is-warn' }, `${sourcesDown.length} 项超期`))),
+    ul);
+}
+
+function renderJobsBlock(health) {
+  if (!health || !Array.isArray(health.jobs) || !health.jobs.length) return null;
+  const rows = [...health.jobs].sort((a, b) => (JOB_ORDER[a.state] ?? 9) - (JOB_ORDER[b.state] ?? 9));
+  const staleCount = rows.filter((j) => j.state === 'stale').length;
+  const failCount = rows.filter((j) => j.state === 'failed').length;
+  const waitCount = rows.filter((j) => j.state === 'waiting').length;
+  const okCount = rows.filter((j) => j.state === 'ok').length;
+  const offRows = rows.filter((j) => j.state === 'off');
+  const activeRows = rows.filter((j) => j.state !== 'off');
+  const mailReauth = Number(health.mail_reauth || 0);
+  const hasIssue = staleCount > 0 || failCount > 0 || mailReauth > 0;
+
+  let badgeText = '全部正常';
+  let badgeTone = 'is-ok';
+  if (staleCount > 0 && failCount > 0) {
+    badgeText = `${staleCount} 项停了 · ${failCount} 项没采到`;
+    badgeTone = 'is-bad';
+  } else if (staleCount > 0) {
+    badgeText = `${staleCount} 项停了`;
+    badgeTone = 'is-bad';
+  } else if (failCount > 0) {
+    badgeText = `${failCount} 项没采到`;
+    badgeTone = 'is-bad';
+  } else if (mailReauth > 0) {
+    badgeText = '邮箱需重连';
+    badgeTone = 'is-bad';
+  } else if (waitCount > 0) {
+    badgeText = `${waitCount} 项待首次`;
+    badgeTone = 'is-warn';
+  }
+  const summaryNote = `${okCount} 项正常${offRows.length ? ` · ${offRows.length} 项未启用` : ''}`;
+
+  let showOff = false;
+  const listHost = el('div', { class: 'sp-fops-usage-list' });
+  const paint = () => {
+    const shown = showOff ? rows : activeRows;
+    const ul = shown.length ? el('ul', { class: 'sp-fops-list' }, ...shown.map((j) => {
+      const [stLabel, stTone] = JOB_STATE[j.state] || [j.state || '未知', ''];
+      const when = j.state === 'failed'
+        ? (j.age_label ? `${j.age_label}那次没采到` : '上次没采到')
+        : (j.age_label ? `上次 ${j.age_label}` : (j.state === 'waiting' ? '等待首次运行' : '未启用'));
+      const sub = [when, j.state === 'failed' ? (j.error || '') : '', j.schedule].filter(Boolean).join(' · ');
+      return el('li', { class: 'sp-fops-row' },
+        el('div', { class: 'sp-fops-run-main' },
+          el('span', { class: 'sp-fops-name' }, j.label || j.name, el('span', { class: `sp-fops-tag ${stTone}` }, stLabel)),
+          el('span', { class: 'sp-fops-meta num' }, sub)));
+    })) : el('p', { class: 'sp-muted-note' }, '当前没有启用的周期任务。');
+    const toggle = offRows.length ? el('button', {
+      type: 'button', class: 'sp-fops-pill',
+      onclick: () => { showOff = !showOff; paint(); },
+    }, showOff ? '收起未启用项' : `显示 ${offRows.length} 项未启用`) : null;
+    listHost.replaceChildren(...[ul, toggle].filter(Boolean));
+  };
+  paint();
+
+  const fold = el('details', { class: 'sp-fops-fold' },
+    el('summary', {},
+      el('span', { class: 'sp-fops-name' }, '周期任务', el('span', { class: `sp-fops-tag ${badgeTone}` }, badgeText)),
+      el('small', { class: 'num' }, summaryNote)),
+    el('div', { class: 'sp-fops-fold-body' },
+      mailReauth > 0 ? el('p', { class: 'sp-fops-warn' }, `有 ${mailReauth} 个邮箱授权已失效，请到「设置 → 数据与连接」重新连接。`) : null,
+      listHost));
+  if (hasIssue) fold.open = true;
+  return fold;
+}
+
 function renderUsageBlock(usage) {
   if (!usage) return null;
-  const cap = usage.daily_tokens;
-  const pct = cap ? Math.min(100, Math.round((usage.today.tokens / cap) * 100)) : null;
   const jobs = Object.entries(usage.week?.by_job || {}).sort((a, b) => b[1].tokens - a[1].tokens);
   let showAll = false;
   const listHost = el('div', { class: 'sp-fops-usage-list' });
@@ -48,7 +139,7 @@ function renderUsageBlock(usage) {
     const shown = showAll ? jobs : jobs.slice(0, 6);
     const ul = el('ul', { class: 'sp-fops-list' }, ...shown.map(([job, s]) => el('li', { class: 'sp-fops-row' },
       el('span', { class: 'sp-fops-name' }, JOB_LABELS[job] || job),
-      el('span', { class: 'sp-fops-meta num' }, `${fmtTok(s.tokens)} · ${s.runs} 轮${usage.today?.by_job?.[job] ? `（今日 ${fmtTok(usage.today.by_job[job].tokens)}）` : ''}`))));
+      el('span', { class: 'sp-fops-meta num' }, `${fmtTok(s.tokens)} · ${s.runs} 次调用${usage.today?.by_job?.[job] ? `（今日 ${fmtTok(usage.today.by_job[job].tokens)}）` : ''}`))));
     const btn = jobs.length > 6 ? el('button', {
       type: 'button', class: 'sp-fops-pill',
       onclick: () => { showAll = !showAll; paintJobs(); },
@@ -57,18 +148,33 @@ function renderUsageBlock(usage) {
   };
   paintJobs();
 
+  const fmtSourceLine = (span) => {
+    const src = span?.by_source || {};
+    const parts = [];
+    if (src.oci?.tokens) parts.push(`云端 ${fmtTok(src.oci.tokens)}`);
+    if (src.wsl?.tokens) parts.push(`小夏 ${fmtTok(src.wsl.tokens)}`);
+    const cread = Number(span?.cache_read_tokens || 0);
+    const rate = Number(span?.cache_hit_rate || 0);
+    if (cread > 0) parts.push(`缓存命中 ${Math.round(rate * 100)}%（${fmtTok(cread)}）`);
+    return parts.join(' · ');
+  };
+  const todayExtra = fmtSourceLine(usage.today);
+  const weekExtra = fmtSourceLine(usage.week);
+
   return el('div', { class: 'sp-fops-block' },
     el('div', { class: 'sp-fops-subhead' }, el('span', {}, '模型用量')),
+    usage.scope_note ? el('span', { class: 'sp-fops-meta' }, usage.scope_note) : null,
     el('div', { class: 'sp-fops-kpis' },
       el('div', { class: 'sp-fops-kpi' },
         el('span', { class: 'sp-fops-kpi-label' }, '今日用量'),
         el('strong', { class: 'sp-fops-kpi-val num' }, `${fmtTok(usage.today?.tokens || 0)}`),
-        el('span', { class: 'sp-fops-kpi-sub num' }, `${usage.today?.runs || 0} 轮${cap ? ` · 上限 ${fmtTok(cap)}（${pct}%）` : ' · 不限'}`),
-        cap ? el('div', { class: 'sp-bar-track sp-fops-bar' }, el('span', { class: `sp-bar-fill ${pct >= 100 ? 'is-danger' : pct >= 80 ? 'is-warn' : 'is-emerald'}`, style: `width:${pct}%` })) : null),
+        el('span', { class: 'sp-fops-kpi-sub num' }, `${usage.today?.runs || 0} 次调用`),
+        todayExtra ? el('span', { class: 'sp-fops-kpi-sub num' }, todayExtra) : null),
       el('div', { class: 'sp-fops-kpi' },
         el('span', { class: 'sp-fops-kpi-label' }, '近 7 天'),
         el('strong', { class: 'sp-fops-kpi-val num' }, `${fmtTok(usage.week?.tokens || 0)}`),
-        el('span', { class: 'sp-fops-kpi-sub num' }, `${usage.week?.runs || 0} 轮`))),
+        el('span', { class: 'sp-fops-kpi-sub num' }, `${usage.week?.runs || 0} 次调用`),
+        weekExtra ? el('span', { class: 'sp-fops-kpi-sub num' }, weekExtra) : null)),
     listHost);
 }
 
@@ -191,6 +297,7 @@ export function createFleetOpsCard() {
   let loaded = false;
   let loading = false;
   const body = el('div', { class: 'sp-fops-body' }, el('p', { class: 'sp-muted-note' }, '读取运行与用量数据…'));
+  const asOf = el('span', { class: 'sp-fops-meta num' });
   const refreshBtn = el('button', {
     type: 'button', class: 'sp-fops-pill',
     onclick: () => { void load(true); },
@@ -199,7 +306,7 @@ export function createFleetOpsCard() {
   const card = el('section', { class: 'sp-glass-card sp-obs-side-card sp-fleet-ops-card' },
     el('div', { class: 'sp-card-head-compact' },
       el('h2', { class: 'sp-card-h2' }, '运行与维护'),
-      refreshBtn),
+      el('div', { class: 'sp-fops-btn-row' }, asOf, refreshBtn)),
     body);
 
   async function load(force = false) {
@@ -212,7 +319,11 @@ export function createFleetOpsCard() {
         api('/api/backfill').catch((e) => ({ sources: [], error: e?.message })),
       ]);
       loaded = true;
+      const stamped = ops.sampled_at ? clock(ops.sampled_at) : '';
+      asOf.textContent = stamped ? `更新于 ${stamped}` : '';
       body.replaceChildren(...[
+        renderSourcesDownBlock(ops.sources_down),
+        renderJobsBlock(ops.jobs),
         renderUsageBlock(ops.usage),
         renderManualBlock(Boolean(ops.ready), ops.missed, () => load(true)),
         renderRunsBlock(ops.runs || [], () => load(true)),

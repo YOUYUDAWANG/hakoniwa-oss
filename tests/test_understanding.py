@@ -41,7 +41,7 @@ async def test_understanding_endpoints(pool, clean, settings, monkeypatch):
         u = tc.get("/api/understanding").json()
         assert [(f["id"], f["correctable"], f["category"]) for f in u["identity"]] == [(971, True, "decision"), (980, False, None)]
         assert "feedback" in u and u["identity_error"] == ""
-        # 2026-11-10：三处理解一次给全（助手的理解、思考层、年轮身份层），网页放同一页
+        # 2026-11-10：三处理解一次给全（虹夏的理解、思考层、年轮身份层），网页放同一页
         assert u["portrait"]["items"] == [] and u["portrait"]["facets"]["drive"]["can_share"] is True and u["portrait"]["facets"]["puzzle"]["can_share"] is False
         assert u["insight"] == {"enabled": False, "sketch": "", "models": []}
         r = tc.post("/api/understanding/identity/971", json={"text": "回答语言：中文为主，代码和报错原文保留。", "version": 1})
@@ -53,6 +53,43 @@ async def test_understanding_endpoints(pool, clean, settings, monkeypatch):
         assert tc.post("/api/butler/notes/Bad Key", json={"body": "x"}).status_code == 400
         notes = tc.get("/api/butler/notes").json()["notes"]
         assert notes[0]["key"] == "user:202611072300" and notes[0]["by_user"] is True
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_repeated_portrait_correction_edits_only_the_current_words(pool, clean, settings, monkeypatch):
+    from starlette.testclient import TestClient
+    from hakoniwa import nenrin, portrait, server
+    from hakoniwa.seal import Sealer
+    from zoneinfo import ZoneInfo
+    from datetime import datetime
+
+    fake = FakeNenrin()
+    real = nenrin.NenrinClient
+    monkeypatch.setattr(server, "NenrinClient", lambda s: real(s, transport=httpx.MockTransport(fake.handler)))
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    old = "合成偏好：雨天只听钢琴"
+    first = "合成偏好：雨天我选木吉他"
+    latest = "合成偏好：下雨时我选木吉他，晴天不限"
+    async with pool.acquire() as c:
+        original = await c.fetchval("INSERT INTO portrait_items(facet, text, quotes, status, seen_at, created_on) VALUES ('want', $1, $2, 'confirmed', CURRENT_DATE, CURRENT_DATE) RETURNING id",
+                                    sealer.seal(old), sealer.seal("[]"))
+    with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True})), client=("127.0.0.1", 5000)) as tc:
+        assert tc.post(f"/api/portrait/{original}", json={"verdict": "correct", "words": first}).status_code == 200
+        edited, = tc.get("/api/understanding").json()["portrait"]["items"]
+        assert edited["text"] == first and not edited["share"] and not edited["in_nenrin"]
+        assert tc.get("/api/portrait").json()["items"] == [edited]
+        assert tc.post(f"/api/portrait/{edited['id']}", json={"verdict": "correct", "words": latest}).status_code == 200
+        viewed, = tc.get("/api/understanding").json()["portrait"]["items"]
+        assert viewed["id"] != edited["id"] and viewed["text"] == latest and not viewed["share"]
+        assert tc.post(f"/api/portrait/{edited['id']}", json={"verdict": "correct", "words": "迟到的错误版本"}).status_code == 400
+    async with pool.acquire() as c:
+        rows = await c.fetch("SELECT id, status, text, corrects_id FROM portrait_items ORDER BY id")
+        assert [(r["status"], sealer.open(r["text"]), r["corrects_id"]) for r in rows] == [
+            ("corrected", old, None), ("corrected", first, original), ("confirmed", latest, edited["id"]),
+        ]
+        # 不把模型侧的「不要沿用旧判断」保护从下一轮上下文删掉；只更换本人编辑面的展示值。
+        block = await portrait.block(c, sealer, datetime.now(ZoneInfo("Asia/Tokyo")).date())
+        assert f"纠正了旧判断「{first}」" in block and f"当时他说：「{latest}」" in block
 
 
 @pytest.mark.asyncio(loop_scope="session")

@@ -1,16 +1,16 @@
 """画桌：用 GPT 生图的工作台（2026-11-16）。
 
-设计说明：「我感觉这个生图工作台也很适合集成到我的箱庭里面来 只不过我用的是gpt」（指 NovelAI Prompt Studio）。
-计划 docs/archive/atelier-20261116.md；计划末尾四件事用户答「都按建议」（年轮 ）：叫画桌；他亲手点的不限量，
-只显示今天画了几张；助手的画并进来；验收后进顶栏。
+设计约定：「我感觉这个生图工作台也很适合集成到我的箱庭里面来 只不过我用的是gpt」（指 NovelAI Prompt Studio）。
+计划 docs/archive/atelier-20261116.md；计划末尾四件事用户答「都按建议」（年轮 ref）：叫画桌；他亲手点的不限量，
+只显示今天画了几张；虹夏的画并进来；验收后进顶栏。
 
 以下是 agent 定的做法，可以改：
 - 一个作品是一棵版本树。改了提示词就在当前版本下新建一版；从旧版本出发就是在旧版本下新建一个孩子，自然分叉。
   画过图、排过队的版本不再改；还没画过的草稿可以原地改。
 - 提示词按段写（主体 / 场景 / 画风 / 光影镜头 / 不要），拼成一段交给 gpt-image。不用 tag 和权重。
 - 每一版存一句「相对父版本改了什么」，版本栏直接用。
-- 生成排队，同时最多画 PARALLEL 张（2026-11-16 需求说明：「画画可以并行来画」；之前是 agent 定的一次画一张）。
-  几个画手各自用 FOR UPDATE SKIP LOCKED 取活，不会两个画同一张。队列在库里，进程重启后把「在画」的改回「排队」重画；
+- 生成排队，同时最多画 PARALLEL 张（2026-11-16 需求：「画画可以并行来画」；之前是 agent 定的一次画一张）。
+  几个画手各自用 FOR UPDATE SKIP LOCKED 取活，不会两个画同一张。队列在库里，进程重启后接着处理尚未发出的任务；
   「在画」超过 RUNNING_LIMIT、「排队」超过 QUEUED_LIMIT 记成失败，按钮还给用户（规范 2：非终态都有期限）。
   没有常驻循环：有活时起一个任务把队列画空就退出。
 - 调网关只经 space_wallpaper.py（规范 8），用途 image.atelier，记进 model_calls。
@@ -23,6 +23,8 @@ import asyncio
 import io
 import json
 import logging
+import os
+from pathlib import Path
 import random
 import re
 from typing import Any
@@ -34,39 +36,78 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import blobstore, clock, space_wallpaper, wish_radar
+from . import apns, blobstore, clock, domain_registry, gallery_runtime_adapter, http_core, space_wallpaper, viewer, wish_radar
+
 from .auth import Principal
-from .seal import Sealer
+from .seal import SealError, Sealer, sealed_bytes_size
 
 log = logging.getLogger(__name__)
 
 SEGMENTS = ("subject", "scene", "style", "light", "avoid")
 SEGMENT_LABELS = {"subject": "主体", "scene": "场景", "style": "画风", "light": "光影镜头", "avoid": "不要"}
-_PROMPT_PREFIX = {"subject": "", "scene": "Scene: ", "style": "Style: ", "light": "Lighting & camera: ", "avoid": "Avoid: "}
-SIZES = {"1536x1024": "横", "1024x1536": "竖", "1024x1024": "方", "auto": "自动"}
+# 对齐 OpenAI GPT-Image-2 官方手册顺序：先锁整幅画风与媒材 → 场景空间 → 主体与动作 → 光影镜头 → 约束项，防止参考图赛璐珞画风抢占头部渲染。
+PROMPT_ORDER = ("style", "scene", "subject", "light", "avoid")
+_PROMPT_PREFIX = {"style": "Style: ", "scene": "Scene: ", "subject": "", "light": "Lighting & camera: ", "avoid": "Avoid: "}
+SIZES = {"1536x1024": "横", "852x1846": "手机竖", "1024x1824": "修长竖", "1024x1536": "竖", "1024x1024": "方", "auto": "自动"}
+_UPSTREAM_PORTRAIT_FALLBACK_SIZES = frozenset({"852x1846", "1024x1824"})
 QUALITIES = {"low": "低", "medium": "中", "high": "高", "auto": "自动"}
 DEFAULT_PARAMS = {"size": "1536x1024", "quality": "high", "n": 1}
 MAX_N = 4
-MAX_INPUT_IMAGES = 4          # 底图 + 参考图
+MAX_INPUT_IMAGES = 16         # 底图 + 参考图（对齐 GPT Image 官方 16 张上限）
 SEGMENT_MAX = 2000
 TITLE_MAX = 80
 ORIGINAL_MAX = 12 * 1024 * 1024
 MAX_PIXELS = 40_000_000
 THUMB_EDGE = 640
 RUNNING_LIMIT = 300           # 秒：一张画超过 5 分钟没回来算失败
-PARALLEL = 3                  # 同时画几张（2026-11-16 用户「画画可以并行来画」；3 是 agent 定的）
+PARALLEL = 6                  # 同时画几张（2026-11-16 用户「画画可以并行来画」；2026-12-11 提至 6 避免连点两批互相堵槽位）
 AWAITING_LIMIT = 7 * 86400    # 秒：别的 agent 起草的，一周没点就作废
-AGENT_WAIT = 240.0            # 秒：助手调工具画图时最多等这么久
+AGENT_WAIT = 240.0            # 秒：虹夏调工具画图时最多等这么久
 NIJIKA = "nijika"             # 她建的作品 author 写这个（按钥匙名分不清是不是她）
 QUEUED_LIMIT = 1800           # 秒：排了 30 分钟还没轮到算失败
 GATEWAY_TIMEOUT = 240.0
 LIST_MAX = 100
 PURPOSE = "image.atelier"
 OPEN_STATES = ("queued", "running")
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+_STATIC_WALL_EXTS = frozenset({".webp", ".jpg", ".jpeg", ".png", ".gif", ".avif"})
 
-_IMAGE_HEADERS = {"Cache-Control": "private, max-age=86400", "CDN-Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
-# 网上的图（2026-11-16 需求说明：「修复一下这个对话无法导入外部图片的 它找的图片没法用于生图的这个bug」）。以下是 agent 定的做法：
+def list_present_static_wallpapers(static_root: Path | None = None) -> list[str]:
+    """枚举当前磁盘 static/ 下实际可读的静态图片路径（followlinks=True 兼容 OCI 资产目录软链，忽略无权限挂载点）。"""
+    root = (static_root or STATIC_DIR).resolve()
+    if not root.is_dir():
+        return []
+    out: list[str] = []
+    seen_dirs: set[tuple[int, int]] = set()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=True, onerror=lambda _: None):
+        try:
+            st = os.stat(dirpath)
+            ident = (st.st_dev, st.st_ino)
+            if ident in seen_dirs:
+                dirnames[:] = []
+                continue
+            seen_dirs.add(ident)
+        except OSError:
+            dirnames[:] = []
+            continue
+        dirnames[:] = [d for d in dirnames if d != "vendor" and not d.startswith(".")]
+        rel_dir = Path(dirpath).relative_to(root)
+        for fn in filenames:
+            if Path(fn).suffix.lower() not in _STATIC_WALL_EXTS:
+                continue
+            full = Path(dirpath) / fn
+            try:
+                if not full.is_file() or not os.access(full, os.R_OK):
+                    continue
+            except OSError:
+                continue
+            rel_posix = (rel_dir / fn).as_posix() if rel_dir.parts else fn
+            out.append(f"/static/{rel_posix}")
+    out.sort()
+    return out
+
+# 网上的图（2026-11-16 需求：「修复一下这个对话无法导入外部图片的 它找的图片没法用于生图的这个bug」）。以下是 agent 定的做法：
 # 只下公网 https/http，每一跳都按 wish_radar 的规矩查一遍不是内网；最多跟 3 次跳转、20 秒、ORIGINAL_MAX 字节。
 FETCH_TIMEOUT = 20.0
 FETCH_REDIRECTS = 3
@@ -87,7 +128,9 @@ def normalize_segments(raw: Any) -> dict[str, str]:
     return {k: str(bag.get(k) or "").strip()[:SEGMENT_MAX] for k in SEGMENTS}
 
 
-POSTPROCESSES = ("", "film")
+POSTPROCESSES = ("", "film", "cool_film")
+INPUT_FIDELITIES = ("", "high", "low")
+REF_CROPS = ("", "head")
 
 
 def normalize_params(raw: Any, base: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -111,7 +154,72 @@ def normalize_params(raw: Any, base: dict[str, Any] | None = None) -> dict[str, 
     res: dict[str, Any] = {"size": size, "quality": quality, "n": n}
     if post:
         res["postprocess"] = post
+    style_key = str(bag.get("style_key") if "style_key" in bag else (base or {}).get("style_key") or "").strip().lower()[:32]
+    if style_key:
+        res["style_key"] = style_key
+    if bag.get("idea_cast"):
+        hooks = domain_registry.get_atelier_song_art_hooks()
+        norm_fn = hooks.normalize_idea_cast_fn if hooks else None
+        if norm_fn is not None:
+            try:
+                res["idea_cast"] = norm_fn(bag["idea_cast"])
+            except ValueError as exc:
+                raise AtelierError(str(exc)) from exc
+    raw_repair = bag.get("repair_of") if "repair_of" in bag else (base or {}).get("repair_of")
+    if isinstance(raw_repair, int) and not isinstance(raw_repair, bool) and raw_repair > 0:
+        res["repair_of"] = raw_repair
+    fid = str(bag.get("input_fidelity") if "input_fidelity" in bag else (base or {}).get("input_fidelity") or "").strip().lower()
+    if fid not in INPUT_FIDELITIES:
+        raise AtelierError("不支持的参考图保真度")
+    if fid:
+        res["input_fidelity"] = fid
+    rcrop = str(bag.get("ref_crop") if "ref_crop" in bag else (base or {}).get("ref_crop") or "").strip().lower()
+    if rcrop not in REF_CROPS:
+        raise AtelierError("不支持的参考图裁切模式")
+    if rcrop:
+        res["ref_crop"] = rcrop
     return res
+
+
+def crop_head_portrait_ref(raw_bytes: bytes, mime: str = "image/png") -> tuple[bytes, str]:
+    """智能弱参考换装时，将干净白底/透明底竖版立绘裁为头肩五官肖像（保留光环/呆毛/兽耳/脸与发型，去除下半身原版裙装与站桩双腿）。
+    若输入本身是极小测试桩图、横幅图、方形图或带不透明复杂背景的卡片，原样返回不硬裁。"""
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as src:
+            w, h = src.size
+            if max(w, h) < 128 or h <= int(w * 1.15):
+                return raw_bytes, mime
+            im = src.convert("RGBA")
+    except Exception:  # noqa: BLE001
+        return raw_bytes, mime
+    has_alpha = im.getchannel("A").getextrema()[0] < 250
+    bg = Image.new("RGBA", (w, h), (255, 255, 255, 255))
+    comp = Image.alpha_composite(bg, im).convert("RGB")
+    corners = (comp.getpixel((2, 2)), comp.getpixel((w - 3, 2)), comp.getpixel((2, max(2, h // 3))))
+    if not (has_alpha or all(min(px) >= 242 for px in corners)):
+        return raw_bytes, mime
+    mask = comp.convert("L").point(lambda p: 255 if p < 246 else 0)
+    bbox = mask.getbbox()
+    if not bbox:
+        return raw_bytes, mime
+    x0, y0, x1, y1 = bbox
+    ch = y1 - y0
+    if ch < 120:
+        return raw_bytes, mime
+    keep_frac = 0.48 if y1 >= h - 6 else 0.29
+    head_y1 = min(h, y0 + int(ch * keep_frac))
+    band_bb = mask.crop((0, y0, w, head_y1)).getbbox()
+    hx0 = band_bb[0] if band_bb else x0
+    hx1 = band_bb[2] if band_bb else x1
+    pad = max(12, int((head_y1 - y0) * 0.10))
+    crop = comp.crop((max(0, hx0 - pad), max(0, y0 - pad), min(w, hx1 + pad), head_y1))
+    canvas = Image.new("RGB", (768, 768), (255, 255, 255))
+    scale = min(480 / max(1, crop.width), 480 / max(1, crop.height))
+    nw, nh = max(1, int(crop.width * scale)), max(1, int(crop.height * scale))
+    canvas.paste(crop.resize((nw, nh), Image.Resampling.LANCZOS), ((768 - nw) // 2, (768 - nh) // 2))
+    buf = io.BytesIO()
+    canvas.save(buf, format="PNG")
+    return buf.getvalue(), "image/png"
 
 
 def normalize_refs(raw: Any) -> list[dict[str, Any]]:
@@ -139,7 +247,7 @@ def normalize_refs(raw: Any) -> list[dict[str, Any]]:
 
 
 def compose_prompt(segments: dict[str, str]) -> str:
-    parts = [_PROMPT_PREFIX[k] + segments[k] for k in SEGMENTS if segments.get(k)]
+    parts = [_PROMPT_PREFIX[k] + segments[k] for k in PROMPT_ORDER if segments.get(k)]
     return "\n\n".join(parts)
 
 
@@ -217,6 +325,55 @@ def describe_change(parent: dict[str, Any] | None, segments: dict[str, str], par
 
 # ---------- 图 ----------
 
+def _flipped(size: str, raw: bytes) -> bool:
+    """要横图却回了竖图或方图（或要竖图却回了横图或方图）。方图请求、auto、读不出尺寸都不算。"""
+    m = re.fullmatch(r"(\d+)x(\d+)", str(size or ""))
+    if not m or m.group(1) == m.group(2):
+        return False
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            w, h = im.size
+    except (UnidentifiedImageError, OSError, ValueError):
+        return False
+    if w <= 0 or h <= 0:
+        return False
+    if max(w, h) >= 64 and 0.92 <= (w / float(h)) <= 1.08:
+        return True
+    return (int(m.group(1)) > int(m.group(2))) != (w > h) and w != h
+
+
+def _fit_narrow_portrait(size: str, raw: bytes) -> bytes:
+    """请求手机全屏窄竖图（如 852x1846）而上游退回较宽竖图（如 2:3）时，按目标画幅等比居中裁切宽度，绝不拉伸。"""
+    if size not in _UPSTREAM_PORTRAIT_FALLBACK_SIZES:
+        return raw
+    m = re.fullmatch(r"(\d+)x(\d+)", str(size))
+    if not m:
+        return raw
+    req_ratio = int(m.group(1)) / float(m.group(2))
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            w, h = im.size
+            if w <= 0 or h <= 0 or h <= w:
+                return raw
+            actual_ratio = w / float(h)
+            if actual_ratio <= req_ratio * 1.15:
+                return raw
+            target_w = max(1, min(w, int(round(h * req_ratio))))
+            left = (w - target_w) // 2
+            cropped = im.crop((left, 0, left + target_w, h))
+            fmt = (im.format or "PNG").upper()
+            out = io.BytesIO()
+            if fmt == "JPEG":
+                cropped.convert("RGB").save(out, format="JPEG", quality=93)
+            elif fmt == "WEBP":
+                cropped.save(out, format="WEBP", quality=92)
+            else:
+                cropped.save(out, format="PNG")
+            return out.getvalue()
+    except (UnidentifiedImageError, OSError, ValueError):
+        return raw
+
+
 def inspect_image(raw: bytes) -> tuple[str, int, int]:
     if not raw:
         raise AtelierError("需要一张 jpg、png 或 webp")
@@ -239,7 +396,7 @@ def inspect_image(raw: bytes) -> tuple[str, int, int]:
 
 
 def apply_nostalgic_paper_film_pass(raw: bytes) -> bytes:
-    """胶片水彩专属三步暗房后处理（年轮  / 、#30）：
+    """胶片水彩专属三步暗房后处理（年轮 ref / 产物记录）：
     1) 微反差锐化保住五官与眼神清晰度；
     2) 高光柔光漫射（Halation 记忆朦胧感）；
     3) 双尺度 35mm 银盐胶片与水彩纸颗粒（粗颗粒 sigma=14 + 细颗粒 sigma=10）。"""
@@ -260,6 +417,31 @@ def apply_nostalgic_paper_film_pass(raw: bytes) -> bytes:
     grain_l = Image.blend(grain_coarse, grain_fine, alpha=0.55)
     grain_rgb = Image.merge("RGB", (grain_l, grain_l, grain_l))
     out = Image.blend(im_mid, ImageChops.overlay(im_mid, grain_rgb), alpha=0.27)
+
+    buf = io.BytesIO()
+    out.save(buf, format="PNG", compress_level=6)
+    return buf.getvalue()
+
+
+def apply_cool_paper_film_pass(raw: bytes) -> bytes:
+    """清冽青蓝/夜色胶片水彩暗房后处理（Fujifilm Pro 400H / CineStill 冷调银盐与纸纹颗粒，告别单一暖黄滤镜）："""
+    with Image.open(io.BytesIO(raw)) as src:
+        src.load()
+        im = src.convert("RGB")
+    w, h = im.size
+    im_base = im.filter(ImageFilter.UnsharpMask(radius=1.1, percent=50, threshold=2))
+    blur = im_base.filter(ImageFilter.GaussianBlur(radius=14))
+    bloom = ImageEnhance.Brightness(blur).enhance(0.20)
+    bloom = ImageEnhance.Color(bloom).enhance(0.95)
+    im_bloomed = ImageChops.screen(im_base, bloom)
+    im_mid = Image.blend(im_base, im_bloomed, alpha=0.20)
+
+    gw, gh = max(1, w // 2), max(1, h // 2)
+    grain_coarse = Image.effect_noise((gw, gh), 13).resize((w, h), Image.Resampling.BILINEAR)
+    grain_fine = Image.effect_noise((w, h), 9)
+    grain_l = Image.blend(grain_coarse, grain_fine, alpha=0.55)
+    grain_rgb = Image.merge("RGB", (grain_l, grain_l, grain_l))
+    out = Image.blend(im_mid, ImageChops.overlay(im_mid, grain_rgb), alpha=0.25)
 
     buf = io.BytesIO()
     out.save(buf, format="PNG", compress_level=6)
@@ -290,15 +472,16 @@ async def store_image(conn: asyncpg.Connection, raw: bytes, *, actor: str, role:
         thumb = make_thumb(raw)
     except Exception:  # noqa: BLE001 — 缩略图做不出来不挡存原图，列表里退回原图
         thumb = None
+    eff_blob_dir = blob_dir if blob_dir is not None else getattr(getattr(http_core.state, "settings", None), "blob_dir", None)
     bkey: str | None = None
     tkey: str | None = None
     img_col: bytes | None = raw
     thumb_col: bytes | None = thumb
     if sealer is not None and sealer.ready:
-        bkey = await blobstore.put_async(raw, "atelier_images", sealer=sealer, blob_dir=blob_dir)
+        bkey = await blobstore.put_async(raw, "atelier_images", sealer=sealer, blob_dir=eff_blob_dir)
         img_col = None
         if thumb:
-            tkey = await blobstore.put_async(thumb, "atelier_thumbs", sealer=sealer, blob_dir=blob_dir)
+            tkey = await blobstore.put_async(thumb, "atelier_thumbs", sealer=sealer, blob_dir=eff_blob_dir)
             thumb_col = None
     row = await conn.fetchrow(
         """INSERT INTO atelier_images (version_id, role, content_type, image, thumb, blob_key, thumb_blob_key, width, height, nbytes, model, sent_size, elapsed_ms, usage,
@@ -333,24 +516,34 @@ def _image_out(row: Any, sealer: Sealer | None = None) -> dict[str, Any]:
     }
 
 
-async def _fetch_gphotos_bytes(conn: asyncpg.Connection, gallery_media_id: int, state: Any) -> tuple[bytes, str] | None:
-    """原图已迁至 Google Photos 时，从相册或本地磁盘缓存取回。"""
+async def _fetch_gphotos_bytes(conn: asyncpg.Connection | None, gallery_media_id: int, state: Any) -> tuple[bytes, str] | None:
+    """原图已迁至 Google Photos 时，经 gallery_runtime_adapter 取回。conn 为 None 时按需短借连接，外网回源不占连接池。"""
     if state is None or not gallery_media_id:
         return None
-    from . import gphotos
+    return await gallery_runtime_adapter.fetch_media_bytes(conn, int(gallery_media_id), st=state)
 
-    cfg = getattr(state, "settings", None)
-    cache_dir = getattr(cfg, "gallery_cache_dir", "") if cfg is not None else ""
-    cache_max_mb = getattr(cfg, "gallery_cache_max_mb", 2048) if cfg is not None else 2048
-    transport = getattr(state, "google_transport", None)
+
+async def local_original(row, *, sealer: Sealer | None, blob_dir) -> bytes | None:
+    """打开和追问核对同一份本地原图；缺失才可回退，损坏不能拿缩略图或旧版顶替。"""
     try:
-        async with httpx.AsyncClient(timeout=60.0, transport=transport) as http:
-            return await gphotos.fetch_image_bytes(
-                conn, state.sealer, http, int(gallery_media_id),
-                cache_dir=cache_dir, cache_max_mb=cache_max_mb,
-            )
-    except gphotos.PhotosError:
-        return None
+        size = row["nbytes"]
+        if row["blob_key"] and size:
+            try:
+                stored = blobstore.size(row["blob_key"], "atelier_images", blob_dir=blob_dir)
+            except FileNotFoundError:
+                pass  # 仍允许旧列回退；只有缺失可以回退。
+            else:
+                if stored not in (size, sealed_bytes_size(size)):
+                    raise blobstore.BlobCorruptError("原图密封长度不符")
+        data = await blobstore.read_or_fallback(
+            row["blob_key"], row["image"], "atelier_images",
+            sealer=sealer, blob_dir=blob_dir, verify_fallback=True,
+        )
+        if data is not None and (not data or (size and len(data) != size)):
+            raise blobstore.BlobCorruptError("原图长度不符")
+        return data
+    except (blobstore.BlobError, SealError, OSError, ValueError) as exc:
+        raise blobstore.BlobError("原图暂时无法读取，请稍后重试") from exc
 
 
 async def image_bytes(
@@ -491,7 +684,12 @@ async def save_version(conn: asyncpg.Connection, sealer: Sealer, *, parent_id: i
     return {"work_id": int(base["work_id"]), "version_id": int(version_id), "in_place": False}
 
 
-def _job_out(row: Any) -> dict[str, Any]:
+def _job_out(row: Any, sealer: Sealer | None = None) -> dict[str, Any]:
+    raw_note = str(row["note"] or "") if "note" in row.keys() else ""
+    if raw_note and sealer is not None:
+        raw_note = sealer.open(raw_note)
+    elif raw_note.startswith("enc:"):
+        raw_note = ""
     return {
         "id": int(row["id"]),
         "version_id": int(row["version_id"]),
@@ -499,7 +697,7 @@ def _job_out(row: Any) -> dict[str, Any]:
         "done": int(row["done"]),
         "state": row["state"],
         "error": row["error"] or "",
-        "note": row["note"] if "note" in row.keys() else "",
+        "note": raw_note,
         "by": row["created_by"] or "",
         "created_at": row["created_at"].isoformat(),
         "started_at": row["started_at"].isoformat() if row["started_at"] else None,
@@ -508,13 +706,14 @@ def _job_out(row: Any) -> dict[str, Any]:
 
 
 async def today_count(conn: asyncpg.Connection) -> int:
-    """今天（用户时区）画出来的张数，画桌顶上显示。用户亲手点的不限量（），只给他看个数。"""
+    """今天（用户时区）画出来的张数，画桌顶上显示。用户亲手点的不限量（ref），只给他看个数。"""
     start = clock.start_of_day(clock.today())
     return int(await conn.fetchval("SELECT count(*) FROM atelier_images WHERE role = 'result' AND created_at >= $1", start) or 0)
 
 
 async def get_work(conn: asyncpg.Connection, sealer: Sealer, work_id: int) -> dict[str, Any]:
-    await sweep(conn)
+    if viewer.writes_allowed():
+        await sweep(conn)
     work = await conn.fetchrow("SELECT * FROM atelier_works WHERE id = $1", int(work_id))
     if work is None:
         raise AtelierError("没有这个作品", status=404)
@@ -558,17 +757,36 @@ def _work_out(row: Any, sealer: Sealer, version_count: int | None = None) -> dic
 
 
 async def list_works(conn: asyncpg.Connection, sealer: Sealer, *, q: str = "", author: str = "", limit: int = 40,
-                     archived: bool = False) -> dict[str, Any]:
-    """作品列表，最近改过的在前。q 按标题和各版提示词找（先解密再筛：几千条以内够用）。"""
+                     archived: bool = False, starred: bool = False) -> dict[str, Any]:
+    """作品列表，最近改过的在前；starred=True 时只看含已收藏结果图的作品，按最近收藏时间排并带出收藏版号。"""
     n = max(1, min(int(limit or 40), LIST_MAX))
     rows = await conn.fetch(
-        """SELECT w.*, (SELECT count(*) FROM atelier_versions v WHERE v.work_id = w.id) AS version_count,
+        """SELECT w.*,
+                  (SELECT count(*) FROM atelier_versions v WHERE v.work_id = w.id) AS version_count,
                   (SELECT count(*) FROM atelier_jobs j JOIN atelier_versions v ON v.id = j.version_id
-                    WHERE v.work_id = w.id AND j.state = 'awaiting') AS awaiting
+                    WHERE v.work_id = w.id AND j.state = 'awaiting') AS awaiting,
+                  (SELECT count(*) FROM atelier_images i JOIN atelier_versions v ON v.id = i.version_id
+                    WHERE v.work_id = w.id AND i.role = 'result' AND i.starred_at IS NOT NULL) AS starred_count,
+                  (SELECT i.id FROM atelier_images i JOIN atelier_versions v ON v.id = i.version_id
+                    WHERE v.work_id = w.id AND i.role = 'result' AND i.starred_at IS NOT NULL
+                    ORDER BY i.starred_at DESC, i.id DESC LIMIT 1) AS starred_image_id,
+                  (SELECT i.version_id FROM atelier_images i JOIN atelier_versions v ON v.id = i.version_id
+                    WHERE v.work_id = w.id AND i.role = 'result' AND i.starred_at IS NOT NULL
+                    ORDER BY i.starred_at DESC, i.id DESC LIMIT 1) AS starred_version_id,
+                  (SELECT max(i.starred_at) FROM atelier_images i JOIN atelier_versions v ON v.id = i.version_id
+                    WHERE v.work_id = w.id AND i.role = 'result' AND i.starred_at IS NOT NULL) AS last_starred_at
              FROM atelier_works w
             WHERE ($1 = '' OR ($1 = 'mine' AND w.author NOT IN ('nijika', 'song_art')) OR w.author = $1)
               AND ((w.archived_at IS NOT NULL) = $2)
-            ORDER BY w.updated_at DESC, w.id DESC LIMIT 2000""", author, archived)
+              AND (NOT $3 OR EXISTS (
+                    SELECT 1 FROM atelier_images i JOIN atelier_versions v ON v.id = i.version_id
+                     WHERE v.work_id = w.id AND i.role = 'result' AND i.starred_at IS NOT NULL))
+            ORDER BY CASE WHEN $3 THEN (
+                       SELECT max(i.starred_at) FROM atelier_images i JOIN atelier_versions v ON v.id = i.version_id
+                        WHERE v.work_id = w.id AND i.role = 'result' AND i.starred_at IS NOT NULL)
+                     ELSE w.updated_at END DESC NULLS LAST,
+                     w.id DESC
+            LIMIT 2000""", author, archived, bool(starred))
     needle = " ".join(str(q or "").lower().split())
     out: list[dict[str, Any]] = []
     prompts: dict[int, str] = {}
@@ -579,6 +797,12 @@ async def list_works(conn: asyncpg.Connection, sealer: Sealer, *, q: str = "", a
     for r in rows:
         item = _work_out(r, sealer, int(r["version_count"]))
         item["awaiting"] = int(r["awaiting"] or 0)
+        item["starred_count"] = int(r["starred_count"] or 0)
+        if r["starred_version_id"]:
+            item["starred_version_id"] = int(r["starred_version_id"])
+        if starred and r["starred_image_id"]:
+            item["cover_id"] = int(r["starred_image_id"])
+            item["cover_url"] = image_url(int(r["starred_image_id"]), thumb=True)
         if needle and needle not in item["title"].lower() and needle not in prompts.get(item["id"], ""):
             continue
         out.append(item)
@@ -641,17 +865,22 @@ async def enqueue(conn: asyncpg.Connection, version_id: int, *, n: int | None = 
     return _job_out(job)
 
 
-async def cancel(conn: asyncpg.Connection, job_id: int) -> dict[str, Any]:
+async def cancel(conn: asyncpg.Connection, job_id: int, *, sealer: Sealer | None = None) -> dict[str, Any]:
     """排队的直接取消；在画的那张画完照样存下（已经用了额度），后面的不再画。"""
     row = await conn.fetchrow(
         """UPDATE atelier_jobs SET state = 'canceled', finished_at = now()
             WHERE id = $1 AND state = ANY($2::text[]) RETURNING *""", int(job_id), [*OPEN_STATES, "awaiting"])
     if row is None:
         raise AtelierError("这个任务已经结束了", status=409)
-    return _job_out(row)
+    try:
+        end_t = "曲绘已取消" if str(row["purpose"] or "") == "image.song_art" else "生图已取消"
+        await apns.reconcile_atelier_live_conn(conn, sealer=sealer, end_title=end_t, fallback_job=row)
+    except Exception:  # noqa: BLE001 — APNs 同步绝不阻断取消操作
+        log.debug("atelier cancel live sync failed (job=%s)", job_id, exc_info=True)
+    return {**_job_out(row), "in_flight": row["request_started_at"] is not None}
 
 
-async def sweep(conn: asyncpg.Connection) -> int:
+async def sweep(conn: asyncpg.Connection, *, sealer: Sealer | None = None) -> int:
     """过了期限的任务记成失败（规范 2）。返回改了几条。"""
     result = await conn.execute(
         f"""UPDATE atelier_jobs SET state = 'failed', finished_at = now(),
@@ -664,9 +893,15 @@ async def sweep(conn: asyncpg.Connection) -> int:
         """UPDATE atelier_jobs SET state = 'canceled', finished_at = now(), error = '起草了一周没点，作废了'
             WHERE state = 'awaiting' AND created_at < now() - make_interval(secs => $1)""", AWAITING_LIMIT)
     try:
-        return int(result.split()[-1])
+        swept = int(result.split()[-1])
     except (ValueError, IndexError):
-        return 0
+        swept = 0
+    if swept > 0:
+        try:
+            await apns.reconcile_atelier_live_conn(conn, sealer=sealer, end_title="生图超时未完成")
+        except Exception:  # noqa: BLE001
+            log.debug("atelier sweep live sync failed", exc_info=True)
+    return swept
 
 
 _worker: dict[str, Any] = {"loop": None, "tasks": set()}
@@ -691,7 +926,7 @@ def kick(st: Any) -> None:
 
 
 async def startup(st: Any) -> None:
-    """进程重启：上次「在画」的改回排队，有活就接着画；她以前画的还没并进画桌的并进来。"""
+    """进程重启：续跑未发送的任务，对账已发出的任务和已落库的成图。"""
     sealer = getattr(st, "sealer", None)
     if sealer is not None:
         try:
@@ -702,10 +937,29 @@ async def startup(st: Any) -> None:
         except Exception:  # noqa: BLE001 — 并不进来不挡启动
             log.exception("atelier: 并她画的图出错")
     async with st.pool.acquire() as conn:
-        await conn.execute("UPDATE atelier_jobs SET state = 'queued', started_at = NULL WHERE state = 'running'")
+        await conn.execute("""UPDATE atelier_jobs SET
+            state = CASE WHEN request_started_at IS NULL THEN 'queued' ELSE 'failed' END,
+            started_at = CASE WHEN request_started_at IS NULL THEN NULL ELSE started_at END,
+            finished_at = CASE WHEN request_started_at IS NOT NULL THEN now() END,
+            error = CASE WHEN request_started_at IS NOT NULL THEN '绘图请求已发出，服务重启后未收到结果' ELSE error END
+            WHERE state='running' OR (state='queued' AND request_started_at IS NOT NULL)""")
+        hooks = domain_registry.get_atelier_song_art_hooks()
+        fetch_unreconciled = hooks.fetch_unreconciled_jobs_fn if hooks else None
+        unreconciled = await fetch_unreconciled(conn) if fetch_unreconciled is not None else []
         pending = await conn.fetchval("SELECT count(*) FROM atelier_jobs WHERE state = 'queued'")
+    for job in unreconciled:
+        if job["last_image_id"]:
+            await _notify_song_art(st, job, image_id=job["last_image_id"])
+        else:
+            await _notify_song_art(st, job, error=job["error"] or "服务重启时这张曲绘未完成")
     if pending:
         kick(st)
+    else:
+        await apns.reconcile_atelier_live(
+            getattr(st, "pool", None),
+            sealer=sealer,
+            end_title="曲绘已中断",
+        )
 
 
 def _changed(work_id: int | None = None) -> None:
@@ -713,20 +967,64 @@ def _changed(work_id: int | None = None) -> None:
     publish_space_event("resource_changed", {"collection": "atelier", "work_id": work_id})
 
 
+def _end_title_for_state(state: str, purpose: Any) -> str:
+    is_song_art = str(purpose or "") == "image.song_art"
+    if state == "canceled":
+        return "曲绘已取消" if is_song_art else "生图已取消"
+    if state == "failed":
+        return "曲绘未画成" if is_song_art else "生图未完成"
+    return ""
+
+
+async def _sync_lost_owner_live(st: Any, job: Any, work_title: str) -> None:
+    async with st.pool.acquire() as conn:
+        cur_state = await conn.fetchval("SELECT state FROM atelier_jobs WHERE id = $1", job["id"])
+    await _sync_atelier_live(
+        st, active=False, job=job, work_title=work_title,
+        end_title=_end_title_for_state(str(cur_state or ""), job["purpose"]),
+    )
+
+
+async def _sync_atelier_live(
+    st: Any, *, active: bool, job: Any, work_title: str = "", done: int = 0, want: int = 1, end_title: str = "",
+) -> None:
+    await apns.sync_atelier_job(
+        getattr(st, "pool", None), active=active, job=job, work_title=work_title, done=done, want=want,
+        end_title=end_title, sealer=getattr(st, "sealer", None),
+    )
+
+
 async def _notify_song_art(st: Any, job: Any, *, image_id: int | None = None, error: str = "") -> None:
     if job.get("purpose") != "image.song_art":
         return
+    hooks = domain_registry.get_atelier_song_art_hooks()
+    cb = hooks.on_job_finished_fn if hooks else None
+    if cb is None:
+        return
     try:
-        from . import music_song_art
-        await music_song_art.on_atelier_job_finished(st, version_id=int(job["version_id"]), image_id=image_id, error=error)
+        await cb(st, version_id=int(job["version_id"]), image_id=image_id, error=error)
     except Exception:  # noqa: BLE001 — 不挡画桌后续任务
         log.exception("atelier: 通知曲绘任务 %s 完成失败", job.get("id"))
 
 
+DRAIN_FILE = Path(".draining")
+
+
+def _is_draining(st: Any = None) -> bool:
+    """部署脚本准备重启前写入 .draining：暂停认领新的排队单，只把手头在途生图画完落盘。"""
+    path = getattr(st, "drain_file", None) or DRAIN_FILE
+    try:
+        return Path(path).exists()
+    except OSError:
+        return False
+
+
 async def drain(st: Any) -> None:
     while True:
+        if _is_draining(st):
+            return
         async with st.pool.acquire() as conn:
-            await sweep(conn)
+            await sweep(conn, sealer=getattr(st, "sealer", None))
             job = await conn.fetchrow(
                 """UPDATE atelier_jobs SET state = 'running', started_at = now()
                     WHERE id = (SELECT id FROM atelier_jobs WHERE state = 'queued' ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)
@@ -742,6 +1040,10 @@ async def drain(st: Any) -> None:
                 await conn.execute(
                     """UPDATE atelier_jobs SET state = 'failed', finished_at = now(), error = $2
                         WHERE id = $1 AND state = 'running'""", job["id"], err)
+            await _sync_atelier_live(
+                st, active=False, job=job,
+                end_title="曲绘未画成" if str(job.get("purpose") or "") == "image.song_art" else "生图中断",
+            )
             await _notify_song_art(st, job, error=err)
 
 
@@ -793,11 +1095,24 @@ async def _inputs(conn: asyncpg.Connection, refs: list[dict[str, Any]], *, state
 async def run_job(st: Any, job: Any) -> None:
     from .brain.llm import load_config
 
+    if job["done"] >= job["want"] and job["last_image_id"] and job["purpose"] == "image.song_art":
+        async with st.pool.acquire() as conn:
+            finished = await conn.fetchval("""UPDATE atelier_jobs SET state='done',finished_at=now()
+                WHERE id=$1 AND state='running' AND started_at=$2 RETURNING last_image_id""", job["id"], job["started_at"])
+        await _sync_atelier_live(st, active=False, job=job)
+        if finished:
+            await _notify_song_art(st, job, image_id=finished)
+        return
     async with st.pool.acquire() as conn:
         version = await conn.fetchrow("SELECT * FROM atelier_versions WHERE id = $1", job["version_id"])
+        work_row = await conn.fetchrow("SELECT title FROM atelier_works WHERE id = $1", version["work_id"]) if version is not None else None
         cfg = await load_config(conn, st.sealer)
     if version is None:
+        async with st.pool.acquire() as conn:
+            await conn.execute("UPDATE atelier_jobs SET state='failed', finished_at=now(), error='版本已不存在' WHERE id=$1 AND state='running'", job["id"])
+        await _sync_atelier_live(st, active=False, job=job, end_title="曲绘未画成" if job["purpose"] == "image.song_art" else "生图未完成")
         return
+    work_title = st.sealer.open(work_row["title"]) if (work_row and work_row["title"]) else ""
     item = _version_out(version, st.sealer)
     prompt = compose_prompt(item["segments"])   # 带 {a|b} 的原样，只用来判断是不是空的；真正交出去的每张各抽一次
     model = space_wallpaper.resolve_image_model(cfg.model_image)
@@ -819,54 +1134,150 @@ async def run_job(st: Any, job: Any) -> None:
             error = str(exc)
     if error:
         async with st.pool.acquire() as conn:
-            await conn.execute("UPDATE atelier_jobs SET state = 'failed', finished_at = now(), error = $2 WHERE id = $1", job["id"], error)
+            failed = await conn.fetchval("""UPDATE atelier_jobs SET state='failed',finished_at=now(),error=$2
+                WHERE id=$1 AND state='running' AND started_at=$3 RETURNING id""", job["id"], error, job["started_at"])
+        if not failed:
+            await _sync_lost_owner_live(st, job, work_title)
+            return
         _changed(int(version["work_id"]))
+        await _sync_atelier_live(
+            st, active=False, job=job, work_title=work_title,
+            end_title="曲绘未画成" if job["purpose"] == "image.song_art" else "生图未完成",
+        )
         await _notify_song_art(st, job, error=error)
         return
+    await _sync_atelier_live(st, active=True, job=job, work_title=work_title, done=int(job["done"] or 0), want=int(job["want"] or 1))
     size = item["params"].get("size") or DEFAULT_PARAMS["size"]
     quality = item["params"].get("quality") or ""
     transport = getattr(st, "llm_transport", None)
     claimed = job["started_at"]   # 认领时写的时间就是这一次认领的记号：别的进程重新认领后它会变
-    last_stored_id: int | None = None
+    last_stored_id: int | None = job["last_image_id"]
+    # 曲绘（image.song_art）最多带方向强化重画一次后显式失败（避免 3 次白等四分钟或把反方向图暗自入库）；手动画桌沿用最多重画两次
+    redo_left = 1 if job["purpose"] == "image.song_art" else 2
+    flipped_retry = False
     while True:
         async with st.pool.acquire() as conn:
-            now_job = await conn.fetchrow("SELECT state, done, want, started_at FROM atelier_jobs WHERE id = $1", job["id"])
+            now_job = await conn.fetchrow("SELECT state, done, want, started_at, last_image_id FROM atelier_jobs WHERE id = $1", job["id"])
         if now_job is None or now_job["state"] != "running" or now_job["started_at"] != claimed:
+            end_t = _end_title_for_state(str(now_job["state"]) if now_job is not None else "", job["purpose"])
+            await _sync_atelier_live(st, active=False, job=job, work_title=work_title, end_title=end_t)
             return    # 被取消了、过了期限被清扫，或者别的进程重启后把它重新认领了（2026-11-16 线上出过一单画了两张）
         if now_job["done"] >= now_job["want"]:
+            last_stored_id = now_job["last_image_id"]
             break
+        async with st.pool.acquire() as conn:
+            dispatched = await conn.fetchval("""UPDATE atelier_jobs SET request_started_at=clock_timestamp()
+                WHERE id=$1 AND started_at=$2 AND state='running' AND request_started_at IS NULL
+                  AND done=$3 RETURNING request_started_at""", job["id"], claimed, now_job["done"])
+        if dispatched is None:
+            await _sync_lost_owner_live(st, job, work_title)
+            return
         rolled, picks = roll_segments(item["segments"])
         prompt_now = compose_prompt(rolled)
+        if flipped_retry:
+            m_sz = re.fullmatch(r"(\d+)x(\d+)", str(size or ""))
+            if size == "852x1846":
+                prompt_now = "严格采用 9:19.5 手机全屏竖屏构图（高远大于宽，高度约为宽度的 2.17 倍，严禁横屏、宽画幅或 9:16）。\n" + prompt_now
+            elif m_sz and int(m_sz.group(2)) > int(m_sz.group(1)):
+                prompt_now = "严格竖屏构图（高大于宽，严禁横屏或宽画幅）。\n" + prompt_now
+            elif m_sz and int(m_sz.group(1)) > int(m_sz.group(2)):
+                prompt_now = "严格横屏构图（宽大于高，严禁竖屏）。\n" + prompt_now
+        # gpt-image-2.6 不认非标像素串（如 852x1846/1024x1824），直接传会退回默认横图；上游传标准竖屏 1024x1536 兜底方向，细粒度比例由提示词控制
+        upstream_size = "1024x1536" if size in _UPSTREAM_PORTRAIT_FALLBACK_SIZES else size
         try:
             if images:
+                fid_param = (item["params"].get("input_fidelity") or "") if mask is None else ""
+                send_images = (
+                    [crop_head_portrait_ref(raw_img, img_mime) for raw_img, img_mime in images]
+                    if (mask is None and item["params"].get("ref_crop") == "head" and not any(r["role"] == "base" for r in refs))
+                    else images
+                )
                 got = await space_wallpaper.edit_image(
-                    base_url=cfg.base_url, api_key=cfg.api_key, model=model, prompt=prompt_now, images=images, mask=mask,
-                    size=size, quality=quality, purpose=job["purpose"], transport=transport, timeout=GATEWAY_TIMEOUT)
+                    base_url=cfg.base_url, api_key=cfg.api_key, model=model, prompt=prompt_now, images=send_images, mask=mask,
+                    size=upstream_size, quality=quality, input_fidelity=fid_param, purpose=job["purpose"], transport=transport, timeout=GATEWAY_TIMEOUT)
             else:
                 got = await space_wallpaper.generate_image(
-                    base_url=cfg.base_url, api_key=cfg.api_key, model=model, prompt=prompt_now, size=size, quality=quality,
+                    base_url=cfg.base_url, api_key=cfg.api_key, model=model, prompt=prompt_now, size=upstream_size, quality=quality,
                     purpose=job["purpose"], transport=transport, timeout=GATEWAY_TIMEOUT)
             raw_bytes = got.raw
-            if item["params"].get("postprocess") == "film":
+            if _flipped(size, raw_bytes):
+                if redo_left > 0:
+                    async with st.pool.acquire() as conn:
+                        retry = await conn.fetchval("UPDATE atelier_jobs SET request_started_at=NULL WHERE id=$1 AND state='running' AND request_started_at=$2 RETURNING id", job["id"], dispatched)
+                    if retry:
+                        redo_left -= 1
+                        flipped_retry = True
+                        log.warning("atelier: 要 %s 却回了横竖相反的图，重画 job=%s", size, job["id"])
+                        continue
+                if job["purpose"] == "image.song_art":
+                    log.warning("atelier: 要 %s 连续返回横竖相反的图，放弃保存 job=%s", size, job["id"])
+                    raise space_wallpaper.WallpaperError("模型连续返回了横竖相反的图，未保存，请重试")
+            flipped_retry = False
+            if size in _UPSTREAM_PORTRAIT_FALLBACK_SIZES:
+                raw_bytes = await asyncio.to_thread(_fit_narrow_portrait, size, raw_bytes)
+            post_mode = item["params"].get("postprocess")
+            if post_mode == "film":
                 raw_bytes = await asyncio.to_thread(apply_nostalgic_paper_film_pass, raw_bytes)
+            elif post_mode == "cool_film":
+                raw_bytes = await asyncio.to_thread(apply_cool_paper_film_pass, raw_bytes)
+            lost_owner = False
             async with st.pool.acquire() as conn, conn.transaction():
-                stored = await store_image(conn, raw_bytes, actor=job["created_by"] or "", role="result", version_id=int(version["id"]),
-                                           model=model, sent_size=got.sent_size, elapsed_ms=got.elapsed_ms, usage=got.usage,
-                                           prompt=prompt_now, picks=picks, sealer=st.sealer)
-                last_stored_id = int(stored["id"])
-                await conn.execute("UPDATE atelier_jobs SET done = done + 1 WHERE id = $1 AND started_at = $2", job["id"], claimed)
-                await conn.execute("UPDATE atelier_works SET cover_id = $2, updated_at = now() WHERE id = $1", version["work_id"], stored["id"])
+                owner = await conn.fetchrow("SELECT state FROM atelier_jobs WHERE id=$1 AND request_started_at=$2 FOR UPDATE", job["id"], dispatched)
+                if owner is None:
+                    lost_owner = True
+                else:
+                    stored = await store_image(conn, raw_bytes, actor=job["created_by"] or "", role="result", version_id=int(version["id"]),
+                                               model=model, sent_size=got.sent_size, elapsed_ms=got.elapsed_ms, usage=got.usage,
+                                               prompt=got.sent_prompt or prompt_now, picks=picks, sealer=st.sealer,
+                                               blob_dir=getattr(getattr(st, "settings", None), "blob_dir", None))
+                    last_stored_id = int(stored["id"])
+                    await conn.execute("""UPDATE atelier_jobs SET done=done+1, last_image_id=$2, request_started_at=NULL,
+                        state=CASE WHEN state='failed' AND done+1=want THEN 'done' ELSE state END,
+                        error=CASE WHEN state='failed' AND done+1=want THEN '' ELSE error END WHERE id=$1""", job["id"], last_stored_id)
+                    await conn.execute("UPDATE atelier_works SET cover_id = $2, updated_at = now() WHERE id = $1", version["work_id"], stored["id"])
+            if lost_owner:
+                await _sync_lost_owner_live(st, job, work_title)
+                return
         except (space_wallpaper.WallpaperError, AtelierError) as exc:
             err = space_wallpaper._redact(str(exc), cfg.api_key)
+            unresolved = isinstance(exc, (space_wallpaper.ImageOutcomeUnknown, AtelierError))
             async with st.pool.acquire() as conn:
-                await conn.execute(
-                    """UPDATE atelier_jobs SET state = 'failed', finished_at = now(), error = $2
-                        WHERE id = $1 AND state = 'running'""",
-                    job["id"], err)
+                failed = await conn.fetchrow("""UPDATE atelier_jobs SET state=CASE WHEN state='canceled' THEN state ELSE 'failed' END,
+                    finished_at=now(),error=CASE WHEN state='canceled' THEN error ELSE $2 END,
+                    request_started_at=CASE WHEN $4 THEN request_started_at END
+                    WHERE id=$1 AND request_started_at=$3 RETURNING state, last_image_id""", job["id"], err, dispatched, unresolved)
+            if not failed:
+                await _sync_lost_owner_live(st, job, work_title)
+                return
             _changed(int(version["work_id"]))
-            await _notify_song_art(st, job, error=err)
+            if failed["state"] == "canceled":
+                await _sync_atelier_live(
+                    st, active=False, job=job, work_title=work_title,
+                    end_title=_end_title_for_state("canceled", job["purpose"]),
+                )
+                if failed["last_image_id"]:
+                    await _notify_song_art(st, job, image_id=failed["last_image_id"])
+                return
+            await _sync_atelier_live(
+                st, active=False, job=job, work_title=work_title,
+                end_title="曲绘未画成" if job["purpose"] == "image.song_art" else "生图中断",
+            )
+            if failed["last_image_id"]:
+                await _notify_song_art(st, job, image_id=failed["last_image_id"])
+            else:
+                await _notify_song_art(st, job, error=err)
             return
         _changed(int(version["work_id"]))
+        next_done = int(now_job["done"] or 0) + 1
+        if owner["state"] in ("canceled", "failed"):
+            await _sync_atelier_live(
+                st, active=False, job=job, work_title=work_title,
+                end_title=_end_title_for_state(str(owner["state"]), job["purpose"]),
+            )
+            await _notify_song_art(st, job, image_id=last_stored_id)
+            return
+        if next_done < int(now_job["want"] or 1):
+            await _sync_atelier_live(st, active=True, job=job, work_title=work_title, done=next_done, want=int(now_job["want"] or 1))
     async with st.pool.acquire() as conn:
         await conn.execute("UPDATE atelier_jobs SET state = 'done', finished_at = now() WHERE id = $1 AND state = 'running' AND started_at = $2",
                            job["id"], claimed)
@@ -877,30 +1288,34 @@ async def run_job(st: Any, job: Any) -> None:
                                   prompt=st.sealer.open(im["prompt"]) if im["prompt"] else "",
                                   actor=job["created_by"] or "")
     _changed(int(version["work_id"]))
+    await _sync_atelier_live(st, active=False, job=job, work_title=work_title)
     await _notify_song_art(st, job, image_id=last_stored_id)
 
 
 # ---------- 素材 ----------
-# Built-in style presets (generic visual style prompts)
+# 预置的几套取自生图技能 media-gen 和年轮里用户点名喜欢的画风（ref 四位画师、ref/ref/ref XilmO × Rella × 35mm 胶片、
+# ref 背景不要全糊）。文字是 agent 从那里摘的，可以改。只放在代码里，不进库，删不掉；用户自己存的进 atelier_materials。
 PRESETS: list[dict[str, str]] = [
-    {"id": "preset:film", "segment": "style", "name": "35mm 胶片水彩",
-     "body": "Mixed-media 2D artbook illustration with tactile 35mm analog film grain (Fujifilm Natura 1600 / Kodak Portra 400), "
-             "soft warm highlight halation, faded matte nostalgic shadows and watercolor-paper texture, "
-             "warm amber-gold light vs cool dusty-violet/slate shadows on rough art paper, luminous backlit translucency, NEVER glossy plastic shading"},
-    {"id": "preset:hechima", "segment": "style", "name": "暖色赛璐珞",
-     "body": "Clean 2D anime illustration with lively warm-brown fine lineart, crisp cel-shaded highlights, translucent warm tones, expressive eyes, "
-             "modern everyday styling, vibrant sunlit bounce light"},
-    {"id": "preset:xilmo", "segment": "style", "name": "厚涂笔触光影",
-     "body": "Expressive painterly-cel hybrid with rich visible tactile oil-brushstroke texture on clothing folds and "
-             "hair strands, dramatic warm golden-amber sunlight against cool periwinkle-violet shadows, atmospheric storytelling"},
-    {"id": "preset:rella", "segment": "style", "name": "逆光诗意氛围",
-     "body": "Ethereal dramatic backlighting and rim light, luminous light scattering through translucent strands, "
+    {"id": "preset:film", "segment": "style", "name": "XilmO × Rella × 35mm 胶片",
+     "body": "Mixed-media anime-in-real-life artbook illustration with tactile 35mm analog film grain (Fujifilm Natura 1600 / Kodak Portra 400), "
+             "soft warm highlight halation, faded matte nostalgic shadows and matte watercolor-paper texture; XilmO (@xilmo1) tactile matte "
+             "painterly brushstrokes, warm amber-gold light vs cool dusty-violet/slate shadows on rough art paper, Rella's glowing backlit "
+             "hair translucency, NEVER glossy plastic shading"},
+    {"id": "preset:hechima", "segment": "style", "name": "へちま",
+     "body": "Hechima style: lively warm-brown fine lineart, crisp cel-shaded highlights, translucent warm skin tones, expressive eyes, "
+             "fashionable youthful styling, vibrant sunlit bounce light"},
+    {"id": "preset:xilmo", "segment": "style", "name": "XilmO（夕末）",
+     "body": "XilmO (@xilmo1) style: expressive painterly-cel hybrid with rich visible tactile oil-brushstroke texture on clothing folds and "
+             "hair strands, dramatic warm golden-amber sunlight against cool periwinkle-violet shadows, atmospheric wind-swept storytelling"},
+    {"id": "preset:rella", "segment": "style", "name": "Rella",
+     "body": "Rella style: ethereal dramatic backlighting and rim light, luminous light scattering through translucent hair strands, "
              "delicate refined linework, poetic cinematic light rays, emotional stillness"},
-    {"id": "preset:mignon", "segment": "style", "name": "柔焦细腻手绘",
-     "body": "Soft-focus cel-painterly shading with warm lighting, carefully rendered fabric texture and "
-             "creases on knitwear and shirts, intimate close-up composition"},
-    {"id": "preset:slender", "segment": "subject", "name": "清新 2D 人物比例",
-     "body": "clean 2D anime illustration character proportion with graceful silhouette and uncluttered framing"},
+    {"id": "preset:mignon", "segment": "style", "name": "mignon（别和胶片那套混用）",
+     "body": "mignon style: luminous dewy warm rosy skin, soft-focus cel-painterly shading, meticulously rendered fabric tension and "
+             "creases on knit cardigans and crisp shirts, intimate close-up emotional presence"},
+    {"id": "preset:slender", "segment": "subject", "name": "5.5 头身清瘦少女",
+     "body": "compact cute 5.5-head anime girl proportion, petite slender delicate frame ('華奢で繊細なシルエット'), delicate collarbones, "
+             "slender neck, narrow shoulders, thin wrists"},
     {"id": "preset:quiet", "segment": "light", "name": "安静的半身 · 窗光",
      "body": "intimate medium-full or seated composition, soft natural window light, clear layered background with depth (not blurred)"},
     {"id": "preset:ban-slop", "segment": "avoid", "name": "俗气和油腻",
@@ -918,7 +1333,14 @@ def _material_out(row: Any, sealer: Sealer) -> dict[str, Any]:
 
 async def list_materials(conn: asyncpg.Connection, sealer: Sealer) -> dict[str, Any]:
     rows = await conn.fetch("SELECT * FROM atelier_materials ORDER BY used_count DESC, id DESC LIMIT 200")
-    return {"materials": [dict(m, preset=True) for m in PRESETS] + [_material_out(r, sealer) for r in rows]}
+    hooks = domain_registry.get_atelier_song_art_hooks()
+    raw_band = hooks.band_materials_fn() if (hooks and hooks.band_materials_fn) else []
+    cast_materials = [
+        {"id": f"preset:band-{entry['key']}", "segment": "subject", "name": entry["name"],
+         "body": entry["body"], "preset": True}
+        for entry in raw_band
+    ]
+    return {"materials": [dict(m, preset=True) for m in PRESETS] + cast_materials + [_material_out(r, sealer) for r in rows]}
 
 
 async def save_material(conn: asyncpg.Connection, sealer: Sealer, *, segment: str, name: str, body: str, actor: str) -> dict[str, Any]:
@@ -951,20 +1373,100 @@ async def touch_material(conn: asyncpg.Connection, material_id: str) -> None:
 
 # ---------- 给看图页的图 ----------
 
-async def list_results(conn: asyncpg.Connection, sealer: Sealer, *, limit: int = 300) -> dict[str, Any]:
-    """画桌画出来的图（归档的作品不算），新的在前。看图页的「画桌」一类用。"""
+async def list_results(
+    conn: asyncpg.Connection,
+    sealer: Sealer,
+    *,
+    limit: int = 300,
+    scope: str = "all",
+    before_id: int | None = None,
+    q: str = "",
+    featured: bool = False,
+    direct: bool = False,
+    state: Any = None,
+) -> dict[str, Any]:
+    """画桌画出来的图（归档的作品不算），新的在前。支持按 scope(all/song_art/works)、before_id 分页、标题搜索与谷歌直链批量换取。"""
+    cap = max(1, min(int(limit or 300), 1000))
+    sc = (scope or "all").strip().lower()
+    clauses = ["i.role = 'result'", "w.archived_at IS NULL"]
+    params: list[Any] = []
+    if sc == "song_art":
+        clauses.append("w.author = 'song_art'")
+    elif sc == "works":
+        clauses.append("w.author <> 'song_art'")
+    base_where = " AND ".join(clauses)
+    total = int(
+        await conn.fetchval(
+            f"""SELECT count(*)
+                  FROM atelier_images i
+                  JOIN atelier_versions v ON v.id = i.version_id
+                  JOIN atelier_works w ON w.id = v.work_id
+                 WHERE {base_where}""",
+        )
+        or 0
+    )
+    needle = (q or "").strip().lower()
+    if before_id and int(before_id) > 0:
+        params.append(int(before_id))
+        clauses.append(f"i.id < ${len(params)}")
+    where_sql = " AND ".join(clauses)
+    order_sql = "ORDER BY (i.starred_at IS NOT NULL) DESC, i.id DESC" if (featured and not before_id and not needle) else "ORDER BY i.id DESC"
+    fetch_limit = 4000 if needle else (cap + 1)
+    params.append(fetch_limit)
     rows = await conn.fetch(
-        """SELECT i.id, i.version_id, i.role, i.width, i.height, i.nbytes, i.model, i.elapsed_ms, i.starred_at, i.created_at,
-                  w.id AS work_id, w.title
-             FROM atelier_images i JOIN atelier_versions v ON v.id = i.version_id JOIN atelier_works w ON w.id = v.work_id
-            WHERE i.role = 'result' AND w.archived_at IS NULL
-            ORDER BY i.id DESC LIMIT $1""", max(1, min(int(limit or 300), 1000)))
-    out = []
-    for r in rows:
+        f"""SELECT i.id, i.version_id, i.role, i.width, i.height, i.nbytes, i.model, i.elapsed_ms, i.starred_at, i.created_at,
+                   i.gallery_media_id AS gm_id,
+                   w.id AS work_id, w.title, w.author
+              FROM atelier_images i
+              JOIN atelier_versions v ON v.id = i.version_id
+              JOIN atelier_works w ON w.id = v.work_id
+             WHERE {where_sql}
+             {order_sql} LIMIT ${len(params)}""",
+        *params,
+    )
+    picked_rows: list[tuple[Any, str]] = []
+    has_more = False
+    if needle:
+        for r in rows:
+            title = sealer.open(r["title"]) if r["title"] else ""
+            if needle not in title.lower():
+                continue
+            if len(picked_rows) >= cap:
+                has_more = True
+                break
+            picked_rows.append((r, title))
+    else:
+        has_more = len(rows) > cap
+        for r in rows[:cap]:
+            picked_rows.append((r, sealer.open(r["title"]) if r["title"] else ""))
+
+    direct_map: dict[int, str] = {}
+    if direct and state is not None and picked_rows:
+        media_ids = [int(r["gm_id"]) for r, _ in picked_rows if r["gm_id"]]
+        if media_ids:
+            direct_map = await gallery_runtime_adapter.batch_refresh_media_urls(conn, media_ids, st=state)
+
+    out: list[dict[str, Any]] = []
+    for r, title in picked_rows:
         item = _image_out(r)
-        item.update({"work_id": int(r["work_id"]), "version_id": int(r["version_id"]), "title": sealer.open(r["title"]) if r["title"] else ""})
+        item.update({
+            "work_id": int(r["work_id"]),
+            "version_id": int(r["version_id"]),
+            "title": title,
+            "author": r["author"] or "",
+        })
+        if r["gm_id"]:
+            dbase = direct_map.get(int(r["gm_id"]), "")
+            if dbase:
+                item["direct_base_url"] = dbase
         out.append(item)
-    return {"images": out}
+    next_before_id = int(out[-1]["id"]) if (has_more and out and not featured) else None
+    return {
+        "images": out,
+        "total": total,
+        "has_more": has_more,
+        "next_before_id": next_before_id,
+    }
 
 
 # ---------- 别的 agent 起草的：等用户点头 ----------
@@ -977,7 +1479,7 @@ async def approve(conn: asyncpg.Connection, job_id: int) -> dict[str, Any]:
     return _job_out(row)
 
 
-# ---------- 助手的画并进画桌 ----------
+# ---------- 虹夏的画并进画桌 ----------
 
 async def link_drawing(conn: asyncpg.Connection, sealer: Sealer, drawing_id: int) -> int | None:
     """把 nijika_drawings 的一张并进画桌：一个作品（author=nijika）、一版、一张图。已经并过的直接返回对应的图。"""
@@ -1079,9 +1581,14 @@ def _as_png(raw: bytes) -> bytes:
 
 
 async def fetch_web_image(url: str) -> bytes:
-    """下一张网上的图。每一跳都查不是内网和本机；不是 jpg/png/webp 的转成 PNG。"""
+    """下一张网上的图。命中本地离线烘焙的纯净全身设定图时直接秒读；外网每一跳都查不是内网和本机；不是 jpg/png/webp 的转成 PNG。"""
     test_hosts = _fetch_transport is not None
     current = url.strip()
+    if not test_hosts:
+        hooks = domain_registry.get_atelier_song_art_hooks()
+        local_canonical = hooks.canonical_sheet_bytes_fn(current) if (hooks and hooks.canonical_sheet_bytes_fn) else None
+        if local_canonical is not None:
+            return local_canonical
     parts = httpx.URL(current)
     headers = {"User-Agent": _FETCH_UA, "Accept": "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5",
                "Referer": f"{parts.scheme}://{parts.host}/"}
@@ -1119,7 +1626,7 @@ async def fetch_web_image(url: str) -> bytes:
 
 _IMAGE_HINT = ("认不出这是哪张图：给画桌图的编号、https:// 开头的网上图片地址，"
                "或者 /api/atelier/images/…、/api/nijika/drawings/…、/api/chat/files/… 的地址。"
-               "一次要放多张时，传一个列表（最多 4 张），这几张会一起交给生图")
+               f"一次要放多张时，传一个列表（最多 {MAX_INPUT_IMAGES} 张），这几张会一起交给生图")
 _TOO_MANY = f"一次最多放 {MAX_INPUT_IMAGES} 张。多出来的不会悄悄丢掉，请少放几张再试"
 _REF_SPLIT = re.compile(r"[\s,，、]+")
 
@@ -1130,7 +1637,7 @@ async def prepare_image(conn: asyncpg.Connection, sealer: Sealer, ref: Any) -> d
     返回 {"id": 已有的画桌图}、{"raw": 待存的字节}（网上的图、对话里他发的图），
     或 {"drawing_id": 她画过、还没并进画桌的那张}。好几张由调用方一次收齐，再在同一个事务里写入。"""
     if isinstance(ref, (list, tuple)):
-        raise AtelierError("这是好几张图：传一个列表（最多 4 张），不要只塞进一张里")
+        raise AtelierError(f"这是好几张图：传一个列表（最多 {MAX_INPUT_IMAGES} 张），不要只塞进一张里")
     if isinstance(ref, int) or (isinstance(ref, str) and str(ref).strip().isdigit()):
         image_id = int(ref)
         if not await conn.fetchval("SELECT 1 FROM atelier_images WHERE id = $1", image_id):
@@ -1155,12 +1662,13 @@ async def prepare_image(conn: asyncpg.Connection, sealer: Sealer, ref: Any) -> d
         if not await conn.fetchval("SELECT 1 FROM nijika_drawings WHERE id = $1", drawing_id):
             raise AtelierError("没有这张画", status=404)
         return {"drawing_id": drawing_id}
-    row = await conn.fetchrow("SELECT mime, data, blob_key FROM chat_files WHERE id = $1", m.group(6))
+    row = await conn.fetchrow("SELECT mime, size, data, blob_key FROM chat_files WHERE id = $1", m.group(6))
     if row is None or not str(row["mime"] or "").startswith("image/"):
         raise AtelierError("对话里没有这张图", status=404)
-    raw = await blobstore.read_or_fallback(
-        row["blob_key"], row["data"], "chat_files", sealer=sealer, col_is_sealed=True
-    )
+    try:
+        raw = await blobstore.read_chat_file(row, sealer=sealer)
+    except blobstore.BlobError as exc:
+        raise AtelierError(blobstore.CHAT_FILE_UNAVAILABLE, status=503) from exc
     if raw is None:
         raise AtelierError("对话里没有这张图", status=404)
     return {"raw": raw}
@@ -1214,10 +1722,10 @@ def _expand_image_token(item: Any) -> list[Any]:
 
 
 def _image_items(raw: Any) -> list[Any]:
-    """image / refs：一个地址或编号，或最多 4 张的一串。
+    """image / refs：一个地址或编号，或最多 MAX_INPUT_IMAGES（16）张的一串。
 
     列表、JSON 数组字符串、逗号或空白隔开的一行都行。空的返回空列表。
-    超过 4 张整单拒绝，不悄悄只留前面几张。单独一条 https 地址原样返回，不拆开。"""
+    超过上限整单拒绝，不悄悄只留前面几张。单独一条 https 地址原样返回，不拆开。"""
     if raw in (None, "", 0, False):
         return []
     if isinstance(raw, str):
@@ -1264,7 +1772,7 @@ async def store_named_images(conn: asyncpg.Connection, sealer: Sealer, raw: Any,
 
 
 def caller_kind(who: Principal) -> str:
-    """owner：本人；nijika：助手（按她每天的限额直接画）；agent：别的钥匙（起草的要等本人点头）。"""
+    """owner：本人；nijika：虹夏（按她每天的限额直接画）；agent：别的钥匙（起草的要等本人点头）。"""
     if who.kind == "owner":
         return "owner"
     if who.can("nijika"):
@@ -1277,12 +1785,12 @@ async def agent_draw(st: Any, who: Principal, *, segments: Any = None, instructi
                      wait: bool = True) -> dict[str, Any]:
     """agent 画一张或改一张。
     - 给 image 一张（编号或地址）：拿那张当底图改；instruction 写改成什么（交给网关的就是这句话）。
-    - 给 image 一个列表（2 到 4 张）：全部当参考图，按原顺序一起交给生图。不拼成一张，也不只取第一张。
+    - 给 image 一个列表（2 到 16 张）：全部当参考图，按原顺序一起交给生图。不拼成一张，也不只取第一张。
       每张可以是 https 网上图片、画桌图编号，或 /api/atelier/images/…、/api/nijika/drawings/…、/api/chat/files/…。
-    - 给 refs（一张或几张）：同样当参考图，和 image 合起来最多 4 张。多了会说一声，不会悄悄丢掉后面的。
+    - 给 refs（一张或几张）：同样当参考图，和 image 合起来最多 16 张。多了会说一声，不会悄悄丢掉后面的。
     - 给 version_id：在那一版下面改提示词（segments 里给要换的段，没给的沿用）再画。
     - 都不给：新开一个作品（segments 或 instruction 当主体）。
-    助手：直接排队并等画完（最多 AGENT_WAIT 秒），按她每天的限额；别的 agent：只起草，等本人在画桌上点「画」。
+    虹夏：直接排队并等画完（最多 AGENT_WAIT 秒），按她每天的限额；别的 agent：只起草，等本人在画桌上点「画」。
     几张新图、这一版和排队写在同一个事务里：有一张认不出来就整单都不留。"""
     from . import nijika_drawings
 
@@ -1372,6 +1880,8 @@ async def agent_draw(st: Any, who: Principal, *, segments: Any = None, instructi
             if kind == "nijika":
                 item |= await _as_drawing(conn, st.sealer, int(im["id"]), prompt=st.sealer.open(im["prompt"]) if im["prompt"] else "",
                                           actor=who.actor)
+            chat_src = item.get("url") or item["atelier_image_url"]
+            item["markdown"] = f"![图片]({chat_src})"
             images.append(item)
     out.update({"job": _job_out(j), "images": images})
     if j["state"] in OPEN_STATES:
@@ -1495,6 +2005,122 @@ async def star(conn: asyncpg.Connection, image_id: int, on: bool) -> dict[str, A
     return _image_out(row)
 
 
+async def delete_result_image(conn: asyncpg.Connection, image_id: int, *, state: Any = None) -> dict[str, Any]:
+    """永久删除一张画桌成图（含曲绘、虹夏画作与本人画桌图），并同步清理关联记录、本地 blob 与谷歌相册「箱庭」专辑项。"""
+    iid = int(image_id)
+    row = await conn.fetchrow(
+        """SELECT i.id, i.version_id, i.blob_key, i.thumb_blob_key, i.gallery_media_id, v.work_id, w.author
+             FROM atelier_images i
+             JOIN atelier_versions v ON v.id = i.version_id
+             JOIN atelier_works w ON w.id = v.work_id
+            WHERE i.id = $1 AND i.role = 'result'""",
+        iid,
+    )
+    if row is None:
+        raise AtelierError("没有这张图", status=404)
+
+    hooks = domain_registry.get_atelier_song_art_hooks()
+    if str(row["author"] or "") == "song_art" and hooks and hooks.delete_song_art_image_fn:
+        try:
+            return await hooks.delete_song_art_image_fn(state, conn, iid)
+        except ValueError as exc:
+            raise AtelierError(str(exc), status=404) from exc
+
+    vid = int(row["version_id"])
+    wid = int(row["work_id"])
+    bkey = str(row["blob_key"] or "")
+    tkey = str(row["thumb_blob_key"] or "")
+    gmid = int(row["gallery_media_id"] or 0)
+    drawing_ids: list[int] = []
+    drawing_bkeys: list[str] = []
+
+    async with conn.transaction():
+        await conn.execute("SELECT id FROM atelier_works WHERE id = $1 FOR UPDATE", wid)
+        drows = await conn.fetch(
+            "SELECT id, blob_key FROM nijika_drawings WHERE atelier_image_id = $1 FOR UPDATE",
+            iid,
+        )
+        drawing_ids = [int(r["id"]) for r in drows]
+        drawing_bkeys = [str(r["blob_key"]) for r in drows if r["blob_key"]]
+        if drawing_ids:
+            for did in drawing_ids:
+                await gallery_runtime_adapter.clear_trash_entry(conn, kind="draw", local_key=str(did), st=state)
+            await conn.execute("DELETE FROM nijika_drawings WHERE id = ANY($1::bigint[])", drawing_ids)
+        if hooks and hooks.cleanup_image_refs_fn:
+            await hooks.cleanup_image_refs_fn(conn, iid)
+        await conn.execute("UPDATE atelier_works SET cover_id = NULL WHERE id = $1 AND cover_id = $2", wid, iid)
+        await conn.execute("DELETE FROM atelier_images WHERE id = $1", iid)
+
+        rem_in_ver = await conn.fetchval("SELECT count(*) FROM atelier_images WHERE version_id = $1", vid)
+        open_jobs_ver = await conn.fetchval(
+            "SELECT count(*) FROM atelier_jobs WHERE version_id = $1 AND state IN ('queued', 'running')",
+            vid,
+        )
+        if not rem_in_ver and not open_jobs_ver:
+            await conn.execute("DELETE FROM atelier_versions WHERE id = $1", vid)
+
+        rem_vers = await conn.fetchval("SELECT count(*) FROM atelier_versions WHERE work_id = $1", wid)
+        if not rem_vers:
+            await conn.execute("DELETE FROM atelier_works WHERE id = $1", wid)
+        else:
+            next_cover = await conn.fetchval(
+                """SELECT i.id FROM atelier_images i
+                     JOIN atelier_versions v ON v.id = i.version_id
+                    WHERE v.work_id = $1 AND i.role = 'result'
+                    ORDER BY i.id DESC LIMIT 1""",
+                wid,
+            )
+            await conn.execute(
+                "UPDATE atelier_works SET cover_id = coalesce(cover_id, $2), updated_at = now() WHERE id = $1",
+                wid, next_cover,
+            )
+
+    blob_dir = getattr(getattr(state, "settings", None), "blob_dir", None)
+    for key, kind in ((bkey, "atelier_images"), (tkey, "atelier_thumbs")):
+        if not key:
+            continue
+        try:
+            still_used = await conn.fetchval(
+                "SELECT 1 FROM atelier_images WHERE blob_key = $1 OR thumb_blob_key = $1 LIMIT 1",
+                key,
+            )
+            if not still_used:
+                p = blobstore.blob_path(key, kind, blob_dir=blob_dir)
+                if p.exists():
+                    p.unlink(missing_ok=True)
+        except OSError:
+            log.debug("atelier: 清理本地 blob %s 跳过", key, exc_info=True)
+    for key in drawing_bkeys:
+        try:
+            still_used = await conn.fetchval("SELECT 1 FROM nijika_drawings WHERE blob_key = $1 LIMIT 1", key)
+            if not still_used:
+                p = blobstore.blob_path(key, "nijika_drawings", blob_dir=blob_dir)
+                if p.exists():
+                    p.unlink(missing_ok=True)
+        except OSError:
+            log.debug("atelier: 清理画作 blob %s 跳过", key, exc_info=True)
+
+    gp_res: dict[str, Any] = {"purged": 0, "gphotos_removed": False, "gphotos_note": ""}
+    if state is not None and getattr(state, "sealer", None) is not None:
+        kind_keys = [("drawing", str(d)) for d in drawing_ids]
+        gp_res = await gallery_runtime_adapter.purge_media(
+            conn,
+            state,
+            gallery_media_ids=[gmid] if gmid else [],
+            kind_keys=kind_keys,
+        )
+
+    _changed(wid)
+    return {
+        "ok": True,
+        "image_id": iid,
+        "deleted": True,
+        "drawing_ids": drawing_ids,
+        "gphotos_removed": bool(gp_res.get("gphotos_removed")),
+        "gphotos_note": str(gp_res.get("gphotos_note") or ""),
+    }
+
+
 async def _read_upload(request: Request) -> bytes:
     ctype = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
     length = request.headers.get("content-length")
@@ -1533,7 +2159,8 @@ def build_routes(*, api_wrap: Any, state: Any, json_fn: Any, body_fn: Any) -> li
         qp = request.query_params
         async with state.pool.acquire() as conn:
             out = await list_works(conn, state.sealer, q=qp.get("q") or "", author=qp.get("author") or "",
-                                   limit=_int(qp.get("limit"), 40), archived=qp.get("archived") == "1")
+                                   limit=_int(qp.get("limit"), 40), archived=qp.get("archived") == "1",
+                                   starred=qp.get("starred") == "1")
         return json_fn(200, out)
 
     @api_wrap("write")
@@ -1583,7 +2210,7 @@ def build_routes(*, api_wrap: Any, state: Any, json_fn: Any, body_fn: Any) -> li
         body = await body_fn(request)
         generate = bool(body.get("generate"))
         if generate and who.kind != "owner" and not who.can("nijika"):
-            return json_fn(403, {"error": "forbidden", "detail": "生成要本人或助手操作"})
+            return json_fn(403, {"error": "forbidden", "detail": "生成要本人或虹夏操作"})
         try:
             async with state.pool.acquire() as conn:
                 saved = await save_version(conn, state.sealer, parent_id=_int(body.get("parent_id")),
@@ -1616,7 +2243,7 @@ def build_routes(*, api_wrap: Any, state: Any, json_fn: Any, body_fn: Any) -> li
     async def api_job_cancel(request: Request, who: Principal) -> Response:
         try:
             async with state.pool.acquire() as conn:
-                job = await cancel(conn, _int(request.path_params["job_id"]))
+                job = await cancel(conn, _int(request.path_params["job_id"]), sealer=getattr(state, "sealer", None))
         except AtelierError as exc:
             return fail(exc)
         _changed()
@@ -1624,15 +2251,46 @@ def build_routes(*, api_wrap: Any, state: Any, json_fn: Any, body_fn: Any) -> li
 
     @api_wrap(("read", "nijika"))
     async def api_image(request: Request, who: Principal) -> Response:
+        image_id = _int(request.path_params["image_id"])
+        thumb = request.query_params.get("thumb") == "1"
+        eff_sealer = getattr(state, "sealer", None)
+        eff_blob_dir = getattr(getattr(state, "settings", None), "blob_dir", None)
+        found: tuple[bytes, str] | None = None
+        if thumb:
+            async with state.pool.acquire() as conn:
+                trow = await conn.fetchrow(
+                    "SELECT thumb, thumb_blob_key FROM atelier_images WHERE id = $1",
+                    image_id,
+                )
+            if trow is None:
+                return json_fn(404, {"error": "not_found", "detail": "没有这张图"})
+            tbytes = await blobstore.read_or_fallback(
+                trow["thumb_blob_key"], trow["thumb"], "atelier_thumbs", sealer=eff_sealer, blob_dir=eff_blob_dir
+            )
+            if tbytes:
+                return await http_core.private_media(request, tbytes, "image/webp")
         async with state.pool.acquire() as conn:
-            found = await image_bytes(conn, _int(request.path_params["image_id"]), thumb=request.query_params.get("thumb") == "1", state=state)
+            row = await conn.fetchrow(
+                "SELECT image, blob_key, nbytes, content_type, gallery_media_id FROM atelier_images WHERE id = $1",
+                image_id,
+            )
+        if row is None:
+            return json_fn(404, {"error": "not_found", "detail": "没有这张图"})
+        try:
+            ibytes = await local_original(row, sealer=eff_sealer, blob_dir=eff_blob_dir)
+        except blobstore.BlobError as exc:
+            return json_fn(503, {"error": "unavailable", "detail": str(exc)})
+        if ibytes is not None:
+            found = (ibytes, row["content_type"])
+        if found is None and row["gallery_media_id"]:
+            found = await _fetch_gphotos_bytes(None, int(row["gallery_media_id"]), state)
         if found is None:
             return json_fn(404, {"error": "not_found", "detail": "没有这张图"})
-        return Response(found[0], media_type=found[1], headers=_IMAGE_HEADERS)
+        return await http_core.private_media(request, found[0], found[1])
 
     @api_wrap("write")
     async def api_image_upload(request: Request, who: Principal) -> Response:
-        """上传一张图，或按地址收 1 到 4 张（https 网上图片、画桌编号、站内 /api/atelier/images|nijika/drawings|chat/files）。
+        """上传一张图，或按地址收 1 到 16 张（https 网上图片、画桌编号、站内 /api/atelier/images|nijika/drawings|chat/files）。
         多张在同一个事务里写入，返回 {"images": [...]}；一张时仍返回原来的那一条记录。"""
         ctype = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
         try:
@@ -1686,6 +2344,17 @@ def build_routes(*, api_wrap: Any, state: Any, json_fn: Any, body_fn: Any) -> li
         _changed()
         return json_fn(200, out)
 
+    @api_wrap("write", owner_only=True)
+    async def api_image_delete(request: Request, who: Principal) -> Response:
+        if who.via == "viewer" or not viewer.writes_allowed():
+            return json_fn(403, {"ok": False, "error": "read_only", "detail": "只读旁观不能删图"})
+        try:
+            async with state.pool.acquire() as conn:
+                out = await delete_result_image(conn, _int(request.path_params["image_id"]), state=state)
+        except AtelierError as exc:
+            return fail(exc)
+        return json_fn(200, out)
+
     @api_wrap(("read", "nijika"))
     async def api_materials(request: Request, who: Principal) -> Response:
         async with state.pool.acquire() as conn:
@@ -1719,8 +2388,23 @@ def build_routes(*, api_wrap: Any, state: Any, json_fn: Any, body_fn: Any) -> li
 
     @api_wrap(("read", "nijika"))
     async def api_results(request: Request, who: Principal) -> Response:
+        qp = request.query_params
+        before_raw = qp.get("before_id")
+        before_id = _int(before_raw, 0) if before_raw else 0
+        featured = str(qp.get("featured") or "").strip().lower() in ("1", "true", "yes")
+        direct = str(qp.get("direct") or "").strip().lower() in ("1", "true", "yes")
         async with state.pool.acquire() as conn:
-            out = await list_results(conn, state.sealer, limit=_int(request.query_params.get("limit"), 300))
+            out = await list_results(
+                conn,
+                state.sealer,
+                limit=_int(qp.get("limit"), 300),
+                scope=str(qp.get("scope") or "all"),
+                before_id=before_id or None,
+                q=str(qp.get("q") or ""),
+                featured=featured,
+                direct=direct,
+                state=state,
+            )
         return json_fn(200, out)
 
     @api_wrap("write", owner_only=True)
@@ -1757,7 +2441,13 @@ def build_routes(*, api_wrap: Any, state: Any, json_fn: Any, body_fn: Any) -> li
         _changed(made["work_id"])
         return json_fn(200, out | {"version_id": made["version_id"], "restored": made["restored"]})
 
+    @api_wrap(("read", "nijika"))
+    async def api_static_walls(request: Request, who: Principal) -> Response:
+        del request, who
+        return json_fn(200, {"ok": True, "paths": list_present_static_wallpapers()})
+
     return [
+        Route("/api/atelier/static-walls", api_static_walls, methods=["GET"]),
         Route("/api/atelier/jobs/{job_id:int}/approve", api_job_approve, methods=["POST"]),
         Route("/api/atelier/images/{image_id:int}/export", api_image_export, methods=["GET"]),
         Route("/api/atelier/import", api_import, methods=["POST"]),
@@ -1777,4 +2467,6 @@ def build_routes(*, api_wrap: Any, state: Any, json_fn: Any, body_fn: Any) -> li
         Route("/api/atelier/images/{image_id:int}/image", api_image, methods=["GET", "HEAD"]),
         Route("/api/atelier/images/{image_id:int}/mount", api_image_mount, methods=["POST"]),
         Route("/api/atelier/images/{image_id:int}/star", api_image_star, methods=["POST"]),
+        Route("/api/atelier/images/{image_id:int}/delete", api_image_delete, methods=["POST"]),
+        Route("/api/atelier/images/{image_id:int}", api_image_delete, methods=["DELETE"]),
     ]

@@ -1,0 +1,111 @@
+name: GalleryMac
+options:
+  bundleIdPrefix: org.hakoniwa
+  deploymentTarget:
+    macOS: "14.0"
+  developmentLanguage: zh-Hans
+settings:
+  base:
+    DEVELOPMENT_TEAM: ""CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.10"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "10"
+packages:
+  SDWebImage:
+    url: https://github.com/SDWebImage/SDWebImage.git
+    from: 5.21.7
+targets:
+  GalleryMac:
+    type: application
+    platform: macOS
+    dependencies:
+      - package: SDWebImage
+    sources:
+      - path: ../mac-shared/MacSessionKeychain.swift
+      - path: ../mac-shared/HakoniwaSharedSession.swift
+      - Sources
+      - Shared
+      - path: Resources/Assets.xcassets
+      - path: ../../hakoniwa/static/views/os-skin.js
+        buildPhase: resources
+      - path: ../../hakoniwa/static/space/wallpaper-data.js
+        buildPhase: resources
+    entitlements:
+      path: Resources/Gallery.entitlements
+      properties:
+        com.apple.developer.associated-domains:
+          - webcredentials:hakoniwa.example.com
+        com.apple.security.network.client: true
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)
+          - $(AppIdentifierPrefix)org.hakoniwa.shared-session
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.hakoniwa.gallery
+        PRODUCT_NAME: GalleryMac
+        PRODUCT_MODULE_NAME: GalleryMac
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: Resources/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_HARDENED_RUNTIME: YES
+    info:
+      path: Resources/Info.plist
+      properties:
+        CFBundleDisplayName: 看图
+        CFBundleName: 看图
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSApplicationCategoryType: public.app-category.photography
+        NSHumanReadableCopyright: 看图 · Hakoniwa Gallery
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Viewer
+            CFBundleURLName: org.hakoniwa.gallery
+            CFBundleURLSchemes:
+              - hkgallery
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Image
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.image
+              - public.png
+              - public.jpeg
+              - public.heic
+              - org.webmproject.webp
+              - com.compuserve.gif
+              - public.tiff
+  GalleryMacTests:
+    type: bundle.unit-test
+    platform: macOS
+    dependencies:
+      - package: SDWebImage
+    sources:
+      - path: ../mac-shared/MacSessionKeychain.swift
+      - path: ../mac-shared/HakoniwaSharedSession.swift
+      - path: Shared/GalleryAuth.swift
+      - path: Shared/GalleryData.swift
+      - path: Sources/Core/GalleryKeychain.swift
+      - path: Sources/Core/GalleryAuthManager.swift
+      - path: Sources/Core/GalleryWallCatalog.swift
+      - path: Sources/Core/MangaModels.swift
+      - path: Sources/Core/MangaAPIClient.swift
+      - path: Sources/Core/MangaOfflineStore.swift
+      - path: Sources/Core/MangaLibraryStore.swift
+      - path: Tests
+      - path: ../../hakoniwa/static/views/os-skin.js
+        buildPhase: resources
+      - path: ../../hakoniwa/static/space/wallpaper-data.js
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.hakoniwa.gallery.tests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  GalleryMac:
+    build:
+      targets:
+        GalleryMac: all
+        GalleryMacTests: [test]
+    test:
+      targets:
+        - GalleryMacTests

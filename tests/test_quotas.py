@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 import httpx
 import pytest
@@ -74,7 +74,7 @@ async def test_fetch_provider_reports_why_instead_of_guessing():
 
 def test_manual_services_say_why_they_are_manual():
     assert "Billing" in quotas.why_manual("OpenAI API") and "Admin API" in quotas.why_manual("Anthropic API")
-    # 回归：Colab、Grok 曾被误判成采不到（cloud_server 上的 colab 命令行、MacBook 上的 grok 命令行都能查），现在是自动来源
+    # 回归：Colab、Grok 曾被误判成采不到（OCI 上的 colab 命令行、MacBook 上的 grok 命令行都能查），现在是自动来源
     assert quotas.why_manual("Colab Pro") is None and quotas.why_manual("Grok") is None and quotas.why_manual("DeepSeek") is None
     assert {"colab", "grok"} <= set(quotas.AUTO_SOURCES)
 
@@ -94,7 +94,7 @@ def test_colab_usage_parses_balance_and_odd_output_records_no_number():
 def _fake_colab(tmp_path):
     """假的 colab 命令行：snzw 有余额，midori 登录过期，acct3 没 token（不算登录了）。"""
     root = tmp_path / "accounts"
-    for name, email in (("snzw", "snzw.hiro@example.com"), ("midori", None), ("acct3", None)):
+    for name, email in (("snzw", "user@example.com"), ("midori", None), ("acct3", None)):
         (root / name).mkdir(parents=True)
         if name != "acct3":
             (root / name / "token.json").write_text("{}")
@@ -141,9 +141,40 @@ def test_grok_billing_becomes_a_weekly_percent_quota():
         quotas.parse_grok_billing({"config": {}})
 
 
-def _fake_grok(tmp_path, mode):
+def test_grok_billing_zero_and_missing_usage_contract():
+    # 显式 0 / 0.0 正常得 100%
+    for raw_zero in (0, 0.0, "0"):
+        sample = {"config": {**GROK_BILLING["config"], "creditUsagePercent": raw_zero}, "subscription_tier": "SuperGrok Heavy"}
+        [it] = quotas.parse_grok_billing(sample)
+        assert Decimal(it["remaining"]) == 100 and it["resets_on"] == "2026-11-09"
+
+    # 周重置后 proto3 省略默认 0%：周期完整有效 + 计费契约标记齐全 -> 按 0% 用量计（余额 100%）
+    omitted_cfg = {k: v for k, v in GROK_BILLING["config"].items() if k != "creditUsagePercent"}
+    [reset_it] = quotas.parse_grok_billing({"config": omitted_cfg, "subscription_tier": "SuperGrok Heavy"})
+    assert Decimal(reset_it["remaining"]) == 100 and reset_it["resets_on"] == "2026-11-09" and reset_it["reset_kind"] == "定期重置"
+
+    # 其余缺键、周期残缺/异常或显式 null/非法类型绝不当成 0%
+    bad_payloads = [
+        {"config": {}},
+        {"config": {"currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2026-12-07T13:34:03+00:00"}}, "subscription_tier": "SuperGrok Heavy"},
+        {"config": {"currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "start": "2026-11-30T13:34:03+00:00"}}, "subscription_tier": "SuperGrok Heavy"},
+        {"config": {"currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "start": "2026-12-07T13:34:03+00:00", "end": "2026-11-30T13:34:03+00:00"}}, "subscription_tier": "SuperGrok Heavy"},
+        {"config": {"currentPeriod": {"type": "USAGE_PERIOD_TYPE_UNKNOWN", "start": "2026-11-30T13:34:03+00:00", "end": "2026-12-07T13:34:03+00:00"}}, "subscription_tier": "SuperGrok Heavy"},
+        {"config": {"currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "start": "2026-11-30T13:34:03+00:00", "end": "2026-12-07T13:34:03+00:00"}}},
+        {"config": {**omitted_cfg, "creditUsagePercent": None}, "subscription_tier": "SuperGrok Heavy"},
+        {"config": {**omitted_cfg, "creditUsagePercent": True}, "subscription_tier": "SuperGrok Heavy"},
+        {"config": {**omitted_cfg, "creditUsagePercent": "not-a-number"}, "subscription_tier": "SuperGrok Heavy"},
+        {"config": {**omitted_cfg, "creditUsagePercent": -1}, "subscription_tier": "SuperGrok Heavy"},
+    ]
+    for bad in bad_payloads:
+        with pytest.raises((KeyError, ValueError, InvalidOperation)):
+            quotas.parse_grok_billing(bad)
+
+
+def _fake_grok(tmp_path, mode, payload=None):
     """假的 grok：只会 initialize 和 _x.ai/billing；mode=nomethod 时像旧版本一样说没这个方法。"""
     exe = tmp_path / f"grok-{mode}"
+    billing_json = json.dumps(GROK_BILLING if payload is None else payload)
     exe.write_text("#!/usr/bin/env python3\n" + f"""
 import json, sys
 assert sys.argv[1:] == ["agent", "--no-leader", "stdio"], sys.argv
@@ -152,8 +183,8 @@ for line in sys.stdin:
     if m["method"] == "initialize":
         out = {{"jsonrpc": "2.0", "id": m["id"], "result": {{"protocolVersion": 1}}}}
         print(json.dumps({{"jsonrpc": "2.0", "method": "_x.ai/mcp/servers_updated", "params": {{}}}}), flush=True)
-    elif m["method"] == "_x.ai/billing" and {mode!r} == "ok":
-        out = {{"jsonrpc": "2.0", "id": m["id"], "result": {json.dumps(GROK_BILLING)!r}}}
+    elif m["method"] == "_x.ai/billing" and {mode!r} != "nomethod":
+        out = {{"jsonrpc": "2.0", "id": m["id"], "result": {billing_json!r}}}
         out["result"] = json.loads(out["result"])
     else:
         out = {{"jsonrpc": "2.0", "id": m["id"], "error": {{"code": -32601, "message": "Method not found"}}}}
@@ -167,6 +198,24 @@ for line in sys.stdin:
 async def test_collect_grok_asks_the_cli_over_stdio(tmp_path):
     b = await quotas.collect_grok(_fake_grok(tmp_path, "ok"))
     assert not b.get("error") and b["source"] == "grok" and b["items"][0]["remaining"] == "98.0" and b["items"][0]["checked_at"]
+    # 重置后省略 creditUsagePercent 且周期完整：正常采集到 100%
+    reset_payload = {
+        "config": {k: v for k, v in GROK_BILLING["config"].items() if k != "creditUsagePercent"},
+        "subscription_tier": "SuperGrok Heavy",
+    }
+    reset = await quotas.collect_grok(_fake_grok(tmp_path, "reset_zero", reset_payload))
+    assert not reset.get("error") and reset["items"][0]["remaining"] == "100"
+    # 缺键且周期残缺：明确报错并附脱敏结构（字段存在性、周期枚举、键名），不泄原始值
+    broken_payload = {
+        "config": {"currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2026-12-07T13:34:03+00:00"}},
+        "subscription_tier": "secret-tier-value",
+    }
+    broken = await quotas.collect_grok(_fake_grok(tmp_path, "broken", broken_payload))
+    assert broken["items"] == []
+    assert "缺少 creditUsagePercent" in broken["error"]
+    assert "usage=missing" in broken["error"]
+    assert "period=USAGE_PERIOD_TYPE_WEEKLY(start=no,end=yes)" in broken["error"]
+    assert "secret-tier-value" not in broken["error"]
     old = await quotas.collect_grok(_fake_grok(tmp_path, "nomethod"))
     assert "没有 _x.ai/billing" in old["error"] and old["items"] == []
     assert "没回话就退出了" in (await quotas.collect_grok("/usr/bin/true"))["error"]
@@ -306,7 +355,7 @@ async def test_pages_keys_and_refresh(pool, qclean, settings, wired, monkeypatch
 
     async def fake_fetch(p, api_key, transport=None):
         assert api_key == "sk-ds-secret-1234"
-        return {"source": p.key, "via": "cloud_server 直连", "collected_at": NOW.isoformat(),
+        return {"source": p.key, "via": "OCI 直连", "collected_at": NOW.isoformat(),
                 "items": [{"auto_key": f"api:{p.key}:CNY", "service": p.service, "name": "账户余额", "unit": "CNY", "remaining": "12.5", "total": None,
                            "resets_on": None, "resets_at": None, "reset_kind": "不重置", "checked_at": NOW.isoformat()}]}
     monkeypatch.setattr(quotas, "fetch_provider", fake_fetch)
@@ -334,7 +383,7 @@ async def test_pages_keys_and_refresh(pool, qclean, settings, wired, monkeypatch
         r = tc.post("/api/quotas/refresh")
         assert r.status_code == 200, r.text
         assert r.json()["refreshed"]["deepseek"] == {"items": 1, "gone": 0} and r.json()["refreshed"]["colab"] == {"items": 1, "gone": 0}
-        assert next(i for i in r.json()["items"] if i["service"] == "Colab")["how"] == "自动 · Colab（cloud_server 上的 colab 命令行）"
+        assert next(i for i in r.json()["items"] if i["service"] == "Colab")["how"] == "自动 · Colab（OCI 上的 colab 命令行）"
         item = next(i for i in r.json()["items"] if i["service"] == "DeepSeek")
         assert item["remaining"] == 12.5 and item["auto"] and item["how"].startswith("自动")
         assert tc.post("/api/quotas/keys", json={"provider": "deepseek", "clear": True}).status_code == 200
@@ -540,10 +589,10 @@ def _hg_env(pool, settings):
 
 
 async def _push_hg(env, payload):
-    """和 workstation_3 上的推送脚本一样：一条 hg/quota 事件进 /api/ingest 的那个入口，再由调度器按规则落库。"""
+    """和 Mac mini 上的推送脚本一样：一条 hg/quota 事件进 /api/ingest 的那个入口，再由调度器按规则落库。"""
     from hakoniwa import events
     async with env.pool.acquire() as c:
-        await events.ingest(c, env.sealer, source="hg", kind="quota", payload=payload, actor="key:mac-collector-workstation_4", urgency="quiet")
+        await events.ingest(c, env.sealer, source="hg", kind="quota", payload=payload, actor="key:mac-collector-macmini", urgency="quiet")
     return await events.route_pending(env)
 
 
@@ -612,7 +661,7 @@ async def test_old_cpa_batches_are_ignored_and_do_not_touch_hg_rows(pool, qclean
     async with pool.acquire() as c:
         await quotas.ingest(c, quotas.hg_batch(hg_push(hg_reading())))
         before = [dict(r) for r in await c.fetch("SELECT * FROM quotas ORDER BY id")]
-        old = {"source": "cpa", "via": "ssh workstation_4", "collected_at": (NOW + timedelta(hours=1)).isoformat(), "items": [_quota_item("cpa:codex:abc:weekly", timedelta(hours=2), NOW)]}
+        old = {"source": "cpa", "via": "ssh macmini", "collected_at": (NOW + timedelta(hours=1)).isoformat(), "items": [_quota_item("cpa:codex:abc:weekly", timedelta(hours=2), NOW)]}
         got = await quotas.ingest(c, old)
         assert list(got) == ["skipped"] and "HG" in got["skipped"]
         assert "skipped" in await quotas.ingest(c, old | {"items": [], "error": "ssh: connect timed out"})      # 失败的旧批次也一样

@@ -1,4 +1,4 @@
-"""歌词核对：模型判断找到的每一份词是不是这首歌的（2026-11-16 需求说明：「还有歌词现在也经常不对，让ai也介入到检验歌词找歌词环节吧」）。
+"""歌词核对：模型判断找到的每一份词是不是这首歌的（2026-11-16 需求：「还有歌词现在也经常不对，让ai也介入到检验歌词找歌词环节吧」）。
 
 线上 517 首实测（2026-11-16）：52 首曲库自带的词和外面找到的对不上，其中 41 首网页显示的是曲库那份，抽看大多是另一首歌的词
 （鹿乃《DAYBREAK FRONTLINE》曲库里是中文歌「我还记得我们相遇在一年前」）。规则分不出谁对，判断交给模型。
@@ -144,10 +144,10 @@ def test_parse_reply_only_trusts_known_groups_and_this_song_pick():
     # 现有候选只有 TV Size / 残缺 / 无时间轴（不在 complete_labels 里）时，保留模型的二次搜索建议不强清
     partial = lc.parse_reply(
         json.dumps({"groups": {"A": {"verdict": "this_song", "why": "是 TV Size 残缺版"}}, "pick": "A",
-                    "search": [{"title": "青春コンプレックス Full", "artist": "示例乐队"}], "note": "先用 TV 版，建议重搜完整版"}),
+                    "search": [{"title": "青春コンプレックス Full", "artist": "結束バンド"}], "note": "先用 TV 版，建议重搜完整版"}),
         ["A"], complete_labels=set(),
     )
-    assert partial["pick"] == "A" and partial["search"] == [{"title": "青春コンプレックス Full", "artist": "示例乐队"}]
+    assert partial["pick"] == "A" and partial["search"] == [{"title": "青春コンプレックス Full", "artist": "結束バンド"}]
     # MAX_GROUPS 放宽并优先保留带时间轴的候选，不再按顺序硬截 8 组
     assert lc.MAX_GROUPS >= 12 and not hasattr(lc, "HEAD_LINES") and "30 字以内" not in lc.SYSTEM
     unsynced = [[{"source": "s", "synced": False, "lines": [{"text": f"line{i}"}]}] for i in range(15)]
@@ -257,7 +257,7 @@ async def test_nothing_right_shows_no_lyrics_with_a_note_instead_of_wrong_ones(p
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_library_translation_still_pairs_as_original_plus_translation(pool, clean):
-    """曲库那份被判成这首的中文译文（不是别的歌）：照 「换成原文加译文」配起来，不当错词扔掉。"""
+    """曲库那份被判成这首的中文译文（不是别的歌）：照 ref「换成原文加译文」配起来，不当错词扔掉。"""
     def reply(ask: str) -> dict:
         groups = _groups_in(ask)
         v = {k: {"verdict": "this_song" if h.startswith("「眠れない") else "translation", "why": ""} for k, h in groups.items()}
@@ -285,7 +285,7 @@ async def test_model_failure_falls_back_to_rules_and_waits_before_retrying(pool,
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_user_choice_is_never_touched_by_the_check(pool, clean):
-    """「我自己挑就行」：他挑过的（source=user）不经核对，模型不推翻。"""
+    """ref「我自己挑就行」：他挑过的（source=user）不经核对，模型不推翻。"""
     mine = [{"t": 1000 + i * 1000, "text": t} for i, t in enumerate(WRONG_ZH)]
     now = datetime.now(timezone.utc)
     async with pool.acquire() as c:
@@ -332,7 +332,7 @@ async def test_web_checks_in_background_and_marks_candidates(pool, clean, settin
     monkeypatch.setattr(server, "NenrinClient", lambda s: real(s, transport=httpx.MockTransport(fake.handler)))
     h = {"Origin": settings.origin}
     with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True, "navidrome_db": ""})), client=("127.0.0.1", 5000)) as tc:
-        tc.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers=h)
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers=h)
         first = tc.get(f"/api/music/lyrics/{SID}").json()
         assert first["lines"][0]["text"] == LIB_JA[0] and first["checking"] is True, "先照原样给，不让他等模型"
         shown = first
@@ -375,3 +375,438 @@ async def test_ask_model_reminds_once_when_reply_is_not_json(pool, clean):
     out = await _resolve(pool, _Client(LIB_JA), tr, recheck=True, checker=_checker(model))
     assert [ln["text"] for ln in out["lines"]] == RIGHT_JA and len(model.asks) == 2
     assert model.asks[1]["messages"][-1]["content"].startswith("只回")
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_title_clean_keeps_raw_title_for_live_cover_exact_match(pool, clean):
+    """回归（2026-11-28，花譜《銀河 at I SCREAM LIVE (Cover)》）：
+    首次取词未清洗标题时命中网易云原样收录的现场翻唱词；后台 AI 核对触发标题清洗成《銀河 (Cover)》后，
+    必须保留 raw_title 参与搜索与匹配，不能把刚刚还对的歌词弄丢或误标成纯音乐。"""
+    live_title = "銀河 at I SCREAM LIVE (Cover)"
+    live_lines = [
+        "めぐりめぐる銀河のような 果てないセンチロマンス",
+        "月の影からささやくようにうたおう",
+        "シティライトうつす鏡のよう 星のそらに君をさがした",
+        "あの日見上げた夜空の色",
+        "今も胸の奥で光っている",
+        "言葉にならない想いを乗せて",
+    ]
+    searches: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        q = dict(U.parse_qsl(req.url.query.decode()))
+        if req.url.host == "music.163.com" and req.url.path == "/api/cloudsearch/pc":
+            s = q.get("s", "")
+            searches.append(s)
+            if "I SCREAM LIVE" in s:
+                return httpx.Response(200, json={"result": {"songs": [
+                    {"id": 9001, "name": live_title, "ar": [{"name": "花譜"}], "dt": 266_000},
+                ]}})
+            return httpx.Response(200, json={"result": {"songs": []}})
+        if req.url.host == "music.163.com" and req.url.path == "/api/song/lyric":
+            return httpx.Response(200, json={"lrc": {"lyric": _lrc(live_lines)}})
+        if req.url.host == "lrclib.net":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    class _LiveClient(_Client):
+        async def song(self, sid: str) -> dict:
+            return {"id": sid, "title": live_title, "artist": "花譜", "album": "I SCREAM LIVE", "duration": 266}
+
+    def llm_reply(ask: str) -> dict:
+        if ask.startswith("标题："):
+            return {"title": "銀河", "performer": "花譜", "original_artist": "", "cover": True}
+        assert f'"原标题": "{live_title}"' in ask
+        return _judge_by_first_line("めぐりめぐる銀河")(ask)
+
+    tr = httpx.MockTransport(handler)
+    client = _LiveClient(None, title=live_title, artist="花譜")
+    first = await _resolve(pool, client, tr, want_check=True)
+    assert [ln["text"] for ln in first["lines"]] == live_lines and first.get("checking") is True
+
+    model = _Model(llm_reply, llm_reply)
+    after = await _resolve(pool, client, tr, recheck=True, checker=_checker(model))
+    assert [ln["text"] for ln in after["lines"]] == live_lines
+    assert after.get("note") != music_media.PURE_INSTRUMENTAL_NOTE
+    assert any("I SCREAM LIVE" in s for s in searches)
+
+    # 标题清洗缓存落地后，「换一份歌词」同样能列出原样收录的现场词
+    listed = await music_media.lyric_candidates(pool, client, SID, media_transport=tr)
+    assert any(c["source"] == "netease" and c["title"] == live_title for c in listed["candidates"])
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_recheck_preserves_cached_lyrics_on_miss_and_avoids_false_instrumental_note(pool, clean):
+    """后台核对遇到上游临时空返回时，必须把当前自动缓存词一并交给模型核对：
+    判对或模型失败都保留原词不清空；判错才删掉。未找到歌词且模型只说「没有歌词」时，绝不误标「纯音乐，无歌词」。"""
+    now = datetime.now(timezone.utc)
+    cached_lines = [{"t": 10000 + i * 5000, "text": t} for i, t in enumerate(RIGHT_JA)]
+    async with pool.acquire() as c:
+        await c.execute(
+            """INSERT INTO music_lyrics_cache(song_id, synced, lines, source, note, checked_at, expires_at, fmt)
+               VALUES ($1, true, $2, 'netease', '', $3, $4, $5)""",
+            SID, cached_lines, now, now + timedelta(days=30), music_media.LYRICS_FMT,
+        )
+    empty_tr = _ext({})
+
+    # 1) 上游全空但已有正确缓存：模型看到缓存词判 this_song → 保留，不清空
+    keep_model = _Model(_judge_by_first_line("「眠れない"))
+    kept = await _resolve(pool, _Client(None), empty_tr, recheck=True, checker=_checker(keep_model))
+    assert [ln["text"] for ln in kept["lines"]] == RIGHT_JA
+
+    # 2) 缓存里是错词、上游也全空：模型判 other_song → 照常剔除并给 AI 核对说明，不误标纯音乐
+    async with pool.acquire() as c:
+        await c.execute("DELETE FROM music_lyrics_check WHERE song_id=$1", SID)
+        await c.execute(
+            "UPDATE music_lyrics_cache SET lines=$2 WHERE song_id=$1",
+            SID, [{"t": 10000 + i * 5000, "text": t} for i, t in enumerate(OTHER_JA)],
+        )
+    drop_model = _Model(lambda ask: {
+        "groups": {k: {"verdict": "other_song", "why": "是别的歌"} for k in _groups_in(ask)},
+        "pick": None, "search": [], "note": "当前候选都不是这首歌，暂无歌词",
+    })
+    dropped = await _resolve(pool, _Client(None), empty_tr, recheck=True, checker=_checker(drop_model))
+    assert dropped["lines"] == [] and dropped.get("note") == music_media.CHECK_NONE_NOTE
+
+    # 3) 完全没找到词：模型只写「没有歌词」或给出二次搜索建议时不标纯音乐；明确说是纯音乐且不给 search 才标
+    async with pool.acquire() as c:
+        await c.execute("DELETE FROM music_lyrics_check WHERE song_id=$1", SID)
+        await c.execute("DELETE FROM music_lyrics_cache WHERE song_id=$1", SID)
+    no_hit_model = _Model(lambda _ask: {"groups": {}, "pick": None, "search": [], "note": "各来源均没有歌词，暂未找到"})
+    no_hit = await _resolve(pool, _Client(None), empty_tr, recheck=True, checker=_checker(no_hit_model))
+    assert no_hit["lines"] == [] and no_hit.get("note", "") != music_media.PURE_INSTRUMENTAL_NOTE
+
+    async with pool.acquire() as c:
+        await c.execute("DELETE FROM music_lyrics_check WHERE song_id=$1", SID)
+        await c.execute("DELETE FROM music_lyrics_cache WHERE song_id=$1", SID)
+    inst_model = _Model(lambda _ask: {"groups": {}, "pick": None, "search": [], "note": "这首是纯音乐伴奏，没有唱词"})
+    inst = await _resolve(pool, _Client(None), empty_tr, recheck=True, checker=_checker(inst_model))
+    assert inst["lines"] == [] and inst.get("note") == music_media.PURE_INSTRUMENTAL_NOTE
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_instrumental_title_short_circuits_without_fetching_vocal_lyrics(pool, clean):
+    """回归（2026-11-28）：标明 Instrumental / オリジナル・カラオケ 的伴奏曲直接判纯音乐，不拉人声歌词、不触发 AI。"""
+    calls: list[str] = []
+    tr = _ext({"キズナヒトツ": ("キズナヒトツ", "山本希望", RIGHT_JA)}, calls)
+    for title in ("キズナヒトツ (Instrumental)", "アタシポンコツアンドロイド (オリジナル・カラオケ)"):
+        async with pool.acquire() as c:
+            await c.execute("DELETE FROM music_lyrics_cache WHERE song_id=$1", SID)
+            await c.execute("DELETE FROM music_lyrics_check WHERE song_id=$1", SID)
+        out = await _resolve(pool, _Client(None, title=title, artist="山本希望"), tr, want_check=True)
+        assert out["lines"] == [] and out.get("note") == music_media.PURE_INSTRUMENTAL_NOTE
+        assert "checking" not in out and not calls
+        # 命中缓存后也不应触发后台 AI 核对
+        cached = await _resolve(pool, _Client(None, title=title, artist="山本希望"), tr, want_check=True)
+        assert cached["lines"] == [] and cached.get("note") == music_media.PURE_INSTRUMENTAL_NOTE
+        assert "checking" not in cached
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_multi_source_strict_consensus_skips_ai_hallucination(pool, clean):
+    """回归（2026-11-28，サターン）：两个以上独立来源均歌名+歌手+时长严格命中且词一致、无冲突时，
+    直接采信共识并写入 consensus 记录，不交 AI 盲猜，避免幻觉把真词判错。"""
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "music.163.com" and req.url.path == "/api/cloudsearch/pc":
+            return httpx.Response(200, json={"result": {"songs": [
+                {"id": 1325356411, "name": "サターン", "ar": [{"name": "ずっと真夜中でいいのに。"}], "dt": 250_000},
+            ]}})
+        if req.url.host == "music.163.com" and req.url.path == "/api/song/lyric":
+            return httpx.Response(200, json={"lrc": {"lyric": _lrc(RIGHT_JA)}})
+        if req.url.host == "lrclib.net" and req.url.path == "/api/search":
+            return httpx.Response(200, json=[
+                {"trackName": "サターン", "artistName": "ZUTOMAYO", "duration": 250.0, "syncedLyrics": _lrc(RIGHT_JA)},
+            ])
+        return httpx.Response(404)
+
+    class _ZutoClient(_Client):
+        async def song(self, sid: str) -> dict:
+            return {"id": sid, "title": "サターン", "artist": "ずっと真夜中でいいのに。", "album": "正しい偽りからの起床", "duration": 250}
+
+    # 故意放一个会把真词判错的“抽风模型”：多源严格一致时根本不该调用它
+    hallucinating = _Model(lambda ask: {"groups": {k: {"verdict": "other_song", "why": "幻觉"} for k in _groups_in(ask)}, "pick": None, "search": [], "note": ""})
+    tr = httpx.MockTransport(handler)
+    client = _ZutoClient(None)
+    first = await _resolve(pool, client, tr, want_check=True)
+    assert [ln["text"] for ln in first["lines"]] == RIGHT_JA
+    assert "checking" not in first, "两源严格一致，直接信任不再发 checking"
+
+    rechecked = await _resolve(pool, client, tr, recheck=True, checker=_checker(hallucinating))
+    assert [ln["text"] for ln in rechecked["lines"]] == RIGHT_JA and not hallucinating.asks
+    async with pool.acquire() as c:
+        model_saved = await c.fetchval("SELECT model FROM music_lyrics_check WHERE song_id=$1", SID)
+    assert model_saved == "consensus"
+
+
+def test_artist_match_supports_cv_parentheses_and_blocks_short_artistless_matches():
+    """括号内声优名与常见日英艺名能对上；歌手完全不匹配时，短重名歌即便时长差 ≤ 2 秒也拒绝。"""
+    assert music_media.artists_match("山口愛", "こころメッセージ", "滝本ひふみ (CV:山口愛)")
+    assert music_media.artists_match("田所あずさ", "Precious Grain", "最上静香( CV.田所あずさ)")
+    assert music_media.artists_match("ずっと真夜中でいいのに。", "サターン", "ZUTOMAYO")
+    # 歌手完全不匹配 + 极短歌名：拒绝
+    short_ja = {"title": "夜空", "artist": "花譜", "duration": 200}
+    short_en = {"title": "One", "artist": "Someone", "duration": 200}
+    assert music_media.compatible_lyric_candidate(short_ja, "夜空", "別の人", 200.5)[0] is False
+    assert music_media.compatible_lyric_candidate(short_en, "One", "Other", 200.5)[0] is False
+    # 歌手匹配时短歌名照常通过
+    assert music_media.compatible_lyric_candidate(short_ja, "夜空", "KAF", 200.5)[0] is True
+
+
+def test_live_cover_queries_preserve_exact_raw_and_add_short_title_artist_recall():
+    """现场翻唱既保留完整原标题精确查询，也补上规范化短歌名+歌手召回，不被截断丢弃。"""
+    cleaned_track = {
+        "id": "EXKzFag8BFurwpsmf4ZNh2",
+        "title": "銀河 (Cover)",
+        "raw_title": "銀河 at I SCREAM LIVE (Cover)",
+        "artist": "花譜",
+        "album": "I SCREAM LIVE",
+        "duration": 266.45,
+    }
+    q_cleaned = music_media.lyric_queries(cleaned_track)
+    assert "銀河 at I SCREAM LIVE (Cover) 花譜" in q_cleaned
+    assert "銀河 花譜" in q_cleaned
+    assert q_cleaned.index("銀河 at I SCREAM LIVE (Cover) 花譜") < 4
+    assert q_cleaned.index("銀河 花譜") < 4
+
+    # 未经过标题清洗、直接拿原始长标题查词时，同样要能抽出短歌名「銀河」+ 歌手「花譜」
+    raw_only_track = {
+        "id": "EXKzFag8BFurwpsmf4ZNh2",
+        "title": "銀河 at I SCREAM LIVE (Cover)",
+        "artist": "花譜",
+        "album": "I SCREAM LIVE",
+        "duration": 266.45,
+    }
+    q_raw = music_media.lyric_queries(raw_only_track)
+    assert "銀河 at I SCREAM LIVE (Cover) 花譜" in q_raw
+    assert "銀河 花譜" in q_raw
+    assert music_media.extract_title_info("銀河 at I SCREAM LIVE (Cover)")[0] == "銀河"
+    assert music_media.extract_title_info("今夜がおわらない at I SCREAM LIVE (Cover)")[0] == "今夜がおわらない"
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_live_cover_short_title_recall_disambiguates_same_recording_over_wrong_versions(pool, clean, settings, monkeypatch):
+    """通过真实听歌接口回归花譜《銀河 at I SCREAM LIVE (Cover)》与《今夜がおわらない at I SCREAM LIVE (Cover)》：
+    1) 完整原标题无直接结果时，经「銀河 花譜」短标题召回，靠可验证同场次/专辑证据命中同版，不被时长更近的录音室/不同现场/伴奏/无证据短名抢占；
+    2) 《今夜がおわらない at I SCREAM LIVE (Cover)》可优先命中同场次现场版。"""
+    sid_ginga = "EXKzFag8BFurwpsmf4ZNh2"
+    sid_konya = "UiZ6CwgfGlAv6WwpotUEjs"
+    songs = {
+        sid_ginga: {
+            "id": sid_ginga, "title": "銀河 at I SCREAM LIVE (Cover)", "artist": "花譜",
+            "album": "I SCREAM LIVE", "albumId": "al-isl", "duration": 266.45,
+        },
+        sid_konya: {
+            "id": sid_konya, "title": "今夜がおわらない at I SCREAM LIVE (Cover)", "artist": "花譜",
+            "album": "I SCREAM LIVE", "albumId": "al-isl", "duration": 261.82,
+        },
+    }
+    gw = FakeGateway()
+    orig_gw = gw.handler
+
+    def gw_handler(req: httpx.Request) -> httpx.Response:
+        q = dict(U.parse_qsl(req.url.query.decode()))
+        method = req.url.path.rsplit("/", 1)[-1]
+        if method == "getLyricsBySongId":
+            return gw.ok(lyricsList={"structuredLyrics": []})
+        if method == "getSong" and q.get("id") in songs:
+            return gw.ok(song=songs[q["id"]])
+        return orig_gw(req)
+
+    ginga_live_lines = [f"銀河I_SCREAM现场第{i + 1}句" for i in range(8)]
+    ginga_studio_lines = [f"銀河录音室版第{i + 1}句" for i in range(8)]
+    ginga_other_live_lines = [f"銀河二场现场第{i + 1}句" for i in range(8)]
+    ginga_bare_lines = [f"銀河无专辑短名第{i + 1}句" for i in range(8)]
+    ginga_orig_lines = [f"銀河原唱版第{i + 1}句" for i in range(8)]
+    konya_live_lines = [f"今夜がおわらない现场第{i + 1}句" for i in range(8)]
+    lyrics_by_id = {
+        "2084313863": _lrc(ginga_live_lines),
+        "900001": _lrc(ginga_studio_lines),
+        "900002": _lrc(ginga_other_live_lines),
+        "900003": _lrc(ginga_bare_lines),
+        "900004": _lrc(ginga_orig_lines),
+        "900005": _lrc(["伴奏不应命中"] * 6),
+        "2084312318": _lrc(konya_live_lines),
+    }
+    searches: list[str] = []
+
+    def ext(req: httpx.Request) -> httpx.Response:
+        q = dict(U.parse_qsl(req.url.query.decode()))
+        if req.url.host == "music.163.com" and req.url.path == "/api/cloudsearch/pc":
+            s = q.get("s", "")
+            searches.append(s)
+            # 模拟：长标题未搜到，仅「銀河 花譜」短标题召回多种版本，必须用同现场证据消歧
+            if s == "銀河 花譜":
+                return httpx.Response(200, json={"result": {"songs": [
+                    {"id": 900001, "name": "銀河", "ar": [{"name": "花譜"}], "al": {"name": "魔法"}, "dt": 266_440},
+                    {"id": 900002, "name": "銀河", "ar": [{"name": "花譜"}], "al": {"name": "I SCREAM LIVE 2"}, "dt": 266_440},
+                    {"id": 900005, "name": "銀河 (Off Vocal)", "ar": [{"name": "花譜"}], "al": {"name": "I SCREAM LIVE"}, "dt": 266_450},
+                    {"id": 900004, "name": "銀河", "ar": [{"name": "ORESAMA"}], "al": {"name": "Hi-Fi POPS"}, "dt": 266_450},
+                    {"id": 900003, "name": "銀河", "ar": [{"name": "花譜"}], "al": {"name": ""}, "dt": 266_450},
+                    {"id": 2084313863, "name": "銀河", "ar": [{"name": "花譜"}], "al": {"name": "I SCREAM LIVE"}, "dt": 266_200},
+                ]}})
+            if "今夜がおわらない" in s and "I SCREAM LIVE" in s:
+                return httpx.Response(200, json={"result": {"songs": [
+                    {"id": 2084312318, "name": "今夜がおわらない at I SCREAM LIVE (Cover)", "ar": [{"name": "花譜"}], "al": {"name": "I SCREAM LIVE"}, "dt": 261_800},
+                ]}})
+            return httpx.Response(200, json={"result": {"songs": []}})
+        if req.url.host == "music.163.com" and req.url.path == "/api/song/lyric":
+            lrc = lyrics_by_id.get(str(q.get("id") or ""))
+            return httpx.Response(200, json={"lrc": {"lyric": lrc}} if lrc else {})
+        if req.url.host == "lrclib.net":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    monkeypatch.setattr(server.state, "music_transport", httpx.MockTransport(gw_handler), raising=False)
+    monkeypatch.setattr(server.state, "music_media_transport", httpx.MockTransport(ext), raising=False)
+    fake = FakeNenrin()
+    real = nenrin.NenrinClient
+    monkeypatch.setattr(server, "NenrinClient", lambda s: real(s, transport=httpx.MockTransport(fake.handler)))
+
+    with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True, "navidrome_db": ""})), client=("127.0.0.1", 5000)) as tc:
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers={"Origin": settings.origin})
+        g_res = tc.get(f"/api/music/lyrics/{sid_ginga}").json()
+        assert g_res["synced"] is True and g_res["source"] == "netease"
+        assert [ln["text"] for ln in g_res["lines"]] == ginga_live_lines, "短名召回必须靠同现场证据命中 I SCREAM LIVE，而非时长更近的录音室/不同现场/无证据短名"
+        assert "銀河 at I SCREAM LIVE (Cover) 花譜" in searches and "銀河 花譜" in searches
+
+        k_res = tc.get(f"/api/music/lyrics/{sid_konya}").json()
+        assert k_res["synced"] is True and k_res["source"] == "netease"
+        assert [ln["text"] for ln in k_res["lines"]] == konya_live_lines
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_live_cover_without_same_recording_blocks_auto_attach_and_offers_distinct_manual_candidates(pool, clean, settings, monkeypatch):
+    """目标现场版不存在时：
+    1) 其他歌手同名/同歌手录音室/不同现场/伴奏/无同版证据短名均不自动挂，且不误报纯音乐；
+    2) 即使后台 AI 建议短名重搜，也不得绕过现场同版校验把错版自动挂上；
+    3) 「换一份歌词」列出明确区分的原唱/疑似/其他版本供手选，手选与时间轴校准在 refresh 后仍受保护；
+    4) 已有已验证缓存不被错版或空查覆盖。"""
+    sid_ginga = "EXKzFag8BFurwpsmf4ZNh2"
+    song_meta = {
+        "id": sid_ginga, "title": "銀河 at I SCREAM LIVE (Cover)", "artist": "花譜",
+        "album": "I SCREAM LIVE", "albumId": "al-isl", "duration": 266.45,
+    }
+    gw = FakeGateway()
+    orig_gw = gw.handler
+
+    def gw_handler(req: httpx.Request) -> httpx.Response:
+        q = dict(U.parse_qsl(req.url.query.decode()))
+        method = req.url.path.rsplit("/", 1)[-1]
+        if method == "getLyricsBySongId":
+            return gw.ok(lyricsList={"structuredLyrics": []})
+        if method == "getSong" and q.get("id") == sid_ginga:
+            return gw.ok(song=song_meta)
+        return orig_gw(req)
+
+    studio_lines = [f"花譜录音室第{i + 1}句" for i in range(8)]
+    other_live_lines = [f"花譜CANDY现场第{i + 1}句" for i in range(8)]
+    bare_lines = [f"花譜缺证据短名第{i + 1}句" for i in range(8)]
+    orig_lines = [f"ORESAMA原唱第{i + 1}句" for i in range(8)]
+    lyrics_by_id = {
+        "910001": _lrc(studio_lines),
+        "910002": _lrc(other_live_lines),
+        "910003": _lrc(bare_lines),
+        "910004": _lrc(orig_lines),
+        "910005": _lrc(["伴奏不应出现"] * 6),
+    }
+
+    def ext(req: httpx.Request) -> httpx.Response:
+        q = dict(U.parse_qsl(req.url.query.decode()))
+        if req.url.host == "music.163.com" and req.url.path == "/api/cloudsearch/pc":
+            if "銀河" in q.get("s", ""):
+                return httpx.Response(200, json={"result": {"songs": [
+                    {"id": 910001, "name": "銀河", "ar": [{"name": "花譜"}], "al": {"name": "魔法"}, "dt": 266_400},
+                    {"id": 910002, "name": "銀河 at CANDY LIVE (Cover)", "ar": [{"name": "花譜"}], "al": {"name": "CANDY LIVE"}, "dt": 266_400},
+                    {"id": 910003, "name": "銀河", "ar": [{"name": "花譜"}], "al": {"name": ""}, "dt": 266_450},
+                    {"id": 910004, "name": "銀河", "ar": [{"name": "ORESAMA"}], "al": {"name": "Hi-Fi POPS"}, "dt": 228_000},
+                    {"id": 910005, "name": "銀河 (Inst.)", "ar": [{"name": "花譜"}], "al": {"name": "I SCREAM LIVE"}, "dt": 266_450},
+                ]}})
+            return httpx.Response(200, json={"result": {"songs": []}})
+        if req.url.host == "music.163.com" and req.url.path == "/api/song/lyric":
+            lrc = lyrics_by_id.get(str(q.get("id") or ""))
+            return httpx.Response(200, json={"lrc": {"lyric": lrc}} if lrc else {})
+        if req.url.host == "lrclib.net":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    tr = httpx.MockTransport(ext)
+    monkeypatch.setattr(server.state, "music_transport", httpx.MockTransport(gw_handler), raising=False)
+    monkeypatch.setattr(server.state, "music_media_transport", tr, raising=False)
+    fake = FakeNenrin()
+    real = nenrin.NenrinClient
+    monkeypatch.setattr(server, "NenrinClient", lambda s: real(s, transport=httpx.MockTransport(fake.handler)))
+    h = {"Origin": settings.origin}
+
+    with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True, "navidrome_db": ""})), client=("127.0.0.1", 5000)) as tc:
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers=h)
+        auto = tc.get(f"/api/music/lyrics/{sid_ginga}").json()
+        assert auto["lines"] == [], f"无同现场版时不得自动挂错版，实际拿到：{auto}"
+        assert auto.get("note") != music_media.PURE_INSTRUMENTAL_NOTE, "无同版时绝不误报纯音乐"
+
+        # 后台 AI 核对建议按「銀河 / ORESAMA」「銀河 / 花譜」重搜时，也不得把原唱或录音室自动挂成本现场版
+        class _LiveGingaClient(_Client):
+            async def song(self, sid: str) -> dict:
+                return song_meta
+
+        ai_model = _Model(
+            lambda ask: {"groups": {}, "pick": None, "search": [{"title": "銀河", "artist": "花譜"}, {"title": "銀河", "artist": "ORESAMA"}], "note": "未找到现场版"},
+            lambda ask: _judge_by_first_line("ORESAMA原唱")(ask),
+        )
+        # TestClient 的诊断与应用连接池属于它自己的事件循环。
+        async def recheck_live():
+            return await music_media.resolve_lyrics(
+                server.state.pool, _LiveGingaClient(None), sid_ginga,
+                media_transport=tr, recheck=True, checker=_checker(ai_model),
+            )
+
+        rechecked = tc.portal.call(recheck_live)
+        assert rechecked["lines"] == [], "AI 二次短名搜索也不得把原唱/录音室自动挂成现场版"
+        assert rechecked.get("note") != music_media.PURE_INSTRUMENTAL_NOTE
+
+        # 候选面板允许明确区分地列出原唱与疑似/其他版本供用户手选，但不列出伴奏
+        cand_res = tc.get(f"/api/music/lyrics/{sid_ginga}/candidates").json()
+        cands = cand_res["candidates"]
+        assert cands, "只有原唱或疑似版本时，手选列表应给出明确区分的候选"
+        assert not any("伴奏不应出现" in " ".join(c.get("preview") or []) for c in cands)
+        assert all(c.get("manual_only") is True for c in cands)
+        assert any(c.get("artist") == "ORESAMA" and c.get("version_match") == "original" and "非本现场" in (c.get("note") or "") for c in cands)
+        assert any(c.get("artist") == "花譜" and c.get("version_match") in ("other_version", "suspected") and "非本现场" in (c.get("note") or "") or "缺少同现场" in (c.get("note") or "") for c in cands)
+
+        # 用户手选原唱并校准时间轴后，refresh 不覆盖手选词与校准值
+        oresama_cand = next(c for c in cands if c.get("artist") == "ORESAMA")
+        chosen = tc.post(f"/api/music/lyrics/{sid_ginga}/choose", json={"id": oresama_cand["id"]}, headers=h).json()
+        assert chosen["source"] == "user" and [ln["text"] for ln in chosen["lines"]] == orig_lines
+        cid = chosen["cid"]
+        off = tc.post(f"/api/music/lyrics/{sid_ginga}/offset", json={"offset_ms": 1400, "cid": cid}, headers=h).json()
+        assert off["offset_ms"] == 1400
+        after_refresh = tc.get(f"/api/music/lyrics/{sid_ginga}?refresh=1").json()
+        assert after_refresh["source"] == "user" and after_refresh["offset_ms"] == 1400
+        assert [ln["text"] for ln in after_refresh["lines"]] == orig_lines
+
+    # 已有已验证自动缓存（source='netease', note=''）在错版/空查下不被覆盖
+    verified_lines = [{"t": 19080 + i * 4000, "text": f"已验证现场词第{i + 1}句"} for i in range(6)]
+    now = datetime.now(timezone.utc)
+    async with pool.acquire() as c:
+        await c.execute("DELETE FROM music_lyrics_check WHERE song_id=$1", sid_ginga)
+        await c.execute(
+            """INSERT INTO music_lyrics_cache(song_id, synced, lines, source, note, checked_at, expires_at, fmt)
+               VALUES ($1, true, $2, 'netease', '', $3, $4, $5)
+               ON CONFLICT (song_id) DO UPDATE SET synced=EXCLUDED.synced, lines=EXCLUDED.lines, source=EXCLUDED.source,
+               note=EXCLUDED.note, checked_at=EXCLUDED.checked_at, expires_at=EXCLUDED.expires_at, fmt=EXCLUDED.fmt""",
+            sid_ginga, verified_lines, now - timedelta(days=31), now - timedelta(days=1), music_media.LYRICS_FMT,
+        )
+    with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True, "navidrome_db": ""})), client=("127.0.0.1", 5000)) as tc:
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers=h)
+        kept = tc.get(f"/api/music/lyrics/{sid_ginga}").json()
+        assert kept["lines"] == verified_lines, "过期重查无同版时不得用错版或空结果覆盖已验证好词"
+
+
+def test_non_live_normal_track_matches_same_studio_and_rejects_live_as_strict():
+    """非现场普通同版照常严格匹配；普通录音室曲目不把现场版当严格同版。"""
+    studio = {"title": "銀河", "artist": "花譜", "album": "観測", "duration": 240.0}
+    assert music_media.compatible_lyric_candidate(studio, "銀河", "KAF", 240.5, cand_album="観測")[0] is True
+    assert music_media.compatible_lyric_candidate(studio, "銀河", "花譜", 240.5)[0] is True
+    assert music_media.compatible_lyric_candidate(studio, "銀河 at I SCREAM LIVE (Cover)", "花譜", 240.5, cand_album="I SCREAM LIVE")[0] is False
+    assert music_media.compatible_lyric_candidate(studio, "銀河 (Inst.)", "花譜", 240.0)[0] is False
+
+

@@ -95,8 +95,11 @@ def test_domain_hooks_consistent_between_server_and_cli():
     )
     assert srv_hooks == cli_hooks
     assert srv_hooks["changed"] == ["streams.publish_space_event"]
-    assert len(srv_hooks["providers"]) == 4
+    assert len(srv_hooks["providers"]) == 5
     assert set(srv_hooks["write"]) == {
+        "manual_subscriptions:before_create",
+        "manual_subscriptions:before_update",
+        "manual_subscriptions:prepare_update",
         "people:after_create",
         "people:after_restore",
         "people:after_update",
@@ -104,4 +107,5 @@ def test_domain_hooks_consistent_between_server_and_cli():
         "transactions:after_update",
         "transactions:before_create",
         "transactions:prepare_create",
+        "transactions:prepare_update",
     }

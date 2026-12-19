@@ -1,9 +1,9 @@
 // 听歌页的 MV（2026-11-16）。
-// 需求说明：「mv 可以youtube嵌入 我有会员 声音用你说的做法」；同日看过第一版后：「我想要一个点击后直接就是嵌入在右边的无边框视频
+// 需求：「mv 可以youtube嵌入 我有会员 声音用你说的做法」；同日看过第一版后：「我想要一个点击后直接就是嵌入在右边的无边框视频
 // 现在的很割裂 而且点进去也加载很久 我想要有个无缝体验」。所以第二版：
 // - 视频就在清爽界面右边那块画上，没有框，左边缘和上下淡进画里；歌词和唱机舱留在左边不动。
 // - 不切页：唱机舱的「MV」是开关，播放键、进度条、空格、左右键在 MV 开着时管 MV，歌词按比例跟着 MV 走。
-// - 快：进听歌页就加载 YouTube 的播放器脚本；这首有 MV 就先把播放器建好、把视频预备好（cue），点了直接放。
+// - 按需：仅在点开 MV 后连接 YouTube；连不上时允许重新打开。
 // - 声音（第一版定的做法不变）：曲库的音频淡出暂停，MV 从这首歌放到的同一个比例开始、声音淡入；关掉 MV 时反过来，
 //   音频从 MV 放到的比例接着放；MV 放完算这首放完，接着放下一首。两路声音不同时响：别处让音频响起来（顶栏、媒体键、换歌），MV 就收起。
 // - 看了多少秒记到这首歌这一次播放上（musicPlayer.credit），播放记录照常。
@@ -21,9 +21,9 @@ const END_SHARE = 0.92;          // 看过这么多就当看完了：关掉 MV �
 // 按住视频拖到哪就停在哪（free：左上角占这一页的百分比）；角上的手柄拖着缩放，触控板捏合（Ctrl+滚轮）也能缩放。
 // 点「偏上 / 居中 / 偏下」或「恢复默认」回到贴着右边停靠。
 const PREFS_KEY = 'hk.space.music.mv';
-// 同日又加了三项（需求说明：「底下的控件也可以选择是否变化 mv也可以选择分辨率」「视频自带的字幕没法关掉」）：
+// 同日又加了三项（需求：「底下的控件也可以选择是否变化 mv也可以选择分辨率」「视频自带的字幕没法关掉」）：
 // 画质（YouTube 不让网页直接指定，只能改它看到的播放器尺寸，让它自己挑到那一档）、字幕（默认关）、下面的控件（让开 / 不动）。
-// 又加两项（需求说明：「也可以做一个收起歌词的选项 还有直接把这个mv的字幕 当做歌词来加载 这样就不怕没对齐了」）：
+// 又加两项（需求：「也可以做一个收起歌词的选项 还有直接把这个mv的字幕 当做歌词来加载 这样就不怕没对齐了」）：
 // 歌词（显示 / 收起）、歌词来源（MV 字幕优先 / 曲库歌词）。MV 有上传者做的字幕时，默认用它当歌词，跟着 MV 的时间走。
 const DEFAULTS = { style: 'soft', size: 58, edge: 22, radius: 14, pos: 'center', start: 'follow', free: null, quality: 'max', cc: 'off', pod: 'yield',
   lyrics: 'show', lyricSrc: 'mv' };
@@ -52,6 +52,10 @@ function readPrefs() {
   } catch { return { ...DEFAULTS }; }
 }
 const FADE_MS = 380;
+const YT_API_TIMEOUT_MS = 12_000;
+const YT_API_TIMEOUT_MESSAGE = 'YouTube 连接超时';
+const YT_PLAYER_TIMEOUT_MS = 10_000;
+const YT_PLAYER_TIMEOUT_MESSAGE = 'MV 播放器连接超时';
 let ytReady = null;
 
 /** YouTube 的嵌入播放器脚本，只加载一次。 */
@@ -60,11 +64,29 @@ export function loadYouTube() {
   if (ytReady) return ytReady;
   ytReady = new Promise((resolve, reject) => {
     const prev = window.onYouTubeIframeAPIReady;
-    window.onYouTubeIframeAPIReady = () => { try { prev?.(); } catch { /* 别人的回调出错不管 */ } resolve(window.YT); };
     const s = document.createElement('script');
+    let settled = false;
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      if (window.onYouTubeIframeAPIReady === onReady) window.onYouTubeIframeAPIReady = prev;
+      s.onerror = null;
+      if (error) {
+        s.remove();
+        ytReady = null;
+        reject(new Error(error));
+      } else {
+        try { prev?.(); } catch { /* 别人的回调出错不管 */ }
+        resolve(window.YT);
+      }
+    };
+    const onReady = () => finish(window.YT?.Player ? '' : 'YouTube 连不上');
+    const timeout = setTimeout(() => finish(YT_API_TIMEOUT_MESSAGE), YT_API_TIMEOUT_MS);
+    window.onYouTubeIframeAPIReady = onReady;
     s.src = 'https://www.youtube.com/iframe_api';
     s.async = true;
-    s.onerror = () => { ytReady = null; reject(new Error('YouTube 连不上')); };
+    s.onerror = () => finish('YouTube 连不上');
     document.head.append(s);
   });
   return ytReady;
@@ -103,7 +125,8 @@ function lruAdd(set, key) {
 export function createMv({ onOpenChange = () => {}, onAvailable = () => {}, onTick = () => {} } = {}) {
   const cache = new Map();         // 歌曲编号 → 服务端回的 {video, candidates}（LRU 上限 100）
   let songId = '', info = null, open = false, handing = false;     // handing：自己正在把音频淡出、暂停，这段时间音频还在响不算别处放起来
-  let player = null, ready = false, cuedId = '', creating = null, playerGen = 0;
+  let player = null, ready = false, cuedId = '', creating = null, playerGen = 0, openGen = 0;
+  let cancelPlayerStart = null;
   let watched = 0, lastT = 0, tick = 0, msgTimer = 0, seekTimer = 0;
   let prefs = readPrefs();
 
@@ -327,6 +350,7 @@ export function createMv({ onOpenChange = () => {}, onAvailable = () => {}, onTi
   // ---------- 播放器：彻底懒加载，仅在用户真正点开 MV 时按需加载 YouTube API 与创建 iframe，关闭时销毁回收 ----------
   function destroyPlayer() {
     playerGen++;
+    cancelPlayerStart?.();
     clearInterval(tick); tick = 0;
     clearTimeout(seekTimer); seekTimer = 0;
     const p = player;
@@ -340,43 +364,56 @@ export function createMv({ onOpenChange = () => {}, onAvailable = () => {}, onTi
   }
 
   function ensurePlayer(videoId) {
-    if (player) return Promise.resolve(player);
     if (creating) return creating;
+    if (player && ready) return Promise.resolve(player);
     const gen = ++playerGen;
-    creating = loadYouTube().then((YT) => new Promise((resolve, reject) => {
+    const pending = loadYouTube().then((YT) => new Promise((resolve, reject) => {
       if (gen !== playerGen || !open) { reject(new Error('cancelled')); return; }
       const node = el('div');
       host.replaceChildren(node);
       fit();
       cuedId = videoId;
-      const inst = new YT.Player(node, {
-        videoId,
-        width: '100%', height: '100%',
-        playerVars: { autoplay: 1, vq: 'hd2160', controls: 0, disablekb: 1, fs: 0, iv_load_policy: 3, playsinline: 1, rel: 0, modestbranding: 1, origin: location.origin },
-        events: {
-          onReady: () => {
-            if (gen !== playerGen || !open) {
-              try { inst.destroy(); } catch { /* ignore */ }
-              reject(new Error('cancelled'));
-              return;
-            }
-            player = inst;
-            ready = true;
-            resolve(inst);
+      let inst, settled = false;
+      const finish = (err = null) => {
+        if (settled) return false;
+        settled = true;
+        clearTimeout(timer);
+        if (cancelPlayerStart === cancel) cancelPlayerStart = null;
+        if (err) reject(err); else resolve(inst);
+        return true;
+      };
+      const cancel = () => finish(new Error('cancelled'));
+      const timer = setTimeout(() => {
+        if (finish(new Error(YT_PLAYER_TIMEOUT_MESSAGE)) && gen === playerGen) destroyPlayer();
+      }, YT_PLAYER_TIMEOUT_MS);
+      cancelPlayerStart = cancel;
+      try {
+        inst = new YT.Player(node, {
+          videoId,
+          width: '100%', height: '100%',
+          playerVars: { autoplay: 1, vq: 'hd2160', controls: 0, disablekb: 1, fs: 0, iv_load_policy: 3, playsinline: 1, rel: 0, modestbranding: 1, origin: location.origin },
+          events: {
+            onReady: () => queueMicrotask(() => {
+              if (gen !== playerGen || !open) { cancel(); return; }
+              if (finish()) ready = true;
+            }),
+            onStateChange: (e) => {
+              if (gen !== playerGen) return;
+              if (e.data === 0 && open) finished();
+              if (e.data === 1) { captions(); setTimeout(paintQuality, 1500); }
+              onTick();
+            },
+            onPlaybackQualityChange: () => { if (gen === playerGen) paintQuality(); },
+            onError: (e) => { if (gen === playerGen) broken(cuedId, e.data); },
           },
-          onStateChange: (e) => {
-            if (gen !== playerGen) return;
-            if (e.data === 0 && open) finished();
-            if (e.data === 1) { captions(); setTimeout(paintQuality, 1500); }
-            onTick();
-          },
-          onPlaybackQualityChange: () => { if (gen === playerGen) paintQuality(); },
-          onError: (e) => { if (gen === playerGen) broken(cuedId, e.data); },
-        },
-      });
-      player = inst;
-    })).finally(() => { creating = null; });
-    return creating;
+        });
+        player = inst;
+      } catch (err) {
+        finish(err);
+      }
+    })).finally(() => { if (creating === pending) creating = null; });
+    creating = pending;
+    return pending;
   }
 
   /** 换歌了：MV 开着就收起并销毁播放器，再去轻量查这首有没有 MV（仅用于亮起 MV 按钮，不建 iframe）。 */
@@ -410,7 +447,7 @@ export function createMv({ onOpenChange = () => {}, onAvailable = () => {}, onTi
     return got > 0 ? got : lib;
   }
 
-  /** 唱机舱要显示的：MV 开着时，进度条就是 MV 自己的时间和时长（需求说明：「进入mv了 这个进度条就可以变成mv的时长了」）。
+  /** 唱机舱要显示的：MV 开着时，进度条就是 MV 自己的时间和时长（需求：「进入mv了 这个进度条就可以变成mv的时长了」）。
    *  歌词一律跟 MV 的时间一比一走，不按长度缩放；曲库歌词差的那一点由歌词组件按这支 MV 的校准值补。 */
   function state() {
     const t = now(), d = length();
@@ -421,9 +458,11 @@ export function createMv({ onOpenChange = () => {}, onAvailable = () => {}, onTi
 
   async function show() {
     if (!info?.video || open || !musicPlayer.has()) return;
-    // MV 起来：先收起说话栏，别压在视频上（）
+    // MV 起来：先收起说话栏，别压在视频上（ref）
     try { window.dispatchEvent(new CustomEvent('hakoniwa:dismiss-speak-bar')); } catch { /* ignore */ }
     open = true;
+    const opening = ++openGen;
+    watched = 0; lastT = 0;
     msg.textContent = '';
     const vid = info.video.id;
     const audio = musicPlayer.audio;
@@ -446,11 +485,14 @@ export function createMv({ onOpenChange = () => {}, onAvailable = () => {}, onTi
     let p;
     try { p = await ensurePlayer(vid); } catch (err) {
       await fadeOut;
-      if (err?.message !== 'cancelled') { hide({ resume: true, watchedOnly: true }); say('YouTube 连不上'); }
+      if (opening === openGen && err?.message !== 'cancelled') {
+        hide({ resume: snap.status === 'playing', watchedOnly: true });
+        const timeout = [YT_API_TIMEOUT_MESSAGE, YT_PLAYER_TIMEOUT_MESSAGE].includes(err?.message);
+        say(timeout ? err.message : 'YouTube 连不上');
+      }
       return;
     }
-    if (!open) { destroyPlayer(); return; }
-    watched = 0; lastT = 0;
+    if (opening !== openGen) return;
     try {
       p.setVolume(0);
       if (cuedId !== vid) { cuedId = vid; p.loadVideoById(vid); } else p.playVideo();
@@ -466,13 +508,14 @@ export function createMv({ onOpenChange = () => {}, onAvailable = () => {}, onTi
       }
     } catch { /* 播放器出错由 onError 接 */ }
     await fadeOut;
-    if (!open) { destroyPlayer(); return; }
+    if (opening !== openGen) return;
     ramp(0, Math.round(vol * 100), FADE_MS, (v) => { try { p.setVolume(v); } catch { /* 已经关了 */ } });
     clearInterval(tick);
     tick = setInterval(() => { measure(); onTick(); }, 250);
   }
 
   function close() {
+    openGen++;
     open = false;
     listNode.hidden = true;
     tuneNode.hidden = true;

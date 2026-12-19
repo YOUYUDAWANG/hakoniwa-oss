@@ -52,3 +52,31 @@ async def test_sources_endpoint_is_owner_only(pool, clean, settings):
         r = tc.get("/api/sources", headers={"Origin": settings.origin})
         assert r.status_code == 200, r.text
         assert {s["key"] for s in r.json()["sources"]} == {s.key for s in data_sources.SOURCES}
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_promise_and_goal_sources_notice_when_an_existing_record_changes(pool, clean, settings):
+    """「她连着什么」那一页写的是「记下或结清约定时更新」「记目标或更新进度时更新」：
+    把一条旧约定标成兑现、给旧目标记一笔进展以后，最近更新的时间要跟着动，不能只看新建时间。"""
+    from hakoniwa import domains
+    from hakoniwa.seal import Sealer
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    async with pool.acquire() as c:
+        who = await domains.create(c, domains.COLLECTIONS["people"], {"name": "华维"}, sealer, "owner:test", "web")
+        promise = await domains.create(c, domains.COLLECTIONS["promises"], {"person_id": who["id"], "what": "还相机"}, sealer, "owner:test", "web")
+        goal = await domains.create(c, domains.COLLECTIONS["goals"], {"title": "跑完半马", "target_date": "2027-03-01"}, sealer, "owner:test", "web")
+        # 这两条都是一个月前记下、之后没动过的
+        await c.execute("UPDATE promises SET created_at = now() - interval '30 days', updated_at = now() - interval '30 days' WHERE id=$1", promise["id"])
+        await c.execute("UPDATE goals SET created_at = now() - interval '30 days', updated_at = now() - interval '30 days' WHERE id=$1", goal["id"])
+        before = {r["key"]: r["latest_at"] for r in await data_sources.status(c, datetime.now(timezone.utc))}
+        assert days_ago(before["promises"]) >= 29 and days_ago(before["goals"]) >= 29
+        await domains.update(c, domains.COLLECTIONS["promises"], promise["id"], {"done": True}, sealer, actor="owner:test")
+        await domains.create(c, domains.COLLECTIONS["goal_logs"], {"goal_id": goal["id"], "note": "今天跑了 10 公里"}, sealer, "owner:test", "web")
+        after = {r["key"]: r for r in await data_sources.status(c, datetime.now(timezone.utc))}
+    assert days_ago(after["promises"]["latest_at"]) < 1, after["promises"]
+    assert days_ago(after["goals"]["latest_at"]) < 1, after["goals"]
+    assert after["promises"]["state"] == "ok" and after["goals"]["state"] == "ok"     # 这两样不按时间判旧，有数据就算正常
+
+
+def days_ago(iso: str) -> float:
+    return (datetime.now(timezone.utc) - datetime.fromisoformat(iso)).total_seconds() / 86400

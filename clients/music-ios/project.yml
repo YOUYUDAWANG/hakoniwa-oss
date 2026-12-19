@@ -1,0 +1,205 @@
+name: Yinqi
+options:
+  deploymentTarget:
+    iOS: "26.0"
+    macOS: "26.0"
+packages:
+  GRDB:
+    url: https://github.com/groue/GRDB.swift.git
+    from: 7.12.0
+  Nuke:
+    url: https://github.com/kean/Nuke.git
+    from: 13.2.0
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    DEVELOPMENT_TEAM: ""CODE_SIGN_STYLE: Automatic
+targets:
+  Yinqi:
+    type: application
+    platform: iOS
+    sources:
+      - path: ../mac-shared/HakoniwaSharedSession.swift
+      - Sources
+      - Shared
+      - Assets.xcassets
+    dependencies:
+      - package: GRDB
+        product: GRDB
+      - package: Nuke
+        product: Nuke
+      - package: Nuke
+        product: NukeUI
+      - target: YinqiLiveActivity
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.hakoniwa.yinqi
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    entitlements:
+      path: Yinqi.entitlements
+      properties:
+        com.apple.developer.associated-domains: [webcredentials:hakoniwa.example.com, 'webcredentials:hakoniwa.example.com?mode=developer']
+        com.apple.security.application-groups: [group.org.hakoniwa.yinqi]
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)
+          - $(AppIdentifierPrefix)org.hakoniwa.shared-session
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Tone
+        CFBundleName: Tone
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "1"
+        CADisableMinimumFrameDurationOnPhone: true
+        NSSupportsLiveActivities: true
+        NSSupportsLiveActivitiesFrequentUpdates: true
+        NSPhotoLibraryAddUsageDescription: 将 Tone 生成的手机曲绘保存到系统相册用作壁纸
+        CFBundleURLTypes:
+          - CFBundleURLName: org.hakoniwa.yinqi
+            CFBundleURLSchemes: [yinqi]
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIBackgroundModes: [audio]
+  YinqiLiveActivity:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: LiveActivity
+        excludes:
+          - Info.plist
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.hakoniwa.yinqi.YinqiLiveActivity
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES
+        INFOPLIST_FILE: LiveActivity/Info.plist
+    entitlements:
+      path: LiveActivity/YinqiLiveActivity.entitlements
+      properties:
+        com.apple.security.application-groups: [group.org.hakoniwa.yinqi]
+  YinqiTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: org.hakoniwa.yinqi.tests
+    dependencies:
+      - target: Yinqi
+  YinqiMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: ../mac-shared/MacSessionKeychain.swift
+      - path: ../mac-shared/HakoniwaSharedSession.swift
+      - path: Sources/AmbientBackdrop.swift
+      - path: Sources/AppRouter.swift
+      - path: Sources/ArtworkPalette.swift
+      - path: Sources/AudioCacheManager.swift
+      - path: Sources/AudioIntelligence.swift
+      - path: Sources/CoverView.swift
+      - path: Sources/HistoryTime.swift
+      - path: Sources/LibraryDatabase.swift
+      - path: Sources/LiveActivityController.swift
+      - path: Sources/LocalAudioCacheProxy.swift
+      - path: Sources/LyricModel.swift
+      - path: Sources/LyricMotionEngine.swift
+      - path: Sources/LyricsStage.swift
+      - path: Sources/MusicHTTP.swift
+      - path: Sources/MusicHTTP+API.swift
+      - path: Sources/MusicHTTP+SongArt.swift
+      - path: Sources/MusicModels.swift
+      - path: Sources/MusicPlayer.swift
+      - path: Sources/OnlineModels.swift
+      - path: Sources/PlatformCompat.swift
+      - path: Sources/PlaybackProbe.swift
+      - path: Sources/ProbeLog.swift
+      - path: Sources/Session.swift
+      - path: Sources/SongArtAnalyzer.swift
+      - path: Sources/SongArtModels.swift
+      - path: Sources/YinqiStore.swift
+      - path: Sources/YinqiStore+Features.swift
+      - path: Sources/YinqiStore+SongArt.swift
+      - path: macOS
+      - path: Assets.xcassets
+    dependencies:
+      - package: GRDB
+        product: GRDB
+      - package: Nuke
+        product: Nuke
+      - package: Nuke
+        product: NukeUI
+    settings:
+      base:
+        PRODUCT_NAME: Tone
+        PRODUCT_MODULE_NAME: Yinqi
+        PRODUCT_BUNDLE_IDENTIFIER: org.hakoniwa.yinqi
+        ASSETCATALOG_COMPILER_APPICON_NAME: MacIcon
+        ENABLE_HARDENED_RUNTIME: YES
+    entitlements:
+      path: macOS/YinqiMac.entitlements
+      properties:
+        com.apple.security.app-sandbox: false
+        com.apple.developer.associated-domains: [webcredentials:hakoniwa.example.com, 'webcredentials:hakoniwa.example.com?mode=developer']
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)
+          - $(AppIdentifierPrefix)org.hakoniwa.shared-session
+    info:
+      path: macOS/Info.plist
+      properties:
+        CFBundleDisplayName: Tone
+        CFBundleName: Tone
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "1"
+        LSApplicationCategoryType: public.app-category.music
+        CFBundleURLTypes:
+          - CFBundleURLName: org.hakoniwa.yinqi
+            CFBundleURLSchemes: [yinqi]
+  YinqiMacTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/IngestJobsTests.swift
+      - path: Tests/LoginFailureTests.swift
+      - path: Tests/MacSearchStateTests.swift
+      - path: Tests/MacStageTests.swift
+      - path: Tests/MusicHTTPTests.swift
+      - path: Tests/MusicPlayerTests.swift
+      - path: Tests/PlaylistWriteSemanticsTests.swift
+      - path: Tests/QueueTests.swift
+      - path: Tests/SongArtRedesignTests.swift
+      - path: Tests/Wave11FeedbackTests.swift
+      - path: Tests/Yinqi98PolishTests.swift
+      - path: Tests/YinqiAuditRegressionTests.swift
+      - path: Tests/YinqiPropertyTests.swift
+      - path: Tests/YinqiV1Tests.swift
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: org.hakoniwa.yinqi.mac.tests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Tone.app/Contents/MacOS/Tone"
+    dependencies:
+      - target: YinqiMac
+schemes:
+  Yinqi:
+    build:
+      targets:
+        Yinqi: all
+        YinqiTests: [test]
+    test:
+      targets: [YinqiTests]
+  YinqiMac:
+    build:
+      targets:
+        YinqiMac: all
+        YinqiMacTests: [test]
+    test:
+      targets: [YinqiMacTests]

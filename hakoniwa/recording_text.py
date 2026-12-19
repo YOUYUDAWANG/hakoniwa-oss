@@ -5,8 +5,8 @@ recording_sentences 是逐句。之后有两步加工：
 - 声纹（voice.py）逐句判谁在说：voice_marks.kind 是 self 本人 / other 别人 / nonspeech 不是人声；
 - 清洗（transcript_clean.py）按复盘场次给每一行标场景和 keep，存在 recording_sessions.clean_sealed。
 
-原来只有复盘读加工过的逐句，助手的上下文、今日包、回忆检索读压扁的原文：复盘判成「不是人声」的句子，
-在助手那里还是「我：……」。现在都从这里读：
+原来只有复盘读加工过的逐句，虹夏的上下文、今日包、回忆检索读压扁的原文：复盘判成「不是人声」的句子，
+在虹夏那里还是「我：……」。现在都从这里读：
 
 - 逐句拼行（sentence_units / chunk_lines）：复盘的剧本行和给模型看的文字是同一套拼法；
 - 是不是本人先看声纹，声纹还没处理到的句子才用饭耳的 isMe；每行带 speaker_source（voice / fanear / transcript）；
@@ -28,9 +28,9 @@ from typing import Any, Iterable
 import asyncpg
 
 from . import transcript_clean
-from .seal import Sealer
+from .seal import Sealer, open_if_sealed as _open
 
-# 说话人前缀：「说话人A：」「[02:14] 说话人 1:」「我：」「导师：」「Speaker B:」
+# 说话人前缀：「说话人A：」「[02:14] 说话人 1:」「我：」「及川教授：」「Speaker B:」
 SPEAKER_LINE_RE = re.compile(
     r"^(?:\[\d{1,2}:\d{2}(?::\d{2})?\]\s*)?"
     r"(?P<speaker>(?:说话人\s*[A-Za-z0-9一二三四五六七八九十甲乙丙丁]+|声音\s*\d+|"
@@ -40,7 +40,7 @@ SPEAKER_LINE_RE = re.compile(
 )
 SELF_LABELS = frozenset({"我", "本人", "自己", "owner", "me", "self", "说话人我"})
 
-# 饭耳/ASR 的占位代号：可带编号，也可裸「说话人」。不能写成全局别名，否则一场绑了示例联系人，回家后每场「说话人」都变成示例联系人（2026-11-15）。
+# 饭耳/ASR 的占位代号：可带编号，也可裸「说话人」。不能写成全局别名，否则一场绑了华维，回家后每场「说话人」都变成华维（2026-11-15）。
 _GENERIC_SPEAKER_RE = re.compile(
     r"^(?:说话人(?:\s*[A-Za-z0-9一二三四五六七八九十甲乙丙丁]+)?|声音\s*\d+|声纹\s*\d+|S\d+|Speaker(?:\s*[A-Za-z0-9]+)?|原声记录)$",
     re.I,
@@ -54,15 +54,6 @@ TURN_BREAK_GAP_S = 5.0
 TURN_MAX_CHARS = 180
 
 CLEAN_SOURCES = ("llm_clean", "heuristic")
-
-
-def _open(sealer: Sealer, val: str | None) -> str:
-    if not val:
-        return ""
-    try:
-        return sealer.open(val) or ""
-    except Exception:  # noqa: BLE001
-        return ""
 
 
 def _json_dict(val: Any) -> dict[str, Any]:
@@ -137,7 +128,7 @@ def sentence_units(sentences: list[dict[str, Any]]) -> list[dict[str, Any]]:
             # 多数是环境声和打呼；本人的 627 句只被它标出 68 句）。别人的声音对上了声纹的，代号用声纹的编号，不用饭耳标的名字
             who = "我" if voice == "self" else (voice_label(vid) if vid else fanear_who)
             # 过了声纹还是没着落的碎句（一两秒，进不了声槽）：饭耳给的「说话人 3」「声音 22」这类代号不是谁的身份，
-            # 一场里能有二十多个，统一写成「说话人」。它起的名字（示例联系人、小唐）照旧留着。
+            # 一场里能有二十多个，统一写成「说话人」。它起的名字（陈老师、小唐）照旧留着。
             if voice != "self" and not vid and is_generic_speaker_label(fanear_who):
                 who, split = GENERIC_SPEAKER, fanear_who
         else:
@@ -150,7 +141,8 @@ def sentence_units(sentences: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if (u["who"] == who and u["voice"] == voice and u["split"] == split
                     and gap < TURN_BREAK_GAP_S and len(u["text"]) + len(text) <= TURN_MAX_CHARS):
                 u["text"] += text
-                u["ended_at"] = et if isinstance(et, datetime) else u["ended_at"]
+                if isinstance(et, datetime):
+                    u["ended_at"] = max(u["ended_at"], et) if isinstance(u["ended_at"], datetime) else et
                 u["seq_to"] = int(sn.get("seq") or 0)
                 sc = sn.get("voice_score")
                 if sc is not None:
@@ -242,7 +234,7 @@ async def load_chunks(conn: asyncpg.Connection, sealer: Sealer, chunk_ids: Itera
     return await attach_sentences(conn, sealer, [_chunk(r, sealer) for r in rows])
 
 
-# ---------- 读给助手和模型看 ----------
+# ---------- 读给虹夏和模型看 ----------
 
 _ORDERS = {
     "oldest": "started_at ASC, id ASC",
@@ -454,3 +446,53 @@ def as_text(lines: list[dict[str, Any]]) -> str:
             continue
         merged.append([ln["who"], text, joinable, bool(ln.get("explicit"))])
     return "\n".join(f"{who}：{text}" if explicit else text for who, text, _, explicit in merged)
+
+
+async def day_session_summaries(
+    conn: asyncpg.Connection,
+    sealer: Sealer,
+    on_date: date,
+    *,
+    limit: int | None = None,
+    summary_cap: int = 600,
+) -> list[dict[str, Any]]:
+    """权威单日非噪音录音场次摘要（供日页、手帐共用同一解密与 usable_summary→conclusions[0] 抽取口径）。"""
+    if limit is not None:
+        rows = await conn.fetch(
+            """SELECT started_at, ended_at, title, place_label, clean_sealed, analysis_sealed
+               FROM recording_sessions
+               WHERE on_date = $1 AND session_kind <> 'noise'
+               ORDER BY started_at, id LIMIT $2""",
+            on_date, int(limit),
+        )
+    else:
+        rows = await conn.fetch(
+            """SELECT started_at, ended_at, title, place_label, clean_sealed, analysis_sealed
+               FROM recording_sessions
+               WHERE on_date = $1 AND session_kind <> 'noise'
+               ORDER BY started_at, id""",
+            on_date,
+        )
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        summary_txt = ""
+        if r["clean_sealed"]:
+            try:
+                summary_txt = str((json.loads(sealer.open(r["clean_sealed"]) or "{}")).get("usable_summary") or "").strip()
+            except ValueError:
+                summary_txt = ""
+        if not summary_txt and r["analysis_sealed"]:
+            try:
+                concs = (json.loads(sealer.open(r["analysis_sealed"]) or "{}")).get("conclusions") or []
+                if concs and isinstance(concs[0], dict):
+                    summary_txt = str(concs[0].get("text") or "").strip()
+            except ValueError:
+                summary_txt = ""
+        out.append({
+            "started_at": r["started_at"],
+            "ended_at": r["ended_at"],
+            "title": sealer.open(r["title"] or "") if r["title"] else "",
+            "place": sealer.open(r["place_label"] or "") if r["place_label"] else "",
+            "summary": summary_txt[:summary_cap] if summary_txt else "",
+        })
+    return out

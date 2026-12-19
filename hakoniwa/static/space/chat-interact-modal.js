@@ -4,12 +4,10 @@
 // 2. openChoiceModal：多题问卷向导 / 多选 / 弹窗选择框
 // 3. openApprovalModal：高风险操作就地拍板（直连 GET /api/butler/items/{id} + /decide + /reply）
 import { el, api, post, toast } from '../lib.js';
+import { ordinaryChoice, visibleMultiChoice, boundedChoiceDisplay, currentDecision, decisionLabel, decisionReceipt, decisionState, savedInquiryAnswer } from './converse-core.js';
 import { spIcon } from './space-icons.js';
 import { mountModalDialog } from './cellar-dialog.js';
-
-function isImeEnter(e) {
-  return Boolean(e.isComposing || e.keyCode === 229);
-}
+import { isImeEvent as isImeEnter } from './space-back.js';
 
 export function openSecretModal({ requestCard = null, onSubmit, onSkip = null } = {}) {
   const isPrompted = Boolean(requestCard);
@@ -122,7 +120,7 @@ export function openSecretModal({ requestCard = null, onSubmit, onSkip = null } 
       isPrompted && onSkip ? el('button', {
         type: 'button', class: 'sp-cm-pill is-ghost',
         onclick: () => { modal.close(); onSkip(); },
-      }, '暂不填写') : null,
+      }, '暂不填写') : '',
       el('span', { class: 'sp-cm-grow' }),
       el('button', { type: 'button', class: 'sp-cm-pill', onclick: () => modal.close() }, '取消'),
       submitBtn,
@@ -182,7 +180,7 @@ export function openSecretModal({ requestCard = null, onSubmit, onSkip = null } 
           })));
       }
       nodes.push(el('label', { class: 'sp-cm-field' },
-        el('span', { class: 'sp-cm-field-lbl' }, '给助手附带一句话（可选，会进对话）'),
+        el('span', { class: 'sp-cm-field-lbl' }, '给小夏附带一句话（可选，会进对话）'),
         noteIn));
     } else {
       if (!isPrompted) {
@@ -232,7 +230,7 @@ export function openSecretModal({ requestCard = null, onSubmit, onSkip = null } 
           saveCheck,
           el('span', {},
             el('strong', {}, '顺便加密存入箱庭保险箱以便复用'),
-            el('small', {}, '不勾选时仅本轮直传助手使用，回合结束立即覆写销毁'))));
+            el('small', {}, '不勾选时仅本轮直传小夏使用，回合结束立即覆写销毁'))));
       }
     }
     body.replaceChildren(...nodes);
@@ -258,11 +256,11 @@ export function openSecretModal({ requestCard = null, onSubmit, onSkip = null } 
   return modal;
 }
 
-export function openChoiceModal({ card, onSubmit, onDismiss = null } = {}) {
+export function openChoiceModal({ card, onSubmit, onDismiss = null, dismissLabel = '略过' } = {}) {
   const mode = card.mode || (card.questions?.length ? 'form' : 'single');
   const questions = (mode === 'form' && card.questions?.length)
     ? card.questions
-    : [{ id: 'q1', prompt: card.prompt, help_text: card.help_text, multi: mode === 'multi', allow_custom: card.allow_custom !== false, options: card.options || [] }];
+    : [{ id: 'q1', prompt: card.prompt, help_text: card.help_text, multi: mode === 'multi', allow_custom: card.allow_custom !== false, required: card.required, options: card.options || [] }];
 
   const picks = {};
   const customOn = {};
@@ -280,14 +278,21 @@ export function openChoiceModal({ card, onSubmit, onDismiss = null } = {}) {
     footerNode: foot,
   });
 
-  const answeredCount = () => questions.filter((q) => {
+  const isQuestionAnswered = (q) => {
     const p = picks[q.id] || [];
     const c = customOn[q.id] ? (customVals[q.id] || '').trim() : '';
     return p.length > 0 || Boolean(c);
-  }).length;
+  };
+  const answeredCount = () => questions.filter(isQuestionAnswered).length;
+  const isFormReady = () => {
+    const reqs = questions.filter((q) => q.required !== false);
+    if (reqs.length === 0) return true;
+    return reqs.every(isQuestionAnswered);
+  };
 
   const confirm = () => {
-    if (answeredCount() < questions.length) return;
+    if (!isFormReady()) return;
+    const ordinary = ordinaryChoice(card);
     if (mode === 'form') {
       const answers = {};
       const sums = [];
@@ -296,16 +301,20 @@ export function openChoiceModal({ card, onSubmit, onDismiss = null } = {}) {
         const cust = customOn[q.id] ? (customVals[q.id] || '').trim() : '';
         if (q.multi) {
           if (cust && !chosen.includes(cust)) chosen.push(cust);
+          if (!chosen.length && q.required === false) continue;
           answers[q.id] = chosen;
-          sums.push(chosen.map((v) => q.options.find((o) => o.value === v)?.label || v).join('、'));
+          sums.push(visibleMultiChoice(q.options, chosen, ordinary));
         } else {
           const v = cust || chosen[0] || '';
+          if (!v && q.required === false) continue;
           answers[q.id] = v;
-          sums.push(q.options.find((o) => o.value === v)?.label || v);
+          sums.push(visibleMultiChoice(q.options, [v], ordinary));
         }
       }
       modal.close();
-      onSubmit?.({ answers, summary: sums.join(' / ') });
+      const text = sums.join(' / ');
+      const summary = ordinary ? boundedChoiceDisplay(text, 180, '多项选择，详见回答') : text;
+      onSubmit?.({ answers, summary: summary || '选填留空' });
       return;
     }
     const q0 = questions[0];
@@ -313,20 +322,22 @@ export function openChoiceModal({ card, onSubmit, onDismiss = null } = {}) {
     const cust = customOn[q0.id] ? (customVals[q0.id] || '').trim() : '';
     if (mode === 'multi') {
       if (cust && !chosen.includes(cust)) chosen.push(cust);
-      const summary = chosen.map((v) => q0.options.find((o) => o.value === v)?.label || v).join('、');
+      const text = visibleMultiChoice(q0.options, chosen, ordinary);
+      const summary = ordinary ? boundedChoiceDisplay(text, 160, `共 ${chosen.length} 项，详见回答`) : text;
       modal.close();
-      onSubmit?.({ values: chosen, ...(cust ? { custom: cust } : {}), summary });
+      onSubmit?.({ values: chosen, ...(cust ? { custom: cust } : {}), summary: summary || '选填留空' });
     } else {
       const v = cust || chosen[0] || '';
       const lbl = q0.options.find((o) => o.value === v)?.label || v;
+      const summary = visibleMultiChoice(q0.options, [v], ordinary);
       modal.close();
-      onSubmit?.({ value: v, label: lbl, summary: lbl });
+      onSubmit?.({ value: v, ...(lbl ? { label: lbl } : {}), summary: summary || '选填留空' });
     }
   };
 
   const render = () => {
     const cnt = answeredCount();
-    const ready = cnt === questions.length;
+    const ready = isFormReady();
     const nodes = [];
     if (card.help_text) nodes.push(el('p', { class: 'sp-cm-desc' }, card.help_text));
     const qWrap = el('div', { class: 'sp-cm-qs' });
@@ -338,6 +349,7 @@ export function openChoiceModal({ card, onSubmit, onDismiss = null } = {}) {
         sec.append(el('div', { class: 'sp-cm-qhead' },
           el('span', { class: 'sp-cm-qnum' }, String(qi + 1)),
           el('h4', { class: 'sp-cm-qtitle' }, q.prompt || `问题 ${qi + 1}`),
+          q.required === false ? el('span', { class: 'sp-cm-qtag' }, '选填') : null,
           q.multi ? el('span', { class: 'sp-cm-qtag' }, '可多选') : null));
         if (q.help_text) sec.append(el('p', { class: 'sp-cm-qhelp' }, q.help_text));
       }
@@ -388,12 +400,11 @@ export function openChoiceModal({ card, onSubmit, onDismiss = null } = {}) {
         });
         cin.addEventListener('input', () => {
           customVals[q.id] = cin.value;
-          const ok = answeredCount() === questions.length;
-          okBtn.disabled = !ok;
+          okBtn.disabled = !isFormReady();
           if (mode === 'form') okBtn.textContent = `确认提交（${answeredCount()}/${questions.length}）`;
         });
         cin.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter' && !isImeEnter(e) && answeredCount() === questions.length) { e.preventDefault(); confirm(); }
+          if (e.key === 'Enter' && !isImeEnter(e) && isFormReady()) { e.preventDefault(); confirm(); }
         });
         sec.append(cin);
       }
@@ -411,7 +422,7 @@ export function openChoiceModal({ card, onSubmit, onDismiss = null } = {}) {
       onDismiss ? el('button', {
         type: 'button', class: 'sp-cm-pill is-ghost',
         onclick: () => { modal.close(); onDismiss(); },
-      }, '略过') : null,
+      }, dismissLabel || '略过') : '',
       el('span', { class: 'sp-cm-grow' }),
       el('button', { type: 'button', class: 'sp-cm-pill', onclick: () => modal.close() }, '暂不提交'),
       okBtn,
@@ -441,29 +452,25 @@ export function openApprovalModal({ itemId, preview = {}, onDecided = null } = {
   });
 
   const runAction = async (opt) => {
-    if (busy) return;
+    if (busy || loading || detail?.status !== 'open') return;
     busy = true;
     errText = '';
     render();
     try {
-      if (opt.does === 'answer' || detail?.action?.type === 'inquire') {
-        await post(`/api/butler/items/${itemId}/reply`, { text: opt.label });
-        toast(`已回复：${opt.label}`);
-        onDecided?.(opt.label);
-        modal.close();
-        return;
-      }
-      const res = await post(`/api/butler/items/${itemId}/decide`, { decision: opt.does });
+      const res = opt.does === 'answer'
+        ? await post(`/api/butler/items/${itemId}/reply`, { answer: opt.label, ...(detail.revision ? { expected_revision: detail.revision } : {}) })
+        : await post(`/api/butler/items/${itemId}/decide`, { decision: opt.does });
+      const {state, result, text} = decisionReceipt(res, itemId, opt.label);
       if (res?.invite_code) {
         inviteCode = res.invite_code;
         toast('已生成邀请码');
-        onDecided?.(opt.label);
+        onDecided?.(result, state);
         busy = false;
         render();
         return;
       }
-      toast(`已定：${opt.label}`);
-      onDecided?.(opt.label);
+      toast(text, state === 'failed' ? 'error' : 'info');
+      onDecided?.(result, state);
       modal.close();
     } catch (e) {
       errText = e?.message || '没办成，可以再试一次';
@@ -477,10 +484,7 @@ export function openApprovalModal({ itemId, preview = {}, onDecided = null } = {
     if (titleEl && detail?.title) titleEl.textContent = detail.title;
     const did = detail?.did || preview.did || '';
     const why = detail?.why || preview.why || '';
-    const options = (detail?.options?.length ? detail.options : preview.options) || [
-      { label: '同意执行', does: 'accept', recommended: true },
-      { label: '不用', does: 'reject' },
-    ];
+    const options = detail?.options || [];
 
     if (inviteCode) {
       body.replaceChildren(
@@ -498,7 +502,12 @@ export function openApprovalModal({ itemId, preview = {}, onDecided = null } = {
     }
 
     const nodes = [];
-    if (loading && !did && !why) nodes.push(el('p', { class: 'sp-cm-muted' }, '正在加载依据…'));
+    if (loading || detail?.status !== 'open') {
+      const status = loading ? '正在加载依据…' : detail ? decisionLabel(decisionState(detail)) + '：' + (savedInquiryAnswer(detail) || detail.title) : errText;
+      body.replaceChildren(el('p', { role: 'status' }, status));
+      foot.replaceChildren(el('button', { type: 'button', class: 'sp-cm-pill', onclick: () => modal.close() }, '关闭'));
+      return;
+    }
     if (did) nodes.push(el('div', { class: 'sp-cm-block' }, el('span', { class: 'sp-cm-k' }, '她已经核对过'), el('p', {}, did)));
     if (why) nodes.push(el('div', { class: 'sp-cm-block' }, el('span', { class: 'sp-cm-k' }, '为什么问你'), el('p', {}, why)));
     if (Array.isArray(detail?.evidence) && detail.evidence.length) {
@@ -536,7 +545,10 @@ export function openApprovalModal({ itemId, preview = {}, onDecided = null } = {
 
   render();
   api(`/api/butler/items/${itemId}`)
-    .then((r) => { detail = r?.item || null; })
+    .then((r) => {
+      detail = currentDecision(r?.item, itemId);
+      if (detail.status !== 'open' && modal.dialog.open) onDecided?.(savedInquiryAnswer(detail), decisionState(detail));
+    })
     .catch((e) => { errText = e?.message || '详情没取到，请稍后重试'; })
     .finally(() => {
       loading = false;

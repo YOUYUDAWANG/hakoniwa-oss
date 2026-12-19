@@ -15,7 +15,7 @@ from typing import Any
 import anyio
 import asyncpg
 
-from . import heart, sense_distill
+from . import commitment_miner, context_builder, growth, heart, sense_distill
 from .db import heartbeat
 from .seal import Sealer
 
@@ -187,7 +187,7 @@ async def _sync_body(
                     if r["user_mark"] == "pin":
                         continue
                     src = _source_for_key(key)
-                    # 只自动了结明确属于本轮成功源前缀的条目；未知前缀（如手动/助手以 origin='life' 写的挂念）绝不误杀
+                    # 只自动了结明确属于本轮成功源前缀的条目；未知前缀（如手动/虹夏以 origin='life' 写的挂念）绝不误杀
                     if src is None or src not in ok_sources:
                         continue
                     note = f"sense_sync：来源 {src} 本轮已成功且不再出现该键，系统自动了结"
@@ -265,7 +265,7 @@ async def _upsert_candidate(
 
     if status == "closed":
         # 仅系统自动结案（log 最后一条为 system）后来源再现才恢复；
-        # 助手或用户明确收掉/了结的，不再反复捞回（防止「刚收掉十分钟又冒出来」）。
+        # 虹夏或用户明确收掉/了结的，不再反复捞回（防止「刚收掉十分钟又冒出来」）。
         try:
             entries = json.loads(sealer.open(r["log"])) if r["log"] else []
         except ValueError:
@@ -317,6 +317,18 @@ async def run_sense_sync(
     while True:
         try:
             out = await sync_once(pool, sealer, today_fn(), now_fn())
+            try:
+                await context_builder.observe_tick(pool, sealer, today_fn())
+            except Exception:  # noqa: BLE001
+                log.warning("observational memory tick skipped", exc_info=True)
+            try:
+                await commitment_miner.mine_tick(pool, sealer, today_fn(), now_fn())
+            except Exception:  # noqa: BLE001
+                log.warning("commitment miner tick skipped", exc_info=True)
+            try:
+                await growth.backfill_missing_better_replies(pool, sealer, limit=3)
+            except Exception:  # noqa: BLE001
+                log.warning("fermi better_reply backfill skipped", exc_info=True)
             if out.get("ok"):   # 关着（skipped）也算这一轮跑到了；出错或另一个实例占着锁不记
                 async with pool.acquire() as conn:
                     await heartbeat(conn, "sense_sync", "disabled" if out.get("skipped") else "")

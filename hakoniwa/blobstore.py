@@ -14,10 +14,11 @@ import hashlib
 import os
 import re
 import secrets
+import stat
 from pathlib import Path
 
 from .config import get_settings
-from .seal import Sealer
+from .seal import SealError, Sealer, sealed_bytes_size
 
 _KIND_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _KEY_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -154,6 +155,7 @@ async def read_or_fallback(
     sealer: Sealer | None,
     blob_dir: str | Path | None = None,
     col_is_sealed: bool = False,
+    verify_fallback: bool = False,
 ) -> bytes | None:
     """双读统一入口：优先按 blob_key 读加密文件；无 blob_key 或文件缺失且旧列有数据时回退旧列。"""
     if blob_key and sealer is not None and sealer.ready:
@@ -164,9 +166,73 @@ async def read_or_fallback(
     if col_bytes is not None:
         raw = bytes(col_bytes)
         if col_is_sealed and sealer is not None and sealer.ready:
-            return sealer.open_bytes(raw)
+            raw = sealer.open_bytes(raw)
+        if blob_key and verify_fallback:
+            # 磁盘原件缺失时，旧列也必须是同一份；正常的磁盘读取已在 get 校验。
+            digest = await asyncio.to_thread(hashlib.sha256, raw)
+            if digest.hexdigest() != _validate_key(blob_key):
+                raise BlobCorruptError("原件与旧列不符")
         return raw
     return None
+
+
+def _could_open_chat_file(row, blob_dir) -> bool:
+    """Rule out missing or impossible sizes, not same-length corruption: verify on open."""
+    size = row["size"]
+    if size <= 0:
+        return False
+    stored = row["inline_size"]
+    if row["blob_key"]:
+        try:
+            info = blob_path(row["blob_key"], "chat_files", blob_dir=blob_dir).stat()
+        except FileNotFoundError:
+            pass  # Only a missing blob can fall back to the legacy column, as in read_or_fallback.
+        except (OSError, ValueError):
+            return False
+        else:
+            if not stat.S_ISREG(info.st_mode):
+                return False
+            stored = info.st_size
+    # open_bytes also accepts legacy plaintext. Never load or decrypt a candidate to tell them apart.
+    return stored in (size, sealed_bytes_size(size))
+
+
+async def chat_file_candidates(conn, ids, *, blob_dir=None):
+    """Metadata only. The caller supplies the authorized, already-published IDs."""
+    if not ids:
+        return []
+    rows = await conn.fetch(
+        "SELECT id,size,blob_key,octet_length(data) AS inline_size FROM chat_files WHERE id=ANY($1::text[]) ORDER BY id",
+        sorted(ids))
+    return [row for row in rows if _could_open_chat_file(row, blob_dir)]
+
+
+async def verified_chat_file_name(conn, candidate, *, sealer, blob_dir=None) -> str | None:
+    """Return the stored (still sealed) name only after checking this exact original."""
+    row = await conn.fetchrow(
+        """SELECT name,size,blob_key,CASE WHEN octet_length(data) IN (size,$4) THEN data END AS data
+           FROM chat_files WHERE id=$1 AND size=$2 AND blob_key IS NOT DISTINCT FROM $3""",
+        candidate["id"], candidate["size"], candidate["blob_key"], sealed_bytes_size(candidate["size"]))
+    if row and await read_chat_file(row, sealer=sealer, blob_dir=blob_dir):
+        return row["name"]
+    return None
+
+
+CHAT_FILE_UNAVAILABLE = "文件暂时无法读取，请稍后重试"
+
+
+async def read_chat_file(row, *, sealer: Sealer, blob_dir: str | Path | None = None) -> bytes | None:
+    """打开和追问共用的原件核验；不存在返回 None，损坏不能当空文件或切回旧列。"""
+    if not sealer or not sealer.ready:
+        raise BlobError(CHAT_FILE_UNAVAILABLE)
+    try:
+        data = await read_or_fallback(row["blob_key"], row["data"], "chat_files",
+                                      sealer=sealer, blob_dir=blob_dir, col_is_sealed=True, verify_fallback=True)
+    except (BlobError, SealError, OSError, ValueError) as exc:
+        raise BlobError(CHAT_FILE_UNAVAILABLE) from exc
+    if data is not None and (not data or len(data) != row["size"]):
+        raise BlobCorruptError(CHAT_FILE_UNAVAILABLE)
+    return data
 
 
 # ---------- 阶段 4.3 逐行回填（绝不一次拉整表进内存，不清空原列，幂等可断点续跑） ----------

@@ -4,14 +4,15 @@ self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
 self.addEventListener('push', (e) => {
   let d = {};
   try { d = e.data ? e.data.json() : {}; } catch { d = { title: '箱庭', body: e.data ? e.data.text() : '' }; }
+  const isSilent = Boolean(d.silent);
   const options = {
     body: d.body || '',
     tag: d.tag || undefined,
     data: { url: d.url || '/#/space/talk' },
-    renotify: !!d.tag,
+    renotify: !isSilent && Boolean(d.renotify),
     icon: d.icon || '/favicon.ico',
     badge: d.badge || '/favicon.ico',
-    vibrate: [200, 100, 200],
+    ...(isSilent ? { silent: true } : { vibrate: [200, 100, 200] }),
   };
   e.waitUntil(self.registration.showNotification(d.title || '箱庭', options));
 });

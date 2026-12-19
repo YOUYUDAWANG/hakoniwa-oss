@@ -112,3 +112,54 @@ def test_heartbeat_style_writes_do_not_flood_the_audit_log():
     from hakoniwa import music_http, presence
     assert "audit_writes=False" in inspect.getsource(music_http).split("async def api_music_session")[0].rsplit("\n", 2)[-2]
     assert 'api_wrap("write", audit_writes=False)' in inspect.getsource(presence.build_routes)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_body_parses_empty_and_rejects_bad_or_non_object_json(pool, clean, monkeypatch):
+    """规范 7：全站 http_core._body 统一口径——空体返回 {}，坏 JSON/非法 UTF-8/非对象顶层一律 400 invalid。"""
+    from hakoniwa import http_core, nijika_bridge, t3_dispatch, together
+
+    who = Principal("owner", "passkey:test", frozenset({"read", "write", "sealed", "nijika"}))
+    for k, v in (("pool", pool), ("auth", _Auth(who)), ("settings", SimpleNamespace(origin="http://testserver"))):
+        monkeypatch.setattr(server.state, k, v, raising=False)
+
+    async def echo(request, _who):
+        return server._json(200, {"body": await server._body(request)})
+
+    app = Starlette(routes=[
+        Route("/echo", server.api("write")(echo), methods=["POST"]),
+        Route("/auth/view/exchange", server.auth_view_exchange, methods=["POST"]),
+        *t3_dispatch.routes(http_core),
+        *together.routes(),
+        *nijika_bridge.build_routes(),
+    ])
+    headers_json = {"Content-Type": "application/json", "Origin": "http://testserver"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as c:
+        # 1) 空体与纯空白体兼容返回 {}，合法对象正常解析
+        assert (await c.post("/echo", headers={"Origin": "http://testserver"})).json() == {"body": {}}
+        assert (await c.post("/echo", content=b"  \n\t ", headers=headers_json)).json() == {"body": {}}
+        assert (await c.post("/echo", json={"k": 1}, headers={"Origin": "http://testserver"})).json() == {"body": {"k": 1}}
+
+        # 2) 坏 JSON、非法 UTF-8、非对象 JSON 一律 400 invalid
+        for raw, expected_detail in (
+            (b"{bad json", "合法的 JSON"),
+            (b"\xff\xfe", "合法的 JSON"),
+            (b"[1, 2]", "JSON 对象"),
+            (b'"hello"', "JSON 对象"),
+            (b"null", "JSON 对象"),
+        ):
+            r = await c.post("/echo", content=raw, headers=headers_json)
+            assert r.status_code == 400 and r.json()["error"] == "invalid" and expected_detail in r.json()["detail"]
+
+        # 3) server.py 未套 api() 的登录换票入口同样返回 400 invalid（不 500 也不静默吞掉）
+        r_auth_bad = await c.post("/auth/view/exchange", content=b"{bad", headers=headers_json)
+        assert r_auth_bad.status_code == 400 and r_auth_bad.json()["error"] == "invalid"
+        r_auth_arr = await c.post("/auth/view/exchange", content=b"[1]", headers=headers_json)
+        assert r_auth_arr.status_code == 400 and r_auth_arr.json()["error"] == "invalid"
+
+        # 4) 收口掉独立 _read_json/_body 副本的模块仍保持统一 400 invalid
+        for path in ("/api/dev/auto-merge", "/api/together/talks", "/api/nijika/bridge/poll"):
+            r_bad = await c.post(path, content=b"{bad", headers=headers_json)
+            assert r_bad.status_code == 400 and r_bad.json()["error"] == "invalid", path
+            r_arr = await c.post(path, content=b"[1,2]", headers=headers_json)
+            assert r_arr.status_code == 400 and r_arr.json()["error"] == "invalid", path

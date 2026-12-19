@@ -1,7 +1,7 @@
 // 「箱庭」网页：以光学新空间（#/space）为唯一主界面，旧 #/os 与经典页已于 2026-11-19 彻底下线并自动映射至新空间对应姿态。
 import { el, $, skeletonView } from './lib.js';
-import { initSpatialEngine } from './spatial.js';
 import spaceView from './space/space-shell.js';
+import { primeSpaceBootstrap } from './space/space-api.js';
 import { keepSpaceMounted } from './space/space-stay.js';
 import loginView from './views/login.js';
 
@@ -15,16 +15,20 @@ const LEGACY_TO_SPACE = {
   finance: '#/space/economy',
   health: '#/space/review?tab=rhythm',
   reviews: '#/space/review?tab=briefs',
-  mail: '#/space/mail',
+  mail: '#/space',
+  books: '#/space',
+  cinema: '#/space',
+  music: '#/space',
+  gallery: '#/space',
   life: '#/space/review',
   trajectory: '#/space/review',
   goals: '#/space/projects',
   people: '#/space',
   search: '#/space',
-  settings: '#/space',
+  settings: '#/space/settings',
   more: '#/space',
-  heart: '#/space/sanctuary',
-  understand: '#/space/sanctuary',
+  heart: '#/space/growth',
+  understand: '#/space/growth',
 };
 
 let shownAt = 0;
@@ -52,9 +56,14 @@ export function applyTheme(mode) {
 }
 
 function initTheme() {
-  let saved = 'auto';
-  try { saved = localStorage.getItem('hk-theme') || 'auto'; } catch { /* 隐私模式 */ }
-  applyTheme(saved);
+  // 新空间由 space-appearance.js 作为唯一主题真源，避免首屏或系统深浅切换时冲掉暖纸/画境标记
+  const spaceOwned = () => Boolean(document.documentElement.dataset.spaceAppearance)
+    || !location.hash || location.hash === '#/' || location.hash.startsWith('#/space');
+  if (!spaceOwned()) {
+    let saved = 'auto';
+    try { saved = localStorage.getItem('hk-theme') || 'auto'; } catch { /* 隐私模式 */ }
+    applyTheme(saved);
+  }
   const cycle = () => {
     let cur = 'auto';
     try { cur = localStorage.getItem('hk-theme') || 'auto'; } catch { /* ignore */ }
@@ -66,6 +75,7 @@ function initTheme() {
   $('theme-btn-mob')?.addEventListener('click', cycle);
   if (darkMql?.addEventListener) {
     darkMql.addEventListener('change', () => {
+      if (spaceOwned()) return;
       let cur = 'auto';
       try { cur = localStorage.getItem('hk-theme') || 'auto'; } catch { /* ignore */ }
       if (cur === 'auto') applyTheme('auto');
@@ -103,23 +113,27 @@ async function route(ev) {
   })) {
     return;
   }
-  // 桌面形态已经挂着：点了页面里的链接、改了地址，不整页重画，在桌面里把那一页开成窗口（#/space 除外：直接进入四态光学空间）
-  if (ev && ev.type === 'hashchange' && location.hash && !location.hash.startsWith('#/space') && host.querySelector('.nijika-os-root') && !window.__nijikaOS?.leaving) {
-    const target = (location.hash.match(/^#\/(\w+)/) || [])[1] || 'today';
-    const focusKey = focusKeyOf();   // 窗口打开后地址可能被改写，先读出来
-    if (window.__nijikaOS?.openRoute?.(target)) {
-      if (focusKey) focusRecord(() => document.querySelector('.os-window.is-focused') || host, 20, focusKey);   // 桌面里也定位到那一条
-      return;
-    }
-  }
   const seq = ++routeSeq;
   if (typeof host._dispose === 'function') {   // 上一页挂的监听器、EventSource 等，切页前清掉
     try { host._dispose(); } catch { /* ignore */ }
     host._dispose = null;
   }
-  let auth;
+  let auth = null;
+  const isFixture = /[?&]fixture=1(?:&|$)/.test(location.search || '') || /[?&]fixture=1(?:&|$)/.test(location.hash || '');
   try {
-    auth = await fetch('/api/auth/state', { credentials: 'same-origin' }).then((r) => r.json());
+    if (!isFixture) {
+      const bootRes = await fetch('/api/space/bootstrap', { credentials: 'same-origin' });
+      if (bootRes.ok) {
+        const boot = await bootRes.json();
+        if (boot && boot.auth && !boot.auth.unavailable) {
+          auth = boot.auth;
+          primeSpaceBootstrap(boot);
+        }
+      }
+    }
+    if (!auth) {
+      auth = await fetch('/api/auth/state', { credentials: 'same-origin' }).then((r) => r.json());
+    }
   } catch {
     host.replaceChildren(el('p', { class: 'error' }, '连不上箱庭（Hakoniwa），等一下再刷新。'));
     return;
@@ -134,9 +148,17 @@ async function route(ev) {
   if (!loggedIn) { loginView(host, auth, route); return; }
 
   const rawHash = location.hash || '';
-  const explicitRoute = (rawHash.match(/^#\/(\w+)/) || [])[1] || '';
+  const [rawPath, rawQuery = ''] = rawHash.split('?');
+  const explicitRoute = (rawPath.match(/^#\/?(\w+)/) || [])[1] || '';
   if (explicitRoute && explicitRoute !== 'space') {
-    const targetHash = LEGACY_TO_SPACE[explicitRoute] || '#/space';
+    const baseTarget = LEGACY_TO_SPACE[explicitRoute] || '#/space';
+    let targetHash = baseTarget;
+    if (rawQuery) {
+      const [tPath, tQuery = ''] = baseTarget.split('?');
+      const merged = new URLSearchParams(tQuery);
+      for (const [k, v] of new URLSearchParams(rawQuery)) merged.set(k, v);
+      targetHash = `${tPath}?${merged.toString()}`;
+    }
     try { history.replaceState(null, '', targetHash); } catch { location.hash = targetHash; }
   }
   const name = 'space';
@@ -198,16 +220,14 @@ function focusRecord(hostOrFn, tries = 20, key = focusKeyOf()) {
 }
 
 window.addEventListener('hashchange', route);
-window.addEventListener('hk-form-change', route);
 narrowMql?.addEventListener?.('change', () => {
   if (!document.body.classList.contains('is-space-mode')) route();
 });   // 窗口在手机宽度和桌面宽度之间切换时换布局（四态空间靠响应式 CSS 自适应，不卸载整壳）
-initSpatialEngine();
 
-// 离开 5 秒以上再切回窗口或标签页，自动重新拉取最新状态（比如刚跟 Grok Bot / 外部代理聊完）；正在输入时不打断
+// 离开 5 秒以上再切回窗口或标签页，自动重新拉取最新状态（比如刚跟 Grok Bot / 爱丽丝聊完）；正在输入时不打断
 function refreshIfIdle() {
   if (document.visibilityState !== 'visible' || Date.now() - shownAt < 5e3) return;
-  if (document.body.classList.contains('is-os-mode') || document.body.classList.contains('is-space-mode')) {   // 桌面形态或四态空间：不整页重画（窗口、SSE、播放态都留着），只发轻量刷新信号
+  if (document.body.classList.contains('is-space-mode')) {   // 四态空间：不整页重画（SSE、播放态都留着），只发轻量刷新信号
     shownAt = Date.now();
     window.dispatchEvent(new Event('hk-os-refresh'));
     return;

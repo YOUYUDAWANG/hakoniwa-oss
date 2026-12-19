@@ -56,12 +56,12 @@ def test_stored_old_guesses_are_hidden_but_model_checked_ones_stay() -> None:
         "promises": [{"direction": "对方答应的", "what": JUNK_LINES[0], "item_key": "prom_other:x"}],
         "people_increments": [
             {"person_name": "说话人 0", "person_id": None, "summary": "与说话人 0对话：我给你拿红酒杯"},
-            {"person_name": "示例联系人", "person_id": 7, "summary": "与示例联系人对话"},
+            {"person_name": "陈功", "person_id": 7, "summary": "与陈功对话"},
         ],
     }
     shown = review_hub.trusted_analysis(old)
     assert shown["promises"] == []
-    assert [p["person_name"] for p in shown["people_increments"]] == ["示例联系人"]
+    assert [p["person_name"] for p in shown["people_increments"]] == ["陈功"]
     assert old["promises"], "不改库里原来的对象"
 
     checked = {"source": "llm_verified", "promises": [{"direction": "我答应的", "what": "周三前把报价发给他"}],

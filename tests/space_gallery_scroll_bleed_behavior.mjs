@@ -29,7 +29,7 @@ const HTML = `<!doctype html>
 const CINEMA = {
   connected: true,
   continue: [{
-    id: 'ep5', type: 'Episode', name: '第5话', series: '示例乐队',
+    id: 'ep5', type: 'Episode', name: '第5话', series: '孤独摇滚',
     season: 1, episode: 5,
     progress: { position: 120, duration: 1440, percent: 8 },
   }],
@@ -196,8 +196,14 @@ async function assertGalleryChromeLayout(page, width, stageLabel) {
 
   assert.ok(g.topbar && g.chrome && g.srcWrap && g.catsWrap && g.cats && g.search && g.settings,
     `${stageLabel}: 看图顶栏控件缺失 ${JSON.stringify(g)}`);
-  assert.ok(g.chrome.top >= g.topbar.bottom,
-    `${stageLabel}: .sp-gal-chrome 顶端 (${g.chrome.top}) 与顶栏底边 (${g.topbar.bottom}) 重叠 ${JSON.stringify(g)}`);
+  if (g.topbar.height > g.topbar.width) {
+    // 桌面左侧 76px 竖排 Spine：看图控件条位于左脊柱右侧且不与其水平重叠
+    assert.ok(g.chrome.left >= g.topbar.right && g.chrome.top >= 0,
+      `${stageLabel}: .sp-gal-chrome (${JSON.stringify(g.chrome)}) 与左侧 Spine 右缘 (${g.topbar.right}) 重叠 ${JSON.stringify(g)}`);
+  } else {
+    assert.ok(g.chrome.top >= g.topbar.bottom,
+      `${stageLabel}: .sp-gal-chrome 顶端 (${g.chrome.top}) 与顶栏底边 (${g.topbar.bottom}) 重叠 ${JSON.stringify(g)}`);
+  }
   for (const child of g.children) {
     assert.ok(child.rect.left >= 0 && child.rect.right <= width,
       `${stageLabel}: .sp-gal-chrome 控件水平越界 ${JSON.stringify(child)} (vw=${width})`);
@@ -211,18 +217,23 @@ async function assertGalleryChromeLayout(page, width, stageLabel) {
   }
 
   if (width <= 720) {
-    assert.ok(g.cats.width >= 320,
-      `${stageLabel}: 窄屏 .sp-wall-cats 宽度 (${g.cats.width}px) 小于 320px ${JSON.stringify(g)}`);
-    assert.ok(g.catsWrap.width >= 340,
-      `${stageLabel}: 窄屏 .gx-cats 宽度 (${g.catsWrap.width}px) 小于 340px ${JSON.stringify(g)}`);
+    assert.ok(g.cats.width >= 200,
+      `${stageLabel}: 窄屏 .sp-wall-cats 宽度 (${g.cats.width}px) 过窄 ${JSON.stringify(g)}`);
+    assert.ok(g.catsWrap.width >= 210,
+      `${stageLabel}: 窄屏 .gx-cats 宽度 (${g.catsWrap.width}px) 过窄 ${JSON.stringify(g)}`);
     // 第一行：左侧来源胶囊，右侧搜索与显示选项按钮
     assert.ok(Math.abs(g.srcWrap.top - g.search.top) <= 2 && Math.abs(g.srcWrap.top - g.settings.top) <= 2,
       `${stageLabel}: 窄屏第一行来源/搜索/显示选项未对齐同行 ${JSON.stringify(g)}`);
     assert.ok(g.srcWrap.right < g.search.left && g.search.right < g.settings.left,
       `${stageLabel}: 窄屏第一行应为左来源、右搜索与显示选项 ${JSON.stringify(g)}`);
-    // 第二行：分类胶囊独占整行，位于第一行之下
+    // 第二行：分类胶囊（及上下文工具钮）折到第一行之下，不挤到第三行
     assert.ok(g.catsWrap.top >= g.srcWrap.bottom + 4 && g.catsWrap.top >= g.settings.bottom + 4,
       `${stageLabel}: 窄屏 .gx-cats 未折到第二行 ${JSON.stringify(g)}`);
+    const tool = g.children.find((c) => c.cls.includes('gx-tool'));
+    if (tool) {
+      assert.ok(Math.abs(tool.rect.top - g.catsWrap.top) <= 2 && tool.rect.left >= g.catsWrap.right,
+        `${stageLabel}: 窄屏上下文工具钮应与分类胶囊在第二行并排 ${JSON.stringify(g)}`);
+    }
   } else {
     // 桌面宽屏：维持原有单行居中悬浮排布
     assert.ok(
@@ -257,20 +268,20 @@ try {
       if (pill) {
         pill.style.display = '';
         pill.setAttribute('aria-label', tip);
-        pill.title = tip;
+        pill.dataset.tip = tip;
       }
     }, DECIDE_LONG_TIP);
 
     await measureLayout(page, `${width}x${height} desk`);
     if (width >= 1280) {
       await page.locator('.sp-decide-pill').hover();
-      await page.waitForTimeout(120);
+      await page.waitForSelector('.sp-top-tip.is-on');
       await measureLayout(page, `${width}x${height} desk hover decide-pill`);
       await page.mouse.move(10, 10);
     }
 
-    // 切入看图页，触发 reveal() 60ms 后的分类条自动居中
-    await page.evaluate(() => { location.hash = '#/space/gallery'; });
+    // 通过设置壁纸入口打开壁纸选择器，触发 reveal() 60ms 后的分类条自动居中
+    await page.evaluate(() => window.__hkSpaceShell.switchPosture('gallery', { wallpaperPicker: true }));
     await page.waitForSelector('.sp-gal-posture .sp-wall-cats .sp-chip-btn.is-active', { timeout: 10000 });
     await page.waitForTimeout(220);
     await measureLayout(page, `${width}x${height} gallery reveal`);
@@ -329,10 +340,10 @@ try {
       }
     }
 
-    // 依次切去放映厅、成长、机器与设置弹窗：全站顶栏与根容器均无左偏与横向溢出
-    await page.evaluate(() => { location.hash = '#/space/cinema'; });
-    await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'cinema', null, { timeout: 10000 });
-    await measureLayout(page, `${width}x${height} cinema`);
+    // 依次切去画桌、成长、机器与设置弹窗：全站顶栏与根容器均无左偏与横向溢出
+    await page.evaluate(() => { location.hash = '#/space/atelier'; });
+    await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'atelier', null, { timeout: 10000 });
+    await measureLayout(page, `${width}x${height} atelier`);
 
     await page.evaluate(() => { location.hash = '#/space/growth'; });
     await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'growth', null, { timeout: 10000 });

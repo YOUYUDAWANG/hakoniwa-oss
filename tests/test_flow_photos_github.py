@@ -61,14 +61,15 @@ def test_collector_photo_items_watermark_updates_and_hidden(tmp_path):
     base = [
         (1, "A-1", _ts("2026-11-08T10:00:00+09:00"), _ts("2026-11-08T10:00:05+09:00"), _ts("2026-11-08T10:00:05+09:00"), 35.71, 139.81, 0, 2, 0, 0, 0, 1, "IMG_0001.heic"),
         (2, "A-2", _ts("2026-11-08T11:00:00+09:00"), _ts("2026-11-08T11:00:05+09:00"), _ts("2026-11-08T11:00:05+09:00"), -180.0, -180.0, 1, 0, 0, 0, 0, 1, "IMG_0002.mov"),
-        (3, "A-3", _ts("2026-11-08T12:00:00+09:00"), _ts("2026-11-08T12:00:05+09:00"), _ts("2026-11-08T12:00:05+09:00"), 35.0, 139.0, 0, 0, 0, 0, 1, 2, "IMG_0003.heic"),   # 隐藏的不送
+        (3, "A-3", _ts("2026-11-08T12:00:00+09:00"), _ts("2026-11-08T12:00:05+09:00"), _ts("2026-11-08T12:00:05+09:00"), 35.0, 139.0, 0, 0, 0, 0, 1, 2, "IMG_0003.heic"),   # 隐藏照作为 trashed=True 脱敏墓碑上送，撤下已入库副本
     ]
     _fake_library(lib, base)
     items, st = col.photo_items(str(lib), {})
-    assert [x["uuid"] for x in items] == ["A-1", "A-2"] and st["pk"] == 3
-    a1, a2 = items
+    assert [x["uuid"] for x in items] == ["A-1", "A-2", "A-3"] and st["pk"] == 3
+    a1, a2, a3 = items
     assert a1["live"] and a1["place"] == "墨田区" and a1["lat"] == 35.71 and a1["tz_offset"] == 32400 and a1["taken_at"].startswith("2026-11-08T01:00:00")
     assert a2["kind"] == "video" and a2["lat"] is None and a2["lon"] is None and a2["duration"] == 14.5
+    assert a3["trashed"] is True and a3["place"] == "" and a3["lat"] is None and a3["filename"] == ""
     assert col.photo_items(str(lib), st) == ([], st)                       # 数据库没动：连库都不开
     # 新进一张 + 老的一张改成收藏（ZMODIFICATIONDATE 往后走）
     _fake_library(lib, base + [(4, "A-4", _ts("2026-11-08T13:00:00+09:00"), _ts("2026-11-08T13:00:05+09:00"), _ts("2026-11-08T13:00:05+09:00"), 35.7, 139.8, 0, 0, 1, 0, 0, 2, "IMG_0004.heic")])
@@ -79,7 +80,7 @@ def test_collector_photo_items_watermark_updates_and_hidden(tmp_path):
     assert next(x for x in items2 if x["uuid"] == "A-1")["favorite"] is True
     # 灌历史：按拍摄日期全给，已有水位不动
     hist, st3 = col.photo_items(str(lib), st2, since=date(2026, 11, 8))
-    assert len(hist) == 3 and st3["pk"] == st2["pk"]
+    assert len(hist) == 4 and st3["pk"] == st2["pk"]
     evs = col.photo_events("mb", items2, "run1")
     assert len(evs) == 1 and evs[0]["kind"] == "photos" and evs[0]["urgency"] == "quiet" and "よみうりランド" in evs[0]["title"] and len(evs[0]["payload"]["items"]) == 2
 
@@ -163,7 +164,7 @@ async def test_mac_photos_rule_lands_and_day_summary(pool, clean, settings):
         assert d["photos"]["count"] == 2
         # 再送一遍同一张：收藏变了就更新，地名空的不覆盖
         await events.ingest(c, env.sealer, source="mac", kind="photos", actor="key:mac", external_id="p2",
-                            payload={"library": "workstation_4", "items": [{"uuid": "U-1", "taken_at": "2026-11-08T01:00:00+00:00", "tz_offset": 32400, "favorite": True, "place": ""}]})
+                            payload={"library": "macmini", "items": [{"uuid": "U-1", "taken_at": "2026-11-08T01:00:00+00:00", "tz_offset": 32400, "favorite": True, "place": ""}]})
     await events.route_pending(env)
     async with pool.acquire() as c:
         r = await c.fetchrow("SELECT favorite, place, library FROM photo_assets WHERE uuid='U-1'")
@@ -174,6 +175,50 @@ async def test_mac_photos_rule_lands_and_day_summary(pool, clean, settings):
         assert [x["on_date"] for x in ds] == ["2026-11-08", "2026-11-09"]
         assert (await photos.status(c))["count"] == 3
 
+        # 回归（#12-一.3 + #15-P1）：
+        # 1) 已入库照片 U-1 在系统照片修改拍摄日期至 2026-11-05 -> 重归档更新 taken_at/tz_offset/on_date，并同时标脏新旧两日 life_dirty；
+        # 2) 已入库照片 U-2 在系统照片设为隐藏（采集器作 trashed=True 上送） -> 同步从箱庭撤下。
+        await c.execute("DELETE FROM life_dirty")
+        col = _collector("collector_photos_rearchive")
+        lib = settings.blob_dir if hasattr(settings, "blob_dir") else None
+        del lib
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            plib = Path(td) / "re.photoslibrary"
+            _fake_library(plib, [
+                (1, "U-1", _ts("2026-11-08T10:00:00+09:00"), _ts("2026-11-08T10:00:05+09:00"), _ts("2026-11-08T10:00:05+09:00"), 35.71, 139.81, 0, 0, 1, 0, 0, 1, "IMG_1.heic"),
+                (2, "U-2", _ts("2026-11-08T12:00:00+09:00"), _ts("2026-11-08T12:00:05+09:00"), _ts("2026-11-08T12:00:05+09:00"), 35.71, 139.81, 1, 0, 1, 0, 0, 1, "IMG_2.mov"),
+            ])
+            _, st0 = col.photo_items(str(plib), {})
+            sq = sqlite3.connect(str(plib / "database" / "Photos.sqlite"))
+            sq.execute(
+                "UPDATE ZASSET SET ZDATECREATED=?, ZMODIFICATIONDATE=? WHERE Z_PK=1",
+                (_ts("2026-11-05T15:30:00+09:00") - APPLE, _ts("2026-11-09T09:00:00+09:00") - APPLE),
+            )
+            sq.execute("UPDATE ZADDITIONALASSETATTRIBUTES SET ZTIMEZONEOFFSET=0 WHERE ZASSET=1")
+            sq.execute(
+                "UPDATE ZASSET SET ZHIDDEN=1, ZMODIFICATIONDATE=? WHERE Z_PK=2",
+                (_ts("2026-11-09T09:05:00+09:00") - APPLE,),
+            )
+            sq.commit()
+            sq.close()
+            inc_items, _ = col.photo_items(str(plib), st0)
+            evs_inc = col.photo_events("macbook", inc_items, "run2")
+        for ev in evs_inc:
+            await events.ingest(c, env.sealer, source=ev["source"], kind=ev["kind"], payload=ev["payload"], actor="key:mac", external_id=ev["external_id"])
+    await events.route_pending(env)
+    async with pool.acquire() as c:
+        u1 = await c.fetchrow("SELECT taken_at, tz_offset, on_date, trashed FROM photo_assets WHERE uuid='U-1'")
+        u2 = await c.fetchrow("SELECT on_date, trashed FROM photo_assets WHERE uuid='U-2'")
+        dirty_set = {r["local_day"].isoformat() for r in await c.fetch("SELECT local_day FROM life_dirty")}
+        s_old = await photos.summary(c, env.sealer, date(2026, 11, 8))
+        s_new = await photos.summary(c, env.sealer, date(2026, 11, 5))
+    assert u1["on_date"] == date(2026, 11, 5) and u1["tz_offset"] == 0 and u1["trashed"] is False
+    assert u2["trashed"] is True
+    assert {"2026-11-05", "2026-11-08"} <= dirty_set
+    assert s_old["count"] == 0 and s_new["count"] == 1
+
 
 def _gh(event: str, body: dict, secret: str = "s3cret", delivery: str = "d-1", sign: bool = True) -> tuple[dict, bytes]:
     raw = json.dumps(body).encode()
@@ -183,18 +228,21 @@ def _gh(event: str, body: dict, secret: str = "s3cret", delivery: str = "d-1", s
     return h, raw
 
 
-REPO = {"full_name": "example_org/alife", "stargazers_count": 3}
+REPO = {"full_name": "example-owner/alife", "stargazers_count": 3}
 
 
 def test_github_summarize_cases():
-    me = "example_org"
+    me = "example-owner"
     s = github_hook.summarize("push", {"repository": REPO, "sender": {"login": me}, "ref": "refs/heads/main", "pusher": {"name": me},
-                                       "commits": [{"id": "abcdef1234567", "message": "修采集器\n\n细节", "author": {"name": "Chaoyi"}, "timestamp": "2026-11-08T10:00:00+09:00"}] * 3}, me)
-    assert s["kind"] == "push" and s["payload"]["self"] and s["payload"]["branch"] == "main" and s["payload"]["commit_count"] == 3 and s["payload"]["commits"][0] == {"sha": "abcdef1", "message": "修采集器", "author": "Chaoyi"}
-    assert s["title"].startswith("example_org/alife · main · 3 次提交：修采集器") and s["occurred_at"] == "2026-11-08T10:00:00+09:00"
+                                       "commits": [{"id": "abcdef1234567", "message": "修采集器\n\n细节", "author": {"name": "demo_user"}, "timestamp": "2026-11-08T10:00:00+09:00"}] * 3}, me)
+    assert s["kind"] == "push" and s["payload"]["self"] and s["payload"]["branch"] == "main" and s["payload"]["commit_count"] == 3 and s["payload"]["commits"][0] == {"sha": "abcdef1", "message": "修采集器", "author": "demo_user"}
+    assert s["title"].startswith("example-owner/alife · main · 3 次提交：修采集器") and s["occurred_at"] == "2026-11-08T10:00:00+09:00"
     bad = github_hook.summarize("workflow_run", {"action": "completed", "repository": REPO, "sender": {"login": me},
                                                  "workflow_run": {"name": "tests", "status": "completed", "conclusion": "failure", "head_branch": "main", "html_url": "https://x", "run_number": 7, "updated_at": "2026-11-08T01:00:00Z"}}, me)
-    assert bad["kind"] == "workflow_run.failure" and bad["urgency"] == "urgent" and bad["payload"]["bad"] and bad["title"].startswith("CI 红了")
+    assert bad["kind"] == "workflow_run.failure" and bad["urgency"] == "quiet" and bad["payload"]["bad"] and bad["title"].startswith("CI 红了")
+    osv = github_hook.summarize("workflow_run", {"action": "completed", "repository": {"full_name": "example-owner/mano-hermes"}, "sender": {"login": "github-actions[bot]"},
+                                                 "workflow_run": {"name": "OSV-Scanner", "status": "completed", "conclusion": "failure", "head_branch": "main", "html_url": "https://x/osv", "run_number": 12, "updated_at": "2026-12-01T00:05:00Z"}}, me)
+    assert osv["kind"] == "workflow_run.failure" and osv["urgency"] == "quiet" and osv["payload"]["bad"] and "OSV-Scanner" in osv["title"]
     assert github_hook.summarize("workflow_run", {"action": "requested", "repository": REPO, "sender": {"login": me}, "workflow_run": {"name": "t"}}, me) is None
     assert github_hook.summarize("check_run", {"repository": REPO}, me) is None
     pr = github_hook.summarize("pull_request", {"action": "review_requested", "repository": REPO, "sender": {"login": "someone"},
@@ -209,7 +257,7 @@ def test_github_summarize_cases():
                                                       "alert": {"state": "open", "security_advisory": {"severity": "high", "summary": "RCE in foo"}, "html_url": "https://x"}}, me)
     assert sec["urgency"] == "urgent" and "安全告警" in sec["title"]
     star = github_hook.summarize("star", {"action": "created", "repository": REPO, "sender": {"login": "fan"}}, me)
-    assert star["title"] == "fan star 了 example_org/alife" and star["urgency"] == "quiet"
+    assert star["title"] == "fan star 了 example-owner/alife" and star["urgency"] == "quiet"
     assert github_hook.summarize("star", {"action": "deleted", "repository": REPO, "sender": {"login": "fan"}}, me) is None
     ping = github_hook.summarize("ping", {"zen": "Keep it logically awesome.", "repository": REPO, "sender": {"login": me}}, me)
     assert ping["title"].startswith("GitHub webhook 已连接")
@@ -218,7 +266,7 @@ def test_github_summarize_cases():
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_github_webhook_endpoint_and_rules(pool, clean, settings):
-    me = "example_org"
+    me = "example-owner"
     s = settings.model_copy(update={"github_webhook_secret": type(settings.seal_key)("s3cret"), "github_login": me})
     env = _env(pool, s)
     with TestClient(server.build_app(s), client=("127.0.0.1", 5000)) as tc:
@@ -238,6 +286,12 @@ async def test_github_webhook_endpoint_and_rules(pool, clean, settings):
         h, raw = _gh("workflow_run", {"action": "completed", "repository": REPO, "sender": {"login": me},
                                       "workflow_run": {"name": "tests", "status": "completed", "conclusion": "failure", "head_branch": "main", "html_url": "https://x", "updated_at": "2026-11-08T09:30:00Z"}}, delivery="d-ci")
         assert tc.post("/api/connectors/github", content=raw, headers=h).status_code == 200
+        h, raw = _gh("workflow_run", {"action": "completed", "repository": {"full_name": "example-owner/mano-hermes"}, "sender": {"login": "github-actions[bot]"},
+                                      "workflow_run": {"name": "OSV-Scanner", "status": "completed", "conclusion": "failure", "head_branch": "main", "html_url": "https://x/osv", "updated_at": "2026-11-08T09:35:00Z"}}, delivery="d-osv")
+        assert tc.post("/api/connectors/github", content=raw, headers=h).status_code == 200
+        h, raw = _gh("dependabot_alert", {"action": "created", "repository": REPO, "sender": {"login": "github"},
+                                          "alert": {"state": "open", "security_advisory": {"severity": "high", "summary": "RCE in foo"}, "html_url": "https://x/sec"}}, delivery="d-sec")
+        assert tc.post("/api/connectors/github", content=raw, headers=h).status_code == 200
         h, raw = _gh("issues", {"action": "opened", "repository": REPO, "sender": {"login": "other"}, "issue": {"number": 3, "title": "崩了", "html_url": "https://x/3", "user": {"login": "other"}, "updated_at": "2026-11-08T09:40:00Z"}}, delivery="d-issue")
         assert tc.post("/api/connectors/github", content=raw, headers=h).status_code == 200
         h, raw = _gh("issue_comment", {"action": "created", "repository": REPO, "sender": {"login": me}, "issue": {"number": 3, "title": "崩了"}, "comment": {"body": "看看", "created_at": "2026-11-08T09:50:00Z"}}, delivery="d-mycomment")
@@ -249,16 +303,25 @@ async def test_github_webhook_endpoint_and_rules(pool, clean, settings):
         rows = {r["external_id"]: r for r in await c.fetch("SELECT external_id, status, urgency, routed_to, kind FROM events WHERE source='github'")}
         assert rows["d-ping"]["status"] == "routed" and rows["d-ping"]["routed_to"] == "github"
         assert rows["d-push"]["status"] == "routed" and rows["d-push"]["urgency"] == "quiet"
-        assert rows["d-ci"]["status"] == "inbox" and rows["d-ci"]["urgency"] == "urgent" and rows["d-ci"]["kind"] == "workflow_run.failure"
+        assert rows["d-ci"]["status"] == "routed" and rows["d-ci"]["routed_to"] == "github" and rows["d-ci"]["urgency"] == "quiet" and rows["d-ci"]["kind"] == "workflow_run.failure"
+        assert rows["d-osv"]["status"] == "routed" and rows["d-osv"]["routed_to"] == "github" and rows["d-osv"]["urgency"] == "quiet" and rows["d-osv"]["kind"] == "workflow_run.failure"
+        assert rows["d-sec"]["status"] == "inbox" and rows["d-sec"]["urgency"] == "urgent"
         assert rows["d-issue"]["status"] == "inbox" and rows["d-issue"]["urgency"] == "normal"
         assert rows["d-mycomment"]["status"] == "routed" and rows["d-mycomment"]["urgency"] == "quiet"
         inbox = await events.inbox(c, env.sealer)
-        assert {x["title"][:5] for x in inbox} == {"Issue", "CI 红了"}
+        assert {x["title"][:4] for x in inbox} == {"安全告警", "Issu"}
+        # 常规 workflow_run 失败不会进 shield_events / 紧急唤醒，安全告警照常紧急直推虹夏
+        shield_kinds = [r["kind"] for r in await c.fetch("SELECT kind FROM shield_events WHERE source='github'")]
+        assert "workflow_run.failure" not in shield_kinds
+        assert "dependabot_alert.created" in shield_kinds
         today = await events.github_today(c, env.sealer, date(2026, 11, 8), "Asia/Tokyo")
-        # ping 没有时间戳，按收到的时刻算：只有在东京 11-08 当天跑测试它才落在这一天（2026-11-09 修掉对日期的依赖）
+        # ping 和 dependabot_alert 没有时间戳，按收到的时刻算：只有在东京 11-08 当天跑测试它们才落在这一天（2026-11-09 修掉对日期的依赖）
         from zoneinfo import ZoneInfo
         ping_today = datetime.now(ZoneInfo("Asia/Tokyo")).date() == date(2026, 11, 8)
-        assert today["repos"] == [{"repo": "example_org/alife", "commits": 2, "pushes": 1, "ci_failed": 1, "ci_passed": 0, "items": 2 + ping_today}] and today["waiting"] == 2
+        by_repo = {r["repo"]: r for r in today["repos"]}
+        assert by_repo["example-owner/alife"] == {"repo": "example-owner/alife", "commits": 2, "pushes": 1, "ci_failed": 1, "ci_passed": 0, "items": 2 + (2 if ping_today else 0)}
+        assert by_repo["example-owner/mano-hermes"] == {"repo": "example-owner/mano-hermes", "commits": 0, "pushes": 0, "ci_failed": 1, "ci_passed": 0, "items": 0}
+        assert today["waiting"] == 1 + (1 if ping_today else 0)
     # 没配密钥：503，什么都不收
     with TestClient(server.build_app(settings), client=("127.0.0.1", 5000)) as tc:
         h, raw = _gh("ping", {"zen": "x"}, delivery="d-nocfg")

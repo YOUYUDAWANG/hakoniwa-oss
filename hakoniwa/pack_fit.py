@@ -1,4 +1,4 @@
-"""给助手的材料包要整份到得了她手里。
+"""给虹夏的材料包要整份到得了她手里。
 
 她那边的 repeat_guard 插件对过长的只读结果只留头尾。2026-11-18 查实：上下文包线上约 8.8 万字、
 摆台面的材料包约 6 万字，她那边的上限分别是 16000 和 6000，截完只剩 13% 和 7%。被截掉的中间正好是她对他的理解、
@@ -12,6 +12,7 @@ tests/test_pack_fits.py 守两件事：包不超过预算；预算留够余量�
 
 from __future__ import annotations
 
+import copy
 import json
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -124,6 +125,10 @@ def slim_excerpts(n: int) -> Step:
     return step
 
 
+def _total_len(pack: dict[str, Any], notes: list[str]) -> int:
+    return tight_len({**pack, "slimmed": notes}) if notes else tight_len(pack)
+
+
 def fit(pack: dict[str, Any], budget: int, steps: Sequence[Step], droppable: Sequence[tuple[str, str]] = ()) -> dict[str, Any]:
     """超预算时依次瘦身，还超就从 droppable 的第一个起把整栏换成一句去哪取。瘦过什么写进 slimmed。没超预算原样返回。"""
     if tight_len(pack) <= budget:
@@ -131,17 +136,26 @@ def fit(pack: dict[str, Any], budget: int, steps: Sequence[Step], droppable: Seq
     pack = dict(pack)
     notes: list[str] = []
     for step in steps:
-        hint = step(pack)
+        cand = copy.deepcopy(pack)
+        hint = step(cand)
         if hint:
-            notes.append(hint)
-        if tight_len(pack) + tight_len(notes) <= budget:
+            next_notes = [*notes, hint]
+            # 只有确实缩小总字节数才采纳该瘦身步，避免 slimmed 说明本身把包撑得更大
+            if _total_len(cand, next_notes) < _total_len(pack, notes):
+                pack = cand
+                notes = next_notes
+        if _total_len(pack, notes) <= budget:
             break
     for name, where in droppable:
-        if tight_len(pack) + tight_len(notes) <= budget:
+        if _total_len(pack, notes) <= budget:
             break
-        if name in pack and tight_len(pack[name]) > len(where) + 40:
-            pack[name] = {"left_out": where}
-            notes.append(f"{name}：这次整栏没放。{where}")
+        if name in pack:
+            cand = dict(pack)
+            cand[name] = {"left_out": where}
+            next_notes = [*notes, f"{name}：这次整栏没放。{where}"]
+            if _total_len(cand, next_notes) < _total_len(pack, notes):
+                pack = cand
+                notes = next_notes
     if notes:
         pack["slimmed"] = notes
     return pack

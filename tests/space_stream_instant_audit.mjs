@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * 夹具：/api/space/stream 的 desk_patch / cartridge_patch / resource_changed
- * 要能落到壳层（ 说了马上看见）。不占线上 Hermes。
+ * 要能落到壳层（ref 说了马上看见）。不占线上 Hermes。
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -131,6 +131,8 @@ const browser = await loadChromium().launch({
 const fails = [];
 try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+  // EventSource 打开时会自行回读一次；先等它结束，免得把首屏同步误当成 resource_changed 的结果。
+  const initialSync = page.waitForResponse(r => sseClients.size > 0 && r.url().endsWith('/api/space/desk'));
   await page.goto(`http://127.0.0.1:${port}/hk-harness.html#/space`, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(
     () => document.documentElement.dataset.spaceReady || document.documentElement.dataset.spaceError,
@@ -145,7 +147,10 @@ try {
   while (sseClients.size < 1 && Date.now() - t0 < 8000) await new Promise((r) => setTimeout(r, 50));
   if (sseClients.size < 1) fails.push('EventSource 未连上 /api/space/stream');
 
-  // desk_patch → 壳层记下最新台面
+  // desk_patch 不只写测试钩子，也要在打开的台面上换掉旧卡。
+  await (await initialSync).finished();
+  const titles = page.locator('.sp-artifact-title');
+  await titles.filter({ hasText: /^旧卡$/ }).waitFor({ timeout: 5000 });
   sseWrite('desk_patch', {
     cards: [{ id: 'c2', kind: 'note', title: '新卡', body: '推过来了' }],
     cartridge: 'sunlit',
@@ -159,6 +164,8 @@ try {
   const deskTitle = desk?.curatedCards?.[0]?.title || desk?.cards?.[0]?.title;
   if (deskTitle !== '新卡') fails.push(`desk_patch 未落地: ${JSON.stringify(desk)}`);
 
+  await titles.filter({ hasText: /^新卡$/ }).waitFor({ timeout: 5000 });
+
   // cartridge_patch（用真实有的卡带名）
   sseWrite('cartridge_patch', { cartridge_id: 'sunlit' });
   await page.waitForFunction(() => window.__hkLastCartridgePatch?.cartridge_id === 'sunlit', null, { timeout: 5000 }).catch(() => null);
@@ -171,17 +178,23 @@ try {
   const wp = await page.evaluate(() => window.__hkLastWallpaperPatch);
   if (!wp?.present) fails.push(`wallpaper_patch 未落地: ${JSON.stringify(wp)}`);
 
-  // resource_changed → 浮条（desk 在 PAGE_LABEL）
+  // 2026-11-26 用户决定（ref）：只静默同步，不能因为后台更新弹出「去看看」。
+  // resource_changed 不带卡片，必须从 /desk 回读后更新画面。
+  await page.evaluate(() => { window.__hkAskGate = true; }); // 这次按正式入口的未开口状态验。
+  API['/api/space/desk'].cards = [{ id: 'c3', kind: 'note', title: '回读卡' }];
   sseWrite('resource_changed', { collection: 'desk', ui: { kind: 'page', page: 'desk' }, run: 1 });
-  await page.waitForTimeout(400);
+  await titles.filter({ hasText: /^回读卡$/ }).waitFor({ timeout: 5000 });
+  assert.deepEqual(await titles.allTextContents(), ['回读卡'], '台面应原地换卡，不保留旧卡');
   const bar = await page.evaluate(() => {
     const el = document.querySelector('.sp-recent-change');
     return { hidden: el?.hidden ?? null, text: el?.textContent || '', last: window.__hkLastResourceChanged };
   });
-  if (bar.last?.ui?.page !== 'desk') fails.push(`resource_changed 未落地: ${JSON.stringify(bar.last)}`);
-  if (bar.hidden !== false || !/助手刚/.test(bar.text)) {
-    fails.push(`recent-change 浮条未出: ${JSON.stringify(bar)}`);
+  if (bar.last?.ui?.page !== 'desk' || bar.last?.run !== 1) fails.push(`resource_changed 未落地: ${JSON.stringify(bar.last)}`);
+  if (bar.hidden !== true) {
+    fails.push(`后台更新不应弹出 recent-change 浮条: ${JSON.stringify(bar)}`);
   }
+
+  await page.evaluate(() => { delete window.__hkAskGate; });
 
   // space_action navigate
   sseWrite('space_action', { op: 'navigate', posture: 'gallery' });

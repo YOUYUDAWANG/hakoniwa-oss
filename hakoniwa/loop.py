@@ -4,7 +4,7 @@
 by 写本人的名字（要在中台通道的 answerers 里），ref 写送达时报告的那个。卡片内容由中台决定，「人生」只存、只转。
 
 事件源：每隔 watch_interval 探一遍年轮里登记过的公网地址，连续几次连不上发一条提醒，恢复了再说一声；
-订阅到期前 30、7、1 天和当天各提醒一次。提醒走 /v1/tell：中台把它当成生来就结案的通知推给各通道（外部代理、桌面），
+订阅到期前 30、7、1 天和当天各提醒一次。提醒走 /v1/tell：中台把它当成生来就结案的通知推给各通道（爱丽丝、桌面），
 同一个 key 只记一次；「人生」自己也记一份（told 表），换来源名时也不重复打扰。要你决定的事不走这里，由 agent 在回执里发提问卡片。
 全部确定性，不调模型。中台或年轮连不上时只记日志，过一会儿再试，不影响「人生」本身。
 """
@@ -152,19 +152,19 @@ async def store_card(conn: asyncpg.Connection, card: dict[str, Any]) -> None:
 
 
 CHANNEL_BEAT_SECONDS = 30.0   # 通道心跳最多隔这么久写一次库
-HER_ANSWERER = "助手"          # 箱庭替她关掉中台卡片时报的名字；要在中台 rules.json 箱庭通道的 answerers 里
+HER_ANSWERER = "虹夏"          # 箱庭替她关掉中台卡片时报的名字；要在中台 rules.json 箱庭通道的 answerers 里
 
 
 def is_run_notice(card: dict[str, Any]) -> bool:
     """中台里一轮活自己出的、还开着的通知（连续没跑成、过一会再试、停了）：带着规则名。箱庭自己经 /v1/tell 发的提醒没有规则名。
-    这类通知说的是派出去的活出了故障，归助手管；本人看不懂报错原文，也不该由他去查。
+    这类通知说的是派出去的活出了故障，归虹夏管；本人看不懂报错原文，也不该由他去查。
     已经关掉的不算：那是这张卡后来的版本（别人结了案、重试成了），或者生来就结案的完成说明，不用再交一遍。"""
     return (str(card.get("kind") or "") == "notice" and str(card.get("state") or "") == "open"
             and bool(str(card.get("rule") or "").strip()))
 
 
 async def take_over_run_notice(pool: asyncpg.Pool, client: LoopClient, sealer: Any, card: dict[str, Any]) -> bool:
-    """把中台里「派出去的活没跑成」的通知记成一条事件交给助手，再把中台那张卡关掉（不留在本人的「等你」里）。
+    """把中台里「派出去的活没跑成」的通知记成一条事件交给虹夏，再把中台那张卡关掉（不留在本人的「等你」里）。
     同一张卡只交一次（按卡号去重）。交了返回 True。关卡没成只记日志：事件已经在她那了。"""
     from . import events
     rule_name = str(card.get("rule") or "").strip()
@@ -175,18 +175,18 @@ async def take_over_run_notice(pool: asyncpg.Pool, client: LoopClient, sealer: A
             payload={"card": int(card["id"]), "rule": rule_name, "text": str(card.get("text") or "")[:6000]})
     if str(card.get("state") or "") == "open":
         try:
-            await client.answer(int(card["id"]), by=HER_ANSWERER, text="箱庭接手了，交给助手处理。")
+            await client.answer(int(card["id"]), by=HER_ANSWERER, text="箱庭接手了，交给虹夏处理。")
             async with pool.acquire() as conn:
                 await conn.execute(
-                    "UPDATE loop_cards SET state='closed', result='箱庭接手了，交给助手处理。', updated_at=now() WHERE id=$1 AND state='open'",
+                    "UPDATE loop_cards SET state='closed', result='箱庭接手了，交给虹夏处理。', updated_at=now() WHERE id=$1 AND state='open'",
                     int(card["id"]))
         except LoopError as exc:
-            log.warning("loop channel: 卡片 %s 交给助手了，但中台那张没关上：%s", card.get("id"), exc)
+            log.warning("loop channel: 卡片 %s 交给虹夏了，但中台那张没关上：%s", card.get("id"), exc)
     return bool(got.get("created"))
 
 
 async def run_channel(pool: asyncpg.Pool, client: LoopClient, sealer: Any = None) -> None:
-    """一直领卡片。中台连不上就退避重试，最长五分钟一次。sealer 给了才会把活没跑成的通知交给助手（要封存事件正文）。"""
+    """一直领卡片。中台连不上就退避重试，最长五分钟一次。sealer 给了才会把活没跑成的通知交给虹夏（要封存事件正文）。"""
     backoff = 5.0
     last_beat: float | None = None
     while True:
@@ -200,7 +200,7 @@ async def run_channel(pool: asyncpg.Pool, client: LoopClient, sealer: Any = None
                     try:
                         await take_over_run_notice(pool, client, sealer, card)
                     except Exception:  # noqa: BLE001 — 交不成不能拖住领卡片
-                        log.exception("loop channel: 卡片 %s 没交给助手", card.get("id"))
+                        log.exception("loop channel: 卡片 %s 没交给虹夏", card.get("id"))
             backoff = 5.0
             if last_beat is None or time.monotonic() - last_beat >= CHANNEL_BEAT_SECONDS:   # 中台应了这一次长轮询：通道是通的。卡片连着来时不每张都写库
                 async with pool.acquire() as conn:
@@ -217,7 +217,7 @@ async def run_channel(pool: asyncpg.Pool, client: LoopClient, sealer: Any = None
 
 
 # ---------- 对外通知的预算（2026-11-11）----------
-# 实测 told 近 7 日单日最高发过 19 条（早报、提问、事件、到期提醒挤在一起），外部代理那头变成噪音。
+# 实测 told 近 7 日单日最高发过 19 条（早报、提问、事件、到期提醒挤在一起），爱丽丝那头变成噪音。
 # 每天（按「人生」的时区算日子）最多发 TOLD_DAILY_BUDGET 条；其中留 URGENT_RESERVE 条给要紧的事（服务离线/恢复、
 # 当天或次日到期、事件规则判成 urgent 的），不要紧的（早报、开场白、提问、较远的到期）只能用前 budget-reserve 条。
 # 超了的不发、不记 told（记了会占预算），只在 settings 里记一笔 told.suppressed.<日期> 的条数，看得见被压了多少；
@@ -248,7 +248,7 @@ async def _reserve(pool: asyncpg.Pool, client: LoopClient, key: str, urgent: boo
         await conn.execute("SELECT pg_advisory_xact_lock($1)", _BUDGET_LOCK)
         if await conn.fetchval("SELECT 1 FROM told WHERE key=$1", key):
             return "duplicate"
-        sent = int(await conn.fetchval("SELECT count(*) FROM told WHERE (at AT TIME ZONE $1)::date = (now() AT TIME ZONE $1)::date", tz) or 0)
+        sent = int(await conn.fetchval("SELECT count(*) FROM told WHERE key NOT LIKE 'webpush:%' AND (at AT TIME ZONE $1)::date = (now() AT TIME ZONE $1)::date", tz) or 0)
         if not key.startswith(_UNCAPPED_PREFIXES) and sent >= (TOLD_DAILY_BUDGET if urgent else TOLD_DAILY_BUDGET - URGENT_RESERVE):
             day = (await conn.fetchval("SELECT (now() AT TIME ZONE $1)::date", tz)).strftime("%Y%m%d")
             await conn.execute(
@@ -287,7 +287,7 @@ tell_once = notify_once   # 老名字：notify.py、schedule.py、命令行还�
 
 def ask_text(title: str, why: str, options: list[str]) -> str:
     """没有规则接 inquire.ask 事件时，退回成一条带编号选项的提醒：至少能在 QQ 里看到问的是什么、怎么答。"""
-    lines = [f"【助手问你】{title}"]
+    lines = [f"【虹夏问你】{title}"]
     if why:
         lines.append(f"（{why[:200]}）")
     lines += [f"{i}. {o}" for i, o in enumerate(options, 1)]
@@ -297,7 +297,7 @@ def ask_text(title: str, why: str, options: list[str]) -> str:
 
 async def ask_once(pool: asyncpg.Pool, client: LoopClient, key: str, title: str, why: str, options: list[str], *, urgent: bool = False) -> dict[str, Any] | None:
     """向用户发一个要回答的问题。中台只有「agent 回执里交 ask」才会开可答的 open 卡，来源不能直接建；
-    所以这里发一个 inquire.ask 事件，中台有规则接（routed 非空）就由规则开 open 卡，用户在外部代理/桌面上回答能核销；
+    所以这里发一个 inquire.ask 事件，中台有规则接（routed 非空）就由规则开 open 卡，用户在爱丽丝/桌面上回答能核销；
     没有规则接，退回成 notify_once 的单向提醒（问题和选项在文字里，回答走箱庭那张叩问卡）。
     同一个 key 一天只发一次；受每日预算管。返回 {"mode": "ask"|"notice", ...}，记过的、被预算压下的返回 None。"""
     state = await _reserve(pool, client, key, urgent)
@@ -332,9 +332,9 @@ async def archive_noise(pool: asyncpg.Pool, *, days: int = 3) -> int:
     return len(rows)
 
 
-WATCH_TELL_OWNER_AFTER = timedelta(hours=2)   # 连不上先交给助手；连着坏了这么久还没好才告诉本人（短暂抖动、重启不再打扰他）
-WATCH_FLAP_WINDOW = timedelta(hours=3)        # 同一目标 3 小时内反复上下线抖动时降为静默记录，避免每小时把助手叫醒空烧算力
-HANDED_TO_HER = -2                            # watch_state.card_id：已经交给助手、还没告诉本人
+WATCH_TELL_OWNER_AFTER = timedelta(hours=2)   # 连不上先交给虹夏；连着坏了这么久还没好才告诉本人（短暂抖动、重启不再打扰他）
+WATCH_FLAP_WINDOW = timedelta(hours=3)        # 同一目标 3 小时内反复上下线抖动时降为静默记录，避免每小时把虹夏叫醒空烧算力
+HANDED_TO_HER = -2                            # watch_state.card_id：已经交给虹夏、还没告诉本人
 
 
 async def _hand_watch_to_her(pool: asyncpg.Pool, sealer: Any, *, kind: str, value: str, since: datetime, title: str, text: str) -> None:
@@ -351,7 +351,7 @@ async def _hand_watch_to_her(pool: asyncpg.Pool, sealer: Any, *, kind: str, valu
             f"{kind}-{short}-%",
             WATCH_FLAP_WINDOW,
         ) or 0)
-        # 外部测试/抖动地址（含 staging）或 3 小时内已反复上下线过：仍记进事件留痕，但标 quiet 不再每小时唤醒助手空转
+        # 外部测试/抖动地址（含 staging）或 3 小时内已反复上下线过：仍记进事件留痕，但标 quiet 不再每小时唤醒虹夏空转
         is_staging = "staging" in value.lower()
         urgency = "quiet" if (recent_same >= 1 or (is_staging and kind == "up")) else "normal"
         await events.ingest(conn, sealer, source="watch", kind=kind, external_id=f"{kind}-{short}-{since:%Y%m%d%H%M}",
@@ -362,30 +362,34 @@ async def _hand_watch_to_her(pool: asyncpg.Pool, sealer: Any, *, kind: str, valu
 async def watch_once(pool: asyncpg.Pool, client: LoopClient, nenrin: NenrinClient, settings: Settings, today_: date, *,
                      probe=probing.probe, now: datetime | None = None, sealer: Any = None) -> dict[str, Any]:
     """探一遍、看一遍到期。返回这一遍发了什么，测试和日志用。
-    sealer 给了：连不上先记成事件交给助手（handed），连着坏了 WATCH_TELL_OWNER_AFTER 还没好才告诉本人；没给就和以前一样当场告诉本人。"""
+    sealer 给了：连不上先记成事件交给虹夏（handed），连着坏了 WATCH_TELL_OWNER_AFTER 还没好才告诉本人；没给就和以前一样当场告诉本人。"""
     now = now or datetime.now(timezone.utc)
     sent: dict[str, Any] = {"down": [], "recovered": [], "renew": []}
     if sealer is not None:
         sent["handed"] = []
     graph = await nenrin.graph(views.GRAPH_TYPES)
-    targets = views.watch_targets(graph)
+    targets = views.watch_targets(graph, quiet_hosts=settings.watch_quiet_hosts)
+    active_targets = [t for t in targets if t["alert"]]
     accounts = views.resources(graph, today_)["accounts"]
-    results = await probe([t["value"] for t in targets])
-    if probe is probing.probe:
+    active_keys = [t["value"] for t in active_targets]
+    # 已标记「不提醒 / 按需开」或已从年轮移除的地址：直接从 watch_state 清掉，也不再反复发探针污染 probe_history
+    async with pool.acquire() as conn:
+        if active_keys:
+            await conn.execute("DELETE FROM watch_state WHERE NOT (key = ANY($1::text[]))", active_keys)
+        else:
+            await conn.execute("DELETE FROM watch_state")
+    results = await probe(active_keys) if active_keys else {}
+    if probe is probing.probe and results:
         await probing.record(pool, results)
-    for t in targets:
+    for t in active_targets:
         key = t["value"]
-        if not t["alert"]:
-            async with pool.acquire() as conn:
-                await conn.execute("DELETE FROM watch_state WHERE key=$1", key)
-            continue
         r = results.get(t["value"]) or {"state": "skip"}
         if r["state"] == "skip":
             continue
         async with pool.acquire() as conn:
             row = await conn.fetchrow("SELECT fails, since, card_id FROM watch_state WHERE key=$1", t["value"])
             if r["state"] == "up":
-                if row and row["card_id"] == HANDED_TO_HER:   # 只交给过助手、没告诉过本人：恢复也只告诉她
+                if row and row["card_id"] == HANDED_TO_HER:   # 只交给过虹夏、没告诉过本人：恢复也只告诉她
                     if sealer is not None:
                         minutes = int((now - row["since"]).total_seconds() // 60) if row["since"] else 0
                         await _hand_watch_to_her(pool, sealer, kind="up", value=t["value"], since=row["since"] or now,
@@ -409,7 +413,7 @@ async def watch_once(pool: asyncpg.Pool, client: LoopClient, nenrin: NenrinClien
                     f"从 {since.astimezone(ZoneInfo(settings.timezone)):%m-%d %H:%M} 起连续 {fails} 次探测失败（{'，'.join(x for x in (status, detail) if x)}）。"
                     "恢复了会再说一声。按需开的服务不想收提醒，跟 agent 说一声「某某不提醒」。")
             if sealer is not None and fails >= settings.watch_fails_to_alert and card_id is None and t["alert"]:
-                # 先交给助手：她去看是抖动、要重启，还是本来就是按需开的；本人先不打扰
+                # 先交给虹夏：她去看是抖动、要重启，还是本来就是按需开的；本人先不打扰
                 await _hand_watch_to_her(pool, sealer, kind="down", value=t["value"], since=since,
                                          title=f"{'、'.join(t['services'])} 连不上", text=text)
                 card_id = HANDED_TO_HER

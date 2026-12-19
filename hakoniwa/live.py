@@ -1,4 +1,4 @@
-"""机器的实时占用：读 Beszel（cloud_server 上的监控中枢）的库。CPU、内存、磁盘、网络、负载、温度、电量、每个核、容器，外加近 1 小时（每分钟）和近 24 小时（每 10 分钟）的曲线。
+"""机器的实时占用：读 Beszel（OCI 上的监控中枢）的库。CPU、内存、磁盘、网络、负载、温度、电量、每个核、容器，外加近 1 小时（每分钟）和近 24 小时（每 10 分钟）的曲线。
 
 - Beszel 的库归 root（系统 podman 跑的），「人生」用 sudo + sqlite3 只读打开（mode=ro），一次调用把要的几样都查出来。
 - 不在后台轮询：有人看页面时才读，20 秒内的重复请求用缓存，免得系统日志里全是 sudo 记录。
@@ -125,12 +125,29 @@ class Live:
         if not self.db:
             raise LiveError("没配 Beszel 的库（HAKONIWA_BESZEL_DB）")
         cmd = (["sudo", "-n"] if self.sudo else []) + ["sqlite3", "-readonly", "-json", f"file:{self.db}?mode=ro", SQL]
-        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
         try:
             out, err = await asyncio.wait_for(proc.communicate(), 15)
         except asyncio.TimeoutError as exc:
-            proc.kill()
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
             raise LiveError("读 Beszel 超时") from exc
+        except asyncio.CancelledError:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+            raise
         if proc.returncode != 0:
             raise LiveError(f"读不了 Beszel 的库：{err.decode('utf-8', 'replace').strip()[:200]}")
         return out.decode("utf-8", "replace")

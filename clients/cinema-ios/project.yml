@@ -1,0 +1,102 @@
+name: CinemaIOS
+options:
+  bundleIdPrefix: org.hakoniwa
+  deploymentTarget:
+    iOS: "26.0"
+  developmentLanguage: zh-Hans
+settings:
+  base:
+    DEVELOPMENT_TEAM: ""CODE_SIGN_STYLE: Automatic
+    SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/../cinema-shared/CueBridge"
+    SWIFT_VERSION: "5.10"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+packages:
+  SDWebImage:
+    url: https://github.com/SDWebImage/SDWebImage.git
+    from: 5.21.7
+  MPVKit:
+    url: https://github.com/edde746/MPVKit.git
+    from: 1.0.26
+targets:
+  CinemaIOS:
+    type: application
+    platform: iOS
+    dependencies:
+      - package: SDWebImage
+      - package: MPVKit
+        product: MPVKit
+    sources:
+      - path: ../mac-shared/HakoniwaSharedSession.swift
+      - path: ../cinema-shared/Core
+      - path: ../cinema-shared/Player
+      - Sources
+      - path: ../cinema-shared/CueBridge/CinemaCues.c
+        compilerFlags: "-fno-modules"
+      - path: Resources/Assets.xcassets
+      - path: ../cinema-shared/Resources/Shaders
+        type: folder
+        buildPhase: resources
+    entitlements:
+      path: Resources/CinemaIOS.entitlements
+      properties:
+        com.apple.developer.associated-domains:
+          - webcredentials:hakoniwa.example.com
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)
+          - $(AppIdentifierPrefix)org.hakoniwa.shared-session
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.hakoniwa.cinema
+        PRODUCT_NAME: 影厅
+        PRODUCT_MODULE_NAME: CinemaIOS
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: Resources/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: Resources/Info.plist
+      properties:
+        CFBundleDisplayName: 影厅
+        CFBundleName: 影厅
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
+        CADisableMinimumFrameDurationOnPhone: true
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+        UIUserInterfaceStyle: Dark
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIBackgroundModes:
+          - audio
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Viewer
+            CFBundleURLName: org.hakoniwa.cinema
+            CFBundleURLSchemes:
+              - hkcinema
+  CinemaIOSTests:
+    type: bundle.unit-test
+    platform: iOS
+    dependencies:
+      - target: CinemaIOS
+    sources:
+      - Tests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.hakoniwa.cinema.ios.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/影厅.app/影厅"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+schemes:
+  CinemaIOS:
+    build:
+      targets:
+        CinemaIOS: all
+        CinemaIOSTests: [test]
+    test:
+      targets:
+        - CinemaIOSTests

@@ -8,6 +8,12 @@ const WALL_CATEGORIES = [
   { id: 'minimal', label: '极简素笺' },
 ];
 
+const WALL_THEMES = [
+  { id: 'all', label: '全部氛围' },
+  { id: 'light', label: '晴昼' },
+  { id: 'night', label: '夜色' },
+];
+
 function svgDataUri(svg) {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg.replace(/\s+/g, ' ').trim())}`;
 }
@@ -147,6 +153,11 @@ const BUILTIN_WALLPAPERS = [
   },
 ];
 
+function themeOfWallpaper(w) {
+  if (!w) return 'light';
+  return w.theme === 'night' ? 'night' : 'light';
+}
+
 const getAllWallpapers = () => BUILTIN_WALLPAPERS.map((w) => ({ ...w }));
 
-export { WALL_CATEGORIES, getAllWallpapers };
+export { WALL_CATEGORIES, WALL_THEMES, themeOfWallpaper, getAllWallpapers };

@@ -29,7 +29,7 @@ const HTML = `<!doctype html>
 const CINEMA = {
   connected: true,
   continue: [{
-    id: 'ep5', type: 'Episode', name: '第5话', series: '示例乐队',
+    id: 'ep5', type: 'Episode', name: '第5话', series: '孤独摇滚',
     season: 1, episode: 5,
     progress: { position: 120, duration: 1440, percent: 8 },
   }],
@@ -74,8 +74,11 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (url.pathname === '/api/growth') {
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify(GROWTH));
+    // Exercise prepared navigation while the growth data itself is still loading.
+    setTimeout(() => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(GROWTH));
+    }, 350);
     return;
   }
   if (url.pathname.startsWith('/api/')) {
@@ -104,9 +107,12 @@ function scene(page) {
       posture: document.querySelector('.hk-space-root')?.dataset.posture || '',
       top: more?.querySelector('.sp-more-label')?.textContent || '',
       aria: more?.getAttribute('aria-label') || '',
+      calTabActive: Boolean(document.querySelector('[data-posture-tab="calendar"]')?.classList.contains('is-active')),
+      growthTabActive: Boolean(document.querySelector('[data-posture-tab="growth"]')?.classList.contains('is-active')),
+      vw: window.innerWidth,
       stage: stage?.innerText || '',
       growth: Boolean(stage?.querySelector('.sp-growth')),
-      cinema: Boolean(stage?.querySelector('.sp-cin-posture')),
+      calendar: Boolean(stage?.querySelector('.sp-cal-posture')),
     };
   });
 }
@@ -117,30 +123,43 @@ async function boot(page, hash) {
   assert.equal(await page.evaluate(() => document.documentElement.dataset.spaceError || ''), '');
 }
 
-async function atCinema(page) {
-  await page.waitForFunction(() => (document.querySelector('.sp-stage-main')?.innerText || '').includes('S1·E5'), null, { timeout: 10000 });
+async function atCalendar(page) {
+  await page.waitForFunction(() => Boolean(document.querySelector('.sp-stage-main .sp-cal-posture')), null, { timeout: 10000 });
   const now = await scene(page);
-  assert.equal(now.posture, 'cinema', JSON.stringify(now));
-  assert.equal(now.hash, '#/space/cinema');
-  assert.equal(now.top, '放映厅');
-  assert.equal(now.aria, '启动台，现在在放映厅');
-  assert.equal(now.cinema, true);
+  assert.equal(now.posture, 'calendar', JSON.stringify(now));
+  assert.equal(now.hash, '#/space/calendar');
+  assert.equal(now.calTabActive, true);
+  if (now.vw <= 760) {
+    assert.equal(now.aria, '启动台，现在在日历');
+  } else {
+    assert.equal(now.top, '');
+    assert.equal(now.aria, '启动台');
+  }
+  assert.equal(now.calendar, true);
   assert.equal(now.growth, false);
-  assert.match(now.stage, /接着看/);
 }
 
 async function atGrowth(page) {
-  await page.waitForFunction(() => document.querySelector('.sp-stage-main .sp-growth-title')?.textContent === '助手的成长', null, { timeout: 10000 });
+  await page.waitForFunction(() => {
+    const stage = document.querySelector('.sp-stage-main');
+    return stage?.querySelector('.sp-growth-title')?.textContent === '小夏的成长'
+      && /14 \/ 50/.test(stage.innerText);
+  }, null, { timeout: 10000 });
   const now = await scene(page);
   assert.equal(now.posture, 'growth', JSON.stringify(now));
   assert.equal(now.hash, '#/space/growth');
-  assert.equal(now.top, '成长', '顶栏应写成成长');
-  assert.equal(now.aria, '启动台，现在在成长');
+  assert.equal(now.growthTabActive, true, '成长页对应的导航图标应高亮');
+  if (now.vw <= 760) {
+    assert.equal(now.top, '成长', '手机端启动台展示成长页导航名称');
+    assert.equal(now.aria, '启动台，现在在成长');
+  } else {
+    assert.equal(now.top, '', '桌面左脊柱已常驻成长页，启动台不再挂二级名');
+    assert.equal(now.aria, '启动台');
+  }
   assert.equal(now.growth, true);
-  assert.equal(now.cinema, false);
-  assert.match(now.stage, /助手的成长/);
-  assert.equal(now.stage.includes('S1·E5'), false, now.stage.slice(0, 200));
-  assert.equal(now.stage.includes('接着看'), false, now.stage.slice(0, 200));
+  assert.equal(await page.locator('.sp-sanctuary-tabs').count(), 0, '退役自留地后不再挂自留地页签');
+  assert.equal(now.calendar, false);
+  assert.match(now.stage, /小夏的成长/);
   assert.match(now.stage, /14 \/ 50/);
 }
 
@@ -150,17 +169,17 @@ try {
 
   for (const [width, height] of [[1280, 800], [390, 844]]) {
     await page.setViewportSize({ width, height });
-    await boot(page, '#/space/cinema');
-    await atCinema(page);
+    await boot(page, '#/space/calendar');
+    await atCalendar(page);
     await page.evaluate(() => { location.hash = '#/space/growth'; });
     await atGrowth(page);
-    await page.evaluate(() => { location.hash = '#/space/cinema'; });
-    await atCinema(page);
+    await page.evaluate(() => { location.hash = '#/space/calendar'; });
+    await atCalendar(page);
     if (width === 1280) {
       await page.goBack();
       await atGrowth(page);
       await page.goForward();
-      await atCinema(page);
+      await atCalendar(page);
       await page.goBack();
       await atGrowth(page);
     } else {

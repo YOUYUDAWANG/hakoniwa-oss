@@ -21,7 +21,7 @@ async def test_busy_marker_is_cleared_when_an_already_closed_task_completes(pool
         await c.execute("UPDATE nijika_inbox SET bridge_status='error', error='超时' WHERE id=$1", tid)
         await c.execute("UPDATE nijika_bridge_state SET busy_task_id=$1 WHERE id=1", tid)
     out = await nijika_bridge.complete_task(pool, sealer, None, {"task_id": tid, "status": "done", "reply": "来啦"})
-    assert out["already_complete"] is True
+    assert out["ok"] and out["status"] == "done"  # 超时后的有效正文会补回
     async with pool.acquire() as c:
         st = await c.fetchrow("SELECT busy_task_id, busy_run_id FROM nijika_bridge_state WHERE id=1")
         assert st["busy_task_id"] is None and st["busy_run_id"] is None
@@ -34,25 +34,30 @@ async def test_busy_marker_is_cleared_when_an_already_closed_task_completes(pool
 
 
 @pytest.mark.asyncio(loop_scope="session")
-async def test_server_side_timeout_also_clears_the_busy_marker(pool, clean, settings, monkeypatch):
-    """服务端判对话超时（brain/runner.py 的 _watch_bridge_task）时，也清掉还指着这一轮的忙碌标记：
-    桥一直不来结案时，观测台不再一直显示「思考中」（2026-11-15 后端整改会话交过来的第 4 件）。"""
+async def test_server_side_lease_reaper_also_clears_the_busy_marker(pool, clean, settings):
+    """统一租约 Reaper 回收已超限/有副作用失联任务时，也清掉还指着这一轮的忙碌标记并结单 butler_runs。"""
     from datetime import time
 
+    from hakoniwa import bridge_lease
     from test_butler import FakeLLM, make_brain
 
     brain, _ = await make_brain(pool, settings, FakeLLM(["ok"]), clock=time(10, 0))
     async with pool.acquire() as c:
         run = await c.fetchval("INSERT INTO butler_runs(job, trigger, status) VALUES ('ask', 'owner', 'running') RETURNING id")
         tid = await nijika_bridge.enqueue_task(c, brain.sealer, task_kind="user_chat", prompt="在吗", run_id=run)
+        await c.execute(
+            """UPDATE nijika_inbox
+               SET bridge_status='claimed', claimed_by_boot='boot-dead',
+                   lease_expires_at=now() - interval '5 seconds',
+                   timing='{"tools_started": 1}'::jsonb
+               WHERE id=$1""",
+            tid,
+        )
         await c.execute("UPDATE nijika_bridge_state SET busy_task_id=$1, busy_run_id=$2 WHERE id=1", tid, run)
 
-    async def stalled(*_a, **_k):
-        return "stalled"
-
-    monkeypatch.setattr(nijika_bridge, "watch_task", stalled)
-    await brain._watch_bridge_task(run, tid)
+    await bridge_lease.reap_expired_tasks(pool, brain.sealer, brain)
     async with pool.acquire() as c:
         st = await c.fetchrow("SELECT busy_task_id, busy_run_id FROM nijika_bridge_state WHERE id=1")
         assert st["busy_task_id"] is None and st["busy_run_id"] is None
+        assert await c.fetchval("SELECT bridge_status FROM nijika_inbox WHERE id=$1", tid) == "error"
         assert await c.fetchval("SELECT status FROM butler_runs WHERE id=$1", run) == "failed"

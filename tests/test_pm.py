@@ -43,12 +43,12 @@ async def _clear(pool) -> None:
 # ---------- W3-6：取消黑话/URL/文件名硬拒，只校验结构与宽上限（不要库） ----------
 
 @pytest.mark.parametrize("text", [
-    "这件事见 ",
+    "这件事见 ref",
     "已合并，提交 3f9a2c1b 上线",
     "改了 server.py 和 app.js 里的判断",
     "跑一下 hk_pulse 看看",
     "线上服务探针在线率 93%",
-    "看 https://shop.example.com 就行",
+    "看 https://example.com 就行",
     "用 `ls` 查一下，详见 https://nenrin.example.com",
 ])
 def test_pm_problems_allows_factual_refs_urls_and_filenames(text):
@@ -90,6 +90,7 @@ CARD_KEYS = {"name", "status", "private", "days_quiet", "stage_summary", "recent
 
 def test_list_groups_projects_and_never_leaks_raw_nexts_or_jargon():
     raw = [*PROJECTS, {"name": "停掉的副业", "status": "paused", "kind": "work", "private": False, "summary": "编号 #99 的旧账", "facts": 4, "latest": "2026-10-01"}]
+    raw = [dict(p, latest=(TODAY - timedelta(days=3)).isoformat()) if p["name"] == "年轮" else p for p in raw]
     out = pm.build_list(raw, {"年轮": _digest()}, TODAY)
     assert set(out) == {"active", "paused", "archived_count"} and out["archived_count"] == 1
     assert [c["name"] for c in out["active"]] == ["年轮", "旧项目"]                  # 有要拿主意的事的排前面；画像和归档不在里面
@@ -106,7 +107,7 @@ def test_list_groups_projects_and_never_leaks_raw_nexts_or_jargon():
 
 
 def test_view_preserves_stored_summary_and_private_still_needs_sealed():
-    factual = _digest(stage_summary="已上线 https://shop.example.com，见  和 server.py")
+    factual = _digest(stage_summary="已上线 https://example.com，见 ref 和 server.py")
     c = pm.view_of({"name": "年轮", "status": "active", "private": False, "summary": "", "days_quiet": 1}, "年轮", factual)
     assert c["stage_summary"] == factual["stage_summary"] and c["recent_progress"] == CLEAN["recent_progress"]
     p = {"name": "年轮", "status": "active", "private": True, "summary": "", "days_quiet": 1}
@@ -132,7 +133,7 @@ def test_pm_is_scheduled_once_a_day():
     assert "pm" in jobs.SCHEDULED and jobs.JOBS["pm"].label == "项目总管巡检"
     at = lambda h, m=0: datetime.combine(TODAY, time(h, m), TZ)  # noqa: E731
     assert [schedule.slot("pm", at(*x)) for x in ((6, 0), (6, 30), (7, 59), (8, 5), (12,), (14, 0), (14, 59), (15, 0), (21, 35), (22, 40))] == \
-        [None, "2026-11-08", "2026-11-08", None, None, "2026-11-08", "2026-11-08", None, None, None]      # 早报、助手调度的时段里不跑
+        [None, "2026-11-08", "2026-11-08", None, None, "2026-11-08", "2026-11-08", None, None, None]      # 早报、虹夏调度的时段里不跑
 
 
 # ---------- 巡检的材料包 ----------
@@ -147,7 +148,8 @@ async def test_pack_overview_flags_stale_projects_and_reports_dev_hand(pool, cle
     rows = {r["name"]: r for r in o["projects"]}
     assert set(rows) == {"年轮", "旧项目"} and all(r["needs_refresh"] for r in rows.values())    # 没整理过的都要做；画像和归档不进来
     assert rows["年轮"]["nexts"] == 2 and rows["年轮"]["waiting"] == 1 and rows["年轮"]["verified_recent"] == 1
-    assert "等级 auto，可以 record 直接派" in o["dev_dispatch"]   # 051 已预置 codex 的 worktree_dev (level=auto)
+    # t3-wsl 退役后，能力表里不再有接好的 worktree_dev；开发改走 Kettu。
+    assert "没有接好的 worktree_dev" in o["dev_dispatch"] and "kettu-studio" in o["dev_dispatch"]
     nexts, verified = await pm.project_material(brain.nenrin, "年轮", TODAY)
     async with pool.acquire() as c:
         await pm.write_digest(c, "年轮", "active", CLEAN["stage_summary"], CLEAN["recent_progress"], CLEAN["pending_decisions"], [], pm.source_hash(nexts, verified))
@@ -207,7 +209,7 @@ async def test_pm_api_contract_shape_auth_and_backstage(pool, clean, settings, w
         sealed = await create_key(c, "sealed-reader", ["read", "sealed"])
         writer = await create_key(c, "writer", ["read", "write", "sealed"])
         await pm.write_digest(c, "年轮", "active", CLEAN["stage_summary"], CLEAN["recent_progress"], CLEAN["pending_decisions"],
-                              [{"label": "年轮", "text": " → "}], "h")
+                              [{"label": "年轮", "text": "待办记录 → 事实记录"}], "h")
         await pm.write_digest(c, "私密项目", "active", "这个项目的私人进展在这里。", ["一件私人的事办完了"], [], [], "h")
     s = settings.model_copy(update={"dev_owner": True, "watch_interval_seconds": 3600})
     with TestClient(server.build_app(s), client=("127.0.0.1", 5000)) as tc:
@@ -219,7 +221,7 @@ async def test_pm_api_contract_shape_auth_and_backstage(pool, clean, settings, w
         for c in (*j["active"], *j["paused"]):
             assert set(c) == CARD_KEYS
         top = j["active"][0]
-        assert top == {"name": "年轮", "status": "active", "private": False, "days_quiet": (server.today() - date(2026, 11, 5)).days, "stage_summary": CLEAN["stage_summary"],
+        assert top == {"name": "年轮", "status": "active", "private": False, "days_quiet": (server.today() - date.fromisoformat(next(p["latest"] for p in PROJECTS if p["name"] == "年轮"))).days, "stage_summary": CLEAN["stage_summary"],
                        "recent_progress": CLEAN["recent_progress"], "pending_decisions": CLEAN["pending_decisions"],
                        "digested_at": top["digested_at"], "raw_evidence_count": 1}
         assert j["active"][2]["stage_summary"] == pm.PENDING_COPY and j["active"][2]["digested_at"] is None   # 还没消化过：干净兜底
@@ -229,7 +231,7 @@ async def test_pm_api_contract_shape_auth_and_backstage(pool, clean, settings, w
         d = tc.get("/api/pm/projects/年轮").json()
         assert {k: d[k] for k in CARD_KEYS} == top and set(d) == CARD_KEYS | {"backstage"}
         assert set(d["backstage"]) == {"raw_evidence", "raw_nexts", "services"}
-        assert d["backstage"]["raw_evidence"] == [{"label": "年轮", "text": " → "}]
+        assert d["backstage"]["raw_evidence"] == [{"label": "年轮", "text": "待办记录 → 事实记录"}]
         assert [n["id"] for n in d["backstage"]["raw_nexts"]] == [11, 12] and "确认域名到期" in d["backstage"]["raw_nexts"][0]["text"]     # 原文只在折叠区
         assert [x["name"] for x in d["backstage"]["services"]] == ["年轮"] and d["backstage"]["services"][0]["endpoints"] == ["nenrin.example.com"]
         assert tc.get("/api/pm/projects/没有这个项目").status_code == 404

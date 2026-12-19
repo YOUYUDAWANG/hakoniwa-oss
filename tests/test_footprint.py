@@ -1,6 +1,6 @@
-"""足迹一个解析器（后端规范 4，2026-11-15 需求说明：「显示的和实际的不一样」）。
+"""足迹一个解析器（后端规范 4，2026-11-15 需求：「显示的和实际的不一样」）。
 
-回归：复盘认饭耳的 route / stops / motions、按 coordinateSystem 纠偏、读到 4MB；助手的上下文另有一套通用取点，
+回归：复盘认饭耳的 route / stops / motions、按 coordinateSystem 纠偏、读到 4MB；虹夏的上下文另有一套通用取点，
 饭耳的文件只取 route（带地名的 stops 丢了）、不纠偏、1.5MB 以上的文件直接没有。现在两边都用 hakoniwa/footprint.py。
 """
 
@@ -42,12 +42,12 @@ def test_fanear_route_keeps_stops_and_is_corrected_to_wgs84():
 @pytest.mark.asyncio(loop_scope="session")
 async def test_nijika_and_review_read_the_same_footprints(pool, clean, settings):
     sealer = Sealer(settings.seal_key.get_secret_value())
-    # 1.5MB 以上、4MB 以下的饭耳文件：原来助手那边直接读不到
+    # 1.5MB 以上、4MB 以下的饭耳文件：原来虹夏那边直接读不到
     t0 = datetime(2026, 11, 12, 12, 0, tzinfo=JST)
     big = {"coordinateSystem": "WGS-84", "date": "2026-11-12",
            "route": [{"latitude": 35.70 + i * 1e-6, "longitude": 139.70, "accuracyMeters": 5.0, "speed": 1.2,
                       "time": (t0 + timedelta(seconds=i)).isoformat(), "note": "x" * 40} for i in range(14000)],
-           "stops": [{"latitude": 35.71, "longitude": 139.70, "arrival": "2026-11-12T15:00:00+09:00", "name": "示例大学"}]}
+           "stops": [{"latitude": 35.71, "longitude": 139.70, "arrival": "2026-11-12T15:00:00+09:00", "name": "早稻田大学"}]}
     big_body = json.dumps(big).encode()
     assert life_sense.MAX_FILE_BYTES < len(big_body) < footprint.MAX_FILE_BYTES
     async with pool.acquire() as conn:
@@ -59,7 +59,7 @@ async def test_nijika_and_review_read_the_same_footprints(pool, clean, settings)
 
     today = feet["today"]
     names = {p["place_name"] for p in today}
-    assert {"外滩", "示例大学"} <= names                                          # 停留点的地名在
+    assert {"外滩", "早稻田大学"} <= names                                          # 停留点的地名在
     assert set(today[0]) <= {"at", "place_name", "source", "on_date", "lat", "lon", "departed_at"}   # 字段名不变
     shanghai = [p for p in today if p["source"].endswith("足迹路线.json") and not p["place_name"]]
     assert (shanghai[0]["lat"], shanghai[0]["lon"]) == footprint.to_wgs84(31.2304, 121.4737, "GCJ-02")   # 纠过偏
@@ -68,7 +68,7 @@ async def test_nijika_and_review_read_the_same_footprints(pool, clean, settings)
 
     # 复盘读的是同一份：同样的纠偏坐标、同样的停留点
     assert (bundle["route"][0]["lat"], bundle["route"][0]["lon"]) == (shanghai[0]["lat"], shanghai[0]["lon"])
-    assert {s["name"] for s in bundle["stops"]} == {"外滩", "示例大学"}
+    assert {s["name"] for s in bundle["stops"]} == {"外滩", "早稻田大学"}
     assert bundle["reported_distance_m"] == 1200 and len(bundle["route"]) == 2 + 14000
 
 

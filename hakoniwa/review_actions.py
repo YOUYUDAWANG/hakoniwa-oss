@@ -17,10 +17,12 @@ from starlette.routing import Route
 from . import (
     card_actions as actions,
     confirm_cards as butler_items,
+    domain_action,
     domains,
     gdrive,
     recording_text,
     review_analysis,
+    review_footprints,
     review_hub,
     viewer,
     voice,
@@ -265,7 +267,7 @@ async def apply_review_item(
         via="web",
     )
 
-    async with conn.transaction():
+    async with domain_action.flush_events_after_commit(conn), conn.transaction():
         # 1. 锁定复盘宿主行，防并发重复点击产生两份记录
         if scope == "session" and session_id is not None:
             host_row = await conn.fetchrow(
@@ -1207,9 +1209,50 @@ def build_routes(
                 return json_fn(exc.status_code, {"error": exc.code, "detail": exc.detail})
         return json_fn(200, out)
 
+    @api_wrap("sealed")
+    async def api_review_place_anchors_list(request: Request, who: Principal) -> Response:
+        del request, who
+        async with state.pool.acquire() as conn:
+            anchors = await review_footprints.load_place_anchors(conn, state.sealer)
+        return json_fn(200, {"ok": True, "anchors": anchors})
+
+    @api_wrap("write")
+    async def api_review_place_anchors_save(request: Request, who: Principal) -> Response:
+        if not who.can("sealed"):
+            return json_fn(403, {"error": "forbidden", "detail": "需要本人或封存权限"})
+        b = await body_fn(request)
+        if not isinstance(b, dict):
+            return json_fn(400, {"error": "bad_request", "detail": "请求体需要是 JSON 对象"})
+        async with state.pool.acquire() as conn:
+            try:
+                anchor, anchors = await review_footprints.save_place_anchor(
+                    conn, state.sealer, b, actor=who.actor
+                )
+            except ValueError as exc:
+                return json_fn(400, {"error": "invalid_anchor", "detail": str(exc)})
+        return json_fn(200, {"ok": True, "anchor": anchor, "anchors": anchors})
+
+    @api_wrap("write")
+    async def api_review_place_anchors_delete(request: Request, who: Principal) -> Response:
+        if not who.can("sealed"):
+            return json_fn(403, {"error": "forbidden", "detail": "需要本人或封存权限"})
+        aid = str(request.path_params.get("anchor_id") or "").strip()
+        if not aid:
+            return json_fn(400, {"error": "missing_id", "detail": "缺少地点锚点 ID"})
+        async with state.pool.acquire() as conn:
+            deleted, anchors = await review_footprints.delete_place_anchor(
+                conn, state.sealer, aid, actor=who.actor
+            )
+        if not deleted:
+            return json_fn(404, {"error": "not_found", "detail": "未找到该常用地点"})
+        return json_fn(200, {"ok": True, "deleted": True, "anchors": anchors})
+
     return [
         Route("/api/space/review/daily", api_review_daily, methods=["GET"]),
         Route("/api/space/review/footprints", api_review_footprints, methods=["GET"]),
+        Route("/api/space/review/place-anchors", api_review_place_anchors_list, methods=["GET"]),
+        Route("/api/space/review/place-anchors", api_review_place_anchors_save, methods=["POST"]),
+        Route("/api/space/review/place-anchors/{anchor_id:str}", api_review_place_anchors_delete, methods=["DELETE"]),
         Route("/api/space/review/rhythm", api_review_rhythm, methods=["GET"]),
         Route("/api/space/review/sessions", api_review_sessions_list, methods=["GET"]),
         Route("/api/space/review/sessions/merge", api_review_sessions_merge, methods=["POST"]),

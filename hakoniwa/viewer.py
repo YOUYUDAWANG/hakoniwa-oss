@@ -1,6 +1,6 @@
-"""只读旁观会话（2026-11-13，设计说明「开只读登录」）。
+"""只读旁观会话（2026-11-13，设计约定「开只读登录」）。
 
-起因：助手想打开线上的整页对话看看用户嫌它哪里不方便，停在通行密钥登录页，看不到画面就没法自己找问题。
+起因：虹夏想打开线上的整页对话看看用户嫌它哪里不方便，停在通行密钥登录页，看不到画面就没法自己找问题。
 做法：给她一个能打开真实页面的旁观 cookie（hk_view），看到的和本人一样，但一个字都改不了，也不留「本人看过了」这类痕迹：
 
 1. 带 hk_view 的请求，除了 GET / HEAD / OPTIONS 一律在入口挡掉（换 cookie 的那一个接口除外）。
@@ -75,11 +75,14 @@ def _cookies(scope: dict[str, Any]) -> dict[str, str]:
 
 
 def is_viewer_request(scope: dict[str, Any]) -> bool:
-    """带 hk_view、又没带本人会话或 key 的请求算旁观。只靠这个判断「要不要只读」，不靠它授权：假 cookie 只会把自己变成只读。"""
+    """快速路径判断：带 hk_view、又没带本人会话或 Bearer key 的请求。
+    注意：最终只读权限裁决由 http_core.api() 依据已解析的 Principal.is_viewer 权威强制执行，
+    这里仅作为早期快速拦截与非 api() 入口的只读前置。"""
     if scope.get("type") not in ("http", "websocket"):
         return False
-    if any(k == b"authorization" for k, _ in scope.get("headers") or []):
-        return False
+    for k, v in scope.get("headers") or []:
+        if k == b"authorization" and v.strip().lower().startswith(b"bearer "):
+            return False
     c = _cookies(scope)
     return COOKIE in c and "hk_session" not in c
 
@@ -94,8 +97,11 @@ class ViewerGuard:
         if not is_viewer_request(scope):
             await self.app(scope, receive, send)
             return
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 4403})
+            return
         if scope["type"] == "http" and scope.get("method") not in SAFE_METHODS and scope.get("path") != EXCHANGE_PATH:
-            body = json.dumps({"error": "read_only", "detail": "这是只读旁观登录，不能改东西"}, ensure_ascii=False).encode()
+            body = json.dumps({"error": "read_only", "accepted": False, "detail": "这是只读旁观登录，不能改东西"}, ensure_ascii=False).encode()
             await send({"type": "http.response.start", "status": 403,
                         "headers": [(b"content-type", b"application/json; charset=utf-8"), (b"content-length", str(len(body)).encode())]})
             await send({"type": "http.response.body", "body": body})

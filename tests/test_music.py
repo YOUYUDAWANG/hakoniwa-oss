@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 import httpx
 import pytest
+import pytest_asyncio
 from starlette.testclient import TestClient
 
 from pydantic import SecretStr
@@ -41,7 +42,7 @@ class FakeGateway:
         self.calls: list[tuple[str, dict]] = []
         self.files: dict[str, bytes] = {}   # 放在「115」上的原文件（编号 → 内容）；有的歌 getSong 报成 opus
         self.sizes: dict[str, int] = {}      # 曲库记的大小和实际文件不一样的（模拟下短了）
-        # 歌单会记住（2026-11-12：新建、改名、删除、加歌、移出要能在测试里走通）。「助手带来的」保持原样不记，带歌的测试按「每次都新建」写的。
+        # 歌单会记住（2026-11-12：新建、改名、删除、加歌、移出要能在测试里走通）。「虹夏带来的」保持原样不记，带歌的测试按「每次都新建」写的。
         self.playlists: dict[str, dict] = {"pl1": {"name": "夜里听", "entries": ["so1"]}}
         self._made = 0
         self.stuck_song_offset = False   # 真库有过的毛病：search3 不理 offset，每次都交回同一页
@@ -65,8 +66,8 @@ class FakeGateway:
                 claims = pyjwt.decode(q["jwt"], JWT_SECRET, algorithms=["HS256"])
             except pyjwt.PyJWTError:
                 return False
-            return claims.get("sub") == q.get("u") == "chaoyi" and claims.get("iss") == "ND" and claims.get("uid") == "uid-chaoyi"
-        return q.get("u") == "chaoyi" and q.get("t") == hashlib.md5((PASSWORD + q.get("s", "")).encode()).hexdigest()
+            return claims.get("sub") == q.get("u") == "demo_user" and claims.get("iss") == "ND" and claims.get("uid") == "uid-demo_user"
+        return q.get("u") == "demo_user" and q.get("t") == hashlib.md5((PASSWORD + q.get("s", "")).encode()).hexdigest()
 
     def ok(self, **body):
         return httpx.Response(200, json={"subsonic-response": {"status": "ok", "version": "1.16.1", "type": "navidrome", "serverVersion": "0.63.2", **body}})
@@ -80,11 +81,44 @@ class FakeGateway:
             if sid in self.files:
                 return httpx.Response(200, content=self.files[sid], headers={"content-type": "application/octet-stream"})
             return httpx.Response(404)
+        if req.url.path == "/auth/login" and req.method == "POST":
+            body = json.loads(req.content.decode() or "{}")
+            if body.get("username") == "demo_user" and body.get("password") == PASSWORD:
+                now = int(datetime.now(tz=timezone.utc).timestamp())
+                token = pyjwt.encode({"iss": "ND", "sub": "demo_user", "uid": "uid-demo_user", "iat": now, "exp": now + 900}, JWT_SECRET, algorithm="HS256")
+                return httpx.Response(200, json={"token": token, "id": "uid-demo_user", "username": "demo_user"})
+            return httpx.Response(401, json={"error": "unauthorized"})
+        parts = req.url.path.strip("/").split("/")
+        if len(parts) == 5 and parts[:2] == ["api", "playlist"] and parts[3] == "tracks":
+            _, _, pid, _, pos_text = parts
+            auth = req.headers.get("x-nd-authorization", "")
+            token = auth.removeprefix("Bearer ")
+            try:
+                claims = pyjwt.decode(token, JWT_SECRET, algorithms=["HS256"])
+                native_ok = claims.get("sub") == "demo_user" and claims.get("iss") == "ND" and claims.get("uid") == "uid-demo_user"
+            except pyjwt.PyJWTError:
+                native_ok = False
+            if not native_ok:
+                return httpx.Response(401, json={"error": "Not authenticated"})
+            if req.method == "PUT" and pid in self.playlists:
+                try:
+                    pos = int(pos_text)
+                    insert_before = int(str(json.loads(req.content.decode() or "{}").get("insert_before") or ""))
+                    entries = self.playlists[pid]["entries"]
+                    if not (1 <= pos <= len(entries)) or not (1 <= insert_before <= len(entries)):
+                        raise ValueError
+                    item = entries.pop(pos - 1)
+                    entries.insert(insert_before - 1, item)
+                except (ValueError, TypeError, IndexError):
+                    return httpx.Response(400, json={"error": "invalid reorder"})
+                self.calls.append(("nativePlaylistMove", {"playlistId": pid, "from": pos, "insert_before": insert_before}))
+                return httpx.Response(200, json={"id": str(pos)})
+            return httpx.Response(404)
         self.calls.append((method, q | {"_ua": req.headers.get("user-agent", "")}))
         if not self.authed(q):
             return httpx.Response(200, json={"subsonic-response": {"status": "failed", "error": {"code": 40, "message": "Wrong username or password"}}})
-        album = {"id": "al1", "name": "示例乐队", "artist": "示例乐队", "artistId": "ar1", "year": 2022, "songCount": 2, "duration": 480, "coverArt": "al-al1"}
-        song = {"id": "so1", "title": "青春コンプレックス", "artist": "示例乐队", "artistId": "ar1", "album": "示例乐队", "albumId": "al1",
+        album = {"id": "al1", "name": "結束バンド", "artist": "結束バンド", "artistId": "ar1", "year": 2022, "songCount": 2, "duration": 480, "coverArt": "al-al1"}
+        song = {"id": "so1", "title": "青春コンプレックス", "artist": "結束バンド", "artistId": "ar1", "album": "結束バンド", "albumId": "al1",
                 "duration": 204, "track": 1, "coverArt": "al-al1", "suffix": "flac", "bitRate": 1000, "path": "/secret/should/not/leak.flac"}
         if method == "ping":
             return self.ok()
@@ -92,7 +126,7 @@ class FakeGateway:
         if method == "getAlbumList2":
             return self.ok(albumList2={"album": [album] if int(q.get("offset") or 0) == 0 else []})
         if method == "getArtists":
-            return self.ok(artists={"index": [{"name": "K", "artist": [{"id": "ar1", "name": "示例乐队", "albumCount": 1}]}]})
+            return self.ok(artists={"index": [{"name": "K", "artist": [{"id": "ar1", "name": "結束バンド", "albumCount": 1}]}]})
         if method == "getPlaylists":
             return self.ok(playlists={"playlist": [{"id": pid, "name": p["name"], "songCount": len(p["entries"]), "duration": 204 * len(p["entries"]), "coverArt": f"pl-{pid}"}
                                                    for pid, p in self.playlists.items()]})
@@ -113,8 +147,8 @@ class FakeGateway:
         if method == "getStarred2":
             return self.ok(starred2={"song": [song | {"starred": "2026-11-08T00:00:00Z"}], "album": []})
         if method == "search3":
-            return self.ok(searchResult3={"artist": [{"id": "ar1", "name": "示例乐队", "albumCount": 1}], "album": [album], "song": [song]})
-        if method == "createPlaylist" and q.get("name") != "助手带来的":
+            return self.ok(searchResult3={"artist": [{"id": "ar1", "name": "結束バンド", "albumCount": 1}], "album": [album], "song": [song]})
+        if method == "createPlaylist" and q.get("name") != "虹夏带来的":
             self._made += 1
             pid = f"pl-new{self._made}"
             self.playlists[pid] = {"name": q.get("name", ""), "entries": [q["songId"]] if q.get("songId") else []}
@@ -132,7 +166,7 @@ class FakeGateway:
             return self.ok(playlist={"id": "pl-brought", "name": q.get("name", "")})
         if method == "getSong":
             ogg = {"suffix": "opus", "size": self.sizes.get(q["id"], len(self.files[q["id"]]))} if q["id"] in self.files else {}
-            return self.ok(song=song | {"id": q["id"], "year": 2022, "genre": "Alex", "playCount": 40 if q["id"] == "old" else 0} | ogg)
+            return self.ok(song=song | {"id": q["id"], "year": 2022, "genre": "Rock", "playCount": 40 if q["id"] == "old" else 0} | ogg)
         if method == "getRandomSongs":
             if q.get("seed"):
                 seed = int(q["seed"])
@@ -147,7 +181,7 @@ class FakeGateway:
         if method == "getPlaylist":
             return self.ok(playlist={"id": "pl1", "name": "夜里听", "entry": [song]})
         if method == "getArtist":
-            return self.ok(artist={"id": "ar1", "name": "示例乐队", "album": [album]})
+            return self.ok(artist={"id": "ar1", "name": "結束バンド", "album": [album]})
         if method == "getLyricsBySongId":
             return self.ok(lyricsList={"structuredLyrics": [{"synced": False, "line": [{"value": "plain"}]},
                                                             {"synced": True, "line": [{"start": 0, "value": "一行"}, {"start": 1500, "value": "二行"}]}]})
@@ -171,7 +205,7 @@ def make_navidrome_db(path, key: str = music.ND_DEFAULT_ENCRYPTION_KEY) -> str:
                      "CREATE TABLE user (id TEXT PRIMARY KEY, user_name TEXT, is_admin BOOL, created_at DATETIME, password TEXT);")
     db.execute("INSERT INTO property VALUES ('JWTSecret', ?)", (base64.b64encode(sealed).decode(),))
     db.execute("INSERT INTO user VALUES ('uid-guest', 'guest', 0, '2026-01-01', 'x')")
-    db.execute("INSERT INTO user VALUES ('uid-chaoyi', 'chaoyi', 1, '2026-02-01', 'encrypted-login-password')")
+    db.execute("INSERT INTO user VALUES ('uid-demo_user', 'demo_user', 1, '2026-02-01', 'encrypted-login-password')")
     db.commit()
     db.close()
     return str(path)
@@ -197,11 +231,11 @@ async def test_music_connect_keeps_password_server_side(client, pool):
     j = client.get("/api/music").json()
     assert j["configured"] is False and j["url"] == music.DEFAULT_URL and "home" not in j     # 没连上：网页显示连接面板，不报错
     assert client.get("/api/music/search", params={"q": "x"}).status_code == 409             # 没连上时别的接口说清楚
-    bad = client.post("/api/music/config", json={"user": "chaoyi", "password": "wrong"}, headers=client.h)
+    bad = client.post("/api/music/config", json={"user": "demo_user", "password": "wrong"}, headers=client.h)
     assert bad.status_code == 502 and "用户名或密码不对" in bad.json()["detail"]
     assert client.get("/api/music").json()["configured"] is False                              # 连不上就不存
-    assert client.post("/api/music/config", json={"url": "http://evil.example.com", "user": "chaoyi", "password": PASSWORD}, headers=client.h).status_code == 502
-    r = client.post("/api/music/config", json={"url": "http://127.0.0.1:4535", "user": "chaoyi", "password": PASSWORD}, headers=client.h)
+    assert client.post("/api/music/config", json={"url": "http://evil.example.com", "user": "demo_user", "password": PASSWORD}, headers=client.h).status_code == 502
+    r = client.post("/api/music/config", json={"url": "http://127.0.0.1:4535", "user": "demo_user", "password": PASSWORD}, headers=client.h)
     assert r.status_code == 200 and r.json()["configured"] is True and r.json()["server"]["server"] == "0.63.2"
     assert PASSWORD not in r.text
     async with pool.acquire() as c:
@@ -210,16 +244,16 @@ async def test_music_connect_keeps_password_server_side(client, pool):
     home = client.get("/api/music")
     assert PASSWORD not in home.text and "/secret/" not in home.text                           # 文件路径不外泄
     h = home.json()["home"]
-    assert h["recent"][0]["name"] == "示例乐队" and h["playlists"][0]["name"] == "夜里听" and h["starred_songs"][0]["starred"] is True
+    assert h["recent"][0]["name"] == "結束バンド" and h["playlists"][0]["name"] == "夜里听" and h["starred_songs"][0]["starred"] is True
     # 换用户名时不填密码沿用旧的
-    assert client.post("/api/music/config", json={"user": "chaoyi"}, headers=client.h).status_code == 200
+    assert client.post("/api/music/config", json={"user": "demo_user"}, headers=client.h).status_code == 200
 
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_music_browse_play_and_lyrics(client):
-    client.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers=client.h)
+    client.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers=client.h)
     s = client.get("/api/music/search", params={"q": "結束"}).json()
-    assert s["songs"][0]["id"] == "so1" and s["albums"][0]["id"] == "al1" and s["artists"][0]["name"] == "示例乐队"
+    assert s["songs"][0]["id"] == "so1" and s["albums"][0]["id"] == "al1" and s["artists"][0]["name"] == "結束バンド"
     a = client.get("/api/music/album/al1").json()
     assert [x["track"] for x in a["songs"]] == [1, 2] and a["album"]["year"] == 2022
     assert client.get("/api/music/playlist/pl1").json()["songs"][0]["title"] == "青春コンプレックス"
@@ -241,12 +275,15 @@ async def test_music_browse_play_and_lyrics(client):
 
 
 SAFARI_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"      # 箱庭 Mac App 的 WKWebView
-CHROME_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/203.0.113.10 Safari/537.36"
+CHROME_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/203.0.113.1 Safari/537.36"
 
 
 @pytest.fixture
 def webm_client(pool, clean, settings, monkeypatch, tmp_path):
-    """曲库库里有 Ogg 歌（media_file），内部直连（不用填密码）；换好的 WebM 放在临时目录。"""
+    """旧 Subsonic 网关没有内容摘要契约；保留其内部认证与转换兼容覆盖。"""
+    # The controlled 4535 gateway has separate SHA-1 contract tests. This fake
+    # implements only the legacy protocol and must not impersonate that contract.
+    monkeypatch.setattr(music, "DEFAULT_URL", "http://127.0.0.1:4536")
     gw = FakeGateway()
     music._INTERNAL.clear()
     music._INTERNAL.update(at=0.0, value=None)
@@ -270,7 +307,7 @@ def webm_client(pool, clean, settings, monkeypatch, tmp_path):
             gw.files[sid] = raw
             with sqlite3.connect(db) as c:
                 c.execute("INSERT INTO media_file VALUES (?, ?, ?, 'opus', 0, ?)", (sid, len(raw), f"歌{sid}", duration))
-                c.execute("INSERT INTO annotation VALUES ('uid-chaoyi', ?, 'media_file', ?)", (sid, plays))
+                c.execute("INSERT INTO annotation VALUES ('uid-demo_user', ?, 'media_file', ?)", (sid, plays))
         tc.add_ogg = add_ogg
         yield tc
 
@@ -282,8 +319,8 @@ def _opus_song(n: int = 300, trim: int = 500):
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_music_stream_gives_safari_engine_webm_for_ogg(webm_client):
-    """2026-11-16 需求说明：「很多歌的进度条是错的」「这个歌应该有五分多钟 还有有的几分钟的歌时长写了两小时」。
-    Safari 内核放 Ogg 会把时长估错（提前收尾或放完不停）：缓存里有换好的 WebM 就给它；没有就照旧给 115 直链，cloud_server 自己不去下（太慢）。
+    """2026-11-16 需求：「很多歌的进度条是错的」「这个歌应该有五分多钟 还有有的几分钟的歌时长写了两小时」。
+    Safari 内核放 Ogg 会把时长估错（提前收尾或放完不停）：缓存里有换好的 WebM 就给它；没有就照旧给 115 直链，OCI 自己不去下（太慢）。
     Chrome 和别的格式照旧走 115 直链。"""
     from hakoniwa import music_remux
     from test_music_remux import parse_webm
@@ -292,7 +329,7 @@ async def test_music_stream_gives_safari_engine_webm_for_ogg(webm_client):
     c.add_ogg("og1", raw, real)
     r = c.get("/api/music/stream/og1", headers={"User-Agent": SAFARI_UA}, follow_redirects=False)
     assert r.status_code == 302 and "115cdn.net" in r.headers["location"]                       # 还没换好：照旧给直链，不让人等
-    assert not [m for m, _ in c.gw.calls if m == "cdn"] and not list(c.cache_dir.glob("*"))      # cloud_server 不自己去下 115
+    assert not [m for m, _ in c.gw.calls if m == "cdn"] and not list(c.cache_dir.glob("*"))      # OCI 不自己去下 115
     assert c.put("/api/music/webm/og1", params={"size": len(raw)}, content=music_remux.ogg_to_webm(raw), headers=c.h).status_code == 200
     r = c.get("/api/music/stream/og1", headers={"User-Agent": SAFARI_UA}, follow_redirects=False)
     assert r.status_code == 200 and r.headers["content-type"] == "audio/webm" and int(r.headers["content-length"]) == len(r.content)
@@ -302,12 +339,12 @@ async def test_music_stream_gives_safari_engine_webm_for_ogg(webm_client):
     assert part.status_code == 206 and part.content == r.content[:2]                          # 能按字节范围取（随便拖）
     r = c.get("/api/music/stream/og1", headers={"User-Agent": CHROME_UA}, follow_redirects=False)
     assert r.status_code == 302 and "115cdn.net" in r.headers["location"]                       # Chrome 放 Ogg 本来就对
-    assert c.get("/api/music/stream/so1", headers={"User-Agent": SAFARI_UA}, follow_redirects=False).status_code == 302   # mp3/flac 不变
+    assert c.get("/api/music/stream/so1", headers={"User-Agent": SAFARI_UA}, follow_redirects=False).status_code == 302   # 远端未知大小仍用直链
 
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_music_webm_pending_and_put_for_mac_mini(webm_client, pool):
-    """workstation_3 每 5 分钟来问还没换的（带 115 直链和要用的 UA），下载换好再交回来；交回来的要核对过才收。用户 2026-11-16：「要，交给 workstation_3」。"""
+    """Mac mini 每 5 分钟来问还没换的（带 115 直链和要用的 UA），下载换好再交回来；交回来的要核对过才收。用户 2026-11-16：「要，交给 Mac mini」。"""
     import urllib.parse as up
     from hakoniwa import music_remux
     c = webm_client
@@ -342,7 +379,7 @@ async def test_music_webm_pending_and_put_for_mac_mini(webm_client, pool):
     assert c.get("/api/music/stream/og1", headers={"User-Agent": SAFARI_UA}).headers["content-type"] == "audio/webm"
 
 
-    # 网页催过的歌：下一批 pending 提到前面（ 首次时长）
+    # 网页催过的歌：下一批 pending 提到前面（ref 首次时长）
     c.add_ogg("og3", raw1, real1, plays=0)
     c.add_ogg("og4", raw2, real2, plays=0)
     assert c.post("/api/music/webm/need/og3", headers=mini).json()["ok"] is True
@@ -355,7 +392,7 @@ async def test_music_needs_login_and_config_is_owner_only(client, pool):
     async with pool.acquire() as c:
         reader = await create_key(c, "reader", ["read"])
         writer = await create_key(c, "writer", ["read", "write", "sealed"])
-    client.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers=client.h)
+    client.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers=client.h)
     assert client.get("/api/music", headers={"Authorization": "Bearer hk_nope"}).status_code == 401
     assert client.get("/api/music", headers={"Authorization": f"Bearer {reader}"}).status_code == 200
     k = {"Authorization": f"Bearer {writer}"}
@@ -370,7 +407,7 @@ def nd_db(tmp_path):
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_music_internal_mode_needs_no_password(pool, clean, settings, monkeypatch, nd_db):
-    """2026-11-08 需求说明：「系统的内部打通，能不能就不要总要各种密钥」。同一台机器上直接用 Navidrome 自己的签名密钥签短期 JWT。"""
+    """2026-11-08 需求：「系统的内部打通，能不能就不要总要各种密钥」。同一台机器上直接用 Navidrome 自己的签名密钥签短期 JWT。"""
     gw = FakeGateway()
     music._INTERNAL.clear()
     music._INTERNAL.update(at=0.0, value=None)
@@ -380,19 +417,19 @@ async def test_music_internal_mode_needs_no_password(pool, clean, settings, monk
     monkeypatch.setattr(server, "NenrinClient", lambda s: real(s, transport=httpx.MockTransport(fake.handler)))
     with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True, "navidrome_db": nd_db})), client=("127.0.0.1", 5000)) as tc:
         j = tc.get("/api/music").json()
-        assert j["configured"] is True and j["mode"] == "internal" and j["user"] == "chaoyi"   # 什么都没填就连上了，默认是第一个管理员
-        assert j["home"]["recent"][0]["name"] == "示例乐队"
+        assert j["configured"] is True and j["mode"] == "internal" and j["user"] == "demo_user"   # 什么都没填就连上了，默认是第一个管理员
+        assert j["home"]["recent"][0]["name"] == "結束バンド"
         assert JWT_SECRET.decode() not in json.dumps(j)
         r = tc.get("/api/music/stream/so1", headers={"User-Agent": "Mozilla/5.0 TestBrowser"}, follow_redirects=False)
         assert r.status_code == 302 and "115cdn.net" in r.headers["location"]
         q = [c for c in gw.calls if c[0] == "stream"][-1][1]
-        assert q["u"] == "chaoyi" and q["jwt"] and "t" not in q and "p" not in q                # 只带签名的短期令牌，不带任何密码
+        assert q["u"] == "demo_user" and q["jwt"] and "t" not in q and "p" not in q                # 只带签名的短期令牌，不带任何密码
         claims = pyjwt.decode(q["jwt"], JWT_SECRET, algorithms=["HS256"])
         assert claims["exp"] - claims["iat"] <= 900
     async with pool.acquire() as c:
         assert await c.fetchval("SELECT count(*) FROM settings WHERE key LIKE 'music.%'") == 0   # 什么都不存
     with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True, "navidrome_db": nd_db})), client=("127.0.0.1", 5000)) as tc:
-        assert tc.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers={"Origin": settings.origin}).status_code == 200
+        assert tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers={"Origin": settings.origin}).status_code == 200
         gw.calls.clear()
         j = tc.get("/api/music").json()
         assert j["mode"] == "internal" and all("jwt" in q and "t" not in q for _, q in gw.calls)   # 填过密码也优先内部直连，密码只兜底
@@ -412,7 +449,7 @@ async def test_music_internal_mode_falls_back_when_unusable(pool, clean, setting
     assert music.internal_identity(wrong) is None
     music._INTERNAL.clear()
     music._INTERNAL.update(at=0.0, value=None)
-    assert music.internal_identity(wrong, encryption_key="someone-set-a-custom-key")[:2] == ("chaoyi", "uid-chaoyi")
+    assert music.internal_identity(wrong, encryption_key="someone-set-a-custom-key")[:2] == ("demo_user", "uid-demo_user")
     music._INTERNAL.clear()
     music._INTERNAL.update(at=0.0, value=None)
     assert music.internal_identity(wrong, user="guest", encryption_key="someone-set-a-custom-key")[:2] == ("guest", "uid-guest")
@@ -420,7 +457,7 @@ async def test_music_internal_mode_falls_back_when_unusable(pool, clean, setting
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_music_missing_cover_falls_back_to_record_art(client):
-    client.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers=client.h)
+    client.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers=client.h)
     r = client.get("/api/music/cover/al-nocover", follow_redirects=False)
     assert r.status_code == 302 and r.headers["location"] == "/static/nijika/os_card_vinyl_deck.webp"   # 新入库没封面：不留破图
 
@@ -470,7 +507,7 @@ async def test_music_cover_colon_ids_pending_retry_and_prefix_fallbacks(pool, cl
     real = nenrin.NenrinClient
     monkeypatch.setattr(server, "NenrinClient", lambda s: real(s, transport=httpx.MockTransport(fake.handler)))
     with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True, "navidrome_db": ""})), client=("127.0.0.1", 5000)) as tc:
-        tc.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers={"Origin": settings.origin})
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers={"Origin": settings.origin})
         r_disc = tc.get("/api/music/cover/dc-3gSYEit2Bo8Jfkgu7RjzmO:1_0", params={"size": 300})
         assert r_disc.status_code == 200 and r_disc.headers["content-type"] == "image/jpeg"
         r_pend = tc.get("/api/music/cover/al-pending", params={"size": 300})
@@ -481,7 +518,7 @@ async def test_music_cover_colon_ids_pending_retry_and_prefix_fallbacks(pool, cl
 async def test_music_cover_multisource_fallback_cache_and_ssrf_guard(pool, clean, settings, monkeypatch, tmp_path):
     """回归（2026-11-11）：网关本地缺封面时：
     1. 单曲 mf-so-mz 先回退其专辑 al-al-mz，再读 navidrome.db 里的 Apple mzstatic 官方封面地址，验文件头后缓存进 Postgres；
-    2. 库里连 large_image_url 都空的专辑（al-al-example_band），走网易云/iTunes 官方封面核对专辑名与歌手后补齐并缓存；
+    2. 库里连 large_image_url 都空的专辑（al-al-kessoku），走网易云/iTunes 官方封面核对专辑名与歌手后补齐并缓存；
     3. 非白名单域名或跳转到内网地址一律拦截，绝不发起内网请求。"""
     nd_path = make_navidrome_db(tmp_path / "nd_covers.db")
     db = sqlite3.connect(nd_path)
@@ -493,7 +530,7 @@ async def test_music_cover_multisource_fallback_cache_and_ssrf_guard(pool, clean
         "INSERT INTO album VALUES ('al-mz', 'ココロノウタ', 'りりあ。', 'https://is1-ssl.mzstatic.com/image/thumb/Music116/v4/aa/1500x1500bb.jpg', '', 0)"
     )
     db.execute("INSERT INTO media_file VALUES ('so-mz', 'al-mz', '私じゃなかったんだね。', 'りりあ。', 0)")
-    db.execute("INSERT INTO album VALUES ('al-example_band', 'カラカラ', '示例乐队', '', '', 0)")
+    db.execute("INSERT INTO album VALUES ('al-kessoku', 'カラカラ', '結束バンド', '', '', 0)")
     db.execute("INSERT INTO album VALUES ('al-ssrf', 'Bad', 'Artist', 'http://127.0.0.1:9999/secret.jpg', '', 0)")
     db.execute("INSERT INTO album VALUES ('al-redir', 'Redir', 'Artist', 'https://is1-ssl.mzstatic.com/image/redir.jpg', '', 0)")
     db.commit()
@@ -524,7 +561,7 @@ async def test_music_cover_multisource_fallback_cache_and_ssrf_guard(pool, clean
             return httpx.Response(200, json={"result": {}})
         if req.url.host == "itunes.apple.com" and req.url.path == "/search":
             return httpx.Response(200, json={"results": [
-                {"collectionName": "カラカラ", "artistName": "example_band band", "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/Music122/v4/kk/100x100bb.jpg"},
+                {"collectionName": "カラカラ", "artistName": "kessoku band", "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/Music122/v4/kk/100x100bb.jpg"},
             ]})
         return httpx.Response(404)
 
@@ -545,8 +582,8 @@ async def test_music_cover_multisource_fallback_cache_and_ssrf_guard(pool, clean
         assert r2.status_code == 200 and r2.content == b"\xff\xd8\xff\xe0mzstatic-300"
         assert len(ext_hits) == count_after_first, "同一张专辑封面已入 Postgres 缓存，第二次不应再请求外部图源"
 
-        # 2) large_image_url 为空的专辑，经 iTunes 核对别名（示例乐队 == example_band band）拿到官方封面
-        r_it = tc.get("/api/music/cover/al-al-example_band", params={"size": 200}, follow_redirects=False)
+        # 2) large_image_url 为空的专辑，经 iTunes 核对别名（結束バンド == kessoku band）拿到官方封面
+        r_it = tc.get("/api/music/cover/al-al-kessoku", params={"size": 200}, follow_redirects=False)
         assert r_it.status_code == 200 and r_it.content == b"\xff\xd8\xff\xe0mzstatic-300"
 
         # 3) SSRF 防护：内网 URL 与恶意 302 跳转全部被拦下，回退黑胶占位图（短缓存 60s）
@@ -573,8 +610,8 @@ async def test_music_lyrics_multisource_yrc_translation_cover_and_cache(pool, cl
         if method == "getLyricsBySongId":
             return gw.ok(lyricsList={"structuredLyrics": []})
         if method == "getSong":
-            if q["id"] == "so-Alex":
-                return gw.ok(song={"id": "so-Alex", "title": "転がる岩、君に朝が降る", "artist": "示例乐队", "album": "示例乐队", "albumId": "al1", "duration": 271})
+            if q["id"] == "so-rock":
+                return gw.ok(song={"id": "so-rock", "title": "転がる岩、君に朝が降る", "artist": "結束バンド", "album": "結束バンド", "albumId": "al1", "duration": 271})
             if q["id"] == "so-cover":
                 return gw.ok(song={"id": "so-cover", "title": "春雷（原唱：米津玄師） (Cover)", "artist": "鹿乃", "album": "歌ってみた", "albumId": "al2", "duration": 289})
         return orig_gw(req)
@@ -588,8 +625,8 @@ async def test_music_lyrics_multisource_yrc_translation_cover_and_cache(pool, cl
             s = q.get("s", "")
             if "転がる岩" in s:
                 return httpx.Response(200, json={"result": {"songs": [
-                    {"id": 9001, "name": "転がる岩、君に朝が降る (TV Size)", "ar": [{"name": "示例乐队"}], "dt": 90_000},
-                    {"id": 9002, "name": "転がる岩、君に朝が降る", "ar": [{"name": "example_band band"}], "dt": 271_200},
+                    {"id": 9001, "name": "転がる岩、君に朝が降る (TV Size)", "ar": [{"name": "結束バンド"}], "dt": 90_000},
+                    {"id": 9002, "name": "転がる岩、君に朝が降る", "ar": [{"name": "kessoku band"}], "dt": 271_200},
                 ]}})
             return httpx.Response(200, json={"result": {"songs": []}})
         if req.url.host == "music.163.com" and req.url.path == "/api/song/lyric":
@@ -614,14 +651,14 @@ async def test_music_lyrics_multisource_yrc_translation_cover_and_cache(pool, cl
     monkeypatch.setattr(server, "NenrinClient", lambda s: real(s, transport=httpx.MockTransport(fake.handler)))
 
     with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True, "navidrome_db": ""})), client=("127.0.0.1", 5000)) as tc:
-        tc.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers={"Origin": settings.origin})
-        ly1 = tc.get("/api/music/lyrics/so-Alex").json()
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers={"Origin": settings.origin})
+        ly1 = tc.get("/api/music/lyrics/so-rock").json()
         assert ly1["synced"] is True and ly1["source"] == "netease"
         # 逐字时间轴原样留下（d = 这一行唱多久，w = [相对行首的毫秒, 这个字唱多久, 字]），界面按它逐字跟唱
         assert ly1["lines"][0] == {"t": 0, "text": "転がる岩、君に朝が降る", "sub": "翻滚的岩石，晨光降临于你", "d": 4200,
                                    "w": [[0, 800, "転がる"], [800, 900, "岩、"], [1700, 2500, "君に朝が降る"]]}
         before = len(ext_calls)
-        ly1_cached = tc.get("/api/music/lyrics/so-Alex").json()
+        ly1_cached = tc.get("/api/music/lyrics/so-rock").json()
         assert ly1_cached["lines"] == ly1["lines"] and len(ext_calls) == before, "缓存命中后不再访问外部歌词源"
 
         ly_cov = tc.get("/api/music/lyrics/so-cover").json()
@@ -644,7 +681,7 @@ async def test_music_lyrics_old_cache_refetched_once_for_word_timing(pool, clean
         if method == "getSong":
             title = {"so-up": "転がる岩、君に朝が降る", "so-keep": "どこにもない歌"}.get(q["id"])
             if title:
-                return gw.ok(song={"id": q["id"], "title": title, "artist": "示例乐队", "album": "示例乐队", "albumId": "al1", "duration": 271})
+                return gw.ok(song={"id": q["id"], "title": title, "artist": "結束バンド", "album": "結束バンド", "albumId": "al1", "duration": 271})
         return orig_gw(req)
 
     ext_calls: list[str] = []
@@ -654,7 +691,7 @@ async def test_music_lyrics_old_cache_refetched_once_for_word_timing(pool, clean
         q = dict(U.parse_qsl(req.url.query.decode()))
         if req.url.host == "music.163.com" and req.url.path == "/api/cloudsearch/pc":
             if "転がる岩" in q.get("s", ""):
-                return httpx.Response(200, json={"result": {"songs": [{"id": 9002, "name": "転がる岩、君に朝が降る", "ar": [{"name": "示例乐队"}], "dt": 271_200}]}})
+                return httpx.Response(200, json={"result": {"songs": [{"id": 9002, "name": "転がる岩、君に朝が降る", "ar": [{"name": "結束バンド"}], "dt": 271_200}]}})
             return httpx.Response(200, json={"result": {"songs": []}})
         if req.url.host == "music.163.com" and req.url.path == "/api/song/lyric":
             return httpx.Response(200, json={"yrc": {"lyric": "[0,4200](0,800,0)転がる(800,900,0)岩、(1700,2500,0)君に朝が降る\n[4500,3800](4500,1800,0)出来れば(6300,2000,0)世界を"}})
@@ -675,7 +712,7 @@ async def test_music_lyrics_old_cache_refetched_once_for_word_timing(pool, clean
     monkeypatch.setattr(server, "NenrinClient", lambda s: real(s, transport=httpx.MockTransport(fake.handler)))
 
     with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True, "navidrome_db": ""})), client=("127.0.0.1", 5000)) as tc:
-        tc.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers={"Origin": settings.origin})
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers={"Origin": settings.origin})
         up = tc.get("/api/music/lyrics/so-up").json()
         assert up["lines"][0]["text"] == "転がる岩、君に朝が降る" and up["lines"][0]["w"][0] == [0, 800, "転がる"], "旧格式的缓存重查后带上逐字时间"
         n = len(ext_calls)
@@ -714,7 +751,7 @@ async def test_music_lyrics_local_upgraded_by_external_only_when_checked(pool, c
                 return gw.ok(lyricsList={"structuredLyrics": [{"synced": False, "line": [{"value": w} for w in words]}]})
             return gw.ok(lyricsList={"structuredLyrics": [{"synced": True, "line": local_timed}]})
         if method == "getSong" and q["id"] in ("so-timed", "so-plain", "so-other"):
-            return gw.ok(song={"id": q["id"], "title": {"so-other": "別の歌"}.get(q["id"], "転がる岩、君に朝が降る"), "artist": "示例乐队", "album": "示例乐队", "albumId": "al1", "duration": 271})
+            return gw.ok(song={"id": q["id"], "title": {"so-other": "別の歌"}.get(q["id"], "転がる岩、君に朝が降る"), "artist": "結束バンド", "album": "結束バンド", "albumId": "al1", "duration": 271})
         return orig_gw(req)
 
     ext_calls: list[str] = []
@@ -725,9 +762,9 @@ async def test_music_lyrics_local_upgraded_by_external_only_when_checked(pool, c
         if req.url.host == "music.163.com" and req.url.path == "/api/cloudsearch/pc":
             s = q.get("s", "")
             if "転がる岩" in s:
-                return httpx.Response(200, json={"result": {"songs": [{"id": 9002, "name": "転がる岩、君に朝が降る", "ar": [{"name": "示例乐队"}], "dt": 271_200}]}})
+                return httpx.Response(200, json={"result": {"songs": [{"id": 9002, "name": "転がる岩、君に朝が降る", "ar": [{"name": "結束バンド"}], "dt": 271_200}]}})
             if "別の歌" in s:
-                return httpx.Response(200, json={"result": {"songs": [{"id": 9003, "name": "別の歌", "ar": [{"name": "示例乐队"}], "dt": 271_000}]}})
+                return httpx.Response(200, json={"result": {"songs": [{"id": 9003, "name": "別の歌", "ar": [{"name": "結束バンド"}], "dt": 271_000}]}})
             return httpx.Response(200, json={"result": {"songs": []}})
         if req.url.host == "music.163.com" and req.url.path == "/api/song/lyric":
             return httpx.Response(200, json={"yrc": {"lyric": yrc if q.get("id") == "9002" else other}})
@@ -742,7 +779,7 @@ async def test_music_lyrics_local_upgraded_by_external_only_when_checked(pool, c
     monkeypatch.setattr(server, "NenrinClient", lambda s: real(s, transport=httpx.MockTransport(fake.handler)))
 
     with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True, "navidrome_db": ""})), client=("127.0.0.1", 5000)) as tc:
-        tc.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers={"Origin": settings.origin})
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers={"Origin": settings.origin})
         timed = tc.get("/api/music/lyrics/so-timed").json()
         assert timed["source"] == "netease" and timed["synced"] is True
         assert [ln["t"] for ln in timed["lines"]] == [x["start"] for x in local_timed], "外面那份整体晚 0.8 秒：挪到曲库自带的时间上"
@@ -792,7 +829,7 @@ async def test_music_lyrics_word_timing_from_own_gateway_merged_with_translation
         if method == "getLyricsBySongId":
             return gw.ok(lyricsList={"structuredLyrics": []})
         if method == "getSong" and q["id"] in ("so-w", "so-nodur"):
-            return gw.ok(song={"id": q["id"], "title": "ギターと孤独と蒼い惑星", "artist": "示例乐队", "album": "示例乐队", "albumId": "al1",
+            return gw.ok(song={"id": q["id"], "title": "ギターと孤独と蒼い惑星", "artist": "結束バンド", "album": "結束バンド", "albumId": "al1",
                                "duration": 229 if q["id"] == "so-w" else 0})
         return orig_gw(req)
 
@@ -807,10 +844,10 @@ async def test_music_lyrics_word_timing_from_own_gateway_merged_with_translation
             if body.get("requireDurationMatch") and "durationMilliseconds" not in body:
                 return httpx.Response(422, json={"detail": "duration required"})
             return httpx.Response(200, json={"schema": "bilimusic-lddc-lyrics-v1", "requestID": body["requestID"], "candidates": [{
-                "source": "applemusic", "id": "am1", "title": "ギターと孤独と蒼い惑星", "artist": "example_band band", "durationSeconds": 229, "timingKind": "word",
+                "source": "applemusic", "id": "am1", "title": "ギターと孤独と蒼い惑星", "artist": "kessoku band", "durationSeconds": 229, "timingKind": "word",
                 "lyricLines": [gw_line(i, text, words) for i, (text, words, _) in enumerate(rows)], "translationLines": [], "titleScore": 1, "artistScore": 1}]})
         if req.url.host == "music.163.com" and req.url.path == "/api/cloudsearch/pc":
-            return httpx.Response(200, json={"result": {"songs": [{"id": 9100, "name": "ギターと孤独と蒼い惑星", "ar": [{"name": "示例乐队"}], "dt": 229_000}]}})
+            return httpx.Response(200, json={"result": {"songs": [{"id": 9100, "name": "ギターと孤独と蒼い惑星", "ar": [{"name": "結束バンド"}], "dt": 229_000}]}})
         if req.url.host == "music.163.com" and req.url.path == "/api/song/lyric":
             stamp = lambda ms: f"[{ms // 60000:02d}:{ms % 60000 / 1000:05.2f}]"
             return httpx.Response(200, json={
@@ -828,7 +865,7 @@ async def test_music_lyrics_word_timing_from_own_gateway_merged_with_translation
     conf = settings.model_copy(update={"dev_owner": True, "navidrome_db": "", "music_lyrics_url": "http://lyrics.test", "music_lyrics_token": SecretStr("gateway-test-token")})
 
     with TestClient(server.build_app(conf), client=("127.0.0.1", 5000)) as tc:
-        tc.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers={"Origin": settings.origin})
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers={"Origin": settings.origin})
         doc = tc.get("/api/music/lyrics/so-w").json()
         assert doc["synced"] is True and doc["source"] == "nd-lyrics"
         first = doc["lines"][0]
@@ -845,7 +882,7 @@ async def test_music_lyrics_word_timing_from_own_gateway_merged_with_translation
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_music_lyrics_sources_are_pooled_and_the_best_parts_are_combined(pool, clean, settings, monkeypatch):
-    """2026-11-13 设计说明：「直接给他们做成聚合的吧 然后择优选歌词」。几个来源（两个自家网关、网易、LRCLIB）一起查，
+    """2026-11-13 设计约定：「直接给他们做成聚合的吧 然后择优选歌词」。几个来源（两个自家网关、网易、LRCLIB）一起查，
     查到的放进一个池子择优：逐字时间覆盖最多的那份做底，译文从译文最全的那份借。这里的歌词都是编的句子。
     1. 一个网关一次给两份候选（一份带逐字没译文，一份有译文没逐字、整体晚 0.4 秒）：拼成一份，逐字和译文都有；
     2. 歌名对不上（罗马字歌名）但时长一致、带逐字的候选：和别的来源严格核对过的那份是同一份词才用；
@@ -922,7 +959,7 @@ async def test_music_lyrics_sources_are_pooled_and_the_best_parts_are_combined(p
                                        "music_lddc_url": "http://lddc.test", "music_lddc_token": SecretStr("lddc-token")})
 
     with TestClient(server.build_app(conf), client=("127.0.0.1", 5000)) as tc:
-        tc.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers={"Origin": settings.origin})
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers={"Origin": settings.origin})
         pooled = tc.get("/api/music/lyrics/so-pool").json()
         assert pooled["synced"] is True and pooled["source"] == "lddc"
         assert all(ln.get("w") for ln in pooled["lines"]) and [ln["t"] for ln in pooled["lines"]] == [1000 + i * 5000 for i in range(8)], "逐字最全的那份做底"
@@ -1024,18 +1061,20 @@ def test_loose_lyric_gate_cases_seen_on_production():
         (T("晴る（原唱：ヨルシカ）", "理芽", "晴る（原唱：ヨルシカ） (Cover)", 277), ("晴る", "ヨルシカ", 273), "artist"),   # 歌名里写了原唱
         (T("異星にいこうね", "ヰ世界情緒 feat. 星界", "異星にいこうね (Cover)", 181), ("異星にいこうね", "いよわ / 星界", 168), "artist"),
         (T("光るとき", "理芽", "光るとき (Cover)", 360), ("光るとき", "羊文学", 352), "title"),                         # 翻唱没写原唱：专辑名带 Cover
-        (T("me me she", "理芽", "CHOCOLATE LIVE", 258), ("me me she", "RADWIMPS", 281), "title"),                      # 现场翻唱专辑
+        (T("me me she", "理芽", "CHOCOLATE LIVE", 258), ("me me she", "RADWIMPS", 281), ""),                           # 现场翻唱专辑：原唱不自动挂，只作明确区分的手选候选
         (T("君は恋人", "石見舞菜香", "キャラクターソング&スコアアルバム", 283), ("君は恋人", "オーイシマサヨシ", 217), ""),      # 看不出是翻唱，时长也差太多
         (T("夜空", "某人", "夜空 (Cover)", 200), ("夜空", "别人", 204), ""),                                              # 歌名太短，重名多
         (T("ありふれてたい", "花譜", "ありふれてたい", 188), ("ありふれてたい", "花譜", 95), ""),                          # 同一位歌手但短了一半：是短版
         (T("光るとき", "理芽", "光るとき (Cover)", 360), ("光るとき (Piano Ver.)", "Piano Echoes", 348), ""),            # 歌名不一样
-        # (Cover Live) / (Cover) 剥成纯歌名后再认原曲。时长差超过旧的 12% 阈值，以前对不上。
-        (T("夏夜のマジック (Cover Live)", "春猿火", "夏夜のマジック (Cover Live)", 348), ("夏夜のマジック", "indigo la End", 251), "title"),
+        # 现场翻唱 (Cover Live) 不再自动挂原唱录音室版（改由手选候选明确区分）；非现场 (Cover) 仍按纯歌名认原曲。
+        (T("夏夜のマジック (Cover Live)", "春猿火", "夏夜のマジック (Cover Live)", 348), ("夏夜のマジック", "indigo la End", 251), ""),
         (T("夏夜のマジック (Cover)", "春猿火", "单曲", 348), ("夏夜のマジック", "indigo la End", 251), "title"),
     ]
     for track, cand, want in cases:
         assert mm.compatible_lyric_candidate(track, *cand)[0] is False, (track["title"], cand)
         assert mm.loose_lyric_candidate(track, *cand)[0] == want, (track["title"], cand)
+    assert mm.manual_lyric_candidate(T("me me she", "理芽", "CHOCOLATE LIVE", 258), "me me she", "RADWIMPS", 281)[0] == "original"
+    assert mm.manual_lyric_candidate(T("夏夜のマジック (Cover Live)", "春猿火", "夏夜のマジック (Cover Live)", 348), "夏夜のマジック", "indigo la End", 251)[0] == "original"
     assert mm.fix_title("サ一カスナイト") == "サーカスナイト" and mm.fix_title("一番星") == "一番星" and mm.fix_title("me me she") == "me me she"
     assert mm.extract_title_info("夏夜のマジック (Cover Live)")[0] == "夏夜のマジック"
     assert mm.extract_title_info("夏夜のマジック（Cover Live）")[0] == "夏夜のマジック"
@@ -1044,11 +1083,13 @@ def test_loose_lyric_gate_cases_seen_on_production():
     assert abs(348 - 251) > 348 * mm.LOOSE_TITLE_DURATION
     queries = mm.lyric_queries({"title": "夏夜のマジック (Cover Live)", "artist": "春猿火"})
     assert queries[0] == "夏夜のマジック 春猿火" and "夏夜のマジック" in queries
-    # 纯 (Live) 不让开本人：录音室版仍是严格命中；别家同名、时长差一截的，不算原曲。
+    # 纯 (Live) 不再把同歌手录音室版当严格同版自动挂上；同歌手现场版严格命中，录音室版只作为明确区分的手选候选。
     live = T("アイネクライネ (Live)", "米津玄師", "アイネクライネ (Live)", 290)
     assert mm.title_has_performance_suffix("アイネクライネ (Live)") is True
     assert mm.extract_title_info("アイネクライネ (Live)")[0] == "アイネクライネ"
-    assert mm.compatible_lyric_candidate(live, "アイネクライネ", "米津玄師", 288)[0] is True
+    assert mm.compatible_lyric_candidate(live, "アイネクライネ", "米津玄師", 288)[0] is False
+    assert mm.compatible_lyric_candidate(live, "アイネクライネ (Live)", "米津玄師", 288)[0] is True
+    assert mm.manual_lyric_candidate(live, "アイネクライネ", "米津玄師", 288, cand_album="YANKEE")[0] == "other_version"
     assert mm._is_self_performance(live, "アイネクライネ", "米津玄師") is False
     assert mm.loose_lyric_candidate(live, "アイネクライネ", "別のバンド", 200)[0] == ""
     assert mm._explicit_cover(live) is False
@@ -1067,7 +1108,7 @@ async def test_nd_gateway_cover_self_lyrics_used_when_nothing_else_matches(pool,
     orig_gw = gw.handler
     songs = {
         "so-nd-only": {"title": "夏夜のマジック (Cover Live)", "artist": "春猿火", "album": "夏夜のマジック (Cover Live)", "duration": 348},
-        "so-nd-both": {"title": "夏夜のマジック (Cover Live)", "artist": "春猿火", "album": "夏夜のマジック (Cover Live)", "duration": 348},
+        "so-nd-both": {"title": "夏夜のマジック (Cover)", "artist": "春猿火", "album": "夏夜のマジック (Cover)", "duration": 348},
     }
     own_lines = [{"startMilliseconds": 12000 + i * 4000, "endMilliseconds": 15000 + i * 4000, "text": f"翻唱自己的第{i + 1}行歌词"} for i in range(6)]
     right = "\n".join(f"[00:{12 + i * 5:02d}.00]夏夜の原曲第{i + 1}行" for i in range(6))
@@ -1087,10 +1128,12 @@ async def test_nd_gateway_cover_self_lyrics_used_when_nothing_else_matches(pool,
         if req.url.path == "/v1/lyrics/resolve":
             body = json.loads(req.content)
             assert req.headers["authorization"] == "Bearer gateway-test-token"
-            # so-nd-both 的时长故意对不上：严格核对失败，才允许原曲排在前面。对得上的不能走这条。
-            own_dur = 420.0 if "so-nd-both" in str(body.get("requestID") or "") else 348.0
+            # so-nd-both（非现场翻唱）的时长故意对不上：严格核对失败，才允许原曲排在前面。对得上的不能走这条。
+            is_both = "so-nd-both" in str(body.get("requestID") or "")
+            own_dur = 420.0 if is_both else 348.0
+            cand_title = "夏夜のマジック (Cover)" if is_both else "夏夜のマジック (Cover Live)"
             return httpx.Response(200, json={"schema": "bilimusic-lddc-lyrics-v1", "requestID": body.get("requestID"), "candidates": [{
-                "source": "applemusic", "id": "am-self", "title": "夏夜のマジック (Cover Live)", "artist": "春猿火",
+                "source": "applemusic", "id": "am-self", "title": cand_title, "artist": "春猿火",
                 "durationSeconds": own_dur, "timingKind": "line", "lyricLines": own_lines, "translationLines": [],
             }]})
         q = dict(U.parse_qsl(req.url.query.decode()))
@@ -1114,17 +1157,17 @@ async def test_nd_gateway_cover_self_lyrics_used_when_nothing_else_matches(pool,
     conf = settings.model_copy(update={"dev_owner": True, "navidrome_db": "", "music_lyrics_url": "http://lyrics.test", "music_lyrics_token": SecretStr("gateway-test-token")})
 
     with TestClient(server.build_app(conf), client=("127.0.0.1", 5000)) as tc:
-        tc.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers={"Origin": settings.origin})
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers={"Origin": settings.origin})
         only = tc.get("/api/music/lyrics/so-nd-only").json()
         assert only["synced"] is True and only["source"] == "nd-lyrics"
         assert [ln["text"] for ln in only["lines"]] == [f"翻唱自己的第{i + 1}行歌词" for i in range(6)]
         assert only["lines"][0]["t"] == 12000 and "不跟唱" not in only.get("note", "")
 
         both = tc.get("/api/music/lyrics/so-nd-both").json()
-        assert both["source"] == "netease" and both["synced"] is False
-        assert both["lines"][0]["text"] == "夏夜の原曲第1行"
+        assert both["source"] == "netease" and both["synced"] is True
+        assert both["lines"][0] == {"t": 12000, "text": "夏夜の原曲第1行"}
         assert "翻唱自己的" not in json.dumps(both, ensure_ascii=False)
-        assert "indigo la End" in both["note"]
+        assert "indigo la End" in both["note"] and "校准" in both["note"]
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -1218,8 +1261,9 @@ async def test_strict_self_cover_kept_through_sources_and_resolve(pool, clean, s
     for doc, source in ((nd_loose, "nd-lyrics"),):
         assert doc and doc.get("basis") == "self" and doc["lines"][0]["text"] == "兜底翻唱第1行", source
     for doc, source in ((ne_loose, "netease"), (lr_loose, "lrclib")):
-        assert doc and doc.get("basis") == "title" and doc["synced"] is False, source
-        assert doc["lines"][0]["text"] == "只凭歌名原曲第1行" and "不跟唱" in doc["note"], source
+        assert doc and doc.get("basis") == "title" and doc["synced"] is True, source
+        assert doc["lines"][0]["text"] == "只凭歌名原曲第1行" and doc["lines"][0]["t"] == 12000, source
+        assert "原曲歌词" in doc["note"] and "校准" in doc["note"], source
         assert "兜底翻唱" not in json.dumps(doc, ensure_ascii=False), source
     assert mm._rank_key(loose_track, ne_loose, 0) > mm._rank_key(loose_track, nd_loose, 0)
     for doc, _rank, err in solos:
@@ -1246,15 +1290,16 @@ async def test_strict_self_cover_kept_through_sources_and_resolve(pool, clean, s
     conf = settings.model_copy(update={"dev_owner": True, "navidrome_db": "", "music_lyrics_url": "http://lyrics.test", "music_lyrics_token": SecretStr("gateway-test-token")})
 
     with TestClient(server.build_app(conf), client=("127.0.0.1", 5000)) as tc:
-        tc.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers={"Origin": settings.origin})
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers={"Origin": settings.origin})
         chosen = tc.get("/api/music/lyrics/so-self-strict").json()
         assert chosen["synced"] is True and chosen["source"] in {"nd-lyrics", "netease", "lrclib"}
         assert chosen["lines"][0] == {"t": 12000, "text": "严格命中翻唱第1行"}
         assert "不跟唱" not in chosen.get("note", "") and "只凭歌名原曲" not in json.dumps(chosen, ensure_ascii=False)
 
         fallen = tc.get("/api/music/lyrics/so-self-loose").json()
-        assert fallen["synced"] is False and fallen["source"] in {"netease", "lrclib"}
-        assert fallen["lines"][0]["text"] == "只凭歌名原曲第1行" and "不跟唱" in fallen["note"] and "indigo la End" in fallen["note"]
+        assert fallen["synced"] is True and fallen["source"] in {"netease", "lrclib"}
+        assert fallen["lines"][0]["text"] == "只凭歌名原曲第1行" and fallen["lines"][0]["t"] == 12000
+        assert "indigo la End" in fallen["note"] and "校准" in fallen["note"]
         assert "兜底翻唱" not in json.dumps(fallen, ensure_ascii=False)
 
         only = tc.get("/api/music/lyrics/so-self-solo").json()
@@ -1265,9 +1310,8 @@ async def test_strict_self_cover_kept_through_sources_and_resolve(pool, clean, s
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_plain_live_keeps_same_artist_studio_over_unrelated_same_title():
-    """回归：纯 (Live) 被当成翻唱之后，米津玄師《アイネクライネ (Live)》290 秒丢掉了本人录音室版 288 秒的严格命中，
-    改用别的乐队 200 秒的同名不同歌。只有这一首别家同名歌时，歌词对照是空的，拦不住。
-    纯 (Live) 应回到本人带时间轴的录音室版；写着「来自 別のバンド」的不跟唱歌词不能用。"""
+    """回归：纯 (Live) 只有同歌手录音室版与别家同名歌时，不自动挂录音室或别家错词；
+    手选列表（include_manual）可明确区分地给出本人录音室候选，且同歌手现场版存在时优先严格命中。"""
     from hakoniwa import music_media as mm
 
     track = {
@@ -1278,33 +1322,47 @@ async def test_plain_live_keeps_same_artist_studio_over_unrelated_same_title():
         "duration": 290,
     }
     studio = "\n".join(f"[00:{i * 5 + 12:02d}.00]米津录音室第{i + 1}行" for i in range(6))
+    live_lrc = "\n".join(f"[00:{i * 5 + 12:02d}.00]米津现场版第{i + 1}行" for i in range(6))
     other = "\n".join(f"[00:{i * 5 + 1:02d}.00]别的乐队第{i + 1}行" for i in range(6))
+    with_live = {"on": False}
     fetched: list[str] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
         q = dict(U.parse_qsl(req.url.query.decode()))
         if req.url.host == "music.163.com" and req.url.path == "/api/cloudsearch/pc":
             if "アイネクライネ" in q.get("s", ""):
-                return httpx.Response(200, json={"result": {"songs": [
-                    {"id": 9101, "name": "アイネクライネ", "ar": [{"name": "米津玄師"}], "dt": 288_000},
-                    {"id": 9102, "name": "アイネクライネ", "ar": [{"name": "別のバンド"}], "dt": 200_000},
-                ]}})
+                rows = [
+                    {"id": 9101, "name": "アイネクライネ", "ar": [{"name": "米津玄師"}], "al": {"name": "YANKEE"}, "dt": 288_000},
+                    {"id": 9102, "name": "アイネクライネ", "ar": [{"name": "別のバンド"}], "al": {"name": "Other"}, "dt": 200_000},
+                ]
+                if with_live["on"]:
+                    rows.append({"id": 9103, "name": "アイネクライネ (Live)", "ar": [{"name": "米津玄師"}], "al": {"name": "アイネクライネ (Live)"}, "dt": 289_000})
+                return httpx.Response(200, json={"result": {"songs": rows}})
             return httpx.Response(200, json={"result": {"songs": []}})
         if req.url.host == "music.163.com" and req.url.path == "/api/song/lyric":
             fetched.append(str(q.get("id")))
-            lyric = studio if q.get("id") == "9101" else other
+            lyric = live_lrc if q.get("id") == "9103" else (studio if q.get("id") == "9101" else other)
             return httpx.Response(200, json={"lrc": {"lyric": lyric}})
         return httpx.Response(404)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        auto_doc, auto_rank, failed = await mm._fetch_netease_lyrics(http, track)
+        assert failed is False and auto_doc is None and auto_rank == 0 and fetched == []
+
+        manual_doc, manual_rank, failed = await mm._fetch_netease_lyrics(http, track, include_manual=True)
+        assert failed is False and manual_doc is not None and manual_rank == 0
+        assert manual_doc["manual_only"] is True and manual_doc["match_artist"] == "米津玄師"
+        assert manual_doc["version_match"] == "other_version" and "非本现场" in manual_doc["note"]
+
+        with_live["on"] = True
+        fetched.clear()
         doc, rank, failed = await mm._fetch_netease_lyrics(http, track)
     assert failed is False and doc is not None
     assert doc["synced"] is True and doc["source"] == "netease" and rank == 2
     assert doc.get("basis") in (None, "") and "note" not in doc
-    assert doc["match_artist"] == "米津玄師" and doc["match_title"] == "アイネクライネ"
-    assert doc["lines"][0]["text"] == "米津录音室第1行" and doc["lines"][0]["t"] == 12_000
-    assert "別のバンド" not in json.dumps(doc, ensure_ascii=False)
-    assert fetched == ["9101"]
+    assert doc["match_artist"] == "米津玄師" and doc["match_title"] == "アイネクライネ (Live)"
+    assert doc["lines"][0]["text"] == "米津现场版第1行" and doc["lines"][0]["t"] == 12_000
+    assert fetched == ["9103"]
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -1317,7 +1375,7 @@ async def test_music_lyrics_fall_back_to_other_version_or_original_and_can_be_re
     songs = {
         "so-ver": {"title": "窓辺の朝", "artist": "甲", "album": "窓辺の朝", "duration": 188},
         "so-cov": {"title": "灯りの歌", "artist": "乙", "album": "灯りの歌 (Cover)", "duration": 360},
-        "so-typo": {"title": "サ一カスの夜", "artist": "乙", "album": "LIVE 2024", "duration": 300},
+        "so-typo": {"title": "サ一カスの夜", "artist": "乙", "album": "サ一カスの夜 (Cover)", "duration": 300},
         "so-none": {"title": "静かな海辺", "artist": "丙", "album": "キャラクターソング", "duration": 283},
         "so-amb": {"title": "あなたへの手紙", "artist": "乙", "album": "LIVE 2024", "duration": 240},
         "so-short": {"title": "みじかい歌", "artist": "乙", "album": "LIVE 2024", "duration": 200},
@@ -1372,14 +1430,14 @@ async def test_music_lyrics_fall_back_to_other_version_or_original_and_can_be_re
     monkeypatch.setattr(server, "NenrinClient", lambda s: real(s, transport=httpx.MockTransport(fake.handler)))
 
     with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True, "navidrome_db": ""})), client=("127.0.0.1", 5000)) as tc:
-        tc.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers={"Origin": settings.origin})
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers={"Origin": settings.origin})
         ver = tc.get("/api/music/lyrics/so-ver").json()
         assert ver["synced"] is True and ver["source"] == "netease" and "另一个版本" in ver["note"] and "差几秒" in ver["note"]
         assert ver["lines"][0] == {"t": 1000, "text": "甲第1行歌词", "sub": "第一行的翻译"} and len(ver["lines"]) == 6
 
         cov = tc.get("/api/music/lyrics/so-cov").json()
-        assert cov["synced"] is False and cov["note"] == "按歌名找到的歌词（来自 原唱乐队《灯りの歌》），这一版是翻唱或现场，不跟唱"
-        assert cov["lines"][:2] == [{"t": None, "text": "灯第1行歌词", "sub": "第一行的翻译"}, {"t": None, "text": "灯第2行歌词", "sub": "第二行的翻译"}] and len(cov["lines"]) == 6
+        assert cov["synced"] is True and cov["note"] == "按歌名找到的原曲歌词（来自 原唱乐队《灯りの歌》），时间可能差几秒，点「校准」可提前或延后"
+        assert cov["lines"][:2] == [{"t": 1000, "text": "灯第1行歌词", "sub": "第一行的翻译"}, {"t": 6000, "text": "灯第2行歌词", "sub": "第二行的翻译"}] and len(cov["lines"]) == 6
         assert tc.get("/api/music/lyrics/so-cov").json()["note"] == cov["note"], "说明要和歌词一起缓存"
 
         typo = tc.get("/api/music/lyrics/so-typo").json()
@@ -1416,15 +1474,15 @@ def _mcp_call(tc: TestClient, key: str, tool: str, args: dict) -> tuple[str, dic
 async def test_cover_live_matches_original_refresh_overwrites_and_nijika_can_set_lyrics(pool, clean, settings, monkeypatch):
     """春猿火《夏夜のマジック (Cover Live)》按纯歌名对上 indigo la End 的原曲，哪怕时长差超过旧阈值。
     退一档缓存里的错词，refresh=1 会重查并换成原曲。严格对上的不因刷新重查。
-    助手可以用 set_lyrics 直接换上正确歌词，再找一次也不会被换回去。"""
+    虹夏可以用 set_lyrics 直接换上正确歌词，再找一次也不会被换回去。"""
     sid = "QbI39t13dPPxHfZ1GLvfmz"
     gw = FakeGateway()
     orig_gw = gw.handler
     song = {
         "id": sid,
-        "title": "夏夜のマジック (Cover Live)",
+        "title": "夏夜のマジック (Cover)",
         "artist": "春猿火",
-        "album": "夏夜のマジック (Cover Live)",
+        "album": "夏夜のマジック (Cover)",
         "albumId": "al-natsu",
         "duration": 348,
     }
@@ -1452,7 +1510,7 @@ async def test_cover_live_matches_original_refresh_overwrites_and_nijika_can_set
             searches.append(q.get("s", ""))
             if "夏夜のマジック" in q.get("s", ""):
                 return httpx.Response(200, json={"result": {"songs": [
-                    {"id": 8001, "name": "夏夜のマジック (Cover Live)", "ar": [{"name": "春猿火"}], "dt": 420_000},  # 时长对不上，严格核对失败
+                    {"id": 8001, "name": "夏夜のマジック (Cover)", "ar": [{"name": "春猿火"}], "dt": 420_000},  # 时长对不上，严格核对失败
                     {"id": 8002, "name": "夏夜のマジック", "ar": [{"name": "indigo la End"}], "dt": 251_000},
                 ]}})
             return httpx.Response(200, json={"result": {"songs": []}})
@@ -1480,14 +1538,14 @@ async def test_cover_live_matches_original_refresh_overwrites_and_nijika_can_set
         )
 
     with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True, "navidrome_db": ""})), client=("127.0.0.1", 5000)) as tc:
-        tc.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers={"Origin": settings.origin})
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers={"Origin": settings.origin})
         cached = tc.get(f"/api/music/lyrics/{sid}").json()
         assert cached["lines"] == [{"t": 0, "text": "错误的歌词"}] and searches == [], "错词还在缓存里时不重查"
 
         got = tc.get(f"/api/music/lyrics/{sid}?refresh=1").json()
-        assert got["synced"] is False and got["source"] == "netease"
-        assert got["lines"][0]["text"] == "夏の匂いを吸い込んで吐き出す"
-        assert got["note"] == "按歌名找到的歌词（来自 indigo la End《夏夜のマジック》），这一版是翻唱或现场，不跟唱"
+        assert got["synced"] is True and got["source"] == "netease"
+        assert got["lines"][0] == {"t": 12000, "text": "夏の匂いを吸い込んで吐き出す"}
+        assert got["note"] == "按歌名找到的原曲歌词（来自 indigo la End《夏夜のマジック》），时间可能差几秒，点「校准」可提前或延后"
         assert "错误的现场词" not in json.dumps(got, ensure_ascii=False)
         assert "8002" in fetched and "8001" not in fetched, "时长对不上的翻唱自己不能压过原曲"
         assert any(q == "夏夜のマジック" or q.startswith("夏夜のマジック ") for q in searches)
@@ -1535,7 +1593,7 @@ async def test_cover_live_matches_original_refresh_overwrites_and_nijika_can_set
 @pytest.mark.asyncio(loop_scope="session")
 async def test_nijika_set_lyrics_overrides_wrong_library_lyrics(pool, clean, settings, monkeypatch):
     """曲库自带错词时，页面本来显示那份，自动缓存盖不过它。
-    助手 set_lyrics 写入并返回成功之后，页面改显示写上的词；再找一次也不会把曲库的错词换回来。"""
+    虹夏 set_lyrics 写入并返回成功之后，页面改显示写上的词；再找一次也不会把曲库的错词换回来。"""
     sid = "so-lib-wrong"
     gw = FakeGateway()
     orig_gw = gw.handler
@@ -1578,7 +1636,7 @@ async def test_nijika_set_lyrics_overrides_wrong_library_lyrics(pool, clean, set
         )
 
     with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True, "navidrome_db": ""})), client=("127.0.0.1", 5000)) as tc:
-        tc.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers={"Origin": settings.origin})
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers={"Origin": settings.origin})
         shown = tc.get(f"/api/music/lyrics/{sid}").json()
         assert shown["source"] == "navidrome"
         assert [ln["text"] for ln in shown["lines"]] == ["曲库里的错词第一行", "曲库里的错词第二行", "曲库里的错词第三行"]
@@ -1607,7 +1665,7 @@ async def test_nijika_set_lyrics_overrides_wrong_library_lyrics(pool, clean, set
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_nijika_plain_lyrics_replaced_by_matching_synced_version(pool, clean, settings, monkeypatch):
-    """2026-11-16 鹿乃《DAYBREAK FRONTLINE》：助手补全的纯文本（「原文 / 译文」一行）盖住了带时间轴的完整版，网页歌词不滚动。
+    """2026-11-16 鹿乃《DAYBREAK FRONTLINE》：虹夏补全的纯文本（「原文 / 译文」一行）盖住了带时间轴的完整版，网页歌词不滚动。
     她写纯文本时，外面有一份带时间轴、句子都对得上的，就换成那份；那份缺了后半段（对不上）就留着她的纯文本。"""
     full = ["眠れないんだ夜明けまで", "風もなく茹だりそうな夜に", "君の声が耳元で揺らいだ", "感傷に浸ってばっか",
             "何も変わらない日々を", "笑えない日々を抜け出そう", "君を連れ飛び出した", "一生僕らは生きて征け"]
@@ -1649,7 +1707,7 @@ async def test_nijika_plain_lyrics_replaced_by_matching_synced_version(pool, cle
 
     manual = "DAYBREAK FRONTLINE - 鹿乃\n词：Orangestar\n" + "\n".join(f"{t} / 中文译文{i}" for i, t in enumerate(full))
     with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True, "navidrome_db": ""})), client=("127.0.0.1", 5000)) as tc:
-        tc.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers={"Origin": settings.origin})
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers={"Origin": settings.origin})
         st, out = _mcp_call(tc, nijika_key, "hakoniwa_nijika_music", {"op": "set_lyrics", "song_id": "so-dawn", "lyrics": manual, "note": "补全"})
         assert st == "ok" and out["ok"] is True and out["synced"] is True and out["from"] == "lrclib" and out["replaced_by_synced"] is True
         shown = tc.get("/api/music/lyrics/so-dawn").json()
@@ -1668,7 +1726,7 @@ async def test_nijika_plain_lyrics_replaced_by_matching_synced_version(pool, cle
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_user_picks_lyrics_from_candidates_and_pick_sticks(pool, clean, settings, monkeypatch):
-    """2026-11-16 需求说明：「这个歌词的话 能不能让它那自己来选呢 那个现在的重新找歌词好像就是完全是一个摆设」。
+    """2026-11-16 需求：「这个歌词的话 能不能让它那自己来选呢 那个现在的重新找歌词好像就是完全是一个摆设」。
     候选接口现在就去各来源查（改了歌名歌手就按改的查），列出每一份，含曲库自带的，不写缓存；
     挑中的记成 source=user，就算不是日文，再找一次、过期也不被自动来源或曲库换掉。"""
     sid = "so-pick"
@@ -1706,7 +1764,7 @@ async def test_user_picks_lyrics_from_candidates_and_pick_sticks(pool, clean, se
     monkeypatch.setattr(server, "NenrinClient", lambda s: real(s, transport=httpx.MockTransport(fake.handler)))
 
     with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True, "navidrome_db": ""})), client=("127.0.0.1", 5000)) as tc:
-        tc.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers={"Origin": settings.origin})
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers={"Origin": settings.origin})
         assert tc.get(f"/api/music/lyrics/{sid}").json()["source"] == "navidrome"
 
         plain = tc.get(f"/api/music/lyrics/{sid}/candidates").json()
@@ -1776,7 +1834,7 @@ async def test_candidates_mark_the_lyrics_actually_shown_as_current(pool, clean,
     monkeypatch.setattr(server, "NenrinClient", lambda s: real_client(s, transport=httpx.MockTransport(fake.handler)))
 
     with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True, "navidrome_db": ""})), client=("127.0.0.1", 5000)) as tc:
-        tc.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers={"Origin": settings.origin})
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers={"Origin": settings.origin})
         shown = tc.get(f"/api/music/lyrics/{sid}").json()
         assert shown["source"] == "navidrome" and shown["lines"][0]["text"] == other[0], "文字对不上：显示的是曲库自带的那份"
         assert shown["cid"]
@@ -1846,16 +1904,16 @@ def test_long_word_timed_lyric_line_keeps_words_up_to_240():
 
 
 def test_protected_auto_mix_playlist_name_check():
-    """仅保护「助手带来的」，不再因 🟠 符号误锁用户自建歌单。"""
+    """仅保护「虹夏带来的」，不再因 🟠 符号误锁用户自建歌单。"""
     from hakoniwa import music_http
 
-    assert music_http._is_protected_playlist("助手带来的")
+    assert music_http._is_protected_playlist("虹夏带来的")
     assert music_http._is_protected_playlist("🟠 最近常听") == ""
     assert music_http._is_protected_playlist("我的私藏") == ""
 
 
 def test_plain_japanese_handwritten_beats_word_timed_auto_lyrics():
-    """所有人工/助手录入歌词（不分日文、英文或罗马音）一律受保护，不被自动词按覆盖率盖掉。"""
+    """所有人工/虹夏录入歌词（不分日文、英文或罗马音）一律受保护，不被自动词按覆盖率盖掉。"""
     mm = music_media
     manual_lines = [
         {"t": None, "text": "月の果てまで逃げ切ってやる", "w": [[0, 400, "伪造"]]},
@@ -1965,7 +2023,7 @@ async def test_stored_kyouhansha_handwritten_survives_concurrent_refresh_and_wri
     sid = "SJZLAIUBpCxmphbKwge2Bm"
     opening = "月の果てまで逃げ切ってやる"
     wrong_mark = "午後9時半に"
-    note = "助手写的整首"
+    note = "虹夏写的整首"
     music_media._LYRIC_FLIGHTS.pop(sid, None)
     music_media._UPGRADE_RETRY_AT.pop(sid, None)
 
@@ -2122,7 +2180,7 @@ async def test_stored_kyouhansha_handwritten_survives_concurrent_refresh_and_wri
     flight: asyncio.Task | None = None
     try:
         with TestClient(server.build_app(conf), client=("127.0.0.1", 5000)) as tc:
-            tc.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers={"Origin": settings.origin})
+            tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers={"Origin": settings.origin})
             plain = tc.get(f"/api/music/lyrics/{sid}")
             refreshed = tc.get(f"/api/music/lyrics/{sid}?refresh=1")
         assert plain.status_code == 200 and refreshed.status_code == 200
@@ -2302,8 +2360,8 @@ async def test_romaji_handwritten_does_not_beat_japanese_word_timing(pool, clean
         )
 
     with TestClient(server.build_app(conf), client=("127.0.0.1", 5000)) as tc:
-        tc.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers={"Origin": settings.origin})
-        # 2026-11-23 Wave G：手写/助手写入的歌词一律受保护，不被自动词覆盖（不分日文/英文/罗马音）
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers={"Origin": settings.origin})
+        # 2026-11-23 Wave G：手写/虹夏写入的歌词一律受保护，不被自动词覆盖（不分日文/英文/罗马音）
         picked = tc.get(f"/api/music/lyrics/{sid}").json()
         assert picked["source"] == "nijika" and picked["note"] == "罗马音"
         assert "namida" in json.dumps(picked, ensure_ascii=False)
@@ -2422,7 +2480,7 @@ async def test_lyrics_api_returns_handwritten_japanese_over_denser_romaji(pool, 
         )
 
     with TestClient(server.build_app(conf), client=("127.0.0.1", 5000)) as tc:
-        tc.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers={"Origin": settings.origin})
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers={"Origin": settings.origin})
         picked = tc.get(f"/api/music/lyrics/{sid}").json()
         assert picked["synced"] is True and picked["source"] == "lddc"
         assert [ln["text"] for ln in picked["lines"]] == roma
@@ -2655,7 +2713,7 @@ async def test_inflight_halfwidth_katakana_handwritten_is_not_overwritten(pool, 
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_auto_writeback_matches_read_japanese_body_rule(pool, clean):
-    """2026-11-23 Wave G：不再按日文字符集过滤，所有非空人工/助手录入的歌词写回与读取一律受保护。"""
+    """2026-11-23 Wave G：不再按日文字符集过滤，所有非空人工/虹夏录入的歌词写回与读取一律受保护。"""
     from datetime import datetime, timedelta, timezone
 
     ext_lines = [{"t": None, "text": "\u3400\u4dbf"}]
@@ -2778,7 +2836,7 @@ async def test_empty_result_keeps_romaji_written_in_the_save_window(pool, clean,
 async def test_music_whole_library_lists_and_playlist_editing(client, pool):
     """2026-11-12 新空间听歌页要翻得到整个曲库、管得了歌单：全部专辑（排序、翻页）、歌手、全部歌曲；
     歌单新建、改名、加歌（不重复加）、移出（位置对不上不动）、删除；她带歌用的那张不让改名不让删。"""
-    client.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers=client.h)
+    client.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers=client.h)
     al = client.get("/api/music/albums", params={"sort": "name", "size": 1}).json()
     assert al["albums"][0]["id"] == "al1" and al["next"] == 1                                # 这一页满了：还有下一页
     assert client.get("/api/music/albums", params={"sort": "name", "size": 1, "offset": 1}).json() == {"albums": [], "next": None}
@@ -2789,7 +2847,7 @@ async def test_music_whole_library_lists_and_playlist_editing(client, pool):
     assert by_year["type"] == "byYear" and by_year["fromYear"] == "2100" and by_year["toYear"] == "1900"
     client.get("/api/music/albums", params={"sort": "乱写的"})
     assert [c[1] for c in client.gw.calls if c[0] == "getAlbumList2"][-1]["type"] == "recent"   # 不认识的排序按最近在听
-    assert client.get("/api/music/artists").json()["artists"] == [{"id": "ar1", "name": "示例乐队", "albumCount": 1, "coverArt": "ar-ar1", "starred": False}]
+    assert client.get("/api/music/artists").json()["artists"] == [{"id": "ar1", "name": "結束バンド", "albumCount": 1, "coverArt": "ar-ar1", "starred": False}]
     so = client.get("/api/music/songs", params={"size": 2, "sort": "name"}).json()
     assert so["sort"] == "name" and so["total"] == FakeGateway.LIBRARY_TOTAL and len(so["songs"]) == 2 and so["next"] == 2
     assert "/secret/" not in json.dumps(so) and "playCount" not in so["songs"][0]
@@ -2803,6 +2861,19 @@ async def test_music_whole_library_lists_and_playlist_editing(client, pool):
     edit = lambda body: client.post(f"/api/music/playlist/{pid}", json=body, headers=client.h)
     assert edit({"add": ["so1", "so2"]}).json()["added"] == 1                                 # 已经在里面的不重复加
     assert [s["id"] for s in client.get(f"/api/music/playlist/{pid}").json()["songs"]] == ["so1", "so2"]
+    # 持久排序：带完整顺序版本，一次原生重排，服务端回读确认；重复歌曲也按整列顺序核对，不看单个 ID。
+    client.gw.playlists[pid]["entries"] = ["so1", "so2", "so1"]
+    before = client.get(f"/api/music/playlist/{pid}").json()["songs"]
+    order_hash = music.playlist_order_hash(before)
+    moved = edit({"move": {"from": 0, "to": 2, "song_id": "so1", "order_hash": order_hash}}).json()
+    assert moved == {"ok": True, "moved": True, "verified": True, "conflict": False}
+    assert client.gw.playlists[pid]["entries"] == ["so2", "so1", "so1"]
+    assert client.gw.calls.count(("nativePlaylistMove", {"playlistId": pid, "from": 1, "insert_before": 3})) == 1
+    assert [s["id"] for s in client.get(f"/api/music/playlist/{pid}").json()["songs"]] == ["so2", "so1", "so1"]
+    stale = edit({"move": {"from": 0, "to": 2, "song_id": "so1", "order_hash": order_hash}}).json()
+    assert stale["moved"] is False and stale["conflict"] is True
+    assert client.gw.calls.count(("nativePlaylistMove", {"playlistId": pid, "from": 1, "insert_before": 3})) == 1   # 顺序版本对不上不重发
+    client.gw.playlists[pid]["entries"] = ["so1", "so2"]
     assert edit({"remove": {"index": 0, "song_id": "so2"}}).json()["removed"] is False        # 那个位置上不是这首：不动
     assert edit({"remove": {"index": 1, "song_id": "so2"}}).json()["removed"] is True
     assert client.gw.playlists[pid]["entries"] == ["so1"]
@@ -2810,7 +2881,7 @@ async def test_music_whole_library_lists_and_playlist_editing(client, pool):
     assert "夜里写东西" in [p["name"] for p in client.get("/api/music").json()["home"]["playlists"]]
     assert client.delete(f"/api/music/playlist/{pid}", headers=client.h).json() == {"ok": True} and pid not in client.gw.playlists
     # 她带歌用的歌单：不让改名、不让删
-    client.gw.playlists["pl-b"] = {"name": "助手带来的", "entries": ["so1"]}
+    client.gw.playlists["pl-b"] = {"name": "虹夏带来的", "entries": ["so1"]}
     assert client.post("/api/music/playlist/pl-b", json={"name": "别的名字"}, headers=client.h).status_code == 409
     assert client.delete("/api/music/playlist/pl-b", headers=client.h).status_code == 409 and "pl-b" in client.gw.playlists
     async with pool.acquire() as c:
@@ -2820,7 +2891,7 @@ async def test_music_whole_library_lists_and_playlist_editing(client, pool):
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_hidden_lyrics_survive_refresh_manual_replacement_and_restore(client, pool):
-    client.post('/api/music/config', json={'url': 'http://127.0.0.1:4535', 'user': 'chaoyi', 'password': PASSWORD}, headers=client.h).raise_for_status()
+    client.post('/api/music/config', json={'url': 'http://127.0.0.1:4535', 'user': 'demo_user', 'password': PASSWORD}, headers=client.h).raise_for_status()
     original = client.get('/api/music/lyrics/so1').json()
     assert original['synced'] and original['lines']
     url = '/api/music/lyrics/so1/visibility'
@@ -2832,12 +2903,15 @@ async def test_hidden_lyrics_survive_refresh_manual_replacement_and_restore(clie
         assert client.get('/api/music/lyrics/so1' + suffix).json() == {'hidden': True, 'lines': [], 'synced': False}
     assert len(client.gw.calls) == calls, '隐藏后不能重新抓取错词'
     assert client.get('/api/music/lyrics/so2').json()['lines'], '不能影响别的歌'
+    # 虹夏显式写入新词（与用户从候选里挑一份 choose_lyrics 同口径）：写入并自动解除隐藏，避免用户请虹夏换词后仍卡在隐藏态
     await music_media.set_cached_lyrics(pool, 'so1', '[00:01.00]第一行正确歌词\n[00:06.00]第二行正确歌词\n[00:10.00]第三行正确歌词')
+    restored = client.get('/api/music/lyrics/so1?refresh=1').json()
+    assert restored['lines'][0]['text'] == '第一行正确歌词' and not restored.get('hidden')
+    # 手动再次隐藏与恢复同样可用，且隐藏不删原件（含曲库直接取得的歌词）。
+    assert client.post(url, json={'hidden': True}, headers=client.h).json()['hidden'] is True
     assert client.get('/api/music/lyrics/so1?refresh=1').json()['hidden'] is True
     assert client.post(url, json={'hidden': False}, headers=client.h).json()['hidden'] is False
-    restored = client.get('/api/music/lyrics/so1').json()
-    assert restored['lines'][0]['text'] == '第一行正确歌词' and not restored.get('hidden')
-    # 从曲库直接取得的歌词也能恢复，隐藏不删原件。
+    assert client.get('/api/music/lyrics/so1').json()['lines'][0]['text'] == '第一行正确歌词'
     client.post('/api/music/lyrics/so2/visibility', json={'hidden': True}, headers=client.h).raise_for_status()
     client.post('/api/music/lyrics/so2/visibility', json={'hidden': False}, headers=client.h).raise_for_status()
     assert client.get('/api/music/lyrics/so2').json()['lines'] == original['lines']
@@ -2859,7 +2933,7 @@ def _song_library(path, *, annotation: bool) -> None:
         duration REAL, track_number INTEGER, year INTEGER, suffix TEXT, bit_rate INTEGER, created_at TEXT,
         play_count INTEGER DEFAULT 0, starred INTEGER DEFAULT 0, missing INTEGER DEFAULT 0)""")
     db.execute("CREATE TABLE user (id TEXT PRIMARY KEY, user_name TEXT)")
-    db.execute("INSERT INTO user VALUES ('uid-chaoyi', 'chaoyi'), ('uid-other', 'someone')")
+    db.execute("INSERT INTO user VALUES ('uid-demo_user', 'demo_user'), ('uid-other', 'someone')")
     if annotation:
         db.execute("""CREATE TABLE annotation (
             user_id TEXT, item_id TEXT, item_type TEXT, play_count INTEGER, starred INTEGER)""")
@@ -2885,9 +2959,9 @@ def test_library_songs_pages_every_track_and_changes_with_the_sort(tmp_path):
     db.executemany("INSERT INTO media_file (id, path, title, artist, created_at, missing) VALUES (?,?,?,?,?,?)", rows)
     # 播放次数在本人的 annotation 上。别人把 b 听了 999 次，不能因此排到常听的第一。
     db.executemany("INSERT INTO annotation (user_id, item_id, item_type, play_count, starred) VALUES (?,?,?,?,?)", [
-        ("uid-chaoyi", "a", "media_file", 5, 1),
-        ("uid-chaoyi", "b", "media_file", 1, 0),
-        ("uid-chaoyi", "c", "media_file", 20, 0),
+        ("uid-demo_user", "a", "media_file", 5, 1),
+        ("uid-demo_user", "b", "media_file", 1, 0),
+        ("uid-demo_user", "c", "media_file", 20, 0),
         ("uid-other", "b", "media_file", 999, 0),
         ("uid-other", "c", "media_file", 0, 0),
     ])
@@ -2895,18 +2969,18 @@ def test_library_songs_pages_every_track_and_changes_with_the_sort(tmp_path):
     db.close()
 
     def page(offset, size, sort, seed=1):
-        got = music.library_songs(str(path), "chaoyi", offset, size, sort, seed)
+        got = music.library_songs(str(path), "demo_user", offset, size, sort, seed)
         assert got is not None
         return got
 
-    assert music.library_songs(str(tmp_path / "missing.db"), "chaoyi", 0, 10, "name", 1) is None
+    assert music.library_songs(str(tmp_path / "missing.db"), "demo_user", 0, 10, "name", 1) is None
     assert not (tmp_path / "missing.db").exists()
     bare = tmp_path / "bare.db"
     db = sqlite3.connect(bare)
     db.execute("CREATE TABLE note (id TEXT)")
     db.commit()
     db.close()
-    assert music.library_songs(str(bare), "chaoyi", 0, 10, "name", 1) is None
+    assert music.library_songs(str(bare), "demo_user", 0, 10, "name", 1) is None
 
     first = page(0, 10, "name")
     assert first["total"] == 45 and first["next"] == 10 and first["sort"] == "name"
@@ -2945,14 +3019,14 @@ def test_library_songs_pages_every_track_and_changes_with_the_sort(tmp_path):
     ])
     db.commit()
     db.close()
-    flat_page = music.library_songs(str(flat), "chaoyi", 0, 10, "frequent", 1)
+    flat_page = music.library_songs(str(flat), "demo_user", 0, 10, "frequent", 1)
     assert flat_page is not None and [s["id"] for s in flat_page["songs"]] == ["hot", "old"]
 
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_music_songs_sort_page_and_total(client):
     """走 Subsonic 时也要能翻完、按最近加入和常听排，并且换一批不是同一批。offset 被服务端忽略时停住，不把同一页无限接上。"""
-    client.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers=client.h)
+    client.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers=client.h)
     newest = client.get("/api/music/songs", params={"sort": "newest", "size": 1}).json()
     assert newest["songs"][0]["id"] == "so-new" and newest["total"] == FakeGateway.LIBRARY_TOTAL and newest["sort"] == "newest"
     frequent = client.get("/api/music/songs", params={"sort": "frequent", "size": 1}).json()
@@ -3000,14 +3074,14 @@ async def test_music_songs_reads_local_library_without_the_gateway(client, tmp_p
         ("mid", "中", "丙", "al1", 120, "2023-01-01T00:00:00Z"),
     ])
     db.executemany("INSERT INTO annotation (user_id, item_id, item_type, play_count, starred) VALUES (?,?,?,?,?)", [
-        ("uid-chaoyi", "early", "media_file", 2, 0),
-        ("uid-chaoyi", "later", "media_file", 1, 1),
-        ("uid-chaoyi", "mid", "media_file", 9, 0),
+        ("uid-demo_user", "early", "media_file", 2, 0),
+        ("uid-demo_user", "later", "media_file", 1, 1),
+        ("uid-demo_user", "mid", "media_file", 9, 0),
     ])
     db.commit()
     db.close()
     music._INTERNAL.clear()
-    client.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers=client.h)
+    client.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers=client.h)
     monkeypatch.setattr(server.state.settings, "navidrome_db", str(path))
     before = len(client.gw.calls)
     newest = client.get("/api/music/songs", params={"sort": "newest", "size": 1}).json()
@@ -3022,6 +3096,22 @@ async def test_music_songs_reads_local_library_without_the_gateway(client, tmp_p
     assert {s["id"] for s in a["songs"]} | {s["id"] for s in b["songs"]} == {"early", "later", "mid"}
     assert a["total"] == 3 and a["next"] == 2 and b["next"] is None and "/secret/" not in json.dumps(a)
     assert not any(call[0] in ("search3", "getRandomSongs", "getScanStatus") for call in client.gw.calls[before:])
+
+    # 回归（2026-11-28）：随机列表（sort=random）自动踢掉 MC/广播剧/伴奏/测试夹具，按名称浏览整库时仍可见
+    db2 = sqlite3.connect(path)
+    db2.executemany("INSERT INTO media_file (id, title, artist, album_id, duration, created_at, missing) VALUES (?,?,?,?,?,?,0)", [
+        ("mc1", "MC2", "ヰ世界情緒", "al1", 120, "2024-01-01T00:00:00Z"),
+        ("mc12", "MC12I SCREAM LIVE", "花譜", "al1", 264, "2024-01-02T00:00:00Z"),
+        ("drama1", "ボーナスドラマ", "THE IDOLM@STER", "al2", 1800, "2024-01-03T00:00:00Z"),
+        ("inst1", "Bubble Gum (Instrumental)", "NewJeans", "al2", 200, "2024-01-04T00:00:00Z"),
+    ])
+    db2.commit()
+    db2.close()
+    music._LIBRARY_PAGE_CACHE.clear()
+    rnd = client.get("/api/music/songs", params={"sort": "random", "seed": 7, "size": 50}).json()
+    assert {s["id"] for s in rnd["songs"]} == {"early", "later", "mid"} and rnd["total"] == 3
+    named = client.get("/api/music/songs", params={"sort": "name", "size": 50}).json()
+    assert {"mc1", "mc12", "drama1", "inst1"} <= {s["id"] for s in named["songs"]} and named["total"] == 7
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -3050,3 +3140,683 @@ async def test_missing_cover_does_not_leave_an_unretrieved_future(pool, clean):
     finally:
         loop.set_exception_handler(old)
     assert not [m for m in seen if "never retrieved" in m]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_lyrics_mutations_unhide_and_broadcast_resource_changed(pool, clean, settings, monkeypatch):
+    """2026-11-26 真实摩擦（run 839 -> run 840）：虹夏 set_lyrics 写好歌词后，
+    1) 若用户此前点过「暂不显示」，写入新词时须同步解除 music_lyrics_hidden；
+    2) set_lyrics / choose / visibility 写入后须广播 resource_changed(collection=music_lyrics)，
+       让前端立即失效 5 分钟缓存并热更新歌词与顶栏/浮层视图。"""
+    from hakoniwa import streams
+
+    sid = "so-live-reload"
+    gw = FakeGateway()
+    orig_gw = gw.handler
+
+    def gw_handler(req: httpx.Request) -> httpx.Response:
+        q = dict(U.parse_qsl(req.url.query.decode()))
+        method = req.url.path.rsplit("/", 1)[-1]
+        if method == "getLyricsBySongId" and q.get("id") == sid:
+            return gw.ok(lyricsList={"structuredLyrics": [{"synced": False, "line": [{"value": "作词：小濑村晶"}, {"value": "作曲：小濑村晶"}]}]})
+        if method == "getSong" and q.get("id") == sid:
+            return gw.ok(song={"id": sid, "title": "はじまりの記憶", "artist": "小濑村晶", "album": "Schole", "albumId": "al-schole", "duration": 376})
+        return orig_gw(req)
+
+    monkeypatch.setattr(server.state, "music_transport", httpx.MockTransport(gw_handler), raising=False)
+    monkeypatch.setattr(server.state, "music_media_transport", httpx.MockTransport(lambda req: httpx.Response(404)), raising=False)
+    fake = FakeNenrin()
+    real = nenrin.NenrinClient
+    monkeypatch.setattr(server, "NenrinClient", lambda s: real(s, transport=httpx.MockTransport(fake.handler)))
+    async with pool.acquire() as c:
+        nijika_key = await create_key(c, "nijika-lyrics-sse", ["nijika"])
+
+    streams.clear_space_events()
+    with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True, "navidrome_db": ""})), client=("127.0.0.1", 5000)) as tc:
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers={"Origin": settings.origin})
+        # 先把错词隐藏
+        r_hide = tc.post(f"/api/music/lyrics/{sid}/visibility", json={"hidden": True}, headers={"Origin": settings.origin})
+        assert r_hide.status_code == 200 and r_hide.json()["hidden"] is True
+        assert tc.get(f"/api/music/lyrics/{sid}").json().get("hidden") is True
+        hide_ev = [e for e in streams.recent_space_events(0, 20) if e["event"] == "resource_changed" and e["data"].get("collection") == "music_lyrics"]
+        assert hide_ev and hide_ev[-1]["data"]["song_id"] == sid and hide_ev[-1]["data"]["hidden"] is True and hide_ev[-1]["data"]["source"] == "user"
+
+        # 虹夏写入带时间轴的正确歌词：应自动解除隐藏并广播 resource_changed
+        streams.clear_space_events()
+        lrc = "[00:33.34]風なびく黄金の羽\n[00:38.77]軽やかに躍る樣\n[00:44.31]揺れる穂に包まれて"
+        st, out = _mcp_call(tc, nijika_key, "hakoniwa_nijika_music", {"op": "set_lyrics", "song_id": sid, "lyrics": lrc, "note": "QQ同步词"})
+        assert st == "ok" and out["ok"] is True and out["synced"] is True
+
+        shown = tc.get(f"/api/music/lyrics/{sid}").json()
+        assert shown.get("hidden") is not True
+        assert shown["source"] == "nijika" and shown["synced"] is True
+        assert [ln["text"] for ln in shown["lines"]] == ["風なびく黄金の羽", "軽やかに躍る樣", "揺れる穂に包まれて"]
+
+        evs = [e for e in streams.recent_space_events(0, 20) if e["event"] == "resource_changed" and e["data"].get("collection") == "music_lyrics"]
+        assert evs, "set_lyrics 写入后必须推送 music_lyrics 的 resource_changed 事件"
+        last = evs[-1]["data"]
+        assert last["song_id"] == sid and last["source"] == "nijika" and last["hidden"] is False and last["cid"] == shown["cid"]
+
+
+def test_featured_re_handles_compact_feat_and_parenthesized_band():
+    """日文歌名里 feat. 后不带空格或附乐队括号（如「紋白蝶 feat.石原慎也 (Saucy Dog)」）也能正常剥出核心歌名。"""
+    mm = music_media
+    assert mm.extract_title_info("紋白蝶 feat.石原慎也 (Saucy Dog)")[0] == "紋白蝶"
+    assert mm.extract_title_info("紋白蝶 feat. 石原慎也 (Saucy Dog)")[0] == "紋白蝶"
+    assert mm.extract_title_info("紋白蝶 (feat. IA -ARIA ON THE PLANETES-)")[0] == "紋白蝶"
+    assert mm.title_matches("紋白蝶 feat.石原慎也 (Saucy Dog)", "紋白蝶 feat. 石原慎也 (Saucy Dog)") == (True, True)
+    assert mm.title_matches("紋白蝶", "紋白蝶 feat.石原慎也 (Saucy Dog)") == (True, True)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_set_lyrics_searches_original_song_resolves_playing_song_and_upgrades_cover_plain_text(pool, clean, settings, monkeypatch):
+    """2026-11-27 真实摩擦（word:912「给我换上歌词 别发链接给我」）：
+    1) 翻唱曲未传 song_id 时自动对齐当前在放歌曲，直接传原曲 title/artist 即可一步拉取同步+译文词写入缓存并解除隐藏；
+    2) 传纯文本并附原曲 artist/cover_of 时，upgrade_manual_to_synced 也用该覆盖升级成带轴译文词；
+    3) 外部源没搜到时返回明确提示，不覆盖现有歌词。"""
+    from hakoniwa import mcp_tools, streams
+
+    sid = "so-monshirocho"
+    gw = FakeGateway()
+    orig_gw = gw.handler
+    song = {
+        "id": sid,
+        "title": "紋白蝶",
+        "artist": "夜乃くろむ",
+        "album": "紋白蝶 (Cover)",
+        "albumId": "al-monshiro",
+        "duration": 279,
+    }
+    orig_lines = [
+        "差し伸べられて",
+        "宙に浮いた手",
+        "無疵じゃないね",
+        "ぼくとおなじだ",
+        "渋谷の交差点が　青色になってわかった",
+        "みんな真っ直ぐ歩いたら　ぶつかってしまうみたいだ",
+    ]
+    lrc = "\n".join(f"[00:{10 + i * 5:02d}.00]{t}" for i, t in enumerate(orig_lines))
+    tlyric = "\n".join(f"[00:{10 + i * 5:02d}.00]中文译文第{i + 1}句" for i in range(len(orig_lines)))
+
+    def gw_handler(req: httpx.Request) -> httpx.Response:
+        q = dict(U.parse_qsl(req.url.query.decode()))
+        method = req.url.path.rsplit("/", 1)[-1]
+        if method == "getLyricsBySongId":
+            return gw.ok(lyricsList={"structuredLyrics": []})
+        if method == "getSong" and q.get("id") == sid:
+            return gw.ok(song=song)
+        return orig_gw(req)
+
+    def ext(req: httpx.Request) -> httpx.Response:
+        q = dict(U.parse_qsl(req.url.query.decode()))
+        if req.url.host == "music.163.com" and req.url.path == "/api/cloudsearch/pc":
+            s_q = q.get("s", "")
+            if "東京スカパラダイスオーケストラ" in s_q:
+                return httpx.Response(200, json={"result": {"songs": [
+                    {"id": 1994248079, "name": "紋白蝶 feat. 石原慎也 (Saucy Dog)", "ar": [{"name": "東京スカパラダイスオーケストラ"}, {"name": "石原慎也"}], "dt": 284_500},
+                ]}})
+            return httpx.Response(200, json={"result": {"songs": []}})
+        if req.url.host == "music.163.com" and req.url.path == "/api/song/lyric":
+            if str(q.get("id")) == "1994248079":
+                return httpx.Response(200, json={"lrc": {"lyric": lrc}, "tlyric": {"lyric": tlyric}})
+            return httpx.Response(200, json={})
+        if req.url.host == "lrclib.net":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    monkeypatch.setattr(server.state, "music_transport", httpx.MockTransport(gw_handler), raising=False)
+    monkeypatch.setattr(server.state, "music_media_transport", httpx.MockTransport(ext), raising=False)
+    fake = FakeNenrin()
+    real = nenrin.NenrinClient
+    monkeypatch.setattr(server, "NenrinClient", lambda s: real(s, transport=httpx.MockTransport(fake.handler)))
+
+    async with pool.acquire() as c:
+        nijika_key = await create_key(c, "nijika-cover-lyrics", ["nijika"])
+        # 模拟当前正在播放这首翻唱，且之前被用户暂不显示
+        await c.execute(
+            """INSERT INTO music_sessions(id, owner, revision, enabled, snapshot, updated_at)
+               VALUES ('sess-now', 'owner:1', 1, true, $1::jsonb, now())""",
+            {"status": "playing", "song": {"id": sid, "title": song["title"], "artist": song["artist"]}},
+        )
+        await c.execute("INSERT INTO music_lyrics_hidden(song_id) VALUES ($1) ON CONFLICT DO NOTHING", sid)
+
+    streams.clear_space_events()
+    with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True, "navidrome_db": ""})), client=("127.0.0.1", 5000)) as tc:
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers={"Origin": settings.origin})
+
+        # 1) 不传 song_id、不传 lyrics，只传原曲 title + artist：自动对齐当前在放歌，拉取同步+译文词并解除隐藏
+        st, out = _mcp_call(tc, nijika_key, "hakoniwa_nijika_music", {
+            "op": "set_lyrics",
+            "title": "紋白蝶",
+            "artist": "東京スカパラダイスオーケストラ",
+        })
+        assert st == "ok" and out["ok"] is True and out["from_search"] is True
+        assert out["song_id"] == sid and out["synced"] is True and out["source"] == "nijika" and out["from"] == "netease"
+        shown = tc.get(f"/api/music/lyrics/{sid}").json()
+        assert shown.get("hidden") is not True
+        assert shown["synced"] is True and shown["source"] == "nijika"
+        assert shown["lines"][0]["text"] == "差し伸べられて" and shown["lines"][0]["sub"] == "中文译文第1句"
+        evs = [e for e in streams.recent_space_events(0, 20) if e["event"] == "resource_changed" and e["data"].get("collection") == "music_lyrics"]
+        assert evs and evs[-1]["data"]["song_id"] == sid and evs[-1]["data"]["hidden"] is False
+
+        # 2) 搜不到时报错且不破坏已有歌词
+        st_miss, out_miss = _mcp_call(tc, nijika_key, "hakoniwa_nijika_music", {
+            "op": "set_lyrics",
+            "title": "完全不存在的一首歌",
+            "artist": "不存在的歌手",
+        })
+        assert st_miss == "ok" and out_miss["ok"] is False and "没找到" in out_miss["error"]
+        assert tc.get(f"/api/music/lyrics/{sid}").json()["lines"][0]["text"] == "差し伸べられて"
+
+        # 3) 传纯文本 + cover_of（原唱）：自动借原曲搜索升级成带时间轴与译文的同步词
+        plain = "\n".join(orig_lines)
+        st_up, out_up = _mcp_call(tc, nijika_key, "hakoniwa_nijika_music", {
+            "op": "set_lyrics",
+            "lyrics": plain,
+            "cover_of": "東京スカパラダイスオーケストラ",
+        })
+        assert st_up == "ok" and out_up["ok"] is True and out_up["replaced_by_synced"] is True
+        assert out_up["synced"] is True and out_up["from"] == "netease"
+        upgraded = tc.get(f"/api/music/lyrics/{sid}").json()
+        assert upgraded["synced"] is True and upgraded["lines"][0]["sub"] == "中文译文第1句"
+
+    assert "不发歌词网页链接" in (mcp_tools.hakoniwa_nijika_music.__doc__ or "") or "无需给用户发歌词网页链接" in (mcp_tools.hakoniwa_nijika_music.__doc__ or "")
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_cover_original_lyrics_keep_synced_prefer_timed_and_auto_upgrade_legacy_cache(pool, clean, settings, monkeypatch):
+    """2026-11-28 真实摩擦（word:942「能不能帮我找到跟唱版本」，对齐 2026-11-16 决议 ref）：
+    1) 翻唱按纯歌名对上原曲时，保留带时间轴的跟唱歌词与译文并提示「校准」，不再抹成静态「不跟唱」；
+    2) LRCLIB 与网易云在退一档原曲候选里优先选带时间轴版本，不被排在前面的纯文本原曲抢占；
+    3) 线上已缓存的旧版「这一版是翻唱或现场，不跟唱」自动重查并无感升级为带时间轴跟唱版；
+    4) 原曲本身确实无时间轴时，仍如实返回 synced=False 与新说明，且落库后不再反复重查。"""
+    sid_sync = "so-sirius-cover"
+    sid_plain = "so-plain-cover"
+    gw = FakeGateway()
+    orig_gw = gw.handler
+    songs = {
+        sid_sync: {
+            "id": sid_sync, "title": "シリウスの心臓", "artist": "理芽",
+            "album": "シリウスの心臓 (Cover)", "albumId": "al-sirius", "duration": 306,
+        },
+        sid_plain: {
+            "id": sid_plain, "title": "遠い星の約束", "artist": "理芽",
+            "album": "遠い星の約束 (Cover)", "albumId": "al-plain", "duration": 260,
+        },
+    }
+    sirius_lines = [
+        "歌を歌うのは寂しいから",
+        "目を閉じるのは聞きたいから",
+        "風を読むのはあなたを",
+        "少しでも近くに感じたいから",
+        "明かりになったあなたへ",
+        "宇宙を飛べるまで待っていて",
+    ]
+    sirius_lrc = "\n".join(f"[00:{i * 7 + 1:02d}.00]{t}" for i, t in enumerate(sirius_lines))
+    sirius_tr = "\n".join(f"[00:{i * 7 + 1:02d}.00]译文第{i + 1}句" for i in range(len(sirius_lines)))
+    sirius_plain = "\n".join(sirius_lines)
+    plain_only = "\n".join(f"遠い星の約束第{i + 1}行歌词" for i in range(6))
+
+    def gw_handler(req: httpx.Request) -> httpx.Response:
+        q = dict(U.parse_qsl(req.url.query.decode()))
+        method = req.url.path.rsplit("/", 1)[-1]
+        if method == "getLyricsBySongId":
+            return gw.ok(lyricsList={"structuredLyrics": []})
+        if method == "getSong" and q.get("id") in songs:
+            return gw.ok(song=songs[q["id"]])
+        return orig_gw(req)
+
+    net_calls = {"plain": 0}
+
+    def ext(req: httpx.Request) -> httpx.Response:
+        q = dict(U.parse_qsl(req.url.query.decode()))
+        if req.url.host == "music.163.com" and req.url.path == "/api/cloudsearch/pc":
+            s = q.get("s", "")
+            if "シリウスの心臓" in s:
+                return httpx.Response(200, json={"result": {"songs": [
+                    {"id": 9901, "name": "シリウスの心臓", "ar": [{"name": "ヰ世界情緒"}], "dt": 296_000},
+                    {"id": 9902, "name": "シリウスの心臓", "ar": [{"name": "ヰ世界情緒"}], "dt": 295_000},
+                ]}})
+            if "遠い星の約束" in s:
+                net_calls["plain"] += 1
+                return httpx.Response(200, json={"result": {"songs": [
+                    {"id": 9903, "name": "遠い星の約束", "ar": [{"name": "原唱甲"}], "dt": 255_000},
+                ]}})
+            return httpx.Response(200, json={"result": {"songs": []}})
+        if req.url.host == "music.163.com" and req.url.path == "/api/song/lyric":
+            if q.get("id") == "9901":
+                return httpx.Response(200, json={"lrc": {"lyric": sirius_plain}})
+            if q.get("id") == "9902":
+                return httpx.Response(200, json={"lrc": {"lyric": sirius_lrc}, "tlyric": {"lyric": sirius_tr}})
+            if q.get("id") == "9903":
+                return httpx.Response(200, json={"lrc": {"lyric": plain_only}})
+            return httpx.Response(200, json={})
+        if req.url.host == "lrclib.net":
+            if "シリウスの心臓" in q.get("q", ""):
+                return httpx.Response(200, json=[
+                    {"trackName": "シリウスの心臓", "artistName": "ヰ世界情緒", "duration": 320, "syncedLyrics": "", "plainLyrics": sirius_plain},
+                    {"trackName": "シリウスの心臓", "artistName": "ヰ世界情緒", "duration": 298, "syncedLyrics": sirius_lrc, "plainLyrics": sirius_plain},
+                ])
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    # 先直接核验 LRCLIB 与网易云在退一档原曲候选里都会跳过排前面的纯文本，优先选中带时间轴版本
+    async with httpx.AsyncClient(transport=httpx.MockTransport(ext)) as http:
+        lr_doc, _, lr_err = await music_media._fetch_lrclib_lyrics(http, songs[sid_sync])
+        ne_doc, _, ne_err = await music_media._fetch_netease_lyrics(http, songs[sid_sync])
+    assert not lr_err and lr_doc and lr_doc["synced"] is True and lr_doc["lines"][0]["t"] == 1000
+    assert not ne_err and ne_doc and ne_doc["synced"] is True and ne_doc["lines"][0]["t"] == 1000 and ne_doc["lines"][0]["sub"] == "译文第1句"
+
+    monkeypatch.setattr(server.state, "music_transport", httpx.MockTransport(gw_handler), raising=False)
+    monkeypatch.setattr(server.state, "music_media_transport", httpx.MockTransport(ext), raising=False)
+    fake = FakeNenrin()
+    real = nenrin.NenrinClient
+    monkeypatch.setattr(server, "NenrinClient", lambda s: real(s, transport=httpx.MockTransport(fake.handler)))
+
+    async with pool.acquire() as c:
+        for sid in (sid_sync, sid_plain):
+            await c.execute(
+                """INSERT INTO music_lyrics_cache(song_id, synced, lines, source, note, checked_at, expires_at, fmt)
+                   VALUES ($1, false, $2, 'netease', '按歌名找到的歌词（来自 ヰ世界情緒《シリウスの心臓》），这一版是翻唱或现场，不跟唱', now(), now() + interval '3 days', $3)""",
+                sid, [{"t": None, "text": "歌を歌うのは寂しいから"}], music_media.LYRICS_FMT,
+            )
+
+    with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True, "navidrome_db": ""})), client=("127.0.0.1", 5000)) as tc:
+        tc.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers={"Origin": settings.origin})
+
+        # 1) 旧缓存「这一版是翻唱或现场，不跟唱」自动升级成带时间轴和译文的跟唱版
+        upgraded = tc.get(f"/api/music/lyrics/{sid_sync}").json()
+        assert upgraded["synced"] is True and upgraded["lines"][0] == {"t": 1000, "text": "歌を歌うのは寂しいから", "sub": "译文第1句"}
+        assert "校准" in upgraded["note"] and "不跟唱" not in upgraded["note"]
+
+        # 2) 原曲确实无时间轴时，升级为诚实的新说明且后续请求命中缓存不再重复外查
+        plain_res = tc.get(f"/api/music/lyrics/{sid_plain}").json()
+        assert plain_res["synced"] is False and "没有时间轴" in plain_res["note"] and music_media.OLD_UNSYNCED_COVER_NOTE not in plain_res["note"]
+        calls_after_first = net_calls["plain"]
+        again_plain = tc.get(f"/api/music/lyrics/{sid_plain}").json()
+        assert again_plain["note"] == plain_res["note"] and net_calls["plain"] == calls_after_first
+
+
+def test_pure_music_placeholder_with_credits_is_not_lyrics():
+    """回归（2026-11-28 用户「纯音乐让他不要显示歌词」）：网易纯音乐的词常是署名行加一句占位，不能当成有词。"""
+    placeholder = [{"t": 0, "text": "作曲 : 梶浦由記"}, {"t": 1000, "text": "编曲 : 梶浦由記"},
+                   {"t": 2000, "text": "此歌曲为没有填词的纯音乐，请您欣赏"}]
+    assert music_media._is_meaningful_lyrics(placeholder) is False
+    assert music_media._is_meaningful_lyrics([{"t": 0, "text": "纯音乐，请欣赏"}]) is False
+    assert music_media._is_meaningful_lyrics(placeholder + [{"t": 3000, "text": "君の知らない物語"}]) is True
+
+
+@pytest_asyncio.fixture
+async def single_connection_music_pool(monkeypatch):
+    real_client = httpx.AsyncClient
+
+    def one_connection(**kwargs):
+        return real_client(**(kwargs | {"limits": httpx.Limits(max_connections=1), "trust_env": False}))
+
+    monkeypatch.setattr(music.httpx, "AsyncClient", one_connection)
+    monkeypatch.setattr(music, "_SHARED_HTTP", music.OrderedDict())
+    try:
+        yield music.Conf(url="http://music.test", user="me", password="test")
+    finally:
+        for client in music._SHARED_HTTP.values():
+            await client.aclose()
+
+
+def _httpcore_ping_stream():
+    from httpcore import AsyncMockStream
+
+    body = b'{"subsonic-response":{"status":"ok"}}'
+    headers = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " + str(len(body)).encode()
+    return AsyncMockStream([headers + b"\r\n\r\n" + body])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancellation", ["asyncio", "anyio"])
+async def test_shared_http_pool_reclaims_a_connection_canceled_at_assignment(single_connection_music_pool, monkeypatch, cancellation):
+    import anyio
+    from httpcore._async.connection_pool import AsyncPoolRequest
+    from httpcore._backends.auto import AutoBackend
+
+    queued = asyncio.Event()
+    assigned = asyncio.Event()
+    connect_calls = 0
+
+    async def connect(self, *args, **kwargs):
+        nonlocal connect_calls
+        connect_calls += 1
+        return _httpcore_ping_stream()
+
+    # 只固定取消发生的时刻。连接分配、移除已取消的请求和复用池位都走真实 httpcore。
+    wait_for_connection = AsyncPoolRequest.wait_for_connection
+    assign_to_connection = AsyncPoolRequest.assign_to_connection
+
+    async def observe_wait(request, timeout=None):
+        if request.request.url.target == b"/waiting":
+            assert request.connection is None
+            queued.set()
+        return await wait_for_connection(request, timeout)
+
+    def cancel_at_assignment(request, connection):
+        if request.request.url.target == b"/waiting":
+            # 池已创建连接。AnyIO 要在唤醒等待者之前取消，才能命中尚未建连的窗口。
+            assert connection is not None
+            cancel_waiter()
+            assigned.set()
+        assign_to_connection(request, connection)
+
+    monkeypatch.setattr(AutoBackend, "connect_tcp", connect)
+    monkeypatch.setattr(AsyncPoolRequest, "wait_for_connection", observe_wait)
+    monkeypatch.setattr(AsyncPoolRequest, "assign_to_connection", cancel_at_assignment)
+
+    conf = single_connection_music_pool
+    client = music.Client(conf)
+    running = await client.http.send(client.http.build_request("GET", "/holding"), stream=True)
+
+    async def wait_in_pool():
+        nonlocal cancel_waiter
+        if cancellation == "anyio":
+            with anyio.CancelScope() as scope:
+                cancel_waiter = scope.cancel
+                await client.http.get("/waiting")
+            assert scope.cancelled_caught
+        else:
+            cancel_waiter = asyncio.current_task().cancel
+            with pytest.raises(asyncio.CancelledError):
+                await client.http.get("/waiting")
+
+    cancel_waiter = None
+    waiter = asyncio.create_task(wait_in_pool())
+    try:
+        await asyncio.wait_for(queued.wait(), 2)
+        await running.aclose()
+        await asyncio.wait_for(waiter, 2)
+        assert assigned.is_set() and connect_calls == 1
+
+        # 直走 HTTPX 观测耗尽的原池，避免业务层 PoolTimeout 重建掩盖泄漏。
+        with pytest.raises(httpx.PoolTimeout):
+            await client.http.get("/probe", timeout=0.05)
+        recovered = music.Client(conf)
+        assert recovered.http is client.http
+        reply = await recovered.http.get("/probe", timeout=0.05)
+        assert reply.status_code == 200 and connect_calls == 2
+    finally:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+        await running.aclose()
+
+
+@pytest.mark.asyncio
+async def test_shared_http_pool_keeps_an_active_dial(single_connection_music_pool, monkeypatch):
+    from httpcore._backends.auto import AutoBackend
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    connect_calls = 0
+
+    async def connect(self, *args, **kwargs):
+        nonlocal connect_calls
+        connect_calls += 1
+        if connect_calls == 1:
+            started.set()
+            await release.wait()
+        return _httpcore_ping_stream()
+
+    monkeypatch.setattr(AutoBackend, "connect_tcp", connect)
+    conf = single_connection_music_pool
+    first = music.Client(conf)
+    dial = asyncio.create_task(first.call("ping"))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        async with music.Client(conf) as second:
+            assert second.http is first.http
+            # 仍在建连的请求持有唯一的查询池位。被误删时，后来的请求会直接开新连接。
+            with pytest.raises(httpx.PoolTimeout):
+                await second.http.get("/rest/ping", timeout=0.05)
+            assert connect_calls == 1
+            audio = await second.stream("song", "")
+            assert audio.status_code == 200
+            await audio.aclose()
+            assert connect_calls == 2
+        release.set()
+        assert (await asyncio.wait_for(dial, 2))["status"] == "ok"
+    finally:
+        dial.cancel()
+        await asyncio.gather(dial, return_exceptions=True)
+
+
+def test_blank_lyric_lines_never_receive_borrowed_or_merged_translations():
+    """回归（2026-11-30 核心界面巡检）：LRC 间奏空行不得在 _merge_translations / _borrow_subs 中误贴相邻句译文。"""
+    src_lines = [
+        {"t": 1000, "text": "夜明けの月が靄の中"},
+        {"t": 4800, "text": ""},
+        {"t": 5000, "text": "真冬の風が懐かしく"},
+        {"t": 9000, "text": "赤い街が燃える"},
+        {"t": 13000, "text": "冬の夜は寒い"},
+    ]
+    trans_lines = [
+        {"t": 1000, "text": "黎明的月光朦朦胧胧"},
+        {"t": 5000, "text": "凛冬的寒风让人怀念"},
+        {"t": 9000, "text": "红色街道在燃烧"},
+        {"t": 13000, "text": "冬日夜晚很寒冷"},
+    ]
+    merged = music_media._merge_translations(src_lines, trans_lines)
+    assert "sub" not in merged[1]
+    assert merged[2]["sub"] == "凛冬的寒风让人怀念"
+
+    donor_lines = [
+        {"t": 1000, "text": "夜明けの月が靄の中", "sub": "黎明的月光朦朦胧胧"},
+        {"t": 5000, "text": "真冬の風が懐かしく", "sub": "凛冬的寒风让人怀念"},
+        {"t": 9000, "text": "赤い街が燃える", "sub": "红色街道在燃烧"},
+        {"t": 13000, "text": "冬の夜は寒い", "sub": "冬日夜晚很寒冷"},
+        {"t": 17000, "text": "空が晴れて星が消える", "sub": "天空放晴了星星消失了"},
+    ]
+    # base 中空行时间戳比下一句只早 200ms 且文本不完全一致时，也不得把译文借给空行
+    base_with_gap = [
+        {"t": 1000, "text": "夜明けの月が靄の中"},
+        {"t": 4900, "text": ""},
+        {"t": 5100, "text": "真冬の風が懐かしくて"},
+        {"t": 9000, "text": "赤い街が燃える"},
+        {"t": 13000, "text": "冬の夜は寒い"},
+        {"t": 17000, "text": "空が晴れて星が消える"},
+    ]
+    borrowed = music_media._borrow_subs(base_with_gap, donor_lines)
+    assert borrowed is not None
+    assert "sub" not in borrowed[1]
+    assert borrowed[2].get("sub") == "凛冬的寒风让人怀念"
+
+
+def test_netease_yrc_reconciles_shifted_master_and_outlier_lines():
+    """原型 online:netease:2095851244：YRC 整体比同接口官方 LRC 早 2030ms 且个别句再早 7~11.6s 时，
+    正常句整体平移 +2030ms 保留逐字 w，离散坏句吸附到 LRC 真实时间并保留 tlyric/ytlrc 译文。"""
+    lrc_rows = [
+        ("[00:07.18]", "沈んでいく世界の事", "逐渐下沉着的世界啊"),
+        ("[00:10.11]", "「また何かあるの？」", "「还剩下了什么呢？」"),
+        ("[00:12.46]", "なんでもないって 瓦礫の中", "在什么都没有的 废墟之中"),
+        ("[00:47.60]", "貴方の名前は由来が意外で", "你名字的由来 意外的"),
+        ("[00:52.31]", "季節だとか花じゃないから", "并非来源于季节 也并非来源于花朵"),
+        ("[01:54.51]", "浮かんだ月に話しかけて", "向着漂浮的月亮搭话"),
+        ("[03:01.63]", "顔も名前も思い出せなくなっている貴方へ", "献给容貌与名字都渐渐想不起来的你"),
+        ("[03:05.10]", "心の中には残っている大切な何かがある", "心中还残留着的重要的什么事情"),
+    ]
+    yrc_rows = [
+        (5160, 2550, "沈んでいく 世界の事"),
+        (8080, 2400, "「また 何かあるの？」"),
+        (10430, 2000, "なんでもないって 瓦礫の中"),
+        (45570, 4660, "貴方の名前は 由来が意外で"),
+        (50280, 4950, "季節だとか 花じゃないから"),
+        (107400, 5080, "浮かんだ月に 話しかけて"),          # 单句坏轴：比真实早 7.11s（差中位数 > 1.2s）
+        (170000, 13460, "顔も名前も 思い出せなくなっている貴方へ"),  # 单句坏轴：比真实早 11.63s
+        (183070, 4000, "心の中には 残っている大切な何かがある"),
+    ]
+    def mk_yrc(start, dur, txt):
+        mid = len(txt) // 2
+        d1, d2 = dur // 2, dur - dur // 2
+        return f"[{start},{dur}]({start},{d1},0){txt[:mid]}({start + d1},{d2},0){txt[mid:]}"
+
+    payload = {
+        "lrc": {"version": 17, "lyric": "\n".join(f"{tag}{txt}" for tag, txt, _ in lrc_rows)},
+        "tlyric": {"version": 15, "lyric": "\n".join(f"{tag}{sub}" for tag, _, sub in lrc_rows)},
+        "yrc": {"version": 2, "lyric": "\n".join(mk_yrc(s, d, t) for s, d, t in yrc_rows)},
+        "ytlrc": {"version": 3, "lyric": "\n".join(f"[{s // 60000:02d}:{(s % 60000) / 1000:06.3f}]{lrc_rows[i][2]}" for i, (s, _, _) in enumerate(yrc_rows))},
+    }
+    parsed = music_media.parse_netease_lyrics(payload)
+    assert parsed is not None and parsed["synced"] is True
+    lines = parsed["lines"]
+    # 整体中位数平移 med = +2030ms（45570+2030=47600 贴合 47600）
+    assert lines[0]["t"] == 7190 and lines[0].get("w")
+    assert lines[3]["t"] == 47600 and lines[3].get("w")
+    # 坏句 107400、170000 直接吸附到 LRC 精确毫秒并剥除失真 w/d
+    assert lines[5]["t"] == 114510 and "w" not in lines[5] and "d" not in lines[5]
+    assert lines[6]["t"] == 181630 and "w" not in lines[6] and "d" not in lines[6]
+    # 全部 8 句译文保留且时间严格单调递增
+    ts = [ln["t"] for ln in lines]
+    assert ts == sorted(ts)
+    assert [ln.get("sub") for ln in lines] == [sub for _, _, sub in lrc_rows]
+
+
+def test_netease_yrc_chaotic_falls_back_to_lrc():
+    """原型 online:netease:17552507：YRC 与同接口 LRC 离散度过大（mad > 550ms）时弃用 YRC 回退 LRC。"""
+    lrc_rows = [
+        ("[00:10.00]", "第一句晴空万里", "翻译一"),
+        ("[00:15.00]", "第二句微风轻拂", "翻译二"),
+        ("[00:20.00]", "第三句星光闪烁", "翻译三"),
+        ("[00:25.00]", "第四句夜色温柔", "翻译四"),
+        ("[00:30.00]", "第五句歌声悠扬", "翻译五"),
+        ("[00:35.00]", "第六句梦醒时分", "翻译六"),
+    ]
+    # 每句差值剧烈跳变（-5500, +3800, -2400, +4200, -1900, +3100）
+    yrc_starts = [15500, 11200, 22400, 20800, 31900, 31900]
+    payload = {
+        "lrc": {"version": 19, "lyric": "\n".join(f"{t}{txt}" for t, txt, _ in lrc_rows)},
+        "tlyric": {"version": 19, "lyric": "\n".join(f"{t}{sub}" for t, _, sub in lrc_rows)},
+        "yrc": {"version": 4, "lyric": "\n".join(
+            f"[{s},2000]({s},1000,0){txt[:3]}({s+1000},1000,0){txt[3:]}"
+            for s, (_, txt, _) in zip(yrc_starts, lrc_rows)
+        )},
+    }
+    parsed = music_media.parse_netease_lyrics(payload)
+    assert parsed is not None
+    assert [ln["t"] for ln in parsed["lines"]] == [10000, 15000, 20000, 25000, 30000, 35000]
+    assert all("w" not in ln for ln in parsed["lines"])
+    assert [ln.get("sub") for ln in parsed["lines"]] == [sub for _, _, sub in lrc_rows]
+
+
+def test_netease_yrc_same_master_keeps_zero_shift_and_fixes_extreme_line():
+    """原型 454828887 / 33418857：|med| < 1000ms 时保持原 YRC 逐字轴零平移，仅扶正 >2.5s 的极端单句错误。"""
+    lrc_rows = [
+        ("[00:10.62]", "第一句微风吹过", "一"),
+        ("[00:15.62]", "第二句云朵飘过", "二"),
+        ("[00:20.62]", "第三句星光点亮", "三"),
+        ("[00:25.62]", "第四句月色如水", "四"),
+        ("[00:40.62]", "第五句长梦苏醒", "五"),
+        ("[00:45.62]", "第六句清晨到来", "六"),
+    ]
+    # 整体差 med = +620ms (<1000)，但第 5 句 YRC 早写了 5.0s（35000 vs 期望 40000）
+    yrc_starts = [10000, 15000, 20000, 25000, 35000, 45000]
+    payload = {
+        "lrc": {"version": 10, "lyric": "\n".join(f"{t}{txt}" for t, txt, _ in lrc_rows)},
+        "tlyric": {"version": 10, "lyric": "\n".join(f"{t}{sub}" for t, _, sub in lrc_rows)},
+        "yrc": {"version": 8, "lyric": "\n".join(
+            f"[{s},2000]({s},1000,0){txt[:3]}({s+1000},1000,0){txt[3:]}"
+            for s, (_, txt, _) in zip(yrc_starts, lrc_rows)
+        )},
+    }
+    parsed = music_media.parse_netease_lyrics(payload)
+    assert parsed is not None
+    lines = parsed["lines"]
+    # 正常句保持 10000/15000/20000/25000/45000 并保留逐字 w，极端坏句扶正为 40620-620=40000 且剥除 w
+    assert [ln["t"] for ln in lines] == [10000, 15000, 20000, 25000, 40000, 45000]
+    assert all(lines[i].get("w") for i in (0, 1, 2, 3, 5))
+    assert "w" not in lines[4]
+    assert [ln.get("sub") for ln in lines] == ["一", "二", "三", "四", "五", "六"]
+
+
+def test_combine_words_and_subs_guards_against_drifting_external_word_axis():
+    """多源合并保护：同源高覆盖逐字不被异源顶掉；后半漂移或无行对齐的外部逐字源拒绝借用并回退同源。"""
+    mm = music_media
+    base_texts = [f"共同歌词第{i}句星光与夜色" for i in range(10)]
+
+    # 1) 同源已有 >=0.7 逐字（如 8/10 = 0.8），不被 w=1.0 的外部源替换
+    best_wordy = {
+        "synced": True, "source": "netease", "same_provider": True, "dur_diff": 0.0,
+        "lines": [
+            ({"t": 10000 + i * 4000, "text": t, "d": 2000, "w": [[0, 1000, t[:4]], [1000, 1000, t[4:]]]}
+             if i < 8 else {"t": 10000 + i * 4000, "text": t, "sub": f"译{i}"})
+            for i, t in enumerate(base_texts)
+        ],
+    }
+    ext_full_shifted = {
+        "synced": True, "source": "lddc", "dur_diff": 0.2,
+        "lines": [
+            {"t": 8000 + i * 4000, "text": t, "d": 2000, "w": [[0, 1000, t[:4]], [1000, 1000, t[4:]]], "sub": f"译{i}"}
+            for i, t in enumerate(base_texts)
+        ],
+    }
+    res1 = mm.combine_words_and_subs(best_wordy, [best_wordy, ext_full_shifted])
+    assert res1["lines"][0]["t"] == 10000 and res1["source"] == "netease"
+
+    # 2) 前 7 句吻合、后 3 句漂移 +89s（原型 2123802233）：_time_relation 判 differ，拒绝借用并返回 best
+    best_plain = {
+        "synced": True, "source": "netease", "same_provider": True, "dur_diff": 0.0,
+        "lines": [{"t": 10000 + i * 4000, "text": t} for i, t in enumerate(base_texts)],
+    }
+    half_drifted = {
+        "synced": True, "source": "nd-lyrics", "dur_diff": 0.5,
+        "lines": [
+            {"t": (10000 if i < 7 else 99000) + i * 4000, "text": t, "d": 2000, "w": [[0, 1000, t[:4]], [1000, 1000, t[4:]]]}
+            for i, t in enumerate(base_texts)
+        ],
+    }
+    assert mm._time_relation(best_plain["lines"], half_drifted["lines"]) == "differ"
+    res2 = mm.combine_words_and_subs(best_plain, [best_plain, half_drifted])
+    assert res2 is best_plain
+
+    # 3) 整行断句全错开导致按序可比行 < 4（unknown，原型 287575）：同源不拿它当逐字底本
+    split_lines = [
+        {"t": 10000 + i * 8000, "text": base_texts[2 * i] + base_texts[2 * i + 1], "d": 4000,
+         "w": [[0, 2000, base_texts[2 * i]], [2000, 2000, base_texts[2 * i + 1]]]}
+        for i in range(5)
+    ]
+    unaligned_ext = {"synced": True, "source": "nd-lyrics", "lines": split_lines}
+    assert mm._time_relation(best_plain["lines"], unaligned_ext["lines"]) == "unknown"
+    assert mm.combine_words_and_subs(best_plain, [best_plain, unaligned_ext]) is best_plain
+
+    # 4) 全曲一致偏移 +1900ms（原型 32358712）：成功平移对齐回 best 并保留逐字 w
+    const_shifted = {
+        "synced": True, "source": "petitlyrics",
+        "lines": [
+            {"t": 11900 + i * 4000, "text": t, "d": 2000, "w": [[0, 1000, t[:4]], [1000, 1000, t[4:]]]}
+            for i, t in enumerate(base_texts)
+        ],
+    }
+    res4 = mm.combine_words_and_subs(best_plain, [best_plain, const_shifted])
+    assert res4["source"] == "petitlyrics"
+    assert [ln["t"] for ln in res4["lines"]] == [10000 + i * 4000 for i in range(10)]
+    assert all(ln.get("w") for ln in res4["lines"])
+
+
+@pytest.mark.asyncio
+async def test_fetch_netease_lyrics_keeps_direct_same_provider_in_manual_mode(monkeypatch):
+    """online:netease:<id> 在 include_manual=True 时直取版本仍保持 same_provider=True 且不被搜索候选取替。"""
+    import json as _json
+
+    async def handler(req: httpx.Request) -> httpx.Response:
+        if "/api/song/lyric" in req.url.path:
+            sid = req.url.params.get("id")
+            if sid == "2095851244":
+                body = {"lrc": {"lyric": "[00:07.18]直取第一句\n[00:12.46]直取第二句\n[00:18.00]直取第三句\n[00:24.00]直取第四句"}}
+            else:
+                body = {"lrc": {"lyric": "[00:05.00]搜索他版第一句\n[00:10.00]搜索他版第二句\n[00:15.00]搜索他版第三句\n[00:20.00]搜索他版第四句"}}
+            return httpx.Response(200, content=_json.dumps(body).encode("utf-8"))
+        if "/api/cloudsearch/pc" in req.url.path:
+            body = {"result": {"songs": [{"id": 999888, "name": "メモリー", "ar": [{"name": "kyiku"}], "al": {"name": "S"}, "dt": 218000}]}}
+            return httpx.Response(200, content=_json.dumps(body).encode("utf-8"))
+        return httpx.Response(404)
+
+    track = {"id": "online:netease:2095851244", "title": "メモリー", "artist": "kyiku", "album": "", "duration": 218.0}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        doc, rank, failed = await music_media._fetch_netease_lyrics(http, track, include_manual=True)
+    assert not failed and rank == 2 and doc is not None
+    assert doc.get("same_provider") is True and doc["match_id"] == "netease:2095851244"
+    assert doc["lines"][0]["text"] == "直取第一句"
+    assert any(alt.get("match_id") == "netease:999888" for alt in (doc.get("alts") or []))

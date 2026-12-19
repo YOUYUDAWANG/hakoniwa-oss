@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 夹具（）：①听歌操纵「她在听歌…」粘住；②切页 space_action「她带你来了…」粘住。
+ * 夹具（ref）：①听歌操纵「她在听歌…」粘住；②切页 space_action「她带你来了…」粘住。
  * 与看图/放映厅同口径。不占线上 Hermes、不碰通行密钥。
  */
 import assert from 'node:assert/strict';

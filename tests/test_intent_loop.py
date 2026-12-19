@@ -99,3 +99,85 @@ async def test_repeated_failures_trigger_reassess(pool, clean, settings):
         assert row["status"] == "open"
         snap = await intent_loop.snapshot_intent(c, seal, concern_key="c:4c-stuck", today=TODAY)
         assert snap["stuck"] is True
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize("stop", ["origin_cancelled", "concern_dropped"])
+async def test_owner_dispatch_resumes_from_fresh_persistent_state(pool, clean, settings, stop):
+    from hakoniwa import nijika_bridge
+
+    seal = Sealer(settings.seal_key.get_secret_value())
+    objective = "合成目标：拿到可重复核验的测试回执"
+    async with pool.acquire() as conn:
+        origin = await conn.fetchval(
+            "INSERT INTO butler_runs(job,trigger,model,input) VALUES ('ask','owner','fixture',$1) RETURNING id",
+            seal.seal(objective),
+        )
+        first = await nijika_bridge.enqueue_task(conn, seal, task_kind="user_chat", sender="owner", run_id=origin, prompt=objective)
+        await conn.execute("UPDATE nijika_inbox SET bridge_status='done', replied_at=now() WHERE id=$1", first)
+        await conn.execute("UPDATE butler_runs SET status='done',finished_at=now() WHERE id=$1", origin)
+        await heart.add(conn, seal, "user", "c:fixture-resume", "合成目标", "只验合成资料")
+        item = await items.create(
+            conn, seal, run_id=origin, key="d:fixture-resume", mode="suggested", kind="派活",
+            title="生成测试回执", why="", action={"type":"dispatch","project":"fixture","task":"生成合成回执"},
+            status="accepted", exec_={"state":"needs_review","hand":"test-holder","auto_dispatched":True},
+            concern_key="c:fixture-resume",
+        )
+        callback = await nijika_bridge.on_hand_item_settled(conn, seal, item, report_excerpt="收到合成回执，尚未独立核验")
+        await conn.execute(
+            "UPDATE concerns SET waiting_for=$1, next_look=now()+interval '1 day' WHERE key='c:fixture-resume'",
+            seal.seal("以独立读回的证据为准"),
+        )
+    claim = (await nijika_bridge.poll_and_claim(pool, seal, host="fixture", wait_sec=0, lane="bg"))["task"]
+    assert claim["task_id"] == callback
+    assert objective in claim["prompt"]
+    context = claim["context"]["goal_continuity"]
+    assert context["state"] == "review" and context["item_id"] == item
+    assert context["executor"] == "test-holder" and context["item_state"] == "needs_review"
+    assert context["waiting_for"] == "以独立读回的证据为准" and context["next_look"]
+    assert "intent_next" in context["on_wake"]
+    assert context["origin_run_id"] == origin
+
+    async with pool.acquire() as conn:
+        cancelled = await items.create(
+            conn, seal, run_id=origin, key="d:cancelled-resume", mode="suggested", kind="派活",
+            title="已撤回的测试动作", why="", action={"type":"dispatch","project":"fixture","task":"合成动作"},
+            status="accepted", exec_={"state":"needs_review","hand":"test-holder","auto_dispatched":True},
+            concern_key="c:fixture-resume",
+        )
+        cancelled_callback = await nijika_bridge.on_hand_item_settled(conn, seal, cancelled, report_excerpt="迟到回执")
+        if stop == "origin_cancelled":
+            await conn.execute("UPDATE butler_runs SET cancel_requested=true WHERE id=$1", origin)
+        else:
+            await conn.execute("UPDATE concerns SET status='dropped' WHERE key='c:fixture-resume'")
+    cancelled_claim = (await nijika_bridge.poll_and_claim(pool, seal, host="fixture", wait_sec=0, lane="bg"))["task"]
+    assert cancelled_claim is None
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT bridge_status, error FROM nijika_inbox WHERE id=$1", cancelled_callback)
+        assert row["bridge_status"] == "cancelled" and "原委托" in row["error"]
+
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_callback_does_not_add_goal_context_for_key_origin(pool, clean, settings):
+    from hakoniwa import nijika_bridge
+
+    seal = Sealer(settings.seal_key.get_secret_value())
+    async with pool.acquire() as conn:
+        origin = await conn.fetchval(
+            "INSERT INTO butler_runs(job,trigger,model,input) VALUES ('ask','owner','fixture',$1) RETURNING id",
+            seal.seal("合成外部回合"),
+        )
+        first = await nijika_bridge.enqueue_task(
+            conn, seal, task_kind="user_chat", sender="key:fixture", run_id=origin, prompt="合成外部回合",
+        )
+        await conn.execute("UPDATE nijika_inbox SET bridge_status='done', replied_at=now() WHERE id=$1", first)
+        item = await items.create(
+            conn, seal, run_id=origin, key="d:external-resume", mode="suggested", kind="派活",
+            title="合成外部回执", why="", action={"type":"dispatch","project":"fixture","task":"回执"},
+            status="accepted", exec_={"state":"needs_review","auto_dispatched":True},
+        )
+        callback = await nijika_bridge.on_hand_item_settled(conn, seal, item)
+    claim = (await nijika_bridge.poll_and_claim(pool, seal, host="fixture", wait_sec=0, lane="bg"))["task"]
+    assert claim["task_id"] == callback
+    assert "goal_continuity" not in claim["context"]

@@ -1,0 +1,562 @@
+/* 箱庭 2.0 · 统一左脊导航（Muse 56px 极细图标轨，取代顶部 8 图标栏与对话侧栏打架）
+ * 仅在桌面端（>= 900px）启用左侧 56px 脊柱轨；窄屏与手机端保持原有顶/底栏布局。
+ * 约束：
+ * - 顶部预留 48px 安全区，避让 macOS 原生窗口红黄绿三键；
+ * - 舞台 .sp-stage-main 占满右余全部宽度与 100dvh 高度（兼容 space_fill_viewport.mjs）；
+ * - 台面（Desk）保留全屏油画与无框左列；对话/任务页（talk）切入沉静高对比阅读面。
+ */
+
+@media (min-width: 900px) {
+  .hk-space-root {
+    /* 76px 完整收容 macOS 红黄绿三键（x=14..70px），绝不压住右侧 .ask-side 折叠按钮；全屏时自动收窄为 56px */
+    --sp-spine-w: 76px;
+  }
+
+  html.hk-space-fullscreen .hk-space-root {
+    --sp-spine-w: 56px;
+  }
+
+  .hk-space-root .sp-topbar {
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: var(--sp-spine-w);
+    height: 100dvh;
+    padding: max(50px, calc(var(--hk-mac-top-inset, 38px) + 12px)) 0 14px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    z-index: 30;
+    background: rgba(14, 12, 16, 0.22);
+    backdrop-filter: var(--sp-blur, blur(3px) saturate(155%));
+    -webkit-backdrop-filter: var(--sp-blur, blur(3px) saturate(155%));
+    border-right: 1px solid rgba(255, 255, 255, 0.08);
+    border-bottom: 0;
+    box-shadow: none;
+    pointer-events: auto;
+  }
+
+  /* 台面（Desk）纯画模式：左脊轨更通透，不破坏画作呼吸感 */
+  .hk-space-root[data-posture="desk"] .sp-topbar {
+    background: rgba(14, 12, 16, 0.14);
+    border-right-color: rgba(255, 255, 255, 0.07);
+  }
+
+  /* 全空间（含对话/任务/成品/工坊）完全共用原版 --sp-veil-a/b/c (0.84 / 0.72 / 0.58) 暗纱与通透脊柱，切页零明暗跳变 */
+  .hk-space-root[data-light-stage] .sp-topbar,
+  .hk-space-root[data-appearance="light"] .sp-topbar {
+    background: rgba(246, 244, 240, 0.88);
+    border-right-color: rgba(28, 25, 22, 0.09);
+  }
+
+  .hk-space-root[data-light-stage][data-posture="talk"] .sp-topbar,
+  .hk-space-root[data-appearance="light"][data-posture="talk"] .sp-topbar,
+  .hk-space-root[data-light-stage][data-posture="workshop"] .sp-topbar,
+  .hk-space-root[data-appearance="light"][data-posture="workshop"] .sp-topbar {
+    background: rgba(244, 242, 238, 0.90);
+    backdrop-filter: blur(18px) saturate(125%);
+    -webkit-backdrop-filter: blur(18px) saturate(125%);
+    border-right-color: rgba(28, 25, 22, 0.09);
+  }
+
+  .hk-space-root[data-light-stage][data-posture="desk"] .sp-topbar,
+  .hk-space-root[data-appearance="light"][data-posture="desk"] .sp-topbar {
+    background: rgba(250, 248, 244, 0.48);
+    border-right-color: rgba(28, 25, 22, 0.08);
+  }
+
+  .hk-space-root .sp-topbar .sp-top-left {
+    display: none;
+  }
+
+  .hk-space-root .sp-topbar .sp-posture-tabs {
+    grid-column: auto;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    width: 100%;
+    padding: 4px 0;
+    background: none;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    overflow-x: visible;
+    overflow-y: auto;
+    scrollbar-width: none;
+    min-height: 0;
+    flex: 1 1 auto;
+  }
+
+  .hk-space-root .sp-topbar .sp-posture-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* 桌面左脊柱已拆开展示全部 10 个常驻页面，不再显示多余的「启动台」四格收纳按钮 */
+  .hk-space-root .sp-topbar .sp-tab-glider,
+  .hk-space-root .sp-topbar .sp-posture-tab.is-secondary-tab,
+  .hk-space-root .sp-topbar .sp-more-nav-btn {
+    display: none !important;
+  }
+
+  .hk-space-root .sp-topbar .sp-posture-tab.is-group-start {
+    margin-left: 0;
+    margin-top: 10px;
+    position: relative;
+  }
+
+  .hk-space-root .sp-topbar .sp-posture-tab.is-group-start::before {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: -6px;
+    transform: translateX(-50%);
+    width: 22px;
+    height: 1px;
+    background: rgba(255, 248, 238, 0.14);
+  }
+
+  .hk-space-root[data-light-stage] .sp-topbar .sp-posture-tab.is-group-start::before,
+  .hk-space-root[data-appearance="light"] .sp-topbar .sp-posture-tab.is-group-start::before {
+    background: rgba(28, 25, 22, 0.12);
+  }
+
+  .hk-space-root .sp-topbar .sp-posture-tab,
+  .hk-space-root .sp-topbar .sp-more-nav-btn,
+  .hk-space-root .sp-topbar .sp-top-pill,
+  .hk-space-root .sp-topbar .sp-icon-btn {
+    width: 34px;
+    height: 34px;
+    min-width: 34px;
+    flex: 0 0 auto;
+    padding: 0;
+    border-radius: 10px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: transparent;
+    border: 1px solid transparent;
+    color: rgba(242, 237, 231, 0.62);
+    transition: background 140ms ease, color 140ms ease, border-color 140ms ease, transform 140ms ease;
+  }
+
+  .hk-space-root .sp-topbar .sp-posture-tab:hover,
+  .hk-space-root .sp-topbar .sp-more-nav-btn:hover,
+  .hk-space-root .sp-topbar .sp-top-pill:hover,
+  .hk-space-root .sp-topbar .sp-icon-btn:hover {
+    background: rgba(255, 248, 238, 0.08);
+    color: rgba(250, 245, 238, 0.94);
+  }
+
+  .hk-space-root .sp-topbar .sp-posture-tab.is-active,
+  .hk-space-root .sp-topbar .sp-more-nav-btn.is-active {
+    background: rgba(255, 248, 238, 0.14);
+    border-color: rgba(255, 248, 238, 0.14);
+    color: #FAF6F0;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+  }
+
+  .hk-space-root[data-light-stage] .sp-topbar .sp-posture-tab,
+  .hk-space-root[data-light-stage] .sp-topbar .sp-more-nav-btn,
+  .hk-space-root[data-light-stage] .sp-topbar .sp-top-pill,
+  .hk-space-root[data-light-stage] .sp-topbar .sp-icon-btn,
+  .hk-space-root[data-appearance="light"] .sp-topbar .sp-posture-tab,
+  .hk-space-root[data-appearance="light"] .sp-topbar .sp-more-nav-btn,
+  .hk-space-root[data-appearance="light"] .sp-topbar .sp-top-pill,
+  .hk-space-root[data-appearance="light"] .sp-topbar .sp-icon-btn {
+    color: rgba(29, 27, 25, 0.56);
+  }
+
+  .hk-space-root[data-light-stage] .sp-topbar .sp-posture-tab:hover,
+  .hk-space-root[data-light-stage] .sp-topbar .sp-more-nav-btn:hover,
+  .hk-space-root[data-light-stage] .sp-topbar .sp-top-pill:hover,
+  .hk-space-root[data-light-stage] .sp-topbar .sp-icon-btn:hover,
+  .hk-space-root[data-appearance="light"] .sp-topbar .sp-posture-tab:hover,
+  .hk-space-root[data-appearance="light"] .sp-topbar .sp-more-nav-btn:hover,
+  .hk-space-root[data-appearance="light"] .sp-topbar .sp-top-pill:hover,
+  .hk-space-root[data-appearance="light"] .sp-topbar .sp-icon-btn:hover {
+    background: rgba(29, 27, 25, 0.06);
+    color: #1D1B19;
+  }
+
+  .hk-space-root[data-light-stage] .sp-topbar .sp-posture-tab.is-active,
+  .hk-space-root[data-light-stage] .sp-topbar .sp-more-nav-btn.is-active,
+  .hk-space-root[data-appearance="light"] .sp-topbar .sp-posture-tab.is-active,
+  .hk-space-root[data-appearance="light"] .sp-topbar .sp-more-nav-btn.is-active {
+    background: #FFFFFF;
+    border-color: rgba(29, 27, 25, 0.10);
+    color: #1D1B19;
+    box-shadow: 0 1px 4px rgba(29, 27, 25, 0.08);
+  }
+
+  .hk-space-root .sp-topbar .sp-more-nav-btn .sp-more-label {
+    display: none !important;
+  }
+
+  .hk-space-root .sp-topbar .sp-top-right {
+    grid-column: auto;
+    justify-self: auto;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    width: 100%;
+    padding: 8px 0 0;
+    border-top: 1px solid rgba(255, 248, 238, 0.08);
+    background: none;
+    border-left: 0;
+    border-right: 0;
+    border-bottom: 0;
+    border-radius: 0;
+    box-shadow: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .hk-space-root[data-light-stage] .sp-topbar .sp-top-right,
+  .hk-space-root[data-appearance="light"] .sp-topbar .sp-top-right {
+    border-top-color: rgba(29, 27, 25, 0.08);
+  }
+
+  /* 桌面宽屏左脊轨已有「对话」一级图标与右上「并排小夏」胶囊，隐藏底部重复的「打开对话」按钮，令底部 4 颗工具键全站静止对齐 */
+  .hk-space-root .sp-topbar .sp-chat-toggle {
+    display: none !important;
+  }
+
+  /* 舞台占满左脊轨右侧全部区域与 100dvh 高度 */
+  .hk-space-root .sp-stage-main {
+    margin-left: var(--sp-spine-w);
+    width: calc(100% - var(--sp-spine-w));
+    height: 100dvh;
+    min-height: 100dvh;
+    padding-top: 28px;
+  }
+
+  /* 对话/任务页与工坊页：彻底 0px 顶部冗余，无缝贴合左脊轨右侧全屏 */
+  .hk-space-root[data-posture="talk"] .sp-stage-main,
+  .hk-space-root[data-posture="workshop"] .sp-stage-main {
+    padding: 0 !important;
+  }
+
+  /* 工坊页（T3）：.sp-stage-main 已含 contain:layout 与 margin-left:var(--sp-spine-w)，故此处必须 left:0 贴合左脊柱，并给 desk 模式实底避免顶部油画漏条 */
+  .hk-space-root .sp-stage-main > .sp-t3-posture {
+    top: 0 !important;
+    left: 0 !important;
+    right: 0 !important;
+    bottom: 0 !important;
+    width: 100% !important;
+  }
+
+  .hk-space-root .sp-stage-main > .sp-t3-posture.is-desk-mode {
+    background: transparent !important;
+  }
+
+  .hk-space-root[data-appearance="light"] .sp-stage-main > .sp-t3-posture.is-desk-mode,
+  .hk-space-root[data-light-stage] .sp-stage-main > .sp-t3-posture.is-desk-mode {
+    background: #F6F4F0 !important;
+  }
+
+  /* 经济/项目/算力（observatory）：撤销旧水平顶栏时代的 50..64px 透明遮罩，恢复四本账页签完整可读并避开刘海与右上并排小夏 */
+  .hk-space-root[data-posture="observatory"] .sp-stage-main {
+    -webkit-mask-image: none !important;
+    mask-image: none !important;
+    padding-top: max(42px, calc(var(--hk-mac-top-inset, 34px) + 10px));
+  }
+
+  .hk-space-root[data-posture="observatory"] .sp-econ-head {
+    padding-right: 136px;
+    min-height: 36px;
+    align-items: center;
+  }
+
+  /* 日历页：撤销旧水平顶栏时代的顶部淡出遮罩，恢复标题行清晰可读 */
+  .hk-space-root[data-posture="calendar"] .sp-stage-main {
+    -webkit-mask-image: none !important;
+    mask-image: none !important;
+  }
+
+  /* 全屏看图鉴赏：临时解除 .sp-stage-main 的 layout containment，让 position:fixed 鉴赏层铺满 100vw 而不左侧留 76px 黑边且零网格重排 */
+  .hk-space-root.is-gal-viewing .sp-stage-main {
+    contain: style;
+  }
+
+  .hk-space-root.is-fullscreen .sp-topbar {
+    transform: none;
+    opacity: 1;
+  }
+
+  /* 启动台 / 等你定弹层偏移避开左脊柱 */
+  .hk-space-root .sp-launchpad-panel {
+    left: calc(var(--sp-spine-w) + 16px);
+  }
+}
+
+/* ---------- Slice 3：Muse 风格生活空间右上角「并排小夏」分屏停靠 ---------- */
+
+.hk-space-root .sp-sidechat-pill,
+.hk-space-root .sp-sidechat-head {
+  display: none;
+}
+
+@media (min-width: 1024px) {
+  .hk-space-root {
+    --sp-sidechat-w: 408px;
+  }
+
+  /* 日历/复盘顶栏右侧预留 136px，避免右上固定悬浮的「并排小夏」胶囊拦截「新建日程」主按钮或压住页签；
+     展开并排小夏时舞台已让出右侧 408px，改为顶留 26px 落于胶囊下方，释放 100% 舞台宽度避免窄桌面（1024px）拥挤换行 */
+  .hk-space-root[data-posture="calendar"] .sp-cal-head,
+  .hk-space-root[data-posture="review"] .sp-rev-header {
+    padding-right: 136px;
+  }
+
+  .hk-space-root.is-chat-summoned[data-posture="calendar"] .sp-cal-head,
+  .hk-space-root.is-chat-summoned[data-posture="review"] .sp-rev-header {
+    padding-right: 0;
+    padding-top: 26px;
+  }
+
+  /* 仅在生活空间（复盘 / 日历 / 经济 / 项目 / 画桌 / 成长 / 算力）右上角浮现极简「并排小夏」入口 */
+  .hk-space-root:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open):not(.is-gal-viewing) .sp-sidechat-pill {
+    position: fixed;
+    top: 14px;
+    right: 20px;
+    z-index: 28;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 248, 238, 0.14);
+    background: rgba(24, 23, 21, 0.78);
+    backdrop-filter: blur(16px) saturate(140%);
+    -webkit-backdrop-filter: blur(16px) saturate(140%);
+    color: rgba(246, 241, 234, 0.90);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 550;
+    cursor: pointer;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
+    transition: right 220ms cubic-bezier(0.22, 1, 0.36, 1), background 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+
+  .hk-space-root:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-sidechat-pill:hover {
+    background: rgba(38, 35, 31, 0.92);
+    border-color: rgba(255, 248, 238, 0.24);
+    color: #fff;
+  }
+
+  .hk-space-root:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-sidechat-pill .sp-ico {
+    width: 15px;
+    height: 15px;
+  }
+
+  .hk-space-root[data-light-stage]:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-sidechat-pill,
+  .hk-space-root[data-appearance="light"]:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-sidechat-pill {
+    background: rgba(255, 255, 255, 0.88);
+    border-color: rgba(29, 27, 25, 0.12);
+    color: #1D1B19;
+    box-shadow: 0 2px 10px rgba(29, 27, 25, 0.08);
+  }
+
+  .hk-space-root[data-light-stage]:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-sidechat-pill:hover,
+  .hk-space-root[data-appearance="light"]:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-sidechat-pill:hover {
+    background: #FFFFFF;
+    border-color: rgba(29, 27, 25, 0.22);
+  }
+
+  /* 打开并排小夏时：舞台平滑让出右侧 408px，不遮挡复盘图表/日历/账本 */
+  .hk-space-root.is-chat-summoned:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-sidechat-pill {
+    right: calc(var(--sp-sidechat-w) + 16px);
+    background: rgba(232, 168, 85, 0.18);
+    border-color: rgba(232, 168, 85, 0.42);
+    color: #FCD34D;
+  }
+
+  .hk-space-root[data-light-stage].is-chat-summoned:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-sidechat-pill,
+  .hk-space-root[data-appearance="light"].is-chat-summoned:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-sidechat-pill {
+    background: rgba(194, 94, 40, 0.12);
+    border-color: rgba(194, 94, 40, 0.35);
+    color: #9A3412;
+  }
+
+  .hk-space-root:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-stage-main {
+    transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .hk-space-root.is-chat-summoned:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-stage-main {
+    width: calc(100% - var(--sp-spine-w) - var(--sp-sidechat-w));
+  }
+
+  /* 右侧 408px 整高停靠小夏并排栏（替代底部浮层） */
+  .hk-space-root.is-chat-summoned:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-omni-dock {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: auto;
+    width: var(--sp-sidechat-w);
+    height: 100dvh;
+    padding: 16px 14px 14px;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    gap: 8px;
+    background: rgba(14, 12, 16, 0.32);
+    backdrop-filter: blur(4px) saturate(140%);
+    -webkit-backdrop-filter: blur(4px) saturate(140%);
+    border-left: 1px solid rgba(255, 255, 255, 0.10);
+    box-shadow: -8px 0 28px rgba(0, 0, 0, 0.22);
+    z-index: 29;
+    pointer-events: auto;
+    animation: spSideDockIn 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .hk-space-root[data-light-stage].is-chat-summoned:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-omni-dock,
+  .hk-space-root[data-appearance="light"].is-chat-summoned:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-omni-dock {
+    background: #F6F4F0;
+    border-left-color: rgba(29, 27, 25, 0.10);
+    box-shadow: -8px 0 24px rgba(29, 27, 25, 0.08);
+  }
+
+  @keyframes spSideDockIn {
+    from { opacity: 0; transform: translateX(18px); }
+    to { opacity: 1; transform: translateX(0); }
+  }
+
+  .hk-space-root.is-chat-summoned:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-omni-dock .sp-chat-bubble {
+    position: static !important;
+    inset: auto !important;
+    transform: none !important;
+    flex: 1 1 0;
+    min-height: 0;
+    height: auto !important;
+    width: 100%;
+    max-width: 100%;
+    max-height: none !important;
+    margin: 0;
+    padding: 8px 4px;
+    border: 0;
+    border-radius: 0;
+    background: transparent !important;
+    box-shadow: none !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .hk-space-root.is-chat-summoned:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-omni-dock .sp-chat-bubble[hidden] {
+    display: none !important;
+  }
+
+  .hk-space-root.is-chat-summoned:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-omni-dock:has(.sp-chat-bubble:not([hidden])) .sp-sidechat-head {
+    margin-bottom: 0;
+  }
+
+  .hk-space-root.is-chat-summoned:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-omni-dock .sp-chat-stream {
+    flex: 1 1 0;
+    min-height: 0;
+    max-height: none !important;
+    overflow-y: auto;
+    align-content: start;
+    gap: 14px;
+    padding: 8px 4px 12px;
+  }
+
+  .hk-space-root.is-chat-summoned:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-omni-dock .sp-sidechat-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 2px 4px 12px;
+    margin-bottom: auto;
+    border-bottom: 1px solid rgba(255, 248, 238, 0.08);
+    flex: 0 0 auto;
+  }
+
+  .hk-space-root[data-light-stage].is-chat-summoned:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-omni-dock .sp-sidechat-head,
+  .hk-space-root[data-appearance="light"].is-chat-summoned:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-omni-dock .sp-sidechat-head {
+    border-bottom-color: rgba(29, 27, 25, 0.09);
+  }
+
+  .hk-space-root .sp-sidechat-head-l {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: rgba(246, 241, 234, 0.92);
+  }
+
+  .hk-space-root[data-light-stage] .sp-sidechat-head-l,
+  .hk-space-root[data-appearance="light"] .sp-sidechat-head-l {
+    color: #1D1B19;
+  }
+
+  .hk-space-root .sp-sidechat-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: #E8A855;
+  }
+
+  .hk-space-root .sp-sidechat-hbtn {
+    padding: 4px 10px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 248, 238, 0.14);
+    background: transparent;
+    color: rgba(246, 241, 234, 0.72);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .hk-space-root .sp-sidechat-hbtn:hover {
+    background: rgba(255, 248, 238, 0.08);
+    color: #fff;
+  }
+
+  .hk-space-root[data-light-stage] .sp-sidechat-hbtn,
+  .hk-space-root[data-appearance="light"] .sp-sidechat-hbtn {
+    border-color: rgba(29, 27, 25, 0.14);
+    color: rgba(29, 27, 25, 0.68);
+  }
+
+  .hk-space-root[data-light-stage] .sp-sidechat-hbtn:hover,
+  .hk-space-root[data-appearance="light"] .sp-sidechat-hbtn:hover {
+    background: rgba(29, 27, 25, 0.06);
+    color: #1D1B19;
+  }
+
+  .hk-space-root.is-chat-summoned:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-omni-dock .sp-omni-bar {
+    width: 100%;
+    max-width: 100%;
+    margin: 0;
+    gap: 6px;
+    padding: 8px 10px;
+    flex-wrap: nowrap;
+  }
+
+  .hk-space-root.is-chat-summoned:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-omni-dock .sp-omni-presence,
+  .hk-space-root.is-chat-summoned:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-omni-dock .sp-omni-topic-chip {
+    display: none !important;
+  }
+
+  .hk-space-root.is-chat-summoned:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-omni-dock .sp-omni-left {
+    flex: 0 0 auto;
+    gap: 0;
+  }
+
+  .hk-space-root.is-chat-summoned:not([data-posture="desk"]):not([data-posture="talk"]):not([data-posture="workshop"]):not(.is-workshop-overlay-open) .sp-omni-dock .sp-omni-idle-hint {
+    text-shadow: none;
+    margin: 0 0 6px;
+    padding: 0 4px;
+    text-align: left;
+  }
+}

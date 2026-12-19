@@ -18,9 +18,9 @@ from zoneinfo import ZoneInfo
 
 import asyncpg
 
-from . import domains, transcript_clean
+from . import domains, mail_projection, transcript_clean
 from .brain import llm as brain_llm
-from .seal import Sealer
+from .seal import Sealer, open_if_sealed as _safe_open
 
 log = logging.getLogger("hakoniwa.review_analysis")
 
@@ -108,15 +108,6 @@ def resolve_session_title_and_summary(
         if cand and not cand.startswith("其中 ") and "听声音不是人在说话" not in cand:
             summary = transcript_clean.own_voice(cand)[:200]
     return title, summary
-
-
-def _safe_open(sealer: Sealer, val: str | None) -> str:
-    if not val:
-        return ""
-    try:
-        return sealer.open(val) or ""
-    except Exception:  # noqa: BLE001
-        return ""
 
 
 def _clean_mentor_text(raw: str) -> str:
@@ -368,12 +359,7 @@ async def load_counterparty_context(
         }
 
     if can_mail:
-        mail_rows = await conn.fetch(
-            """SELECT message_id, received_at, sender, summary, action
-               FROM mail_info
-               ORDER BY received_at DESC
-               LIMIT 60"""
-        )
+        mail_rows = await mail_projection.fetch_recent_mail_info_for_review(conn, limit=60)
         for mr in mail_rows:
             sender = _safe_open(sealer, mr["sender"])
             summary = _safe_open(sealer, mr["summary"])
@@ -1202,7 +1188,7 @@ async def _call_session_llm_analysis(
         + (f"{cross_context_block.strip()}\n\n" if cross_context_block and cross_context_block.strip() else "")
         + f"【过往历史核对底册】\n{hist_block}\n\n"
         f"【他已经认识的人（名字/别名）】\n{known_people_block}\n"
-        "people_increments 里如果是这些人，person_name 用这里的名字；转写同音错字（如「张姐」「章姐」）按同一人处理。\n\n"
+        "people_increments 里如果是这些人，person_name 用这里的名字；转写同音错字（如「魏姐」「薇姐」）按同一人处理。\n\n"
         + (f"【这一场里听错的词（听写 → 应为）】\n{fix_block}\n"
            "理解内容、写标题和结论时按右边的来，并优先用准确的 `turn_idx` 定位对应行。\n\n" if fix_block else "")
         + "【本场对话剧本】\n" + "\n".join(script_lines) + "\n\n"
@@ -1235,7 +1221,6 @@ async def _call_session_llm_analysis(
         "}"
     )
 
-    # R1-2：改走流式通道（on_text=_stream_noop），彻底消除长对话超过 100 秒被网关静默掐断的问题
     review_model = cfg.review_model()
     client = brain_llm.LLM(cfg, transport=llm_transport, timeout=ANALYSIS_TIMEOUT_S, purpose="review.analyze")
     try:
@@ -1245,7 +1230,6 @@ async def _call_session_llm_analysis(
             [{"role": "user", "content": user_prompt}],
             [],
             max_tokens=ANALYSIS_MAX_TOKENS,
-            on_text=transcript_clean._stream_noop,
         )
         parsed = transcript_clean._extract_json_object(reply.text)
         parsed["_model"] = str(review_model)
@@ -1275,7 +1259,7 @@ def _build_deterministic_mentor_critique(
     expense_jpy: int,
 ) -> dict[str, str]:
     """未跑大模型点评时的纯客观事实摘要：只报实测数字，不套写死说教模板。"""
-    del on_d, is_today, expense_jpy
+    del on_d, is_today, expense_jpy, carryovers
     facts: list[str] = []
     if events:
         facts.append(f"日程 {len(events)} 项")
@@ -1290,8 +1274,6 @@ def _build_deterministic_mentor_critique(
     substantive_cnt = sum(1 for s in sessions if s["session_kind"] != "noise")
     if substantive_cnt:
         facts.append(f"录音 {substantive_cnt} 场")
-    if carryovers:
-        facts.append(f"顺延未结 {len(carryovers)} 项")
     if unapplied_promise_count:
         facts.append(f"待记承诺 {unapplied_promise_count} 条")
     headline = " · ".join(facts) if facts else "暂无足够轨迹记录"
@@ -1310,12 +1292,12 @@ async def _call_daily_mentor_llm(
         return None
 
     system_prompt = (
-        "你是箱庭里的助手，当前处于「复盘·清醒导师模式」。\n"
+        "你是箱庭里的虹夏，当前处于「复盘·清醒参谋模式」。\n"
         "原则：\n"
-        "1. 真实、清醒、直接，不敷衍、不堆砌空泛客套。\n"
+        "1. 真实、清醒、温和直接，不敷衍、不说教、不制造愧疚感。\n"
         "2. 只能引用下方 JSON 给出的真实测量数字与事实（含 Mac 具体应用、代码交付标题、足迹、当天聊天与日记）；值为「没同步」「没测」「没记账」的指标绝不编造数字。\n"
-        "3. 对照计划日程、真实投入软件、交付产出、录音对话、花销与拖延项，点出最核心的反差或推进亮点，并给出一条具体可执行的明日校准建议。\n"
-        "4. 只输出 JSON：{\"headline\": \"主判断\", \"body\": \"具体事实与反差分析\", \"calibration\": \"明日具体校准建议\"}"
+        "3. 对照计划日程、真实投入软件、交付产出、录音对话与花销，点出推进亮点或最核心的一处反差，并给出一条具体轻量、明天就能起步的建议。\n"
+        "4. 只输出 JSON：{\"headline\": \"主判断\", \"body\": \"具体事实与反差分析\", \"calibration\": \"明日具体起步建议\"}"
     )
     client = brain_llm.LLM(cfg, transport=llm_transport, timeout=90.0, purpose="review.mentor")
     try:
@@ -1325,7 +1307,6 @@ async def _call_daily_mentor_llm(
             [{"role": "user", "content": json.dumps(facts_payload, ensure_ascii=False)}],
             [],
             max_tokens=4096,
-            on_text=transcript_clean._stream_noop,
         )
         obj = transcript_clean._extract_json_object(reply.text)
         headline = _clean_mentor_text(str(obj.get("headline") or ""))[:300]

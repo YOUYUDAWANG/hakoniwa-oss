@@ -45,7 +45,7 @@ async def test_register_needs_a_one_time_invite_then_login_works(pool, clean, se
     code = await invite(settings)
     h = {"Origin": ORIGIN}
     with TestClient(app) as tc:
-        assert tc.get("/api/auth/state").json() == {"logged_in": False, "device": None, "has_passkeys": False}
+        assert tc.get("/api/auth/state").json() == {"logged_in": False, "device": None, "has_passkeys": False, "oidc_enabled": False}
         assert tc.post("/api/auth/register/options", json={}, headers=h).status_code == 400  # 没邀请码
         assert tc.post("/api/auth/register/options", json={"invite": "AAAA-BBBB"}, headers=h).status_code == 400
         assert tc.post("/api/auth/register/options", json={"invite": code}).status_code == 403  # 没有 Origin：跨站
@@ -106,3 +106,28 @@ async def test_device_list_marks_this_device_and_ones_bound_to_the_old_domain(po
     assert rows[old]["stale"] and not rows[old]["this_device"]
     assert rows[new]["this_device"] and not rows[new]["stale"]
     assert not any(r["this_device"] for r in await store.list(None))
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_session_owner_throttles_last_seen_writes_and_clears_on_logout(pool, clean, settings):
+    """回归（2026-11-28）：60 秒内重复校验走只读 SELECT，不在 sessions 同一行上反复抢写锁；logout 后立刻失效。"""
+    store = passkeys.Passkeys(pool, settings)
+    async with pool.acquire() as c:
+        await c.execute("TRUNCATE passkeys, invites, auth_challenges, sessions RESTART IDENTITY CASCADE")
+        pid = await c.fetchval("INSERT INTO passkeys(credential_id, public_key, name) VALUES ('\\x09', '\\x09', 'Mac') RETURNING id")
+        token = await store._new_session(c, pid, "test")
+        await c.execute("UPDATE sessions SET last_seen = now() - interval '10 minutes', expires_at = now() + interval '5 days' WHERE token_hash = $1", passkeys._hash(token))
+        exp_before = await c.fetchval("SELECT expires_at FROM sessions WHERE token_hash = $1", passkeys._hash(token))
+    first = await store.session_owner(token)
+    assert first and first["name"] == "Mac"
+    async with pool.acquire() as c:
+        row1 = await c.fetchrow("SELECT last_seen, expires_at FROM sessions WHERE token_hash = $1", passkeys._hash(token))
+        t1, exp_after = row1["last_seen"], row1["expires_at"]
+    assert exp_after > exp_before, "活跃会话触碰后应自动滑窗顺延过期时间，避免 30 天强踢重登"
+    second = await store.session_owner(token)
+    assert second and second["name"] == "Mac"
+    async with pool.acquire() as c:
+        t2 = await c.fetchval("SELECT last_seen FROM sessions WHERE token_hash = $1", passkeys._hash(token))
+    assert t2 == t1, "节流窗口内不应再次 UPDATE sessions.last_seen"
+    await store.logout(token)
+    assert await store.session_owner(token) is None

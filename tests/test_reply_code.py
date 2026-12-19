@@ -22,9 +22,9 @@ def test_code_blocks_and_inline_code_survive_the_cleanup():
     assert nijika_bridge.public_reply(CODE) == CODE
 
 
-def test_prose_jargon_is_still_cleaned_but_code_next_to_it_is_kept():
+def test_public_reply_preserves_prose_and_code():
     text = CODE + "\n\n顺便：我查了 butler_runs 表里的记录，看了 ~/notebook/handoff.md。"
     out = nijika_bridge.public_reply(text)
     assert "def is_palindrome(s: str) -> bool:\n    cleaned = [c.lower() for c in s if not c.isspace()]" in out
     assert "`is_palindrome(\"A man a plan\")`" in out
-    assert "butler_runs" not in out and "~/notebook" not in out
+    assert out == text

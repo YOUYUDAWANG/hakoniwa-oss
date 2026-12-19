@@ -63,7 +63,7 @@ def test_extract_public_price_supports_jsonld_meta_and_itemprop():
         {"@type": "WebPage", "name": "商品页"},
         {
           "@type": "Product",
-          "name": "example_band 吉他背带",
+          "name": "Bocchi 吉他背带",
           "offers": {
             "@type": "AggregateOffer",
             "lowPrice": "4,380",
@@ -145,7 +145,7 @@ async def test_wish_radar_hit_idempotency_silent_above_gated_and_ssrf(pool, clea
             sealer,
             slug="vinyl-limited",
             kind="radar",
-            title="示例乐队黑胶限定盘",
+            title="结束乐队黑胶限定盘",
             target_price=6000,
             currency="JPY",
             status="watching",
@@ -156,7 +156,7 @@ async def test_wish_radar_hit_idempotency_silent_above_gated_and_ssrf(pool, clea
             sealer,
             slug="ticket-zepp",
             kind="radar",
-            title="示例街区演出周边毛巾",
+            title="下北泽演出周边毛巾",
             target_price=3000,
             currency="JPY",
             status="watching",
@@ -202,7 +202,7 @@ async def test_wish_radar_hit_idempotency_silent_above_gated_and_ssrf(pool, clea
         if host == "rebind.public-looking.org":
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.42", port or 443))]
         if host.endswith(".example.com"):
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.10", port or 443))]
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.1", port or 443))]
         return real_getaddrinfo(host, port, *args, **kwargs)
 
     monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
@@ -474,7 +474,7 @@ async def test_companion_pulse_and_schedule_undo_contract_and_permissions(pool, 
             "date": tomorrow_str,
             "time": "14:00",
             "end": "15:30",
-            "location": "示例大学 A 号楼",
+            "location": "早稻田 63 号馆",
         })
         sched_msg, sched_undo, sched_exec = await actions.execute(conn, env, sched_action, owner_who, ref="sched-1", said=True)
         local_item_id = await butler_items.create(
@@ -519,17 +519,17 @@ async def test_companion_pulse_and_schedule_undo_contract_and_permissions(pool, 
             ext_end,
         )
 
-        # 5b. 写入助手心事（Sealer 密文存储 + 含残留 #编号，验证解密为明文且脱掉黑话）
-        cid = await heart.add(conn, sealer, "self", "thought:late-rain", "东京降温了 ", "天气变化")
+        # 5b. 写入虹夏心事（Sealer 密文存储 + 含残留 #编号，验证解密为明文且脱掉黑话）
+        cid = await heart.add(conn, sealer, "self", "thought:late-rain", "东京降温了 ref", "天气变化")
         assert cid is not None
         await conn.execute(
             """UPDATE concerns
                SET view = $2, question = $3, to_say = $4, status = 'open', updated_at = now()
                WHERE id = $1""",
             cid,
-            sealer.seal("这两天夜里降温快，参考  记得早点休息"),
+            sealer.seal("这两天夜里降温快，参考 ref 记得早点休息"),
             sealer.seal("明天出门要不要带把折叠伞？"),
-            sealer.seal("明天下午去 A 号楼前记得添件外套"),
+            sealer.seal("明天下午去 63 号馆前记得添件外套"),
         )
         # 非 self 且非 thought:* 的普通心事不应混入 nijika_thoughts
         await heart.add(conn, sealer, "inventory", "inv:disk", "磁盘巡检正常", "")
@@ -573,15 +573,18 @@ async def test_companion_pulse_and_schedule_undo_contract_and_permissions(pool, 
 
         viewer_token = await viewer.create(conn, "nijika-pulse", days=7)
 
-    # 校验 Hibi 全部 54 类 Apple Health 指标在目录中均有无下划线的优雅中文命名与分组
+    # 校验 Hibi 全部 Apple Health 指标在目录中均有无下划线的优雅中文命名与分组（随表扩充，不少于原 54 类）
+    # 规范中文名 kind_zh 必须落入 6 大核心分类；raw_key 短别名（如 1da700a9 新增键）若未单设映射则允许落入「其他体征」兜底组
+    core_cats = ("睡眠与恢复", "心肺与体征", "日常活动", "身体与代谢", "身心与环境", "健康提醒")
     distinct_hibi_kinds = {kind_zh for kind_zh, _ in connectors.APPLE_METRIC_MAP.values()}
-    assert len(distinct_hibi_kinds) == 54
+    assert len(distinct_hibi_kinds) >= 54
     for raw_key, (kind_zh, unit_default) in connectors.APPLE_METRIC_MAP.items():
         for probe_key in (raw_key, kind_zh):
             metric_slug, label_zh, cat_zh, resolved_unit, _ = living_desk.resolve_health_metric_meta(probe_key, unit_default)
             assert metric_slug
             assert label_zh and "_" not in label_zh
-            assert cat_zh in ("睡眠与恢复", "心肺与体征", "日常活动", "身体与代谢", "身心与环境", "健康提醒")
+            allowed_cats = core_cats if probe_key == kind_zh else (*core_cats, "其他体征")
+            assert cat_zh in allowed_cats
             assert resolved_unit or metric_slug == "bmi"
 
     # 5e. Owner 与只读 Viewer 访问 GET /api/space/companion_pulse，Viewer 访问 POST /api/space/schedule/undo 被 403 拦截
@@ -595,7 +598,7 @@ async def test_companion_pulse_and_schedule_undo_contract_and_permissions(pool, 
         sched_list = data["upcoming_schedule"]
         assert len(sched_list) == 2
         assert sched_list[0]["title"] == "和导师讨论毕业论文大纲"
-        assert sched_list[0]["location"] == "示例大学 A 号楼"
+        assert sched_list[0]["location"] == "早稻田 63 号馆"
         assert sched_list[0]["is_local"] is True
         assert sched_list[0]["undo_item_id"] == local_item_id
         assert sched_list[1]["title"] == "研究室例会"
@@ -611,7 +614,7 @@ async def test_companion_pulse_and_schedule_undo_contract_and_permissions(pool, 
         assert "东京降温了" in t_item["title"] and "enc:v1:" not in t_item["title"]
         assert "夜里降温快" in t_item["view"] and "enc:v1:" not in t_item["view"]
         assert t_item["question"] == "明天出门要不要带把折叠伞？"
-        assert t_item["to_say"] == "明天下午去 A 号楼前记得添件外套"
+        assert t_item["to_say"] == "明天下午去 63 号馆前记得添件外套"
 
         # 校验 hit_wishes：只含 hit 状态且契约字段齐全
         wishes = data["hit_wishes"]
@@ -792,3 +795,246 @@ async def test_edge_cases_currency_mismatch_t_record_rewrite_and_double_undo(poo
         with pytest.raises(butler_items.ItemError):
             await living_desk.undo_local_schedule_item(conn, env, s_card_id, who="user")
 
+
+
+# ---------- 7. Wave 7：预算拆分与空闲借用；每次检查的真实状态与观察价格落盘 ----------
+
+
+def _wish_plan_cases():
+    """(说明, 正常公开链接数, 失败重试链接数, 预算, 期望的两类名额)。"""
+    return [
+        ("10 条永远打不开 + 5 条公开好价，预算 10：好价不被堵在后面", 5, 10, 10, (5, 5)),
+        ("5 条刚恢复的店、预算 5、没有别的公开链接：全部重查", 0, 5, 5, (0, 5)),
+        ("5 条恢复的店 + 2 条公开，预算 5：公开用不完的名额借给重试", 2, 5, 5, (2, 3)),
+        ("只有公开链接：不浪费名额", 20, 0, 10, (10, 0)),
+        ("只有失败链接：不浪费名额", 0, 20, 10, (0, 10)),
+        ("两边都很多：对半", 20, 20, 10, (5, 5)),
+        ("失败类只有 1 条：剩下的给公开", 20, 1, 10, (9, 1)),
+        ("公开类只有 1 条：剩下的给重试", 1, 20, 10, (1, 9)),
+        ("预算 1 且两边都有：唯一名额给公开类（5,5,1）", 5, 5, 1, (1, 0)),
+        ("预算 1 且两边各 1：唯一名额给公开类（1,1,1）", 1, 1, 1, (1, 0)),
+        ("预算 1 只有公开：给公开（5,0,1）", 5, 0, 1, (1, 0)),
+        ("预算 1 只有重试：借给重试（0,5,1）", 0, 5, 1, (0, 1)),
+        ("奇数预算 3 且两边都多：余数给公开类（10,10,3）", 10, 10, 3, (2, 1)),
+        ("偶数预算 2 且两边都多：对半（10,10,2）", 10, 10, 2, (1, 1)),
+        ("预算为 0：都不分配（5,5,0）", 5, 5, 0, (0, 0)),
+    ]
+
+
+@pytest.mark.parametrize("label,n_healthy,n_retry,budget,want", _wish_plan_cases())
+def test_wish_radar_budget_reserves_a_floor_and_lends_the_rest(label, n_healthy, n_retry, budget, want):
+    assert wish_radar._plan_budget(n_healthy, n_retry, budget) == want, label
+
+
+async def _wish_state(conn, wish_id: int) -> dict:
+    r = await conn.fetchrow(
+        "SELECT status, last_checked_at, last_attempt_at, last_check_status, last_observed_price, last_observed_currency FROM wishes WHERE id = $1",
+        wish_id,
+    )
+    return dict(r)
+
+
+async def _add_wish(conn, sealer, slug: str, url: str, *, target: int = 1000) -> dict:
+    return await living_desk.upsert_wish(
+        conn, sealer, slug=f"w7-{slug}", kind="radar", title=f"巡检查例 {slug}", target_price=target,
+        currency="JPY", status="watching", url=url,
+    )
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_wish_radar_stuck_links_do_not_starve_public_ones(pool, clean, settings, monkeypatch):
+    """Wave 6 场景一：10 条永远打不开的链接排在队头，后面 5 条公开链接的好价必须抓得到。
+
+    第一拍时这些链接都还没查过，系统无从知道哪些打不开：所以第一拍只能如实地试，查到打不开的就记下来。
+    从第二拍起，这 10 条已经是"已知打不开"的，它们最多占一半名额，另一半一定留给还没轮到的公开链接。
+    改动之前它们永远排在队头，好价永远轮不到。
+    """
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    env = actions.Env(sealer=sealer, nenrin=None, loop=None, today=date(2026, 12, 5))
+    stuck = [f"https://gated.example.com/items/{n}" for n in range(10)]
+    public = [f"https://shop.example.com/items/good{n}" for n in range(5)]
+    seen: list[str] = []
+
+    def fetcher(url: str):
+        seen.append(url)
+        if "gated.example.com" in url:
+            return (403, "<html><body>403 Forbidden</body></html>")
+        return (200, '<meta property="product:price:amount" content="800"><meta property="product:price:currency" content="JPY">')
+
+    async with pool.acquire() as conn:
+        stuck_ids = [(await _add_wish(conn, sealer, f"stuck{n}", u))["id"] for n, u in enumerate(stuck)]
+        public_ids = [(await _add_wish(conn, sealer, f"good{n}", u))["id"] for n, u in enumerate(public)]
+
+        # 第一拍：全是没查过的链接，按顺序先试了前 10 条，恰好都是打不开的。好价这一拍还没轮到。
+        first = await wish_radar.check_due_wishes(conn, env, limit=10, fetcher=fetcher)
+        assert first["hit"] == 0 and first["skipped_gated"] == 10
+        for wid in stuck_ids:
+            st = await _wish_state(conn, wid)
+            assert st["last_check_status"] == "gated" and st["last_attempt_at"] is not None   # 如实记下"试过、打不开"
+        for wid in public_ids:
+            assert (await _wish_state(conn, wid))["last_attempt_at"] is None                 # 没轮到的不写成"检查过"
+
+        # 第二拍：已知打不开的 10 条最多占一半名额，另外 5 个名额给还没查过的公开链接 —— 5 条好价全部抓到
+        seen.clear()
+        second = await wish_radar.check_due_wishes(conn, env, limit=10, fetcher=fetcher)
+        assert second["hit"] == 5, f"第二拍抓到 {second['hit']} 条好价"
+        assert second["skipped_gated"] == 5                                                  # 另一半名额重试了 5 条打不开的
+        assert len(seen) == 10
+        assert sum("shop.example.com" in u for u in seen) == 5
+        for wid in public_ids:
+            st = await _wish_state(conn, wid)
+            assert st["status"] == "hit" and st["last_check_status"] == "hit"
+            assert float(st["last_observed_price"]) == 800
+
+        # 好价命中后就不再巡检：剩下的一半名额全部用来重试，打不开的链接照旧如实记录
+        seen.clear()
+        third = await wish_radar.check_due_wishes(conn, env, limit=10, fetcher=fetcher)
+        assert third["hit"] == 0 and third["skipped_gated"] == 10
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_wish_radar_recovered_shop_gets_rechecked_on_the_same_tick(pool, clean, settings, monkeypatch):
+    """Wave 6 场景二：打不开的店只在下一拍恢复、而且只有那一拍有好价，预算只有 5 —— 5 条都要查到。"""
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    env = actions.Env(sealer=sealer, nenrin=None, loop=None, today=date(2026, 12, 5))
+    urls = [f"https://turnstile.example.com/items/rec{n}" for n in range(5)]
+    open_now = {"on": False}
+    seen: list[str] = []
+
+    def fetcher(url: str):
+        seen.append(url)
+        if not open_now["on"]:
+            return (200, '<html><head><title>Just a moment...</title></head><body><div class="cf-turnstile"></div></body></html>')
+        return (200, '<script type="application/ld+json">{"@type":"Product","offers":{"price":"900","priceCurrency":"JPY"}}</script>')
+
+    async with pool.acquire() as conn:
+        ids = [(await _add_wish(conn, sealer, f"rec{n}", u))["id"] for n, u in enumerate(urls)]
+
+        # 第一拍：店还打不开，5 条全部记成被门禁挡住
+        first = await wish_radar.check_due_wishes(conn, env, limit=5, fetcher=fetcher)
+        assert first["skipped_gated"] == 5 and len(seen) == 5
+        for wid in ids:
+            assert (await _wish_state(conn, wid))["last_check_status"] == "gated"
+
+        # 下一拍：店恢复了。没有别的公开链接，5 个名额全部用来重查这 5 条
+        seen.clear()
+        open_now["on"] = True
+        second = await wish_radar.check_due_wishes(conn, env, limit=5, fetcher=fetcher)
+        assert second["hit"] == 5, f"恢复的那一拍只抓到 {second['hit']} 条"
+        assert len(seen) == 5
+        for wid in ids:
+            st = await _wish_state(conn, wid)
+            assert st["status"] == "hit" and float(st["last_observed_price"]) == 900
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_wish_radar_every_outcome_is_recorded_truthfully(pool, clean, settings, monkeypatch):
+    """高于心理价、缺价格、币种不符、报错、被拦下：都写下真实的尝试时间和状态，看到的价格留着。"""
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    env = actions.Env(sealer=sealer, nenrin=None, loop=None, today=date(2026, 12, 5))
+
+    def fetcher(url: str):
+        if url.endswith("/high"):
+            return (200, '<meta property="product:price:amount" content="5200"><meta property="product:price:currency" content="JPY">')
+        if url.endswith("/noprice"):
+            return (200, "<html><body><h1>商品介绍</h1></body></html>")
+        if url.endswith("/usd"):
+            return (200, '<meta property="og:price:amount" content="45.00"><meta property="og:price:currency" content="USD">')
+        if url.endswith("/broken"):
+            return (503, "Service Temporarily Unavailable")
+        raise AssertionError(f"不应访问的 URL：{url}")
+
+    async with pool.acquire() as conn:
+        w_high = (await _add_wish(conn, sealer, "high", "https://shop.example.com/items/high"))["id"]
+        w_noprice = (await _add_wish(conn, sealer, "noprice", "https://shop.example.com/items/noprice"))["id"]
+        w_usd = (await _add_wish(conn, sealer, "usd", "https://shop.example.com/items/usd"))["id"]
+        w_broken = (await _add_wish(conn, sealer, "broken", "https://shop.example.com/items/broken"))["id"]
+        w_blocked = (await _add_wish(conn, sealer, "blocked", "http://169.254.169.254/latest/meta-data/"))["id"]
+        res = await wish_radar.check_due_wishes(conn, env, limit=10, fetcher=fetcher)
+
+        assert res["above_target"] == 1
+        assert res["skipped_no_price"] == 1
+        assert res["skipped_currency_mismatch"] == 1
+        assert res["skipped_gated"] == 1          # 503：服务端出错，按现有分类算被门禁挡住
+        assert res["skipped_ssrf"] == 1
+        assert res["errors"] == 0
+        assert res["hit"] == 0
+
+        high = await _wish_state(conn, w_high)
+        assert high["last_check_status"] == "above_target"
+        assert float(high["last_observed_price"]) == 5200 and high["last_observed_currency"] == "JPY"   # 价格接近的轨迹留着
+        assert high["status"] == "watching" and high["last_checked_at"] is not None
+
+        noprice = await _wish_state(conn, w_noprice)
+        assert noprice["last_check_status"] == "no_price" and noprice["last_observed_price"] is None   # 没看到价格就不编
+        assert noprice["last_checked_at"] is not None
+
+        usd = await _wish_state(conn, w_usd)
+        assert usd["last_check_status"] == "currency_mismatch"
+        assert float(usd["last_observed_price"]) == 45 and usd["last_observed_currency"] == "USD"       # 连同它自己的币种记下
+
+        broken = await _wish_state(conn, w_broken)
+        assert broken["last_check_status"] == "gated" and broken["last_attempt_at"] is not None
+
+        blocked = await _wish_state(conn, w_blocked)
+        assert blocked["last_check_status"] == "ssrf_blocked" and blocked["last_attempt_at"] is not None
+
+        # 没有任何一条变成命中，也没有发出任何提醒卡
+        for w in (w_high, w_noprice, w_usd, w_broken, w_blocked):
+            assert (await _wish_state(conn, w))["status"] == "watching"
+        assert await butler_items.pending(conn, sealer, env.today) == []
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_wish_radar_price_keeps_the_latest_real_observation(pool, clean, settings, monkeypatch):
+    """价格先高后降：留的是最近一次真实看到的价。之后一次打不开，旧价格不会被清掉，也不会被当成新的。"""
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    env = actions.Env(sealer=sealer, nenrin=None, loop=None, today=date(2026, 12, 5))
+    price = {"now": "4800"}
+
+    def fetcher(url: str):
+        return (200, f'<meta property="product:price:amount" content="{price["now"]}"><meta property="product:price:currency" content="JPY">')
+
+    async with pool.acquire() as conn:
+        wid = (await _add_wish(conn, sealer, "trend", "https://shop.example.com/items/trend"))["id"]
+        await wish_radar.check_due_wishes(conn, env, limit=1, fetcher=fetcher)
+        assert float((await _wish_state(conn, wid))["last_observed_price"]) == 4800
+        price["now"] = "3100"
+        await wish_radar.check_due_wishes(conn, env, limit=1, fetcher=fetcher)
+        st = await _wish_state(conn, wid)
+        assert float(st["last_observed_price"]) == 3100 and st["last_check_status"] == "above_target"
+
+        # 之后一次打不开（403 门禁）：记录 gated 状态，但不清空也不覆盖上次真实观测到的 3100
+        def gated_fetcher(url: str):
+            return (403, "<html><body>403 Forbidden</body></html>")
+
+        await wish_radar.check_due_wishes(conn, env, limit=1, fetcher=gated_fetcher)
+        st_gated = await _wish_state(conn, wid)
+        assert st_gated["last_check_status"] == "gated"
+        assert float(st_gated["last_observed_price"]) == 3100
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_wish_radar_limit_one_checks_public_before_known_stuck(pool, clean, settings, monkeypatch):
+    """回归（R2）：预算只有 limit=1 时，已知打不开（gated）的链接绝不能再次独占队头饿死未查公开链接。"""
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    env = actions.Env(sealer=sealer, nenrin=None, loop=None, today=date(2026, 12, 5))
+    seen: list[str] = []
+
+    def fetcher(url: str):
+        seen.append(url)
+        if "stuck-one" in url:
+            return (403, "<html><body>403 Forbidden</body></html>")
+        return (200, '<meta property="product:price:amount" content="800"><meta property="product:price:currency" content="JPY">')
+
+    async with pool.acquire() as conn:
+        stuck_id = (await _add_wish(conn, sealer, "stuck-one", "https://gated.example.com/items/stuck-one"))["id"]
+        pub_id = (await _add_wish(conn, sealer, "pub-one", "https://shop.example.com/items/pub-one"))["id"]
+        # 模拟第一拍已经查过 stuck_id 并记成 gated
+        await wish_radar._record_check(conn, stuck_id, wish_radar.CHECK_GATED)
+
+        res = await wish_radar.check_due_wishes(conn, env, limit=1, fetcher=fetcher)
+        assert res["hit"] == 1
+        assert seen == ["https://shop.example.com/items/pub-one"]
+        assert (await _wish_state(conn, pub_id))["status"] == "hit"
+        assert (await _wish_state(conn, stuck_id))["status"] == "watching"

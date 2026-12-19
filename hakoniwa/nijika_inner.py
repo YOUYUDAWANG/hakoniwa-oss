@@ -1,18 +1,19 @@
-"""助手自己的内心（2026-11-22）：这会儿的心情、她自己的日记、她对他这个人的看法。
+"""小夏自己的内心（2026-11-22，V8 解放独立观点主位）：这会儿的心情、她自己的日记、她的长期看法与开放疑问。
 
-起因：需求说明外部代理「非常懂我」，而助手同一晚只会记录和提问。对照外部代理的做法（alice-self 的 inner / self_layer）：
-她有随时间积累的心情、日记和对人的看法，每一轮都带在身上；助手只有替他盯的事（挂念），没有她自己。
-这里是她自己的那一份：她用工具 hakoniwa_nijika_inner 写，箱庭在他说心里话的那一轮（context_builder 的 heart）附给她。
-和画像（portrait）的分工：画像是他确认过的事实；这里的 view 是她自己的判断，可以和他对自己的说法不一样，不用他点头。
+起因：预期爱丽丝「非常懂我」，而虹夏同一晚只会记录和提问。对照爱丽丝的做法（alice-self 的 inner / self_layer）：
+她有随时间积累的心情、日记和独立看法，每一轮都带在身上。
+这里是他/审美/技术/创作/世界都可承载的自我层：她用工具 hakoniwa_nijika_inner 显式写入，箱庭在对话里附给她。
+和画像（portrait）的分工：画像是他确认过的事实；这里的 view 是小夏自己的独立判断、审美转向与开放疑问（含 1 句适用/失效边界 scope_condition），可以和他的偏好不同，不用他点头；但晋升与退役必须由模型/Agent 核对多日证据与实测结果后显式调用，严禁外围脚本自动替她盖章写入。
 """
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import asyncpg
 
-from . import growth
+from . import daytalk, growth
 from .seal import Sealer
 
 KINDS = ("feel", "diary", "view")
@@ -36,19 +37,38 @@ async def write(conn: asyncpg.Connection, sealer: Sealer, kind: str, text: str, 
     if kind not in KINDS:
         return {"ok": False, "error": "kind 只能是 feel、diary 或 view"}
     if not body:
+        if kind == "feel":
+            async with conn.transaction():
+                await conn.execute("SELECT pg_advisory_xact_lock(hashtext('nijika_inner:feel'))")
+                await conn.execute("UPDATE nijika_inner SET active=false WHERE kind='feel' AND active")
+            return {"ok": True, "cleared": True, "kind": "feel"}
         return {"ok": False, "error": "要写内容"}
     if len(body) > MAX_BODY:
         return {"ok": False, "error": f"太长了，最多 {MAX_BODY} 字"}
     if kind == "view" and not about:
-        return {"ok": False, "error": "看法要写 about：是关于他的哪一面（几个字，比如「对自己太狠」）；同一个 about 再写就是更新"}
+        return {"ok": False, "error": "看法要写 about：主题标签（几个字，比如「极繁排版」「声学节拍」「对自己」）；同一个 about 再写就是更新"}
+    prev_claim: str | None = None
     async with conn.transaction():
-        if kind == "view":
+        if kind == "feel":
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext('nijika_inner:feel'))")
+            await conn.execute("UPDATE nijika_inner SET active=false WHERE kind='feel' AND active")
+        elif kind == "view":
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext('nijika_inner:view'))")
+            prev_row = await conn.fetchrow(
+                "SELECT body FROM nijika_inner WHERE kind='view' AND about=$1 AND active ORDER BY created_at DESC LIMIT 1",
+                about,
+            )
+            if prev_row is not None:
+                prev_claim = sealer.open(prev_row["body"])
             await conn.execute("UPDATE nijika_inner SET active=false WHERE kind='view' AND about=$1 AND active", about)
             n = await conn.fetchval("SELECT count(*) FROM nijika_inner WHERE kind='view' AND active")
             if n >= MAX_VIEWS:
                 return {"ok": False, "error": f"在用的看法已经 {MAX_VIEWS} 条了，先用 op='drop' 收掉不再成立的"}
         r = await conn.fetchrow("INSERT INTO nijika_inner(kind, about, body) VALUES ($1, $2, $3) RETURNING *", kind, about, sealer.seal(body))
-    return {"ok": True, "item": _row(sealer, r)}
+    out: dict[str, Any] = {"ok": True, "item": _row(sealer, r)}
+    if prev_claim is not None:
+        out["previous_claim"] = prev_claim
+    return out
 
 
 async def drop(conn: asyncpg.Connection, item_id: int) -> dict[str, Any]:
@@ -65,7 +85,7 @@ async def read(conn: asyncpg.Connection, sealer: Sealer, limit: int = 20) -> dic
 
 
 async def brief(conn: asyncpg.Connection, sealer: Sealer) -> dict[str, Any]:
-    """每轮对话带给她的自我连续性：这会儿的心情、最近两篇日记、她对他的看法。没写过就是空的。"""
+    """每轮对话带给她的自我连续性：这会儿的心情、最近两篇日记、她的长期看法与开放疑问。没写过就是空的。"""
     feel = await conn.fetchrow(
         f"SELECT * FROM nijika_inner WHERE kind='feel' AND active AND created_at > now() - interval '{FEEL_HOURS} hours' ORDER BY created_at DESC LIMIT 1")
     diary = await conn.fetch("SELECT * FROM nijika_inner WHERE kind='diary' AND active ORDER BY created_at DESC LIMIT $1", BRIEF_DIARY)
@@ -85,8 +105,21 @@ async def lookback(conn: asyncpg.Connection, sealer: Sealer, hours: int = 24) ->
     from . import plain_chat
     hours = max(1, min(int(hours or 24), 72))
     rows = await conn.fetch(
-        f"""SELECT id, thread_id, role, parts, created_at FROM chat_messages
-            WHERE created_at > now() - interval '{hours} hours' AND status = 'done' ORDER BY thread_id, id""")
+        f"""SELECT m.id, m.thread_id, m.role, m.parts, m.parent_id, m.created_at,
+                   t.title AS thread_title, t.pin_key, br.request_context, br.origin_message_id,
+                   origin_user.parts AS origin_parts
+            FROM chat_messages m
+            LEFT JOIN chat_threads t ON t.id = m.thread_id
+            LEFT JOIN butler_runs br ON br.id = m.run_id
+            LEFT JOIN chat_messages origin_user
+              ON origin_user.id = br.origin_message_id
+             AND origin_user.thread_id = m.thread_id
+             AND origin_user.role = 'user'
+            WHERE m.created_at > now() - interval '{hours} hours' AND m.status = 'done'
+              AND coalesce(t.created_by, '') = ''
+              AND NOT EXISTS(SELECT 1 FROM persona_cards p WHERE p.thread_id=m.thread_id)
+            ORDER BY m.thread_id, m.id""")
+    rows_by_id = {int(r["id"]): r for r in rows}
     marks = await growth.marks_for(conn, [int(r["id"]) for r in rows if r["role"] == "assistant"])
 
     def text_of(r: asyncpg.Record) -> str:
@@ -96,17 +129,57 @@ async def lookback(conn: asyncpg.Connection, sealer: Sealer, hours: int = 24) ->
             return ""
         return " ".join(str(p.get("text") or "") for p in parts if isinstance(p, dict) and p.get("type") == "text").strip()
 
+    def is_no_observe_row(r: asyncpg.Record) -> bool:
+        raw_rc = r.get("request_context")
+        if not raw_rc:
+            return False
+        try:
+            parsed = json.loads(sealer.open(raw_rc))
+            return isinstance(parsed, dict) and bool(parsed.get("no_observe"))
+        except Exception:  # noqa: BLE001
+            return False
+
+    probe_threads: set[int] = set()
+    no_observe_mids: set[int] = set()
+    for r in rows:
+        if r["thread_title"] and daytalk.is_probe_label(sealer.open(r["thread_title"])):
+            probe_threads.add(int(r["thread_id"]))
+        if is_no_observe_row(r):
+            no_observe_mids.add(int(r["id"]))
+            if r["pin_key"] != "main":
+                probe_threads.add(int(r["thread_id"]))
     pairs: list[dict[str, Any]] = []
     for i, r in enumerate(rows):
-        if r["role"] != "assistant":
+        if int(r["thread_id"]) in probe_threads or int(r["id"]) in no_observe_mids or r["role"] != "assistant":
             continue
         mine = text_of(r)
         if not mine:
             continue
         prev = rows[i - 1] if i and rows[i - 1]["thread_id"] == r["thread_id"] else None
         nxt = rows[i + 1] if i + 1 < len(rows) and rows[i + 1]["thread_id"] == r["thread_id"] else None
-        his = text_of(nxt) if nxt is not None and nxt["role"] == "user" else ""
-        if his.startswith("【验收】"):
+        origin_his = text_of({"parts": r["origin_parts"]}) if r["role"] == "assistant" and r["origin_parts"] else ""
+        if not origin_his and r["role"] == "assistant":
+            try:
+                parts = plain_chat._parts(sealer, r["parts"])
+            except Exception:  # noqa: BLE001
+                parts = []
+            reply_id = next(
+                (int(p["message_id"]) for p in parts if isinstance(p, dict)
+                 and p.get("type") == "reply_to" and str(p.get("message_id") or "").isdigit()),
+                None,
+            )
+            replied = rows_by_id.get(reply_id) if reply_id is not None else None
+            if replied is not None and replied["role"] == "user":
+                origin_his = text_of(replied)
+            elif reply_id is not None:
+                raw_replied = await conn.fetchval(
+                    "SELECT parts FROM chat_messages WHERE id=$1 AND thread_id=$2 AND role='user'",
+                    reply_id, int(r["thread_id"]),
+                )
+                if raw_replied:
+                    origin_his = text_of({"parts": raw_replied})
+        his = origin_his or (text_of(nxt) if nxt is not None and nxt["role"] == "user" else "")
+        if daytalk.is_probe(his) or (prev is not None and prev["role"] == "user" and daytalk.is_probe(text_of(prev))):
             continue
         pairs.append({
             "message_id": int(r["id"]),
@@ -127,12 +200,16 @@ async def lookback(conn: asyncpg.Connection, sealer: Sealer, hours: int = 24) ->
             "held_back": await growth.held_back(conn, sealer, hours=hours),
             # 还有这些要你动手的（细节用 hakoniwa_nijika_growth(op='status') 看）
             "growth": await growth.her_brief(conn, sealer),
-            "how_to_read": "he_replied=false 只说明他没在同一段对话里接着说，可能是睡了；his_mark 是他亲手点的（懂我 / 没懂 / 别发这种）。"
-                           "marks_waiting 里是他点了「没懂」或「别发这种」的句子：读完原话后可以更新自己的 rule:* 习惯笔记（hakoniwa_nijika_growth op='rule'），"
-                           "再用 answer_mark 给一句人话回应他在成长页看得到。已取消每日开口次数硬限制和 20 题考试，由你自己拿捏分寸。"}
+            "how_to_read": "he_replied=false、lapsed 或 by_system 只代表无态度沉默（如睡了或未看），绝不能当成拒绝或立新规矩；his_mark 是他亲手点的（懂我 / 没懂 / 别发这种）。"
+                           "四类信息严格隔离：① feel 为 ≤36h 临时运行态情绪，不升入 view 也不入年轮；② diary 必须写清主语（kumo 的… vs 小夏自己…）；③ 未实现想法或脑洞保留 [未实现草稿] 标签；④ view 可记录小夏自己的审美转向、独立观点与开放疑问（不限于关于他，尽量附 1 句适用/失效边界 scope_condition），仅沉淀跨会话 ≥2 次独立证据或实测印证的持久判断（绝不因单次抱怨建规矩；晋升与淘汰必须由模型/Agent 核对多日证据与实测后显式调用，严禁外围脚本自动替她盖章写入），同 about 更新时核对返回的 previous_claim 保留原有判断范围防单场景窄化，遇确凿反例主动 op='drop' 淘汰。"
+                           "marks_waiting 里是他点了「没懂」或「别发这种」的句子：优先用 answer_mark 的 better_reply 写出当时面对他那句 he_said 你真正该怎么自然接话（具体正反例最管用，少写空泛检讨规矩），"
+                           "text 写一句人话回应他在成长页看得到。已取消每日开口次数硬限制和 20 题考试，由你自己拿捏分寸。"}
 
 
-async def op(st: Any, *, op: str, kind: str = "", text: str = "", about: str = "", item_id: int | None = None, limit: int = 20) -> dict[str, Any]:
+async def op(
+    st: Any, *, op: str, kind: str = "", text: str = "", about: str = "",
+    item_id: int | None = None, limit: int = 20, better_reply: str = "",
+) -> dict[str, Any]:
     act = (op or "").strip().lower()
     async with st.pool.acquire() as conn:
         if act == "read":
@@ -146,7 +223,7 @@ async def op(st: Any, *, op: str, kind: str = "", text: str = "", about: str = "
         if act == "answer_mark":
             if item_id is None:
                 return {"ok": False, "error": "answer_mark 要给 item_id（lookback 里 marks_waiting 的 message_id）"}
-            return await growth.answer_mark(conn, st.sealer, int(item_id), text, pattern=about)
+            return await growth.answer_mark(conn, st.sealer, int(item_id), text, pattern=about, better_reply=better_reply)
         if act == "drop":
             if item_id is None:
                 return {"ok": False, "error": "drop 要给 item_id"}

@@ -17,14 +17,14 @@ from hakoniwa.seal import Sealer, SealError, new_key
 from fakes import FakeNenrin
 
 # 库连接按东京时间（db.create_pool），记录默认日期 CURRENT_DATE 是东京的今天。用机器本地的 date.today() 的话，
-# 在 UTC 的 cloud_server 上（合并上线前的检查在那跑）每天 0 点到 9 点会差一天。
+# 在 UTC 的 OCI 上（合并上线前的检查在那跑）每天 0 点到 9 点会差一天。
 TODAY = datetime.now(ZoneInfo("Asia/Tokyo")).date()
 
 
 def test_seal_roundtrip_and_refuses_without_key():
     s = Sealer(new_key())
-    box = s.seal("和示例联系人约了下周三")
-    assert box.startswith("enc:v1:") and "示例联系人" not in box and s.open(box) == "和示例联系人约了下周三"
+    box = s.seal("和华维约了下周三")
+    assert box.startswith("enc:v1:") and "华维" not in box and s.open(box) == "和华维约了下周三"
     assert s.seal("") == "" and s.open("明文旧数据") == "明文旧数据"
     with pytest.raises(SealError):
         Sealer("").seal("x")
@@ -47,9 +47,9 @@ def test_coerce_rejects_bad_values():
 async def test_sealed_columns_are_ciphertext_in_the_database(pool, clean, settings):
     sealer = Sealer(settings.seal_key.get_secret_value())
     async with pool.acquire() as c:
-        p = await domains.create(c, domains.COLLECTIONS["people"], {"name": "示例联系人", "relation": "合伙人", "contact": "微信 hw-01", "note": "公司代表"}, sealer, "owner:test", "web")
+        p = await domains.create(c, domains.COLLECTIONS["people"], {"name": "华维", "relation": "合伙人", "contact": "微信 hw-01", "note": "公司代表"}, sealer, "owner:test", "web")
         raw = await c.fetchrow("SELECT name, contact, note FROM people WHERE id=$1", p["id"])
-        assert raw["name"] == "示例联系人" and raw["contact"].startswith("enc:v1:") and "hw-01" not in raw["contact"]
+        assert raw["name"] == "华维" and raw["contact"].startswith("enc:v1:") and "hw-01" not in raw["contact"]
         assert p["contact"] == "微信 hw-01"
         with pytest.raises(domains.Invalid):
             await domains.create(c, domains.COLLECTIONS["people"], {"name": "x", "address": "某某路 1 号"}, sealer, "owner:test", "web")  # 没有住址字段
@@ -113,7 +113,7 @@ async def test_api_scopes_and_goal_sync(pool, clean, settings, app):
         tc.post(f"/api/c/goals/{gid}", json={"status": "完成"}, headers=H(writer))
         assert fake.writes[-1]["supersedes"] == 102 and fake.writes[-1]["expected_version"] == 1  # agent 取代的是它自己写的那条，年轮放行
         assert tc.get("/api/c/people", headers=H(butler)).status_code == 200
-        p = tc.post("/api/c/people", json={"name": "示例联系人", "contact": "微信 hw-01"}, headers=H(butler)).json()["item"]
+        p = tc.post("/api/c/people", json={"name": "华维", "contact": "微信 hw-01"}, headers=H(butler)).json()["item"]
         assert tc.post(f"/api/c/people/{p['id']}/delete", json={}, headers=H(writer)).status_code == 403
         assert tc.post(f"/api/c/people/{p['id']}/delete", json={}, headers=H(butler)).json()["ok"]
         today = tc.get("/api/today", headers=H(butler)).json()
@@ -151,3 +151,86 @@ async def test_without_seal_key_sealed_writes_are_refused(pool, clean, settings,
     with TestClient(server.build_app(settings.model_copy(update={"seal_key": SecretStr("")}))) as tc:
         r = tc.post("/api/c/people", json={"name": "某人", "note": "要加密的"}, headers={"Authorization": f"Bearer {butler}"})
     assert r.status_code == 503
+
+
+# ---------- 约定的兑现时刻（迁移 209） ----------
+
+async def _stored(c, pid: int):
+    return await c.fetchrow("SELECT done, completed_at, updated_at FROM promises WHERE id=$1", pid)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_promise_completed_at_follows_done_and_never_backfills(pool, clean, settings):
+    """兑现时刻只在「做到了」从否变成是的那一刻记下；改回去就清掉；本来就是做到的不动。"""
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    P = domains.COLLECTIONS["promises"]
+    async with pool.acquire() as c:
+        who = await domains.create(c, domains.COLLECTIONS["people"], {"name": "华维"}, sealer, "owner:test", "web")
+        base = {"person_id": who["id"], "what": "把相机还给他"}
+
+        # 新建时还没做到：没有兑现时刻
+        p = await domains.create(c, P, base, sealer, "owner:test", "web")
+        assert p["done"] is False and p["completed_at"] is None and (await _stored(c, p["id"]))["completed_at"] is None
+
+        # 没做到 → 做到：记下现在
+        done = await domains.update(c, P, p["id"], {"done": True}, sealer, actor="owner:test")
+        row = await _stored(c, p["id"])
+        assert done["done"] is True and done["completed_at"] is not None
+        assert row["completed_at"] is not None and row["completed_at"] == datetime.fromisoformat(done["completed_at"])
+        first = row["completed_at"]
+
+        # 已经做到，再传一遍做到了：原样保留，不刷成现在
+        again = await domains.update(c, P, p["id"], {"done": True}, sealer, actor="owner:test")
+        assert datetime.fromisoformat(again["completed_at"]) == first
+
+        # 已经做到，只改别的字段：兑现时刻不动
+        edited = await domains.update(c, P, p["id"], {"what": "把相机和镜头都还给他"}, sealer, actor="owner:test")
+        assert datetime.fromisoformat(edited["completed_at"]) == first
+
+        # 做到 → 没做到（点错了要撤销）：兑现时刻清掉
+        undone = await domains.update(c, P, p["id"], {"done": False}, sealer, actor="owner:test")
+        assert undone["done"] is False and undone["completed_at"] is None and (await _stored(c, p["id"]))["completed_at"] is None
+
+        # 再做到：记下新的时刻
+        redone = await domains.update(c, P, p["id"], {"done": True}, sealer, actor="owner:test")
+        assert datetime.fromisoformat(redone["completed_at"]) > first
+
+        # 新建时就已经做到了：兑现时刻就是现在
+        born_done = await domains.create(c, P, base | {"done": True}, sealer, "owner:test", "web")
+        assert born_done["completed_at"] is not None and (await _stored(c, born_done["id"]))["completed_at"] is not None
+
+        # 历史上就标成做到的旧行（兑现时刻是空的）：改别的字段、再传一遍做到了，都不许拿现在去补
+        await c.execute("UPDATE promises SET completed_at=NULL, updated_at=now() - interval '30 days' WHERE id=$1", born_done["id"])
+        kept = await domains.update(c, P, born_done["id"], {"done": True}, sealer, actor="owner:test")
+        assert kept["done"] is True and kept["completed_at"] is None
+        kept = await domains.update(c, P, born_done["id"], {"due": "2027-01-01"}, sealer, actor="owner:test")
+        assert kept["completed_at"] is None and (await _stored(c, born_done["id"]))["completed_at"] is None
+
+        # 各个读取入口都带得出兑现时刻
+        one = await domains.get(c, P, p["id"], sealer)
+        assert one["completed_at"] == redone["completed_at"]
+        assert [x["completed_at"] for x in await domains.list_items(c, P, sealer, where={"person_id": who["id"]})].count(redone["completed_at"]) == 1
+        dossier = await domains.person_dossier(c, None, sealer, who["id"])
+        assert {x["id"]: x["completed_at"] for x in dossier["promises"]}[p["id"]] == redone["completed_at"]
+
+        # 删了再恢复：兑现时刻跟着回来
+        assert await domains.delete(c, P, p["id"], actor="owner:test")
+        back = await domains.restore(c, P, p["id"], sealer)
+        assert back["completed_at"] == redone["completed_at"]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_promise_done_from_every_entry_point_records_completed_at(pool, clean, settings):
+    """网页、MCP、卡片、提议这几个入口改「做到了」都经 domains.update，兑现时刻都记下。"""
+    from hakoniwa.auth import Principal
+    from hakoniwa.person_actions import ActionContext, PERSON_DONE_PROMISE
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    P = domains.COLLECTIONS["promises"]
+    async with pool.acquire() as c:
+        who = await domains.create(c, domains.COLLECTIONS["people"], {"name": "佐藤"}, sealer, "owner:test", "web")
+        ids = [(await domains.create(c, P, {"person_id": who["id"], "what": f"第 {i} 件事"}, sealer, "owner:test", "web"))["id"] for i in range(4)]
+        for caller, pid in zip(("ui", "mcp", "card", "offer"), ids):
+            res = await PERSON_DONE_PROMISE.run(c, ActionContext(caller=caller, principal=Principal(kind="owner", name="test"), today=TODAY, sealer=sealer),
+                                                {"promise_id": pid, "done": True})
+            assert res.data["promise"]["completed_at"] is not None, caller
+        assert [r["completed_at"] is not None for r in await c.fetch("SELECT completed_at FROM promises WHERE id = ANY($1::bigint[]) ORDER BY id", ids)] == [True] * 4

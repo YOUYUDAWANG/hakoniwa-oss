@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import argparse
 import json
 
@@ -44,8 +46,8 @@ async def test_health_expects_every_registered_job_and_waits_for_a_first_beat(po
     async with pool.acquire() as c:
         await c.execute("TRUNCATE quota_runs")
         first = await jobs_registry.health(c, ALL_ON)
-        # 没连邮箱、没连过桥：不要求；不进 /health/deep 的（workstation_3 上的推送）不要求；其余登记的任务都要求。年轮的探测读这四个字段，不能少
-        assert set(first["expected"]) == {j.name for j in jobs_registry.JOBS if j.deep} - {"mail", "calendar", "hermes-backup"}
+        # 没连邮箱、没连过桥：不要求；不进 /health/deep 的（Mac mini 上的推送）不要求；其余登记的任务都要求。年轮的探测读这四个字段，不能少
+        assert set(first["expected"]) == {j.name for j in jobs_registry.JOBS if j.deep} - {"mail", "mail_realtime", "calendar", "hermes-backup"}
         assert first["ok"] and first["stale"] == [] and first["ages"] == {} and set(first["waiting"]) == set(first["expected"])
         assert {j["name"]: j["state"] for j in first["jobs"]}["mail"] == "off"
         # 没配中台、没配年轮：对应的任务不要求
@@ -58,28 +60,44 @@ async def test_health_expects_every_registered_job_and_waits_for_a_first_beat(po
         assert late["stale"] == ["backup"] and not late["ok"]          # 等过了 26 小时还没有备份心跳：算停了
         assert "restore-drill" in late["waiting"]                       # 一月一次的还在等
         await db.heartbeat(c, "backup")
-        assert (await jobs_registry.health(c, ALL_ON))["ok"]
+        fresh = await jobs_registry.health(c, ALL_ON)
+        assert fresh["ok"]
+        backup_fresh = next(j for j in fresh["jobs"] if j["name"] == "backup")
+        assert backup_fresh["age_label"] == "刚刚"
 
-        # 有心跳以后按心跳的年龄判，阈值是登记表里的那个数
+        # 有心跳以后按心跳的年龄判，阈值是登记表里的那个数，并带上人话 age_label（规范 1 / 3）
         await c.execute("UPDATE settings SET updated_at = now() - make_interval(secs => $1) WHERE key = 'heartbeat.backup'",
                         float(jobs_registry.stale_after("backup") + 60))
-        assert (await jobs_registry.health(c, ALL_ON))["stale"] == ["backup"]
+        stale_out = await jobs_registry.health(c, ALL_ON)
+        assert stale_out["stale"] == ["backup"]
+        backup_stale = next(j for j in stale_out["jobs"] if j["name"] == "backup")
+        assert backup_stale["state"] == "stale" and "小时前" in backup_stale["age_label"]
 
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_health_judges_the_hg_quota_push_by_its_last_run(pool, clean):
-    """HG 额度是 workstation_3 推来的，不写 settings 心跳：看 quota_runs 里 hg 那一行多久没更新。
-    它停了照实标出来（jobs 里那一行），但不让 /health/deep 变红：workstation_3 关机不等于箱庭坏了，观测台额度条上会写同步停了。"""
+    """HG 额度是 Mac mini 推来的，不写 settings 心跳：看 quota_runs 里 hg 那一行多久没更新以及上次采没采到。
+    停了或推来失败都照实标出来（jobs 里那一行与 failed 列表），但不让 /health/deep 变红：Mac mini 关机或登录过期不等于箱庭坏了。"""
     async with pool.acquire() as c:
         await c.execute("TRUNCATE quota_runs")
         await c.execute("INSERT INTO quota_runs(source, collected_at, ok, error, items, via) VALUES ('hg', now() - interval '6 minutes', true, '', 3, '')")
         out = await jobs_registry.health(c, ALL_ON)
         hg = next(j for j in out["jobs"] if j["name"] == "hg_quota")
-        assert hg["state"] == "ok" and 300 < out["ages"]["hg_quota"] < 500 and "hg_quota" not in out["expected"]
-        await c.execute("UPDATE quota_runs SET collected_at = now() - interval '21 minutes' WHERE source = 'hg'")
+        assert hg["state"] == "ok" and hg["error"] == "" and out["failed"] == []
+        assert 300 < out["ages"]["hg_quota"] < 500 and "hg_quota" not in out["expected"]
+
+        # 刚推来但这次没采到（ok=false）：不再误报 ok，照实标 failed 并透出失败原因，且仍不把 /health/deep 判红
+        await c.execute("UPDATE quota_runs SET collected_at = now() - interval '2 minutes', ok = false, error = 'HG 登录态已过期' WHERE source = 'hg'")
         out = await jobs_registry.health(c, ALL_ON)
         hg = next(j for j in out["jobs"] if j["name"] == "hg_quota")
-        assert hg["state"] == "stale" and "hg_quota" not in out["stale"]
+        assert hg["state"] == "failed" and hg["error"] == "HG 登录态已过期" and hg["age_label"] == "2 分钟前"
+        assert out["failed"] == ["hg_quota"] and "hg_quota" not in out["stale"] and out["ok"] is True
+
+        # 恢复成功但超过 20 分钟没再推：判 stale，不留旧 error
+        await c.execute("UPDATE quota_runs SET collected_at = now() - interval '21 minutes', ok = true, error = '' WHERE source = 'hg'")
+        out = await jobs_registry.health(c, ALL_ON)
+        hg = next(j for j in out["jobs"] if j["name"] == "hg_quota")
+        assert hg["state"] == "stale" and hg["error"] == "" and out["failed"] == [] and "hg_quota" not in out["stale"]
         await c.execute("TRUNCATE quota_runs")
 
 
@@ -108,12 +126,14 @@ async def test_health_deep_endpoint_answers_from_the_registry(pool, clean, setti
 
 # ---------- 收信和日历：分开跑，各记各的 ----------
 
-def _mail_cli(monkeypatch, settings, *, mail_out=None, mail_exc=None, cal_out=None):
+def _mail_cli(monkeypatch, settings, *, mail_out=None, mail_exc=None, cal_out=None, mail_hangs=False):
     monkeypatch.setattr(cli, "get_settings", lambda: settings)
     ran: list[str] = []
 
     async def fake_mail(*_a, **_k):
         ran.append("mail")
+        if mail_hangs:
+            await asyncio.sleep(3600)
         if mail_exc is not None:
             raise mail_exc
         return dict(mail_out or {})
@@ -133,7 +153,7 @@ async def test_mail_busy_is_not_recorded_as_a_successful_round(pool, clean, sett
     ran = _mail_cli(monkeypatch, settings, mail_out={"busy": True})
     await cli.mail_sync(argparse.Namespace())            # busy 不是失败：正常退出
     assert await _beat_note(pool, "mail") is None
-    assert ran == ["mail", "calendar"] and await _beat_note(pool, "calendar") is not None   # 日历不看收信忙不忙
+    assert ran == ["calendar", "mail"] and await _beat_note(pool, "calendar") is not None   # 日历不看收信忙不忙
     assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])["busy"] is True
 
     ran = _mail_cli(monkeypatch, settings, mail_out={})
@@ -147,9 +167,18 @@ async def test_calendar_still_runs_when_mail_raises(pool, clean, settings, monke
     ran = _mail_cli(monkeypatch, settings, mail_exc=RuntimeError("库抖了一下"))
     with pytest.raises(RuntimeError):                    # 收信没成：这条命令仍然退出非零，OnFailure 会提醒
         await cli.mail_sync(argparse.Namespace())
-    assert ran == ["mail", "calendar"]
+    assert ran == ["calendar", "mail"]
     assert await _beat_note(pool, "mail") is None and await _beat_note(pool, "calendar") is not None
     assert "库抖了一下" in json.loads(capsys.readouterr().out.strip().splitlines()[-1])["mail_error"]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_calendar_is_synced_before_a_long_mail_round(pool, clean, settings, monkeypatch):
+    """回归（2026-12-04 迁回 OCI）：收信积压四千多封，抽取每轮跑满 600 秒被 systemd 杀掉，排在后面的日历 11 小时没同步。"""
+    ran = _mail_cli(monkeypatch, settings, mail_hangs=True)
+    with pytest.raises(asyncio.TimeoutError):            # 模拟 systemd 超时：收信这一轮没跑完就被掐
+        await asyncio.wait_for(cli.mail_sync(argparse.Namespace()), timeout=2)
+    assert ran == ["calendar", "mail"] and await _beat_note(pool, "calendar") is not None
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -226,11 +255,11 @@ async def test_inventory_and_insight_rounds_leave_a_heartbeat(pool, clean, setti
     monkeypatch.setattr(cli, "get_settings", lambda: settings)
 
     async def fake_collect(sources, local, models_fn=None):
-        return [{"source": "cloud_server", "via": "本机", "collected_at": "2026-11-15T03:00:00+00:00", "error": "连不上", "items": []}]
+        return [{"source": "oci", "via": "本机", "collected_at": "2026-11-15T03:00:00+00:00", "error": "连不上", "items": []}]
 
     monkeypatch.setattr(inventory, "collect_many", fake_collect)
-    await cli.inventory_collect(argparse.Namespace(sources=["cloud_server"], local=["cloud_server"], ingest=True))
-    assert await _beat_note(pool, "inventory") == "没采到：cloud_server"      # 这一轮跑到了；哪个来源没采到记在备注里
+    await cli.inventory_collect(argparse.Namespace(sources=["oci"], local=["oci"], ingest=True))
+    assert await _beat_note(pool, "inventory") == "没采到：oci"      # 这一轮跑到了；哪个来源没采到记在备注里
 
     outcome = {"ok": False, "error": "思考层连不上"}
 
@@ -367,3 +396,35 @@ async def test_mail_rounds_feed_the_fault_table(pool, clean, settings, monkeypat
     await mail.sync_and_extract(pool, sealer, Brain())
     async with pool.acquire() as c:
         assert not (await ops_health.get(c, "mail"))["open"]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_mail_transient_single_error_within_stale_after_stays_ok_and_persistent_error_fails(pool, clean):
+    """单账号偶发一次超时但 last_sync 仍在 stale_after（16 分钟）内，不误把 /health/deep 打红成 503；
+    持续失败超过 stale_after 或从未同步成功过即报错，必须准确标 failed 并让 /health/deep 变红。"""
+    async with pool.acquire() as c:
+        await c.execute("TRUNCATE quota_runs")
+        await c.execute(
+            """INSERT INTO mail_accounts(email, refresh_token, scope, connected_by, last_error, last_sync)
+               VALUES ('flaky@163.com', '', 'imap', 'owner', 'IMAP：The read operation timed out', now() - interval '2 minutes'),
+                      ('ok@example.com', '', 'gmail', 'owner', '', now() - interval '1 minute')"""
+        )
+        h_transient = await jobs_registry.health(c, {"loop": False, "watch": False, "nenrin": False})
+        mail_job = next(j for j in h_transient["jobs"] if j["name"] == "mail")
+        assert mail_job["state"] == "ok" and "mail" not in h_transient["failed"] and "mail" not in h_transient["stale"]
+        assert h_transient["ok"] is True
+
+        # 超过 stale_after（16 分钟）仍报错 -> failed + stale + ok=False
+        await c.execute(
+            "UPDATE mail_accounts SET last_sync = now() - interval '20 minutes' WHERE email = 'flaky@163.com'"
+        )
+        h_persistent = await jobs_registry.health(c, {"loop": False, "watch": False, "nenrin": False})
+        mail_job = next(j for j in h_persistent["jobs"] if j["name"] == "mail")
+        assert mail_job["state"] == "failed" and "1 个邮箱持续同步未完成" in mail_job["error"]
+        assert "mail" in h_persistent["failed"] and "mail" in h_persistent["stale"] and h_persistent["ok"] is False
+
+        # 从未成功同步过（last_sync IS NULL）且报错 -> 立即 failed
+        await c.execute("UPDATE mail_accounts SET last_sync = NULL WHERE email = 'flaky@163.com'")
+        h_never = await jobs_registry.health(c, {"loop": False, "watch": False, "nenrin": False})
+        mail_job = next(j for j in h_never["jobs"] if j["name"] == "mail")
+        assert mail_job["state"] == "failed" and "mail" in h_never["failed"] and "mail" in h_never["stale"]

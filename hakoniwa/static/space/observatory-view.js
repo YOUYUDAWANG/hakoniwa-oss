@@ -4,6 +4,7 @@
 // - 右侧保留充沛窗景与人物呼吸空间；顶部三枚精巧透镜：「财务与煤炉」·「身心节律」·「主线与算力」。
 // - 财务透镜内严守物理双轨切换：「个人生活账」与「煤炉经营台」绝不混算；任意曲线点、分类条、漏斗阶均可点按调阅原件核对单。
 
+import { createResources } from './ai-resources.js';
 import { el, toast } from '../lib.js';
 import { spIcon } from './space-icons.js';
 import { slideIndicator } from './motion.js';
@@ -13,6 +14,7 @@ import {
   formatWhen,
   presentFinite,
   fetchCompanionPulse,
+  fetchObservatorySnapshot,
   undoSchedule,
   filterUpcoming7d,
   groupHealthHighlights,
@@ -21,6 +23,10 @@ import {
 } from './space-api.js';
 import { openCellarSheet, openFinanceCreateDialog } from './cellar-dialog.js';
 import { createFleetOpsCard } from './fleet-ops.js';
+import { createCommissions } from './workshop-commissions.js';
+import { createT3CardsSection } from './t3-workspace-view.js';
+import { createGoalsChaptersSection } from './goals-chapters.js';
+import { createPrismStudioSection } from './prism-studio.js';
 
 // 2026-11-15 起：经济、项目、机器；身心已并入复盘。经济页按用户同日分的四本账切：个人收支 / 代购 / 合伙卡牌 / 自营生意。
 const BOARDS = {
@@ -47,7 +53,7 @@ function boardFromLegacy(lens, track) {
 
 function economyTrackFrom(track, board) {
   if (track === 'daigou' || track === '代购') return 'daigou';
-  if (track === 'own' || track === '自营' || track === '自营生意') return 'own';
+  if (track === 'own' || track === '自营' || track === '自营生意' || track === '自营煤炉') return 'own';
   if (track === 'partner' || track === '合伙' || track === '合伙卡牌') return 'partner';
   // 旧的「公司」「煤炉」两轨：生意大头是合伙的卡牌，落到合伙卡牌
   if (track === 'company' || track === '公司' || track === 'mercari' || track === '煤炉' || board === 'mercari') return 'partner';
@@ -208,28 +214,111 @@ export function createObservatoryView({
   snapshot,
   companionPulse = null,
   now = null,
+  onOriginChat,
   initialBoard = '',
   initialLens = 'finance',
   initialTrack = 'personal',
   onAskNijika,
   onPresenceChange,
+  onRetrySnapshot,
 }) {
   let board = BOARDS[initialBoard] ? initialBoard : boardFromLegacy(initialLens, initialTrack);
   if (board === 'mercari' || board === 'ledger') board = 'economy';
   let economyTrack = economyTrackFrom(initialTrack, initialBoard);
   let selectedNodeId = '';
+  let rhythmHour = null;
   let pulseState = companionPulse
     ? normalizeCompanionPulse(companionPulse, { now: now || new Date() })
     : null;
   const undoingIds = new Set();
   const fleetOps = createFleetOpsCard();
-  // 底册/记账弹层开着时她切板：先记着，合上弹层后再切，别冲掉他填的东西（）
+  const fleetTabs = el('div', { class: 'sp-fleet-tabs', role: 'tablist', 'aria-label': '机器与算力' });
+  const fleetHead = el('div', { class: 'sp-fleet-head' }, fleetTabs);
+  const fleetLayout = el('div', { class: 'sp-obs-body is-solo is-fleet' }, fleetHead);
+  const fleetPanels = {};
+  let fleetTab = 'machines';
+  let resources = null;
+  const t3ProjectsCard = createT3CardsSection({ maxVisible: 5, quietWhenIdle: true, compact: true });
+  const goalsChaptersCard = createGoalsChaptersSection();
+  const prismStudioCard = createPrismStudioSection({
+    onAskNijika,
+    onGoalLogSaved: () => void goalsChaptersCard.refresh(),
+  });
+  if (board === 'projects') {
+    void t3ProjectsCard.refresh();
+    void goalsChaptersCard.refresh();
+  }
+  // 底册/记账弹层开着时她切板：先记着，合上弹层后再切，别冲掉他填的东西（ref）
   let pendingBoard = null; // { board, track }
+  let pendingRender = false;
+  let retryingSnapshot = false;
+  let projectsBody = null;
 
   const root = el('section', {
     class: 'sp-posture sp-obs-posture',
+    tabindex: '-1',
     'aria-label': board === 'economy' ? `经济 · ${ECONOMY_TRACKS[economyTrack]}` : BOARDS[board],
   });
+
+  function showFleet() {
+    if (board !== 'fleet') return;
+    const useAI = fleetTab === 'assistants' || fleetTab === 'quotas';
+    if (useAI && !resources && !isViewerSessionSync()) {
+      resources = createResources(onAskNijika, fleetPanels.assistants);
+      fleetHead.append(resources.stamp);
+      fleetPanels.assistants.append(resources.node);
+      fleetPanels.quotas.prepend(resources.ledger);
+    }
+    resources?.setActive(useAI);
+    if (fleetTab === 'ops') fleetOps.ensureLoaded();
+  }
+
+  function selectFleetTab(id) {
+    fleetTab = id;
+    fleetLayout.dataset.tab = id;
+    for (const tab of fleetTabs.children) {
+      const active = tab.dataset.tab === id;
+      tab.setAttribute('aria-selected', String(active));
+      tab.tabIndex = active ? 0 : -1;
+      fleetPanels[tab.dataset.tab].hidden = !active;
+    }
+    showFleet();
+  }
+
+  function initFleetTabs() {
+    const labels = { machines: '机器', assistants: 'AI 助手', quotas: '订阅额度', ops: '维护' };
+    if (isViewerSessionSync()) delete labels.assistants;
+    for (const [id, label] of Object.entries(labels)) {
+      const tabId = `sp-fleet-tab-${id}`;
+      const panelId = `sp-fleet-panel-${id}`;
+      const tab = el('button', {
+        type: 'button', role: 'tab', id: tabId, 'data-tab': id, 'aria-controls': panelId,
+        onclick: () => selectFleetTab(id),
+      }, label);
+      fleetTabs.append(tab);
+      fleetPanels[id] = el('div', { class: 'sp-fleet-panel', role: 'tabpanel', id: panelId,
+        'aria-labelledby': tabId, tabindex: '0' });
+      fleetLayout.append(fleetPanels[id]);
+    }
+    fleetTabs.addEventListener('keydown', e => {
+      if (e.isComposing || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const tabs = [...fleetTabs.children];
+      const i = tabs.indexOf(e.target);
+      const next = { ArrowLeft: (i + tabs.length - 1) % tabs.length, ArrowRight: (i + 1) % tabs.length,
+        Home: 0, End: tabs.length - 1 }[e.key];
+      if (next == null) return;
+      e.preventDefault();
+      tabs[next].focus();
+      selectFleetTab(tabs[next].dataset.tab);
+    });
+    fleetPanels.ops.append(fleetOps.node);
+    selectFleetTab('machines');
+  }
+
+  function hideFleet() {
+    resources?.dispose();
+    resources = null;
+  }
 
   function holdingObsDraft() {
     return Boolean(typeof document !== 'undefined' && document.querySelector('dialog.sp-dialog[open]'));
@@ -245,6 +334,7 @@ export function createObservatoryView({
     if (!pending) return;
     queueMicrotask(() => {
       setBoard(pending.board, { track: pending.track });
+      if (pendingRender) renderLatestSnapshot();
     });
   }
 
@@ -255,10 +345,12 @@ export function createObservatoryView({
     }
   }
 
-  // 弹层合上后补做她寄存的切板（）
+  // 弹层合上后补做她寄存的切板（ref）
   const onDialogClose = () => {
     queueMicrotask(() => {
-      if (!holdingObsDraft() && pendingBoard) flushPendingBoard();
+      if (holdingObsDraft()) return;
+      if (pendingBoard) flushPendingBoard();
+      else if (pendingRender) renderLatestSnapshot();
     });
   };
   if (typeof document !== 'undefined') {
@@ -269,11 +361,11 @@ export function createObservatoryView({
     try {
       const next = await fetchCompanionPulse(now ? { now } : {});
       pulseState = next;
-      if (board === 'rhythm') render();
+      if (board === 'rhythm') renderLatestSnapshot();
     } catch (err) {
       console.warn('[observatory] refreshPulse failed:', err);
       pulseState = { ...(pulseState || {}), unavailable: true, error: err?.message || '动态暂不可用' };
-      if (board === 'rhythm') render();
+      if (board === 'rhythm') renderLatestSnapshot();
     }
   }
 
@@ -282,7 +374,8 @@ export function createObservatoryView({
     const undoId = item.undoItemId;
     if (undoingIds.has(undoId)) return;
     undoingIds.add(undoId);
-    render();
+    renderLatestSnapshot();
+    let undone = false;
     try {
       await undoSchedule(undoId);
       if (pulseState && Array.isArray(pulseState.upcomingSchedule)) {
@@ -291,14 +384,14 @@ export function createObservatoryView({
           upcomingSchedule: pulseState.upcomingSchedule.filter((s) => s.undoItemId !== undoId),
         };
       }
+      undone = true;
       toast('已撤回这项日程');
-      render();
-      refreshPulse();
     } catch (err) {
-      toast(err?.message || '暂时没能撤回这项日程');
-      render();
+      toast(err?.message || '暂时没能撤回这项日程', 'error');
     } finally {
       undoingIds.delete(undoId);
+      if (board === 'rhythm') renderLatestSnapshot();
+      if (undone) void refreshPulse();
     }
   }
 
@@ -321,6 +414,7 @@ export function createObservatoryView({
         type: 'button',
         role: 'tab',
         class: `sp-econ-track${economyTrack === id ? ' is-active' : ''}`,
+        'data-obs-focus': `track:${id}`,
         'aria-selected': String(economyTrack === id),
         onclick: () => {
           if (economyTrack === id) return;
@@ -356,16 +450,69 @@ export function createObservatoryView({
     return text ? el('small', { class: 'sp-obs-asof num', title: formatWhen(snapshot.generatedAt) }, text) : null;
   }
 
+  function boardDataSignature(data = {}) {
+    if (data.loading) return 'loading';
+    if (data.unavailable) return `unavailable:${Boolean(data.refreshFailed)}`;
+    const slice = board === 'economy'
+      ? (economyTrack === 'daigou'
+        ? data.books?.daigou
+        : (economyTrack === 'partner' || economyTrack === 'own')
+          ? { book: data.books?.[economyTrack], mc: data.mercariStudio?.inTransitTotal }
+          : data.personalFinance)
+      : board === 'rhythm'
+        ? { rhythm: data.rhythm, pulse: pulseState, undoing: [...undoingIds] }
+        : board === 'projects'
+          ? { projects: data.projects, meta: data.projectsPulseMeta }
+          : data.fleet;
+    try {
+      return `${board}|${economyTrack}|${Boolean(data.refreshFailed)}|${JSON.stringify(slice ?? null)}`;
+    } catch {
+      return '';
+    }
+  }
+  let lastRenderedSig = '';
+
   function render() {
+    pendingRender = false;
+    const active = document.activeElement;
+    const focusKey = active?.dataset?.obsFocus && root.contains(active) ? active.dataset.obsFocus : null;
     const data = snapshot || {};
+    const savedRootScroll = root.scrollTop || 0;
+    const savedStageScroll = root.parentElement?.scrollTop || 0;
     let stageBody;
     if (data.loading) {
       stageBody = el('div', { class: 'sp-obs-body is-solo' },
         el('p', { class: 'sp-muted-note', role: 'status' }, '正在读取看板数据…'));
     } else if (data.unavailable) {
-      // 接口读不到：一行小字，不画 ¥0、空曲线和空列表（那些看起来像「真的是零」）
+      // 接口读不到：一行浮字 + 一键重试，不画 ¥0、空曲线和空列表（那些看起来像「真的是零」）
       stageBody = el('div', { class: 'sp-obs-body is-solo' },
-        el('p', { class: 'sp-muted-note sp-obs-unavailable', role: 'status' }, '读不到，稍后再试'));
+        el('div', { class: 'sp-inline-error', role: 'alert' },
+          el('p', { class: 'sp-muted-note sp-obs-unavailable' }, '读不到，稍后再试'),
+          el('button', {
+            type: 'button',
+            class: 'sp-inline-retry-btn',
+            'data-obs-focus': 'retry-snapshot',
+            'aria-disabled': String(retryingSnapshot),
+            onclick: async (e) => {
+              if (retryingSnapshot) return;
+              const startedFrom = snapshot;
+              retryingSnapshot = true;
+              e.currentTarget.setAttribute('aria-disabled', 'true');
+              try {
+                const fresh = await (onRetrySnapshot?.() ?? fetchObservatorySnapshot({ force: true }));
+                if (!root.isConnected) return;
+                if (!onRetrySnapshot && snapshot === startedFrom && fresh && !fresh.unavailable) {
+                  snapshot = fresh;
+                  renderLatestSnapshot();
+                }
+                if (snapshot?.unavailable) toast('仍然读不到，稍后再试', 'error');
+              } finally {
+                retryingSnapshot = false;
+                root.querySelector('[data-obs-focus="retry-snapshot"]')?.setAttribute('aria-disabled', 'false');
+              }
+            },
+          }, '重试'),
+        ));
     } else if (board === 'economy') {
       const bk = data.books || {};
       let trackBody;
@@ -380,10 +527,33 @@ export function createObservatoryView({
     else if (board === 'projects') stageBody = renderProjectsBoard(data.projects, data.projectsPulseMeta);
     else stageBody = renderFleetBoard(data.fleet);
 
+    // 快照只更新机器读数和 HG 明细，切换标签不丢委托草稿或展开状态。
+    if (board === 'fleet') {
+      if (!fleetPanels.machines) initFleetTabs();
+      fleetPanels.machines.replaceChildren(stageBody);
+      const previous = fleetPanels.quotas.querySelector('.sp-fleet-hg');
+      if (data.unavailable || data.loading) previous?.remove();
+      else {
+        const hg = renderHgQuotas(data.fleet, previous?.open);
+        if (previous) previous.replaceWith(hg);
+        else fleetPanels.quotas.append(hg);
+      }
+      stageBody = fleetLayout;
+    }
+
     root.setAttribute('aria-label', board === 'economy' ? `经济 · ${ECONOMY_TRACKS[economyTrack]}` : BOARDS[board]);
     root.dataset.board = board;
     root.dataset.track = board === 'economy' ? economyTrack : '';
-    root.replaceChildren(el('div', { class: 'sp-obs-column' }, stageBody));
+    if (root.firstElementChild?.firstElementChild !== stageBody) {
+      root.replaceChildren(el('div', { class: 'sp-obs-column' }, stageBody));
+    }
+    lastRenderedSig = boardDataSignature(data);
+    if (focusKey && document.activeElement === document.body) {
+      const target = [...root.querySelectorAll('[data-obs-focus]')].find((node) => node.dataset.obsFocus === focusKey);
+      (target || (focusKey === 'retry-snapshot' || focusKey.startsWith('rhythm-hour:') ? root : null))?.focus({ preventScroll: true });
+    }
+    if (savedRootScroll > 0) root.scrollTop = savedRootScroll;
+    if (savedStageScroll > 0 && root.parentElement) root.parentElement.scrollTop = savedStageScroll;
   }
 
   function renderLedgerBoard(pf = {}, track = 'personal') {
@@ -469,24 +639,35 @@ export function createObservatoryView({
       accent: isCompany ? 'emerald' : 'amber',
     });
 
-    const catList = (pf.categories || []).map((c) => el('button', {
-      type: 'button',
-      class: 'sp-bar-row',
-      onclick: () => openCellarSheet({
-        kind: c.ref?.kind || sheetKind,
-        id: c.ref?.id || c.name,
-        label: `${who}账 · ${c.name}`,
-        onAskNijika,
-      }),
-    },
-      el('div', { class: 'sp-bar-labels' },
-        el('span', { class: 'sp-bar-name' }, c.name),
-        el('strong', { class: 'num sp-bar-val' }, formatMoneyLines({ [c.currency || 'JPY']: c.amount })),
-      ),
-      el('div', { class: 'sp-bar-track' },
-        el('span', { class: `sp-bar-fill ${isCompany ? 'is-emerald' : 'is-amber'}`, style: `width:${Math.max(6, Math.min(100, c.ratio || 10))}%` }),
-      ),
-    ));
+    const personalCats = pf.categories || [];
+    const personalCurrencies = new Set(personalCats.map((item) => String(item.currency || 'JPY').toUpperCase()));
+    const personalCatTotal = personalCurrencies.size <= 1
+      ? personalCats.reduce((acc, item) => acc + Math.max(0, Number(item.amount) || 0), 0)
+      : 0;
+    const catList = personalCats.map((c) => {
+      const rawPct = personalCatTotal > 0
+        ? (Math.max(0, Number(c.amount) || 0) / personalCatTotal) * 100
+        : (Number.isFinite(Number(c.ratio)) ? Number(c.ratio) : 0);
+      const barW = rawPct <= 0 ? 0 : Math.min(100, Number(rawPct.toFixed(2)));
+      return el('button', {
+        type: 'button',
+        class: 'sp-bar-row',
+        onclick: () => openCellarSheet({
+          kind: c.ref?.kind || sheetKind,
+          id: c.ref?.id || c.name,
+          label: `${who}账 · ${c.name}`,
+          onAskNijika,
+        }),
+      },
+        el('div', { class: 'sp-bar-labels' },
+          el('span', { class: 'sp-bar-name' }, c.name),
+          el('strong', { class: 'num sp-bar-val' }, formatMoneyLines({ [c.currency || 'JPY']: c.amount })),
+        ),
+        el('div', { class: 'sp-bar-track' },
+          el('span', { class: `sp-bar-fill ${isCompany ? 'is-emerald' : 'is-amber'}`, style: `width:${barW}%;${barW > 0 ? 'min-width:2px;' : ''}` }),
+        ),
+      );
+    });
 
     const catCard = el('section', { class: 'sp-glass-card sp-obs-side-card' },
       el('div', { class: 'sp-card-head-compact' },
@@ -632,13 +813,13 @@ export function createObservatoryView({
     const kpiRow = el('div', { class: 'sp-kpi-strip' },
       buildKpiTile(rough ? '近 30 日你的利润（约）' : '近 30 日你的利润', formatYen(b.profitJpy || 0),
         isPartner ? '和合伙人各一半，这是你那一半' : '全算你的',
-        () => openCellarSheet({ kind: 'mercari', id: 'settled-30d', label: '煤炉近 30 日已结算的单', onAskNijika }), 'is-emerald'),
+        () => openCellarSheet({ kind, id: 'orders-30d', label: `${name}近 30 日实收订单`, onAskNijika }), 'is-emerald'),
       buildKpiTile('近 30 日实收', formatYen(b.received30d || 0),
         `${b.orders30d || 0} 单${isPartner ? ' · 两人合计' : ''}`,
-        () => openCellarSheet({ kind: 'mercari', id: 'settled-30d', label: '煤炉近 30 日已结算的单', onAskNijika })),
+        () => openCellarSheet({ kind, id: 'orders-30d', label: `${name}近 30 日实收订单`, onAskNijika })),
       buildKpiTile('近 30 日支出', formatYen(b.spent30d || 0),
         isPartner ? '在日本买卡、运费等，两人一起摊' : '在日本买的货和费用',
-        () => openCellarSheet({ kind, id: 'recent', label: `${name}的流水`, onAskNijika })),
+        () => openCellarSheet({ kind, id: 'expense30d', label: `${name}近 30 日支出`, onAskNijika })),
     );
     const gaps = Array.isArray(b.gaps) ? b.gaps : [];
     const notes = [];
@@ -658,19 +839,30 @@ export function createObservatoryView({
       accent: 'emerald',
     });
 
-    const catRows = (b.categories || []).map((c) => el('button', {
-      type: 'button',
-      class: 'sp-bar-row',
-      onclick: () => openCellarSheet({ kind: c.ref?.kind || kind, id: c.ref?.id || c.name, label: `${name} · ${c.name}`, onAskNijika }),
-    },
-      el('div', { class: 'sp-bar-labels' },
-        el('span', { class: 'sp-bar-name' }, c.name),
-        el('strong', { class: 'num sp-bar-val' }, formatMoneyLines({ [c.currency || 'JPY']: c.amount })),
-      ),
-      el('div', { class: 'sp-bar-track' },
-        el('span', { class: 'sp-bar-fill is-emerald', style: `width:${Math.max(6, Math.min(100, c.ratio || 10))}%` }),
-      ),
-    ));
+    const bookCats = b.categories || [];
+    const bookCurrencies = new Set(bookCats.map((item) => String(item.currency || 'JPY').toUpperCase()));
+    const bookCatTotal = bookCurrencies.size <= 1
+      ? bookCats.reduce((acc, item) => acc + Math.max(0, Number(item.amount) || 0), 0)
+      : 0;
+    const catRows = bookCats.map((c) => {
+      const rawPct = bookCatTotal > 0
+        ? (Math.max(0, Number(c.amount) || 0) / bookCatTotal) * 100
+        : (Number.isFinite(Number(c.ratio)) ? Number(c.ratio) : 0);
+      const barW = rawPct <= 0 ? 0 : Math.min(100, Number(rawPct.toFixed(2)));
+      return el('button', {
+        type: 'button',
+        class: 'sp-bar-row',
+        onclick: () => openCellarSheet({ kind: c.ref?.kind || kind, id: c.ref?.id || c.name, label: `${name} · ${c.name}`, onAskNijika }),
+      },
+        el('div', { class: 'sp-bar-labels' },
+          el('span', { class: 'sp-bar-name' }, c.name),
+          el('strong', { class: 'num sp-bar-val' }, formatMoneyLines({ [c.currency || 'JPY']: c.amount })),
+        ),
+        el('div', { class: 'sp-bar-track' },
+          el('span', { class: 'sp-bar-fill is-emerald', style: `width:${barW}%;${barW > 0 ? 'min-width:2px;' : ''}` }),
+        ),
+      );
+    });
     const unsure = Number(b.unsureCount || 0);
     const sideCard = el('section', { class: 'sp-glass-card sp-obs-side-card' },
       el('div', { class: 'sp-card-head-compact' },
@@ -818,6 +1010,7 @@ export function createObservatoryView({
     const healthWallSec = renderHealthHighlightsSection();
     const hourly = Array.isArray(rt.hourly) ? rt.hourly : [];
     if (!hourly.length) {   // 没有屏幕记录就照实说，不画示例柱子
+      rhythmHour = null;
       return el('div', { class: 'sp-obs-body is-rhythm' }, ringsCard,
         el('section', { class: 'sp-glass-card sp-spectrum-card' },
           el('div', { class: 'sp-card-head-compact' }, el('h2', { class: 'sp-card-h2' }, '电脑 · 今天的屏幕节律')),
@@ -831,12 +1024,16 @@ export function createObservatoryView({
       const firstFuture = hourly.findIndex((h) => h.future);
       return firstFuture > 0 ? firstFuture - 1 : hourly.length - 1;
     })();
-    const initBar = hourly[defaultBarIdx];
+    const heldBarIdx = hourly.findIndex((h) => String(h.hour) === rhythmHour);
+    const selectedBarIdx = heldBarIdx >= 0 ? heldBarIdx : defaultBarIdx;
+    if (heldBarIdx < 0) rhythmHour = null;
+    const initBar = hourly[selectedBarIdx];
     const readout = el('span', { class: 'sp-card-caption num' }, `${initBar.hour}:00 · ${initBar.label}`);
     const denseHours = hourly.length > 14;
 
     // 右上角的读数说的是哪一根柱子：那根描边，鼠标或键盘移到别的柱子上就跟着换
     const pickBar = (node, h) => {
+      rhythmHour = String(h.hour);
       readout.textContent = `${h.hour}:00 · ${h.label || `${h.minutes} 分钟`}`;
       node.parentElement?.querySelector('.sp-spectrum-col.is-current')?.classList.remove('is-current');
       node.classList.add('is-current');
@@ -849,8 +1046,9 @@ export function createObservatoryView({
       const showHr = !denseHours || (idx % 3 === 0);
       const btn = el('button', {
         type: 'button',
-        class: `sp-spectrum-col is-${h.kind || 'create'}${h.future ? ' is-future' : ''}${!h.future && mins <= 0 ? ' is-idle' : ''}${idx === defaultBarIdx ? ' is-current' : ''}`,
+        class: `sp-spectrum-col is-${h.kind || 'create'}${h.future ? ' is-future' : ''}${!h.future && mins <= 0 ? ' is-idle' : ''}${idx === selectedBarIdx ? ' is-current' : ''}`,
         'aria-label': `${h.hour}:00 ${h.label || ''}`,
+        'data-obs-focus': `rhythm-hour:${h.hour}`,
         onmouseenter: (e) => pickBar(e.currentTarget, h),
         onfocus: (e) => pickBar(e.currentTarget, h),
         onclick: () => openCellarSheet({
@@ -1045,56 +1243,49 @@ export function createObservatoryView({
     return n % 60 ? `${Math.floor(n / 60)} 小时 ${n % 60} 分` : `${Math.floor(n / 60)} 小时`;
   }
 
+  const GENERIC_MILESTONE_RE = /^(?:暂无(?:近期)?(?:明确)?(?:进展|动态|记录|更新|阶段总结)|无(?:近期|明显|实质)?(?:进展|动态|记录|更新)|没有(?:近期|明显|实质)?(?:进展|动态)|待整理|待补充|持续推进中?|正常推进中?|稳定运行中?|进行中|在推进|在册)$/i;
+  const isGenericMilestone = (text) => {
+    const s = String(text || '').trim();
+    if (!s) return true;
+    return GENERIC_MILESTONE_RE.test(s) || /(?:暂无(?:明确|实质)?进展|近期无(?:明显|实质)?进展|没有(?:明显|实质)?进展)/.test(s);
+  };
+
+  let projectView;
+  let pendingProjects = null;
   function renderProjectsBoard(projects = [], pulseMeta = null) {
-    const projCards = projects.map((p) => {
-      const hasAlert = p.awaitingCount > 0 || p.openFailuresCount > 0;
-      const metaBits = [];
-      if (p.openFailuresCount > 0) metaBits.push(`${p.openFailuresCount} 项欠缺`);
-      if (p.openNextCount > 0) metaBits.push(`${p.openNextCount} 项待推进`);
-      if (p.recentArcsCount > 0) metaBits.push(`${p.recentArcsCount} 轮对话`);
-      return el('button', {
-        type: 'button',
-        class: `sp-proj-row-card${p.awaitingCount > 0 ? ' is-awaiting' : ''}`,
-        onclick: () => openCellarSheet({
-          kind: p.ref?.kind || 'project',
-          id: p.ref?.id || p.slug || p.id,
-          label: p.name,
-          onAskNijika,
-        }),
-      },
-        el('div', { class: 'sp-proj-main' },
-          el('div', { class: 'sp-proj-title-line' },
-            el('strong', { class: 'sp-proj-name' }, p.name),
-            el('span', { class: `sp-pill-tag${hasAlert ? ' is-accent' : ''}` }, p.statusLabel),
-          ),
-          p.milestone ? el('p', { class: 'sp-proj-mile' }, p.milestone) : null,
-          metaBits.length ? el('small', { class: 'sp-proj-pulse-meta' }, metaBits.join(' · ')) : null,
-        ),
-        el('div', { class: 'sp-proj-metrics' },
-          p.series && p.series.length ? buildReal7dPulse(p.series) : null,
-          el('span', { class: 'num sp-proj-act' }, p.activityLabel || (p.progressPct != null ? `${p.progressPct}%` : '在册')),
-        ),
-      );
+    if (!projectView) {
+      projectView = createCommissions({
+        ask: onAskNijika, chat: onOriginChat,
+        desk: detail => window.dispatchEvent(new CustomEvent('hakoniwa:open-t3', { detail })),
+        records: p => openCellarSheet({ kind: p.ref?.kind || 'project',
+          id: p.ref?.id || p.slug || p.id, label: p.name, onAskNijika }),
+        pulse: buildReal7dPulse,
+      });
+      projectsBody = el('div', { class: 'sp-obs-body is-solo is-projects' },
+        projectView.root, goalsChaptersCard.root, prismStudioCard.root, t3ProjectsCard.root);
+    }
+    projectView.update(projects.map(p => ({ ...p, milestone: isGenericMilestone(p.milestone) ? '' : p.milestone })),
+      asOfText(), pulseMeta?.ok === false ? pulseMeta.unavailable : '');
+    if (pendingProjects) {
+      projectView.show(...pendingProjects);
+      pendingProjects = null;
+    }
+    return projectsBody;
+  }
+
+  function renderHgQuotas(fleet = {}, open = false) {
+    const quotaSync = fleet.quotaSync;
+    const rows = (fleet.hands || []).map(h => {
+      const tone = ['stale', 'danger', 'warn'].includes(h.tone) ? ` is-${h.tone}` : '';
+      return el('div', { class: 'sp-bar-labels' },
+        el('span', { class: 'sp-bar-name' }, h.name),
+        el('small', { class: `sp-hand-quota${tone}` }, h.quotaLabel));
     });
-
-    const pulseHint = pulseMeta && pulseMeta.ok === false && pulseMeta.unavailable
-      ? pulseMeta.unavailable
-      : '';
-    const projectsCard = el('section', { class: 'sp-glass-card sp-projects-card' },
-      el('div', { class: 'sp-card-head-compact' },
-        el('h2', { class: 'sp-card-h2' }, '主线与项目脉络'),
-        el('span', { class: 'sp-card-caption' }, [
-          projects.length ? `共 ${projects.length} 个活跃项目 · 点击看欠缺、对话脉络与改动` : '项目底册',
-          pulseHint,
-          asOfText(),
-        ].filter(Boolean).join(' · ')),
-      ),
-      projCards.length
-        ? el('div', { class: 'sp-proj-list' }, ...projCards)
-        : el('p', { class: 'sp-muted-note' }, '还没有项目记录。'),
-    );
-
-    return el('div', { class: 'sp-obs-body is-solo' }, projectsCard);
+    return el('details', { class: 'sp-fleet-hg', open: open || isViewerSessionSync() },
+      el('summary', {}, el('span', { class: 'sp-fleet-subhead' }, 'HG 额度明细',
+        quotaSync && el('small', { class: 'num' }, quotaSync.label)), spIcon('chevronDown')),
+      rows.length ? el('div', { class: 'sp-hand-list' }, rows)
+        : el('p', { class: 'sp-muted-note' }, quotaSync?.ok ? 'HG 目前没有显示额度。' : '还没有从 HG 同步到额度。'));
   }
 
   function renderFleetBoard(fleet = {}) {
@@ -1106,7 +1297,7 @@ export function createObservatoryView({
       || null;
     if (activeNode) selectedNodeId = activeNode.id;
 
-    // 那行小字：读数前面带上后端给的说明（过期写「2 小时前」，助手不在线写「电脑开着 · 她不在线」）。
+    // 那行小字：读数前面带上后端给的说明（过期写「2 小时前」，虹夏不在线写「电脑开着 · 她不在线」）。
     // 过期又不知道是什么时候采的读数不写出来，只写状态；一个读数都没有就是「读不到」。
     const formatNodeVitals = (n) => {
       const lat = n.latest;
@@ -1144,28 +1335,12 @@ export function createObservatoryView({
     const machineChart = activeNode
       ? buildMachineTelemetryChart(activeNode, () => openCellarSheet({
           kind: 'machine',
-          id: activeNode.sampleKey || activeNode.id,
+          // 虹夏这一格 id 固定是 wsl-nijika，读数在 sampleKey。底册按 id 跟桥的 host 找机器；用 sampleKey 会打开成 Windows 主机或开发主机。
+          id: activeNode.id,
           label: activeNode.name,
           onAskNijika,
         }))
       : null;
-
-    const quotaSync = fleet.quotaSync || null;
-    const handRows = (fleet.hands || []).map((h) => {
-      const toneCls = h.tone === 'stale' ? 'is-stale' : (h.tone === 'danger' ? 'is-danger' : (h.tone === 'warn' ? 'is-warn' : 'is-emerald'));
-      const remPct = h.hasRatio && h.remainingPct != null ? Math.max(0, Math.min(100, Number(h.remainingPct))) : null;
-      return el('div', { class: `sp-hand-row${remPct == null ? ' is-stat-only' : ''}` },
-        el('div', { class: 'sp-bar-labels' },
-          el('span', { class: 'sp-bar-name' }, h.name),
-          el('small', { class: `sp-hand-quota ${toneCls}` }, h.quotaLabel),
-        ),
-        remPct != null
-          ? el('div', { class: 'sp-bar-track' },
-              el('span', { class: `sp-bar-fill ${toneCls}`, style: `width:${remPct.toFixed(1)}%` }),
-            )
-          : null,
-      );
-    });
 
     const shieldTotal = (fleet.shieldMuted || 0) + (fleet.shieldArchived || 0);
     const shieldFoot = shieldTotal > 0
@@ -1188,27 +1363,15 @@ export function createObservatoryView({
         )
       : null;
 
-    const fleetCard = el('section', { class: 'sp-glass-card sp-obs-side-card sp-fleet-card' },
+    return el('section', { class: 'sp-glass-card sp-obs-side-card sp-fleet-card' },
       el('div', { class: 'sp-card-head-compact' },
-        el('h2', { class: 'sp-card-h2' }, nodes.length ? `${nodes.length} 机资源波动与额度余量` : '机器资源波动与额度余量'),
+        el('h2', { class: 'sp-card-h2' }, nodes.length ? `${nodes.length} 台设备` : '设备'),
         asOfNote(),
-        spIcon('cpu'),
       ),
       el('div', { class: 'sp-node-grid', role: 'group', 'aria-label': '切换查看机器资源波动' }, ...nodeItems),
       machineChart,
-      el('div', { class: 'sp-fleet-subhead' },
-        el('span', {}, '编码助手与模型额度'),
-        // 这一排照抄 HG 管理台的额度页：右边写和 HG 的同步现在怎么样。同步停了也是这行小灰字（和不作数的额度一样淡），不用提醒色
-        quotaSync ? el('small', { class: 'num' }, quotaSync.label) : null,
-      ),
-      handRows.length
-        ? el('div', { class: 'sp-hand-list' }, ...handRows)
-        : el('p', { class: 'sp-muted-note' }, quotaSync && quotaSync.ok ? 'HG 那边现在没有在显示的额度。' : '还没有从 HG 同步到额度。'),
       shieldFoot,
     );
-
-    fleetOps.ensureLoaded();
-    return el('div', { class: 'sp-obs-body is-solo is-fleet' }, fleetCard, fleetOps.node);
   }
 
   function buildKpiTile(label, value, sub, onClick, toneCls = '') {
@@ -1226,14 +1389,17 @@ export function createObservatoryView({
   }
 
   function buildInteractiveCurveCard({ title, subtitle, points = [], accent = 'amber' }) {
-    const safePts = points.length >= 2 ? points : [
-      { xLabel: '周一', value: 0, valueText: '¥0', detail: '暂无波动', ref: { kind: 'record', id: '0' } },
-      { xLabel: '今日', value: 0, valueText: '¥0', detail: '暂无波动', ref: { kind: 'record', id: '1' } },
-    ];
+    if (!points.length) {
+      return el('section', { class: 'sp-glass-card sp-obs-chart-card' },
+        el('div', { class: 'sp-chart-head' }, el('div', {},
+          el('h2', { class: 'sp-card-h2' }, title),
+          el('p', { class: 'sp-chart-sub' }, subtitle))),
+        el('p', { class: 'sp-muted-note' }, '这段时间还没有可画的记录。'));
+    }
     const pointActive = (pt) => (pt.active != null ? Boolean(pt.active) : Math.abs(pt.value || 0) > 0);
-    let defaultIdx = safePts.length - 1;
-    for (let i = safePts.length - 1; i >= 0; i--) {
-      if (pointActive(safePts[i])) {
+    let defaultIdx = points.length - 1;
+    for (let i = points.length - 1; i >= 0; i--) {
+      if (pointActive(points[i])) {
         defaultIdx = i;
         break;
       }
@@ -1244,7 +1410,7 @@ export function createObservatoryView({
       return det.startsWith(pt.xLabel) ? det : `${pt.xLabel} · ${det}`;
     };
     const readoutStrong = (text) => el('strong', { class: String(text).includes('\n') ? 'is-split' : '' }, text);
-    const initPt = safePts[defaultIdx];
+    const initPt = points[defaultIdx];
     const activeReadout = el('div', { class: 'sp-chart-readout num' },
       readoutStrong(initPt.valueText),
       el('span', {}, formatReadoutSub(initPt)),
@@ -1255,13 +1421,13 @@ export function createObservatoryView({
     const padX = 20;
     const padTop = 18;
     const padBot = 24;
-    const vals = safePts.map((p) => p.value);
+    const vals = points.map((p) => p.value);
     const minV = Math.min(0, ...vals);
     const maxV = Math.max(1, ...vals);
     const span = maxV - minV || 1;
 
-    const coords = safePts.map((p, i) => {
-      const x = padX + (i / (safePts.length - 1)) * (W - padX * 2);
+    const coords = points.map((p, i) => {
+      const x = points.length === 1 ? W / 2 : padX + (i / (points.length - 1)) * (W - padX * 2);
       const y = padTop + (1 - (p.value - minV) / span) * (H - padTop - padBot);
       return { ...p, x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10 };
     });
@@ -1286,6 +1452,13 @@ export function createObservatoryView({
       </svg>
     `;
 
+    let selectedDot;
+    const showPoint = (button, pt) => {
+      selectedDot?.classList.remove('is-selected');
+      selectedDot = button;
+      selectedDot.classList.add('is-selected');
+      activeReadout.replaceChildren(readoutStrong(pt.valueText), el('span', {}, formatReadoutSub(pt)));
+    };
     const isDense = coords.length > 12;
     const hitLayer = el('div', { class: 'sp-curve-hits' },
       ...coords.map((pt, idx) => {
@@ -1293,10 +1466,11 @@ export function createObservatoryView({
         return el('button', {
           type: 'button',
           class: `sp-curve-dot${quiet ? ' is-quiet' : ''}${idx === defaultIdx ? ' is-selected' : ''}`,
+          'data-obs-focus': JSON.stringify([board, economyTrack, title, pt.ref?.kind, pt.ref?.id || pt.xLabel]),
           style: `left:${((pt.x / W) * 100).toFixed(2)}%;top:${((pt.y / H) * 100).toFixed(2)}%`,
           'aria-label': `${pt.xLabel} ${String(pt.valueText).replace(/\n/g, '、')}，点击核对原件`,
-          onmouseenter: () => activeReadout.replaceChildren(readoutStrong(pt.valueText), el('span', {}, formatReadoutSub(pt))),
-          onfocus: () => activeReadout.replaceChildren(readoutStrong(pt.valueText), el('span', {}, formatReadoutSub(pt))),
+          onmouseenter: (e) => showPoint(e.currentTarget, pt),
+          onfocus: (e) => showPoint(e.currentTarget, pt),
           onclick: () => openCellarSheet({
             kind: pt.ref?.kind || 'record',
             id: pt.ref?.id || pt.xLabel,
@@ -1306,6 +1480,7 @@ export function createObservatoryView({
         });
       }),
     );
+    selectedDot = typeof hitLayer.querySelector === 'function' ? hitLayer.querySelector('.is-selected') : null;
     svgWrap.append(hitLayer);
 
     // X 轴最多采样 6 个均匀刻度，杜绝 30 日长序列挤压重叠
@@ -1337,6 +1512,25 @@ export function createObservatoryView({
     );
   }
 
+  function renderLatestSnapshot() {
+    // 弹层开着：别整页重绘冲他正填的上下文观感；数据先收下，合层后再刷（ref）
+    if (holdingObsDraft()) { pendingRender = true; return; }
+    pendingRender = false;
+    const nextSig = boardDataSignature(snapshot || {});
+    if (nextSig && nextSig === lastRenderedSig && root.firstElementChild) {
+      const asOfEl = root.querySelector?.('.sp-obs-asof');
+      if (asOfEl) {
+        const text = asOfText();
+        const prefix = asOfEl.dataset?.prefix || '';
+        const label = text ? `${prefix}${text}` : '';
+        if (asOfEl.textContent !== label) asOfEl.textContent = label;
+        if (snapshot?.generatedAt) asOfEl.title = formatWhen(snapshot.generatedAt);
+      }
+      return;
+    }
+    render();
+  }
+
   render();
   notifyFocus();
   if (companionPulse === null) {
@@ -1349,8 +1543,12 @@ export function createObservatoryView({
     const nextTrack = opts.track != null
       ? economyTrackFrom(opts.track, next)
       : (next === 'mercari' || next === 'ledger' ? economyTrackFrom('', next) : economyTrack);
-    if (nextBoard === board && nextTrack === economyTrack) return true;
-    // 底册/记账弹层开着：切板先寄存，合上后再换（）
+    if (nextBoard === 'projects') t3ProjectsCard.syncStartDraft();
+    if (nextBoard === board && nextTrack === economyTrack) {
+      if (board === 'projects' && !root.isConnected) void goalsChaptersCard.refreshHeads();
+      return true;
+    }
+    // 底册/记账弹层开着：切板先寄存，合上后再换（ref）
     if (holdingObsDraft()) {
       pendingBoard = { board: nextBoard, track: nextTrack };
       if (typeof window !== 'undefined' && window.__hkForceSpaceStream) {
@@ -1363,28 +1561,68 @@ export function createObservatoryView({
     render();
     notifyFocus();
     if (board === 'rhythm') refreshPulse();
+    if (board === 'projects') {
+      void t3ProjectsCard.refresh();
+      void goalsChaptersCard.refresh();
+    }
     return true;
   }
 
   return {
     root,
     refreshPulse,
+    showFleet,
+    hideFleet,
     setBoard,
+    showProjects(...args) {
+      if (projectView) projectView.show(...args);
+      else pendingProjects = args;
+    },
+    hideProjects() {
+      pendingProjects = null;
+      projectView?.hide();
+    },
+    openTarget({ itemId = 0, project = '' } = {}) {
+      setBoard('projects');
+      if (Number(itemId) > 0) {
+        openCellarSheet({ kind: 'goal', id: String(itemId), label: '目标脉络', onAskNijika });
+        return true;
+      }
+      if (project) {
+        openCellarSheet({ kind: 'project', id: String(project), label: String(project), onAskNijika });
+        return true;
+      }
+      return false;
+    },
+    getTalkContext(posture = '') {
+      const eff = BOARDS[posture] ? posture : board;
+      if (eff === 'economy') {
+        const tLabel = ECONOMY_TRACKS[economyTrack] || '个人生活';
+        return {
+          area: '经济',
+          title: `经济 · ${tLabel}`,
+          context: `当前正在看经济页面的「${tLabel}」轨道`,
+          scope: { area: 'economy', object: `track:${economyTrack}` },
+        };
+      }
+      if (eff === 'projects' && projectView?.current()) return projectView.context();
+      const bLabel = BOARDS[eff] || '项目';
+      return { area: bLabel, title: bLabel, scope: { area: eff, object: '' } };
+    },
     setLens(nextLens, nextTrack) {      // 旧叫法，留着给还按「哪一块 + 哪本账」说话的地方用
       return setBoard(boardFromLegacy(nextLens, nextTrack), { track: nextTrack });
     },
     update(nextSnap, nextPulse) {
+      if (board === 'projects' && root.isConnected && nextSnap !== snapshot) void goalsChaptersCard.refreshHeads();
       snapshot = nextSnap;
       if (nextPulse !== undefined) {
         pulseState = nextPulse ? normalizeCompanionPulse(nextPulse, { now: now || new Date() }) : null;
       } else if (board === 'rhythm') {
         refreshPulse();
       }
-      // 弹层开着：别整页重绘冲他正填的上下文观感；数据先收下，合层后再刷（）
-      if (holdingObsDraft()) return;
-      render();
+      renderLatestSnapshot();
     },
-    /** 说话栏起来：丢掉切板寄存（弹层仍开着，不替他关）（） */
+    /** 说话栏起来：丢掉切板寄存（弹层仍开着，不替他关）（ref） */
     hushForConverse() {
       if (!pendingBoard) return false;
       clearPendingBoard();

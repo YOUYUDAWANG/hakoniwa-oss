@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import date, timedelta
 from typing import Any
 
@@ -21,7 +22,6 @@ AREA_MAP = {
     "科研": "学习与成长",
     "工作": "工作与事业",
     "目标": "工作与事业",
-    "综合": "工作与事业",
     "职业": "工作与事业",
     "生意": "工作与事业",
     "创业": "工作与事业",
@@ -51,17 +51,32 @@ AREA_MAP = {
     "里程碑": "人生里程碑",
     "转折": "人生里程碑",
 }
+# 规范领域名本身也算命中（调用方可能直接传归一后的名字）
+AREA_NAMES = frozenset(set(AREA_MAP.values()) | {"未归类"})
+_AREA_SEP = re.compile(r"[,，、/\s|·]+")
 
 
 def normalize_area(raw: str | None, fallback: str = "生活与体验") -> str:
+    """把分类名归到人生领域。只认整词，不做子串包含。
+
+    子串包含会把不相干的东西归错：「不健康的加班节奏」里有「健康」，会被归到身心健康；
+    「早稻田生活」里有「生活」，会被归到生活与体验。所以：
+    1. 整个名字就是规范领域名或已知别名 → 直接归；
+    2. 名字里带分隔符（「学习 / 工作」「科研、教学」）→ 拆开后每一项都认识才归，多项属于不同领域时归第一项；
+    3. 其它（自由文本、整词不认识）→ fallback，不猜。
+    """
     if not raw:
         return fallback
     t = raw.strip()
     if t in AREA_MAP:
         return AREA_MAP[t]
-    for k, v in AREA_MAP.items():
-        if len(k) > 1 and k in t:
-            return v
+    if t in AREA_NAMES:
+        return t
+    parts = [p for p in _AREA_SEP.split(t) if p]
+    if len(parts) > 1:
+        areas = [AREA_MAP[p] for p in parts if p in AREA_MAP]
+        if areas and len(areas) == len(parts):
+            return areas[0]
     return fallback
 
 
@@ -70,12 +85,51 @@ def _first_line(text: str | None, max_len: int = 72) -> str:
     return (s[:max_len] + "…") if len(s) > max_len else s
 
 
-async def build(pool: asyncpg.Pool, nenrin: NenrinClient, sealer: Sealer, d: date, sealed: bool) -> dict[str, Any]:
+# 用户亲手标成「里程碑 / 转折」的经历。轨迹里的"关键节点"只认这个，不另写算法替用户判断哪些经历重要。
+MILESTONE_KINDS = frozenset({"里程碑", "转折"})
+HISTORY_RECENT = 5      # 默认视图里最近的经历
+HISTORY_MILESTONES = 3  # 默认视图里另外留给里程碑的位置
+
+
+def _history_view(events: list[dict[str, Any]], *, full: bool) -> list[dict[str, Any]]:
+    """一个领域的经历，默认给一份有界的视图：最早那次、用户标的里程碑、最近的几条。
+
+    `events` 按时间从新到旧。以前只留最新 5 条，于是这条线"从哪儿开始的"永远看不到。
+    `full=True` 时给全部（调用方按需要某个领域的完整历史时用）。
+    """
+    if full or len(events) <= HISTORY_RECENT + HISTORY_MILESTONES:
+        return events
+    # 最早那条一定留：它是这条线的起点
+    oldest = events[-1]
+    milestones = [e for e in events if e["kind"] in MILESTONE_KINDS and e["id"] != oldest["id"]][:HISTORY_MILESTONES]
+    kept = {oldest["id"], *(e["id"] for e in milestones)}
+    recent = [e for e in events if e["id"] not in kept][:HISTORY_RECENT]
+    kept.update(e["id"] for e in recent)
+    # 输出仍按时间从新到旧
+    return [e for e in events if e["id"] in kept]
+
+
+EVENTS_CAP = 300  # 一次最多读多少条经历；到了这个数说明更早的没读进来
+
+
+async def build(
+    pool: asyncpg.Pool,
+    nenrin: NenrinClient,
+    sealer: Sealer,
+    d: date,
+    sealed: bool,
+    *,
+    full_history_area: str | None = None,
+) -> dict[str, Any]:
     """合成人生轨迹：
     - summary：总体刻度统计
     - stream / years：跨领域统一时间流（经历、决定、认知结论、日记、目标进展、重要往来）按年份聚合
     - threads：按人生领域串联「过往经历 → 认知原则 → 当前目标与近 30 天行动」
-    - insights：记录覆盖与近期心境提示；不是行为或动机诊断"""
+    - insights：记录覆盖与近期心境提示；不是行为或动机诊断
+
+    每个领域的 `past_events` 默认是有界视图（最早一次、里程碑、最近几条），并带 `total_events` 和
+    `has_more_history`。要看某一个领域的完整经历，传 `full_history_area`（领域名）；不传时主对话里不会塞全量。
+    """
     since_30d = d - timedelta(days=30)
 
     # 1. 年轮里的关键决定（decision）
@@ -89,8 +143,10 @@ async def build(pool: asyncpg.Pool, nenrin: NenrinClient, sealer: Sealer, d: dat
         warnings.append("年轮决定暂时读取失败，轨迹材料不完整")
 
     async with pool.acquire() as conn:
-        ev_rows = await conn.fetch("SELECT * FROM life_events ORDER BY on_date DESC, id DESC LIMIT 300")
+        ev_rows = await conn.fetch("SELECT * FROM life_events ORDER BY on_date DESC, id DESC LIMIT $1", EVENTS_CAP)
         events = [domains._row(domains.COLLECTIONS["life_events"], r, sealer) for r in ev_rows]  # noqa: SLF001
+        # 读满了上限：更早的经历没读进来，下面每个领域的"最早一次"只是读进来的这些里最早的
+        events_capped = len(ev_rows) >= EVENTS_CAP
 
         goals = await domains.goals_digest(conn, d)
         all_goal_rows = await conn.fetch("SELECT * FROM goals ORDER BY status = '进行中' DESC, target_date NULLS LAST, id DESC LIMIT 200")
@@ -247,6 +303,7 @@ async def build(pool: asyncpg.Pool, nenrin: NenrinClient, sealer: Sealer, d: dat
             "area": area_name,
             "relationship": "same_area_only",
             "past_events": [],
+            "_all_events": [],
             "principles": [],
             "active_goals": [],
             "completed_goals": [],
@@ -256,8 +313,8 @@ async def build(pool: asyncpg.Pool, nenrin: NenrinClient, sealer: Sealer, d: dat
 
     for e in events:
         t = ensure_thread(normalize_area(e.get("kind"), "生活与体验"))
-        if len(t["past_events"]) < 5:
-            t["past_events"].append({"id": e["id"], "collection": "life_events", "on_date": e["on_date"], "title": e["title"], "kind": e.get("kind") or ""})
+        # 先按领域收全，最后输出时才挑默认视图里放哪几条。这里不截断：截断了就不知道最早那次是什么。
+        t["_all_events"].append({"id": e["id"], "collection": "life_events", "on_date": e["on_date"], "title": e["title"], "kind": e.get("kind") or ""})
         if since_30d.isoformat() <= e["on_date"] <= d.isoformat():
             t["actions_30d"] += 1
 
@@ -282,7 +339,8 @@ async def build(pool: asyncpg.Pool, nenrin: NenrinClient, sealer: Sealer, d: dat
                 "late": dg.get("late", False),
                 "week_logs": dg.get("week_logs", 0),
                 "days_quiet": dg.get("days_quiet"),
-                "suggested_event_ids": [e["id"] for e in t["past_events"] if e["id"] not in excluded[g["id"]]],
+                # 只看这个目标自己的排除；别的目标排除过的经历对它仍然可用
+                "suggested_event_ids": [e["id"] for e in t["_all_events"] if e["id"] not in excluded[g["id"]]],
             })
         elif g.get("status") == "暂停":
             t["paused_goals"].append({"id": g["id"], "title": g["title"]})
@@ -300,9 +358,12 @@ async def build(pool: asyncpg.Pool, nenrin: NenrinClient, sealer: Sealer, d: dat
             ensure_thread("关系与联结")["actions_30d"] += 1
 
     for t in threads_map.values():
-        # 领域共用的建议不能把某个目标已纠正的关联重新并排呈现；原经历仍在年份时间线。
-        hidden = set().union(*(excluded[g["id"]] for g in t["active_goals"] + t["paused_goals"]))
-        t["past_events"] = [e for e in t["past_events"] if e["id"] not in hidden]
+        # 某个目标纠正过的关联只影响那个目标的建议（上面算 suggested_event_ids 时已经按目标各自过滤），
+        # 不从整个领域的经历里抹掉：那段经历确实发生过，别的目标、年份时间线都还要用。
+        all_events = t.pop("_all_events")
+        t["past_events"] = _history_view(all_events, full=t["area"] == full_history_area)
+        t["total_events"] = len(all_events)
+        t["has_more_history"] = len(t["past_events"]) < len(all_events)
     threads = sorted(
         threads_map.values(),
         key=lambda t: (len(t["active_goals"]) == 0, -len(t["active_goals"]), -len(t["principles"]), -len(t["past_events"])),
@@ -354,6 +415,8 @@ async def build(pool: asyncpg.Pool, nenrin: NenrinClient, sealer: Sealer, d: dat
         "today": d.isoformat(),
         "warnings": warnings,
         "coverage": "有上限的近期记录视图，不是完整人生档案",
+        "events_capped": events_capped,
+        "full_history_area": full_history_area,
         "interpretation": "仅按领域归类，不证明经历、原则与目标存在因果关系。缺少记录不等于没有行动。",
         "summary": {
             "events": len(events),

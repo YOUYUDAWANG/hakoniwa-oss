@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    
+    <linearGradient id="ios_light_bg" x1="0.08" y1="0.02" x2="0.92" y2="0.98">
+      <stop offset="0%" stop-color="#FDFCF9"/><stop offset="55%" stop-color="#F4F0E8"/><stop offset="100%" stop-color="#EAE3D8"/>
+    </linearGradient>
+
+    <radialGradient id="ios_light_ambient" cx="0.33" cy="0.67" r="0.60">
+      <stop offset="0%" stop-color="#EB883E" stop-opacity="0.14"/>
+      <stop offset="60%" stop-color="#D96E32" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#D96E32" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="ios_light_amber" cx="0.32" cy="0.24" r="0.78" fx="0.28" fy="0.20">
+      <stop offset="0%" stop-color="#FFE7AD"/><stop offset="30%" stop-color="#F9BA65"/><stop offset="70%" stop-color="#E98137"/><stop offset="100%" stop-color="#C9562D"/>
+    </radialGradient>
+
+    <linearGradient id="ios_light_disc" x1="0.12" y1="0.06" x2="0.88" y2="0.94">
+      <stop offset="0%" stop-color="#2D2A27" stop-opacity="0.90"/><stop offset="55%" stop-color="#1D1B18" stop-opacity="0.82"/><stop offset="100%" stop-color="#131110" stop-opacity="0.70"/>
+    </linearGradient>
+
+    <linearGradient id="ios_light_diagSheen" x1="0.15" y1="0.05" x2="0.68" y2="0.62">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="ios_light_edgeLight" x1="0.15" y1="0.05" x2="0.85" y2="0.95">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.20"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.10"/>
+    </linearGradient>
+
+    <filter id="ios_light_halo" x="-35%" y="-35%" width="170%" height="170%">
+      <feGaussianBlur stdDeviation="50"/>
+    </filter>
+
+    <filter id="ios_light_refractBlur" x="-35%" y="-35%" width="170%" height="170%">
+      <feGaussianBlur stdDeviation="34"/>
+    </filter>
+
+    <filter id="ios_light_discShadow" x="-22%" y="-22%" width="150%" height="150%">
+      <feDropShadow dx="-6" dy="18" stdDeviation="22" flood-color="#0A0705" flood-opacity="0.18"/>
+    </filter>
+
+    <clipPath id="ios_light_discClip">
+      <path fill-rule="evenodd" d="M 566 162 A 296 296 0 1 0 566 754 A 296 296 0 1 0 566 162 Z M 566 366 A 92 92 0 1 1 566 550 A 92 92 0 1 1 566 366 Z"/>
+    </clipPath>
+    
+  </defs>
+  
+    <!-- Base Optical Surface -->
+    <rect width="1024" height="1024" fill="url(#ios_light_bg)"/>
+    <rect width="1024" height="1024" fill="url(#ios_light_ambient)"/>
+
+    <!-- Warm Diffused Halo Behind Amber Disc -->
+    <circle cx="372" cy="652" r="204" fill="#EB873D" opacity="0.22" filter="url(#ios_light_halo)"/>
+
+    <!-- Lower-Left Tone Color Disc (r=208, ratio 1 : 1.423 against glass disc) -->
+    <circle cx="372" cy="652" r="208" fill="url(#ios_light_amber)"/>
+
+    <!-- Upper-Right Pure Optical Glass Vinyl Disc (R=296, inner hole r=92) -->
+    <g filter="url(#ios_light_discShadow)">
+      <path fill-rule="evenodd" d="M 566 162 A 296 296 0 1 0 566 754 A 296 296 0 1 0 566 162 Z M 566 366 A 92 92 0 1 1 566 550 A 92 92 0 1 1 566 366 Z" fill="url(#ios_light_disc)"/>
+    </g>
+
+    <!-- Optical Refraction & Clean Diagonal Glass Sheen Clipped Inside Disc -->
+    <g clip-path="url(#ios_light_discClip)">
+      <!-- Pure refracted amber glow through overlapping glass -->
+      <circle cx="372" cy="652" r="214" fill="#FFB35C" opacity="0.50" filter="url(#ios_light_refractBlur)"/>
+      <!-- Crisp diagonal surface light (no concentric banding) -->
+      <circle cx="566" cy="458" r="296" fill="url(#ios_light_diagSheen)"/>
+      <!-- Subtle specular glass bevel at outer & inner cut edge -->
+      <path fill-rule="evenodd" d="M 566 162 A 296 296 0 1 0 566 754 A 296 296 0 1 0 566 162 Z M 566 366 A 92 92 0 1 1 566 550 A 92 92 0 1 1 566 366 Z" fill="none" stroke="url(#ios_light_edgeLight)" stroke-width="4"/>
+    </g>
+    
+</svg>

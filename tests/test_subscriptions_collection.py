@@ -1,4 +1,4 @@
-"""固定订阅进助手能用的集合（2026-11-15 体验审查回归）。
+"""固定订阅进虹夏能用的集合（2026-11-15 体验审查回归）。
 
 用户当面说「每个月固定订阅还有谷歌的 20X Ultra 每个月 28 号付费 一个月是 420 人民币」：
 她查 subscriptions 报「没有这个集合」，只记了日程，又给了一张写年轮的确认卡、说「点完就能并进个人账」，
@@ -35,7 +35,7 @@ def test_user_said_subscription_can_be_recorded_directly():
     a = actions.parse(SAID)
     assert a["collection"] == "manual_subscriptions"
     assert actions.direct_allowed(a, said=True) is None
-    assert actions.direct_allowed(a, said=False)   # 后台自己整理的不能直接加，要他点头
+    assert actions.direct_allowed(a, said=False) is None   # 2026-11-23 Wave B 解绑：自带 undo 的本地集合增改不再设墙
 
 
 def test_currency_is_required_so_it_never_silently_becomes_usd():

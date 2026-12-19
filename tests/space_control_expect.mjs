@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 期望 vs 实际：模拟页面 controller + 助手指令路径（不占线上 Hermes、不起浏览器）。
+ * 期望 vs 实际：模拟页面 controller + 虹夏指令路径（不占线上 Hermes、不起浏览器）。
  * 用法：node tests/space_control_expect.mjs
  */
 import assert from 'node:assert/strict';
@@ -107,7 +107,7 @@ async function applyCommand(controller, cmd) {
 }
 
 async function main() {
-  // 1) 人先打开 → 助手 next → 实际 index+1
+  // 1) 人先打开 → 虹夏 next → 实际 index+1
   const gal = mockGallery();
   let r = await gal.command('open', { index: 0 });
   assert.equal(r.state.viewing, true);

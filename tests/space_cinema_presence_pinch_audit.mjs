@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 夹具（）：①放映厅操纵文案「她在放映厅…」；②看图 pinch/Ctrl+滚轮改列数。
+ * 夹具（ref）：①放映厅操纵文案「她在放映厅…」；②看图 pinch/Ctrl+滚轮改列数。
  * 不占线上 Hermes、不碰通行密钥。用法：node tests/space_cinema_presence_pinch_audit.mjs
  */
 import assert from 'node:assert/strict';

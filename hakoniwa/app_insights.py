@@ -22,7 +22,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from . import domains, mail, mailbox, offers, quotas, say, views
+from . import domains, mail_projection, offers, quotas, say, viewer, views
 from . import confirm_cards as brain_items
 from .brain.llm import LLM, Config, LLMError
 from .nenrin import NenrinClient, NenrinError
@@ -50,18 +50,18 @@ _bg_lock = asyncio.Lock()
 _last_bg_trigger: float = 0.0
 
 INSIGHT_SYSTEM = (
-    "你是箱庭里的伴侣箱庭助手。根据当前窗口的真实数据快照，决定要不要留一句简短、有分寸的观察（最多 48 字）。\n"
+    "你是箱庭里的小夏。根据当前窗口的真实数据快照，决定要不要留一句简短、有分寸的观察（最多 48 字）。\n"
     "硬规矩：\n"
     "1. 绝对不要复读界面上已经摆着的数字统计（例如不要说「你有 3 个目标、2 封邮件」）。\n"
     "2. 绝对不要出现 #编号、提交号、文件路径、下划线变量名或反引号。\n"
     "3. 数据残缺（partial / unconfigured / stale）不要当成异常报警。\n"
     "4. 如果一切平稳、没什么值得专门点一句的，必须返回空串 line: \"\"。\n"
     "5. 只输出严格 JSON：{\"line\": \"...\", \"options\": []}\n"
-    "6. 按需开启的临时隧道或算力节点（如 Colab GPU / host_8）不在线属正常待机，绝不提示连接断开。"
+    "6. 按需开启的临时隧道或算力节点（如 Colab GPU / Comfy）不在线属正常待机，绝不提示连接断开。"
 )
 
 GLANCE_SYSTEM = (
-    "你是箱庭里的伴侣箱庭助手，正陪用户在桌面右侧看他左侧点开的具体条目。\n"
+    "你是箱庭里的小夏，正陪用户在桌面右侧看他左侧点开的具体条目。\n"
     "硬规矩：\n"
     "1. 仔细判断这件事你能不能真正帮上忙：如果只是通知、快递单号、本人去外部网站还款/实名认证/线下办理，或者你没把握给出有价值的判断，"
     "必须安静陪伴，直接输出 {\"line\": \"\", \"options\": []}。\n"
@@ -212,8 +212,8 @@ async def _collect_single_app_snapshot(
         return {"today": str(today_), "active_goals": slim}, bool(slim)
 
     if app_id == "mail":
-        todos = await mail.todo_groups(conn, sealer, today_)
-        drafts = (await mailbox.outbox(conn, sealer)).get("pending") or []
+        todos = await mail_projection.todo_groups(conn, sealer, today_)
+        drafts = (await mail_projection.outbox(conn, sealer)).get("pending") or []
         slim_todos = [
             {
                 "from": t.get("from") or t.get("domain") or "",
@@ -304,7 +304,7 @@ async def _collect_single_app_snapshot(
         ws_rows = await conn.fetch(
             "SELECT key, fails, since FROM watch_state WHERE fails > 0 ORDER BY since LIMIT 10"
         )
-        down = [r["key"] for r in ws_rows if r["key"] not in quiet_keys and not str(r["key"]).startswith("host_8.")]
+        down = [r["key"] for r in ws_rows if r["key"] not in quiet_keys and not str(r["key"]).startswith("comfy.")]
         return {"quota_alerts": q_alerts, "down_heartbeats": down}, bool(q_alerts or down)
 
     if app_id == "projects":
@@ -327,8 +327,8 @@ async def _collect_single_app_snapshot(
 
     if app_id == "today":
         pending = say.waiting(await brain_items.pending(conn, sealer, today_))
-        todos = await mail.todo_groups(conn, sealer, today_)
-        drafts = (await mailbox.outbox(conn, sealer)).get("pending") or []
+        todos = await mail_projection.todo_groups(conn, sealer, today_)
+        drafts = (await mail_projection.outbox(conn, sealer)).get("pending") or []
         pd = await domains.people_digest(conn, sealer, today_)
         due_promises = [
             {"person": p.get("person") or "", "what": p.get("what") or "", "in_days": p.get("in_days")}
@@ -455,6 +455,8 @@ def schedule_background_refresh(
     transport_fn: Any = None,
 ) -> None:
     """非阻塞触发后台增量刷新，节流防抖，绝不拖慢 GET /api/os/insights 的 0ms 响应。"""
+    if not viewer.writes_allowed():
+        return
     global _last_bg_trigger
     now_mono = time.monotonic()
     if _bg_lock.locked() or (now_mono - _last_bg_trigger < _REFRESH_MIN_GAP_SEC):
@@ -529,10 +531,7 @@ async def _is_human_only_mail(conn: asyncpg.Connection, raw_id: Any) -> bool:
     sid = str(raw_id or "").strip()
     if not sid:
         return False
-    row = await conn.fetchrow(
-        "SELECT kind, sender_domain, action_kind, can_agent_act FROM mail_info WHERE message_id=$1 LIMIT 1",
-        sid,
-    )
+    row = await mail_projection.fetch_mail_info_action_meta(conn, sid)
     if row is None:
         return False
     if row["can_agent_act"] is False:
@@ -671,7 +670,11 @@ def build_routes(
 
     @api_wrap("sealed", owner_only=True)
     async def api_os_insights(request: Request, who: Any) -> Response:
-        force = request.query_params.get("refresh") == "1"
+        force = (
+            request.query_params.get("refresh") == "1"
+            and viewer.writes_allowed()
+            and who.can("write")
+        )
         if force:
             cfg = await state.brain.config()
             await refresh_app_insights(

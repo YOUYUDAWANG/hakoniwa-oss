@@ -1,4 +1,4 @@
-"""运行上的故障先交给助手，不直接推给本人。
+"""运行上的故障先交给虹夏，不直接推给本人。
 
 防的失败方式（2026-11-17：一周里经中台发给本人的 123 张卡片，有 46 张是「连续 10 次没跑成」的报错原文，12 张是服务探测抖动）：
 - 派出去的活没跑成的报错原文、服务短暂连不上，又被当场推到本人的手机和聊天里；
@@ -40,7 +40,7 @@ def test_only_notices_from_a_run_are_hers():
 def test_unit_failure_words_do_not_send_the_owner_to_the_logs():
     text = cli.unit_failed_text("hakoniwa-backup.service")
     assert "journalctl" not in text and "systemd" not in text
-    assert "hakoniwa-backup" in text and "助手" in text and "连着两天" in text
+    assert "hakoniwa-backup" in text and "虹夏" in text and "连着两天" in text
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -81,7 +81,7 @@ async def test_a_stopped_run_becomes_her_event_and_the_hub_card_is_closed(pool, 
         assert await loop.take_over_run_notice(pool, client, sealer, card) is True
         assert await loop.take_over_run_notice(pool, client, sealer, card) is False     # 同一张卡只交一次
         answered = [b for m, p, b in hub.calls if p == "/v1/cards/191/answer"]
-        assert answered and answered[0]["by"] == "助手"
+        assert answered and answered[0]["by"] == "虹夏"
         async with pool.acquire() as c:
             assert await c.fetchval("SELECT state FROM loop_cards WHERE id=191") == "closed"
             assert await c.fetchval("SELECT count(*) FROM events WHERE source='loop' AND kind='run-notice'") == 1
@@ -130,7 +130,7 @@ async def test_a_blip_goes_to_her_and_only_a_long_outage_reaches_the_owner(pool,
         handed = second["handed"]
         assert handed and second["down"] == []
         target = sorted(handed)[0]
-        assert len(seen) > len(handed)                               # 另有标了不提醒的也连不上，没被交出去
+        assert "comfy.example.com" not in seen and "comfy.example.com" not in handed  # 标了不提醒的不在后台反复探，也不会交出去
         down.clear()
         third = await run(t0 + timedelta(minutes=20))
         assert third["recovered"] == [] and down_tells() == []

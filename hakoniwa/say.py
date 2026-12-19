@@ -1,4 +1,4 @@
-"""角落的一句话：用户不在助手窗口里时，只挂一句「有 N 件事等你定……」，带「看看」「晚点」
+"""角落的一句话：用户不在虹夏窗口里时，只挂一句「有 N 件事等你定……」，带「看看」「晚点」
 （2026-11-10，docs/plans/say-things-20261110.md；2026-11-23 解绑 3 小时硬冷却与 7 天静音封口）。
 
 这一句由已有的待定事项拼出来，不调模型，也不经心跳。
@@ -60,12 +60,12 @@ async def whisper(conn: asyncpg.Connection, sealer: Sealer, owner: str, today: d
 
 
 async def her_line(conn: asyncpg.Connection, sealer: Sealer, owner: str, now: datetime) -> dict[str, Any]:
-    """新空间台面左下角那一句（计划阶段 2.3，用户 11-16 选了「A 左下角」，）：她先开口、他还没看的那段对话的第一句。
-    2026-11-23 拆墙解绑：彻底脱离 offers.held 7 天静音封口与 3 小时广告冷却，有未读消息即如实展示，读完自然消失。"""
+    """新空间台面左下角那一句（计划阶段 2.3，用户 11-16 选了「A 左下角」，ref）：她先开口、他还没看的那段对话的第一句。
+    2026-11-23 拆墙解绑：彻底脱离 offers.held 7 天静音封口与 3 小时广告冷却，有可提示的未读消息即展示；已叫停的旧回执留在原对话，不在台面催。"""
     del now
     from . import plain_chat
     her = await plain_chat.her_unread(conn, sealer)
     if her is None:
-        return {"offer": None, "quiet": "她没有他还没看的话"}
+        return {"offer": None, "quiet": "此刻没有需要在台面提示的话"}
     logged = await offers.log(conn, owner, {"kind": offers.SAY, "line": "她先开口找你", "options": OPTIONS})
     return {"offer": logged | {"line": her["first"], "thread_id": her["thread_id"]}, "quiet": ""}

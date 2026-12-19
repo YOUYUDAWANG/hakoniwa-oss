@@ -70,22 +70,22 @@ class Adapter:
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_find_choose_and_broken_flow(client, pool, monkeypatch):
-    rows = [("F9eCSWEJYjk", "示例乐队 - 青春コンプレックス (Official Music Video)", 210),
-            ("G0aaaaaaaaa", "示例乐队「青春コンプレックス」MV フル", 206),
+    rows = [("F9eCSWEJYjk", "結束バンド - 青春コンプレックス (Official Music Video)", 210),
+            ("G0aaaaaaaaa", "結束バンド「青春コンプレックス」MV フル", 206),
             ("H0aaaaaaaaa", "青春コンプレックス 歌ってみた", 200)]
     adapter = Adapter(rows)
     monkeypatch.setattr(server.state, "online_transport", httpx.MockTransport(adapter.handler), raising=False)
     get = lambda: client.get("/api/music/mv/so1", headers=client.h)
     post = lambda **body: client.post("/api/music/mv/so1", json=body, headers=client.h)
     assert get().status_code == 409                                          # 没连曲库
-    client.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers=client.h)
+    client.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers=client.h)
     r = get().json()
     assert r["available"] and r["searched"] and r["video"]["id"] == "F9eCSWEJYjk"
-    assert [c["id"] for c in r["candidates"]] == ["F9eCSWEJYjk", "G0aaaaaaaaa"] and adapter.queries == ["示例乐队 青春コンプレックス MV"]
+    assert [c["id"] for c in r["candidates"]] == ["F9eCSWEJYjk", "G0aaaaaaaaa"] and adapter.queries == ["結束バンド 青春コンプレックス MV"]
     assert get().json()["searched"] is False and len(adapter.queries) == 1   # 找过的存着，不再搜
     # 规则改过以后，存着的候选按现在的规则再筛一遍（不重新搜）
     async with pool.acquire() as conn:
-        await conn.execute("""UPDATE music_mv SET candidates = candidates || '[{"id": "Q0aaaaaaaaa", "title": "示例乐队 - 青春コンプレックス [MP3 Audio]", "duration": 204, "score": 5}]'::jsonb""")
+        await conn.execute("""UPDATE music_mv SET candidates = candidates || '[{"id": "Q0aaaaaaaaa", "title": "結束バンド - 青春コンプレックス [MP3 Audio]", "duration": 204, "score": 5}]'::jsonb""")
     assert [c["id"] for c in get().json()["candidates"]] == ["F9eCSWEJYjk", "G0aaaaaaaaa"] and len(adapter.queries) == 1
     async with pool.acquire() as conn:                                       # 存的是数组，不是 JSON 字符串
         assert await conn.fetchval("SELECT jsonb_typeof(candidates) FROM music_mv WHERE song_id='so1'") == "array"
@@ -101,7 +101,7 @@ async def test_find_choose_and_broken_flow(client, pool, monkeypatch):
     after = post(broken="G0aaaaaaaaa").json()
     assert after["video"]["id"] == "F9eCSWEJYjk" and [c["id"] for c in after["candidates"]] == ["F9eCSWEJYjk"]
     assert post(broken="F9eCSWEJYjk").json()["video"] is None
-    # 需求说明「这首没有 MV」之后不再自动去搜
+    # 预期「这首没有 MV」之后不再自动去搜
     post(video_id=None)
     assert get().json() == {"video": None, "candidates": [], "picked_by": "user", "searched": False, "available": True}
     assert len(adapter.queries) == 1
@@ -116,7 +116,7 @@ async def test_find_choose_and_broken_flow(client, pool, monkeypatch):
 async def test_not_found_retries_later_and_service_down_is_said(client, pool, monkeypatch):
     adapter = Adapter([("Z0aaaaaaaaa", "别的歌", 200)])
     monkeypatch.setattr(server.state, "online_transport", httpx.MockTransport(adapter.handler), raising=False)
-    client.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers=client.h)
+    client.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers=client.h)
     r = client.get("/api/music/mv/so1", headers=client.h).json()
     assert r["video"] is None and r["searched"] and r["available"]
     client.get("/api/music/mv/so1", headers=client.h)
@@ -157,15 +157,15 @@ def test_cover_mv_with_romaji_title_and_stream_clips():
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_old_rows_are_searched_again_and_research_on_demand(client, pool, monkeypatch):
-    rows = [("F9eCSWEJYjk", "示例乐队 - 青春コンプレックス (Official Music Video)", 210)]
+    rows = [("F9eCSWEJYjk", "結束バンド - 青春コンプレックス (Official Music Video)", 210)]
     adapter = Adapter(rows)
     monkeypatch.setattr(server.state, "online_transport", httpx.MockTransport(adapter.handler), raising=False)
-    client.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers=client.h)
+    client.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers=client.h)
     assert client.get("/api/music/mv/so1", headers=client.h).json()["searched"] is True
     # 旧规则（第 1 版）找过、用户手选了一个切片：再查时按新规则重新搜；他选的那个不在新候选里就换成新的第一名
     async with pool.acquire() as conn:
         await conn.execute("""UPDATE music_mv SET rules=1, picked_by='user', video_id='CL1pCL1pCL1', candidates=$1""",
-                           [{"id": "CL1pCL1pCL1", "title": "示例乐队 青春コンプレックス【切り抜き】", "duration": 205, "score": 4}])
+                           [{"id": "CL1pCL1pCL1", "title": "結束バンド 青春コンプレックス【切り抜き】", "duration": 205, "score": 4}])
     r = client.get("/api/music/mv/so1", headers=client.h).json()
     assert r["searched"] and r["video"]["id"] == "F9eCSWEJYjk" and r["picked_by"] == "auto" and len(adapter.queries) == 2
     assert client.get("/api/music/mv/so1", headers=client.h).json()["searched"] is False      # 按新规则找过了，不再搜
@@ -212,7 +212,7 @@ async def test_mv_subs_endpoint_caches_and_says_when_it_failed(client, pool, mon
         return {"lang": "ja", "sub_lang": "zh", "lines": [{"t": 1000, "d": 900, "text": "一行", "sub": "第一行"}]}
 
     monkeypatch.setattr(server.state, "mv_subs_fetch", fake, raising=False)
-    client.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers=client.h)
+    client.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers=client.h)
     r = client.get("/api/music/mv-subs/Q3K0TOvTOno?song=so1", headers=client.h).json()
     assert r["synced"] and r["lang"] == "ja" and r["lines"][0]["sub"] == "第一行"
     assert calls == [("Q3K0TOvTOno", "zh")]                                  # 按曲库这首的歌词猜原文（假曲库的歌词是「一行」「二行」）
@@ -236,3 +236,28 @@ def test_youtube_online_mv_shortcut_returns_public_video_shape():
     block = src[idx:idx + 800]
     assert '"video": entry' in block and '"candidates": [entry]' in block
     assert '"video_id": yt_id' not in block
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_readonly_viewer_mv_lookup_does_not_write_or_500(client, pool, monkeypatch):
+    """只读访客态查询未缓存曲目的 MV 时，不得因 PostgreSQL 只读事务拦截报 500，应直接返回搜到的结果且不落库。"""
+    from hakoniwa import viewer
+
+    rows = [("F9eCSWEJYjk", "結束バンド - 青春コンプレックス (Official Music Video)", 210)]
+    adapter = Adapter(rows)
+    monkeypatch.setattr(server.state, "online_transport", httpx.MockTransport(adapter.handler), raising=False)
+    client.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers=client.h)
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM music_mv WHERE song_id='so1'")
+        token = await viewer.create(conn, "mv-readonly-check", days=1)
+    try:
+        r = client.get("/api/music/mv/so1", cookies={viewer.COOKIE: token})
+        assert r.status_code == 200, r.text
+        data = r.json()
+        assert data["available"] is True and data["searched"] is True
+        assert data["video"]["id"] == "F9eCSWEJYjk"
+        async with pool.acquire() as conn:
+            assert await conn.fetchval("SELECT count(*) FROM music_mv WHERE song_id='so1'") == 0
+    finally:
+        async with pool.acquire() as conn:
+            await viewer.revoke(conn, "mv-readonly-check")

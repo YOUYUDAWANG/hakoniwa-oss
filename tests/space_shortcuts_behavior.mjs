@@ -114,21 +114,22 @@ try {
   // U42 / 浮层隔离：设置弹层开着时，顶栏连同主画布一并隐去，不在背后露字或撞手机右上关钮
   assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.sp-topbar')).opacity), '0');
 
-  // 旧退役姿态不再列进面板；新挂顶栏的看图/画桌/放映厅都在面板里可绑
+  // 旧退役姿态与已独立的 5 个消费 App 不再列进面板；核心页（画桌、成长、项目、日历）均在面板里可绑
   const rowLabels = await page.evaluate(() => [...document.querySelectorAll('.sp-hk-row .sp-hk-label')].map((n) => n.textContent.trim()));
-  assert.ok(!rowLabels.includes('经济 · 煤炉（旧）'), '旧煤炉姿态不应再列进快捷键面板');
-  assert.ok(!rowLabels.includes('经济 · 个人（旧）'), '旧个人账姿态不应再列进快捷键面板');
-  for (const name of ['看图', '画桌', '放映厅']) {
-    assert.ok(rowLabels.includes(name), `快捷键面板应包含顶栏姿态「${name}」`);
+  for (const gone of ['经济 · 煤炉（旧）', '经济 · 个人（旧）', '听歌', '邮箱', '看图', '放映厅', '阅读']) {
+    assert.ok(!rowLabels.includes(gone), `「${gone}」不应列进主空间快捷键面板`);
+  }
+  for (const name of ['台面', '对话', '工坊', '日历', '经济', '项目', '复盘', '画桌', '机器', '成长']) {
+    assert.ok(rowLabels.includes(name), `快捷键面板应包含页面「${name}」`);
   }
 
-  const mailRow = page.locator('.sp-hk-row', { hasText: '邮箱' });
-  await mailRow.locator('.sp-hk-chord').click();
+  const calRow = page.locator('.sp-hk-row', { hasText: '日历' });
+  await calRow.locator('.sp-hk-chord').click();
   await page.waitForSelector('.sp-hk-chord.is-capturing', { timeout: 3000 });
-  await page.keyboard.press('m');
+  await page.keyboard.press('c');
   await page.waitForFunction(() => {
-    const row = [...document.querySelectorAll('.sp-hk-row')].find((r) => r.textContent.includes('邮箱'));
-    return row?.querySelector('.sp-hk-chord')?.textContent?.trim() === 'M';
+    const row = [...document.querySelectorAll('.sp-hk-row')].find((r) => r.textContent.includes('日历'));
+    return row?.querySelector('.sp-hk-chord')?.textContent?.trim() === 'C';
   }, null, { timeout: 5000 });
 
   await page.screenshot({ path: path.join(SHOTS, 'shortcuts-panel.png') });
@@ -137,16 +138,17 @@ try {
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => !document.querySelector('dialog.sp-settings[open]'), null, { timeout: 5000 });
 
-  // 顶栏邮箱应显示 M
-  const mailTab = page.locator('[data-posture-tab="mail"]');
-  assert.equal(await mailTab.locator('kbd').textContent(), 'M');
+  // 顶栏日历应显示 C
+  const calTab = page.locator('[data-posture-tab="calendar"]');
+  assert.equal(await calTab.locator('kbd').textContent(), 'C');
 
   await page.evaluate(() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); });
-  await page.keyboard.press('m');
-  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'mail', null, { timeout: 5000 });
-  assert.equal(await page.locator('.sp-mail-posture').count(), 1);
+  await page.keyboard.press('c');
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'calendar', null, { timeout: 5000 });
+  await page.locator('.sp-cal-posture').waitFor({ state: 'visible', timeout: 5000 });
+  assert.equal(await page.locator('.sp-cal-posture').count(), 1);
 
-  // 恢复默认：邮箱解绑，m 不再切页
+  // 恢复默认：日历回到 4，c 不再切页
   await page.locator('.sp-settings-link').click();
   await page.waitForSelector('dialog.sp-settings[open]');
   const tab2 = page.locator('dialog.sp-settings .subtabs > button', { hasText: '快捷键' });
@@ -155,11 +157,11 @@ try {
   await page.locator('.sp-hk-foot .btn', { hasText: '全部恢复默认' }).click();
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => !document.querySelector('dialog.sp-settings[open]'));
-  assert.equal(await mailTab.locator('kbd').count(), 0);
+  assert.equal(await calTab.locator('kbd').textContent(), '4');
 
   await page.locator('[data-posture-tab="desk"]').click();
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'desk');
-  await page.keyboard.press('m');
+  await page.keyboard.press('c');
   await page.waitForTimeout(200);
   assert.equal(await page.evaluate(() => document.querySelector('.hk-space-root')?.dataset.posture), 'desk');
 

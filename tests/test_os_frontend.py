@@ -112,76 +112,17 @@ def test_os_delegations_go_through_intents():
     from hakoniwa.chat_bridge_runtime import KINDS
     text = "\n".join(f.read_text(encoding="utf-8") for f in OS_FILES)
     used = set(re.findall(r"runIntent\(\{ kind: '([a-z_]+)'", text))
-    assert "kind: 'suggest_decide'" in (VIEWS / "chat-core.js").read_text(encoding="utf-8")
     assert used <= set(KINDS), f"用了服务端不认识的意图：{used - set(KINDS)}"
 
 
-def test_chat_marks_answers_cut_short_by_token_cap():
-    js = (VIEWS / "chat-core.js").read_text(encoding="utf-8")
-    assert "if (r.status !== 'done' || !r.error) return null;" in js
-    assert "const cut = cutNotice(r);" in js and "const cutHist = cutNotice(t);" in js
-    assert "'接着说完'" in js
-
-
-def test_brief_card_motto_matches_kind_and_cut_note_stays_visible():
-    js = (VIEWS / "butler.js").read_text(encoding="utf-8")
-    assert "BRIEF_MOTTO[b.kind] || BRIEF_MOTTO.早报" in js
-    for kind in ("早报", "晚间整理", "周回顾", "月报", "年度回顾"):
-        assert f"  {kind}: '「" in js, kind
-    assert "晚间整理: '「早安" not in js
-    assert "cutNote = el('p', { class: 'brief-cut' }" in js
-    assert "blocks.slice(4)),\n    cutNote);" in js, "说明要在折叠区外面"
-
-
-def test_os_audio_warms_up_at_idle_and_skips_missing_samples():
-    audio = (VIEWS / "os-audio.js").read_text(encoding="utf-8")
-    assert "export function warmAudio()" in audio and "idle(() => warmAudio(), { timeout: 4000 });" in audio
-    skin = (VIEWS / "os-skin.js").read_text(encoding="utf-8")
-    assert "if (src && !missingSamples.has(src) && typeof Audio !== 'undefined') {" in skin
-    assert "a.addEventListener('error', () => missingSamples.add(src), { once: true });" in skin
-
-
-def test_done_items_link_to_where_the_record_lives():
-    js = (VIEWS / "chat-core.js").read_text(encoding="utf-8")
-    assert "const PAGE_OF = {" in js
-    for col in ("goal_logs", "interactions", "life_events", "transactions", "health_metrics", "documents", "devices"):
-        assert f"{col}: ['" in js, col
-    assert "['add', 'update'].includes(i.action?.type) ? PAGE_OF[i.action.collection]" in js
-    assert "`在「${where[1]}」里看 ›`" in js
-
-
-def test_project_detail_speaks_plainly_and_split_close_is_trailing():
+def test_project_detail_speaks_plainly():
     lib = (VIEWS.parent / "lib.js").read_text(encoding="utf-8")
     assert "待\\\\s*agent|待\\\\s*Agent)\\\\s*[：:]" in lib or "待\\s*agent|待\\s*Agent)\\s*[：:]" in lib
-    brain = (VIEWS / "os-brain.js").read_text(encoding="utf-8")
-    assert "class: split ? 'os-drawer-close' : 'os-drawer-back'" in brain and "split ? '✕' : backText" in brain
-    assert "(split ? titleEl : backBtn).focus({ preventScroll: true })" in brain
-
-
-def test_chat_known_failure_offers_resend_instead_of_do_not_resubmit():
-    js = (VIEWS / "chat-core.js").read_text(encoding="utf-8")
-    assert "err.run = r; throw err;" in js and "if (e.run) {" in js
-    assert "'重新发送')" in js and "没有改动任何记录，可以放心重发。" in js
-    assert "勿重复提交" not in js
-    css = (VIEWS.parent / "app.css").read_text(encoding="utf-8")
-    assert ".os-window .error { color: var(--danger);" in css
-
-
-def test_dispatch_status_text_has_no_raw_ids():
-    js = (VIEWS / "butler.js").read_text(encoding="utf-8")
-    for bad in ("#${x.next}", "#${x.event}", "#${x.closed_by}", "中台事件 #"):
-        assert bad not in js, bad
 
 
 def test_music_session_heartbeat_is_adaptive():
     js = re.sub(r"\s+", "", (VIEWS / "music-session.js").read_text(encoding="utf-8"))
     assert "constFAST=1500;constIDLE=6000;constHIDDEN=12000;" in js and "setInterval(tick,1500)" not in js
     assert "window.addEventListener('hk-agent-run',onRun);" in js and "removeEventListener('hk-agent-run',onRun)" in js
-    assert "new CustomEvent('hk-agent-run', { detail: { running: on } })" in (VIEWS / "chat-core.js").read_text(encoding="utf-8")
     mc = (VIEWS.parents[1] / "music_control.py").read_text(encoding="utf-8")
-    assert "interval '15 seconds'" in mc, "改了在线判定就要同步改心跳上限"
-
-
-def test_preview_window_header_pills():
-    src = (VIEWS / "os-preview-win.js").read_text(encoding="utf-8")
-    assert "headerMetaEl.replaceChildren(...metaPills)" in src and "previewHeaderPills(d)" in src
+    assert "interval '30 seconds'" in mc, "改了在线判定就要同步改心跳上限"

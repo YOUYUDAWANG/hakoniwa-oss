@@ -30,7 +30,7 @@ def b64(s: str) -> str:
     return base64.urlsafe_b64encode(s.encode()).decode().rstrip("=")
 
 
-def msg(mid: str, subject: str, body: str, sender="导师 <seminar@example.ac.jp>", thread="t-" + "1" * 8):
+def msg(mid: str, subject: str, body: str, sender="及川先生 <oikawa@example.ac.jp>", thread="t-" + "1" * 8):
     when = datetime(2026, 11, 6, 10, tzinfo=timezone.utc)
     headers = [{"name": "From", "value": sender}, {"name": "To", "value": "me@example.com"}, {"name": "Subject", "value": subject},
                {"name": "Message-ID", "value": f"<{mid}@mail.example.ac.jp>"}, {"name": "References", "value": "<root@mail.example.ac.jp>"}]
@@ -199,14 +199,18 @@ async def test_agent_reads_and_drafts_reply_only_owner_sends(pool, clean, settin
         assert tc.get("/api/mailbox", headers=P).status_code == 403  # 没有 mail 作用域看不了信
         box = tc.get("/api/mailbox", headers=A).json()
         assert box["account"] == "me@example.com" and box["can_send"] and box["messages"][0]["subject"] == "修論の中間発表について"
-        assert box["messages"][0]["unread"] and box["messages"][0]["from_name"] == "导师"
+        assert box["messages"][0]["unread"] and box["messages"][0]["from_name"] == "及川先生"
         m = tc.get("/api/mailbox/messages/m1abcdef", headers=A).json()
-        assert "火曜までに" in m["body"] and m["attachments"] == [{"name": "slides.pdf", "type": "application/pdf", "size": 1234}]
+        assert "火曜までに" in m["body"]
+        assert len(m["attachments"]) == 1
+        assert {k: m["attachments"][0][k] for k in ("name", "type", "size", "part_id")} == {
+            "name": "slides.pdf", "type": "application/pdf", "size": 1234, "part_id": "a1",
+        }
         # agent 拟回信，还写了 send=true：照样只进发件箱
         r = tc.post("/api/mailbox/outbox", json={"reply_to": "m1abcdef", "body": "承知しました。火曜までにお送りします。", "why": "老师要资料", "send": True}, headers=A)
         assert r.status_code == 201
         d = r.json()
-        assert d["status"] == "pending" and d["to"] == ['"导师" <seminar@example.ac.jp>'] and d["subject"] == "Re: 修論の中間発表について"
+        assert d["status"] == "pending" and d["to"] == ['"及川先生" <oikawa@example.ac.jp>'] and d["subject"] == "Re: 修論の中間発表について"
         assert d["created_by"] == "key:agent" and g.sent == []
         assert tc.post(f"/api/mailbox/outbox/{d['id']}/send", json={}, headers=A).status_code == 403  # agent 发不了
         t = tc.get("/api/today").json()
@@ -216,7 +220,7 @@ async def test_agent_reads_and_drafts_reply_only_owner_sends(pool, clean, settin
         assert s.status_code == 200 and s.json()["status"] == "sent"
         assert len(g.sent) == 1 and g.sent[0]["threadId"] == "t-11111111"
         sent = decode(g.sent[0]["raw"])
-        assert sent["To"] == "导师 <seminar@example.ac.jp>" and sent["From"] == "me@example.com" and sent["Subject"] == "Re: 修論の中間発表について"
+        assert sent["To"] == "及川先生 <oikawa@example.ac.jp>" and sent["From"] == "me@example.com" and sent["Subject"] == "Re: 修論の中間発表について"
         assert sent["In-Reply-To"] == "<m1abcdef@mail.example.ac.jp>" and sent["References"] == "<root@mail.example.ac.jp> <m1abcdef@mail.example.ac.jp>"
         assert sent.get_content().strip() == "承知しました。月曜にお送りします。"
         assert tc.post(f"/api/mailbox/outbox/{d['id']}/send", json={}, headers={"Origin": settings.origin}).status_code == 409  # 不会发第二遍
@@ -292,11 +296,11 @@ async def test_mcp_mail_tools_need_mail_scope_and_owner_can_grant_it(pool, clean
         st, out = call(tc, key, "mail_outbox", {})
         assert st == "ok" and out["pending"][0]["subject"] == "支払いについて" and "body" not in out["pending"][0]
 
-        # 回归（2026-11-24）：邮箱需要重连时，mail_search 报错与缓存返回都带 reauth_url / settings_url 且提醒勿用 login_help
+        # 回归（2026-11-24）：邮箱需要重连时，mail_search 报错与缓存返回都带 reauth_url / settings_url
         mailbox._tokens.clear()  # noqa: SLF001
         g.dead = True
         st_err, err_msg = call(tc, key, "mail_search", {"query": "未命中缓存"})
-        assert st_err == "error" and "/api/connect/gmail/start" in err_msg and "勿用 login_help" in err_msg
+        assert st_err == "error" and "/api/connect/gmail/start" in err_msg and "#/settings?tab=mail" in err_msg
         st_cached, out_cached = call(tc, key, "mail_search", {"query": "請求書"})
         assert st_cached == "ok" and out_cached["needs_reauth_accounts"] == ["me@example.com"]
         assert out_cached["reauth_url"].endswith("/api/connect/gmail/start")
@@ -328,19 +332,19 @@ async def test_mailbox_list_cache_and_aggregate_filters(pool, clean, settings, a
         now = datetime.now(timezone.utc)
         await c.execute(
             """INSERT INTO mail_messages(id, account, received_at, sender_domain, subject, sender, sealed_body, list_id, status)
-               VALUES ($1,'me@example.com',$2,'example.edu',$3,$4,$5,'','done'),
+               VALUES ($1,'me@example.com',$2,'example.com',$3,$4,$5,'','done'),
                       ($6,'me@example.com',$2,'mercari.jp',$7,$8,$9,'list.mercari','done'),
                       ($10,'me@example.com',$2,'apple.com',$11,$12,$13,'','done')""",
             "agg-direct", now, sealer.seal("研究室通知"), sealer.seal("干事 <sato@example.com>"), sealer.seal("请确认发表题目"),
-            "agg-list", sealer.seal("メルカリ"), sealer.seal("メルカリ <no-reply@example.com>"), sealer.seal("卖出去了"),
-            "agg-noise", sealer.seal("收据"), sealer.seal("Apple <no_reply@example.com>"), sealer.seal("¥450"),
+            "agg-list", sealer.seal("メルカリ"), sealer.seal("メルカリ <user@example.com>"), sealer.seal("卖出去了"),
+            "agg-noise", sealer.seal("收据"), sealer.seal("Apple <user@example.com>"), sealer.seal("¥450"),
         )
         await c.execute(
             """INSERT INTO mail_info(message_id, account, received_at, sender, sender_domain, kind, summary, action, needs_action, important)
-               VALUES ('agg-direct','me@example.com',$1,$2,'example.edu','school',$3,$4,true,true),
+               VALUES ('agg-direct','me@example.com',$1,$2,'example.com','school',$3,$4,true,true),
                       ('agg-list','me@example.com',$1,$5,'mercari.jp','receipt',$6,$7,true,false)""",
             now, sealer.seal("干事 <sato@example.com>"), sealer.seal("ゼミ发表确认"), sealer.seal("周四前回复"),
-            sealer.seal("メルカリ <no-reply@example.com>"), sealer.seal("商品售出"), sealer.seal("准备发货"),
+            sealer.seal("メルカリ <user@example.com>"), sealer.seal("商品售出"), sealer.seal("准备发货"),
         )
         useful = await mailbox.aggregate_inbox(c, sealer, filt="useful")
         important = await mailbox.aggregate_inbox(c, sealer, filt="important")
@@ -378,7 +382,7 @@ async def test_aggregate_search_stays_on_local_inbox_not_primary_listing(pool, c
         )
         await c.execute(
             """INSERT INTO mail_messages(id, account, received_at, sender_domain, subject, sender, sealed_body, list_id, status)
-               VALUES ($1,'me@example.com',$2,'example.edu',$3,$4,$5,'','done'),
+               VALUES ($1,'me@example.com',$2,'example.com',$3,$4,$5,'','done'),
                       ($6,'other@example.com',$2,'example.com',$7,$8,$9,'','done')""",
             "agg-q-direct", now, sealer.seal("研究室干事通知"), sealer.seal("干事 <sato@example.com>"), sealer.seal("请确认发表"),
             "agg-q-other", sealer.seal("发票"), sealer.seal("会计 <acct@example.com>"), sealer.seal("本月发票"),
@@ -411,8 +415,8 @@ async def test_aggregate_search_finds_mail_older_than_browse_window(pool, clean,
     async with pool.acquire() as c:
         await c.execute(
             """INSERT INTO mail_messages(id, account, received_at, sender_domain, subject, sender, sealed_body, list_id, status)
-               VALUES ($1,'me@example.com',$2,'example.edu',$3,$4,$5,'','done'),
-                      ($6,'me@example.com',$7,'example.edu',$8,$9,$10,'','done')""",
+               VALUES ($1,'me@example.com',$2,'example.com',$3,$4,$5,'','done'),
+                      ($6,'me@example.com',$7,'example.com',$8,$9,$10,'','done')""",
             "agg-old-hit", old, sealer.seal("去年干事清单"), sealer.seal("干事 <sato@example.com>"), sealer.seal("归档"),
             "agg-new-noise", now, sealer.seal("今日杂讯"), sealer.seal("bot <bot@example.com>"), sealer.seal("ping"),
         )
@@ -451,7 +455,7 @@ async def test_aggregate_search_continues_past_first_batch_and_flags_truncated(p
         hit_at = now - timedelta(hours=2)
         await c.execute(
             """INSERT INTO mail_messages(id, account, received_at, sender_domain, subject, sender, sealed_body, list_id, status)
-               VALUES ($1,'me@example.com',$2,'example.edu',$3,$4,$5,'','done')""",
+               VALUES ($1,'me@example.com',$2,'example.com',$3,$4,$5,'','done')""",
             "agg-batch-hit", hit_at,
             sealer.seal("续扫干事通知"), sealer.seal("干事 <sato@example.com>"), sealer.seal("归档"),
         )
@@ -496,7 +500,8 @@ async def test_aggregate_refresh_receives_mail_says_when_and_names_the_mailbox_t
         box = tc.get(url + "&fresh=1", headers=A).json()
         assert box["refresh"] == {"ran": True, "busy": False, "new": 1, "failed": []}
         assert [m["id"] for m in box["messages"]] == ["m1abcdef"]
-        assert box["messages"][0]["unread"] is None and box["unread_known"] is False   # 读没读过不知道，不写成读过
+        assert box["messages"][0]["unread"] is True and box["unread_known"] is True   # M1：同步入库即保留真实未读状态
+        assert box["messages"][0]["account_label"] and box["messages"][0]["account_color"]
         assert box["sync"]["never"] == [] and box["sync"]["errors"] == [] and box["sync"]["needs_reauth"] == []
         last = datetime.fromisoformat(box["sync"]["oldest_sync"])
         assert abs((datetime.now(timezone.utc) - last).total_seconds()) < 120
@@ -632,3 +637,108 @@ async def test_mcp_mail_read_supports_secondary_gmail_and_redacts_long_urls(pool
         assert "tttttttt" not in json.dumps(out_b, ensure_ascii=False)
         assert "html" not in out_b["message"] and "links" not in out_b["message"]
         assert ("Bearer at-me", "m2subonly") in multi.calls and ("Bearer at-sub", "m2subonly") in multi.calls
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_read_original_auto_repairs_local_mojibake_from_gmail(pool, clean, settings):
+    """回归：历史上因 charset 错配入库成 U+FFFD 乱码的邮件，再次打开时自动回源修复并覆盖写回本地密文。"""
+    import base64
+
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    clean_body = "LIU demo_user 様\nお問い合わせを受け付けました。\nお問い合わせ番号：02004048"
+    b64_utf8 = base64.urlsafe_b64encode(clean_body.encode("utf-8")).decode("ascii")
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/token":
+            return httpx.Response(200, json={"access_token": "at-repair", "expires_in": 3600})
+        if req.url.path.endswith("/messages/m-mojibake"):
+            return httpx.Response(200, json={
+                "id": "m-mojibake",
+                "threadId": "th-mojibake",
+                "internalDate": "1796610000000",
+                "labelIds": ["INBOX"],
+                "payload": {
+                    "headers": [
+                        {"name": "From", "value": "wsci-office@example.com"},
+                        {"name": "Subject", "value": "お問い合わせを受け付けました"},
+                    ],
+                    "mimeType": "text/plain",
+                    "parts": [{
+                        "mimeType": "text/plain",
+                        "headers": [{"name": "Content-Type", "value": 'text/plain; charset="ISO-2022-JP"'}],
+                        "body": {"data": b64_utf8},
+                    }],
+                },
+            })
+        return httpx.Response(404)
+
+    async with pool.acquire() as c:
+        await mail.save_client(c, sealer, "123-abc.apps.googleusercontent.com", "s", "owner:test")
+        await c.execute(
+            "INSERT INTO mail_accounts(email, refresh_token, scope, connected_by) VALUES ('school@example.com', $1, $2, 'owner:test')",
+            sealer.seal("rt-school"), BOTH,
+        )
+        await c.execute(
+            """INSERT INTO mail_messages(id, account, received_at, sender_domain, sender, subject, body, sealed_body, sealed_html, sealed_links, status)
+               VALUES ('m-mojibake', 'school@example.com', now(), 'example.com', $1, $2, $3, $3, '', '[]', 'done')""",
+            sealer.seal("wsci-office@example.com"),
+            sealer.seal("お問い合わせを受け付けました"),
+            sealer.seal("LIU demo_user \ufffd\ufffd\ufffd\n\ufffd\ufffd\ufffd\ufffd\ufffd02004048"),
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            got = await mailbox.read_original(http, c, sealer, "m-mojibake", "school@example.com")
+            assert got["body"] == clean_body
+            assert "\ufffd" not in got["body"]
+            # 确认已写回本地库，后续直接读库无乱码
+            row = await c.fetchrow("SELECT sealed_body, body FROM mail_messages WHERE id='m-mojibake'")
+            assert sealer.open(row["sealed_body"]) == clean_body
+            assert sealer.open(row["body"]) == clean_body
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_failed_outbox_keeps_body_can_save_as_draft_and_no_orphan_draft_on_send(pool, clean, settings, app):
+    """回归：失败/状态不明邮件在 outbox 返回正文、可重新存稿不报 409 DraftConflictError，
+    且发件箱带 outbox_id 发送时复用原草稿行不重插孤儿草稿；pending 拟稿支持 preserve_pending 原地保存。"""
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    await connect_account(pool, sealer)
+    g = FakeGmail()
+    H = {"Origin": settings.origin}
+    with app(g) as tc:
+        # 1) 触发超时 -> status='unknown'
+        g.send_timeout = True
+        r_fail = tc.post("/api/mailbox/outbox", json={
+            "to": "a@example.com", "subject": "重要报告", "body": "请查收正文内容", "send": True,
+        }, headers=H)
+        assert r_fail.status_code == 409
+        box1 = tc.get("/api/mailbox/outbox", headers=H).json()
+        rec = box1["recent"][0]
+        assert rec["status"] == "unknown"
+        assert rec["body"] == "请查收正文内容"
+
+        # 2) 编辑失败/unknown 邮件重新保存草稿：不再报 409 DraftConflictError，转为 draft
+        saved = tc.post("/api/mailbox/drafts", json={
+            "outbox_id": rec["id"], "to": "a@example.com", "subject": "重要报告（修改）", "body": "已补充内容",
+        }, headers=H)
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["id"] == rec["id"] and saved.json()["status"] == "draft"
+
+        # 3) 通过 POST /api/mailbox/outbox 带 outbox_id + send=True 发送：复用原行，不产生孤儿草稿
+        g.send_timeout = False
+        sent = tc.post("/api/mailbox/outbox", json={
+            "outbox_id": rec["id"], "to": "a@example.com", "subject": "重要报告（修改）", "body": "已补充内容", "send": True,
+        }, headers=H)
+        assert sent.status_code == 201, sent.text
+        assert sent.json()["id"] == rec["id"] and sent.json()["status"] == "sent"
+        box2 = tc.get("/api/mailbox/outbox", headers=H).json()
+        assert box2["drafts"] == []
+
+        # 4) pending 拟稿支持 preserve_pending=True 原地保存修改
+        pend = tc.post("/api/mailbox/outbox", json={
+            "to": "b@example.com", "subject": "虹夏拟稿", "body": "原稿",
+        }, headers=H).json()
+        assert pend["status"] == "pending"
+        upd = tc.post("/api/mailbox/drafts", json={
+            "outbox_id": pend["id"], "to": "b@example.com", "subject": "虹夏拟稿", "body": "用户改过", "preserve_pending": True,
+        }, headers=H)
+        assert upd.status_code == 200 and upd.json()["status"] == "pending" and upd.json()["body"] == "用户改过"
+

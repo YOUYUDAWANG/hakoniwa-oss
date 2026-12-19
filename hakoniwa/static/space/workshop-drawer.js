@@ -7,12 +7,11 @@
 
 import { el, toast, api, confirmDialog } from '../lib.js';
 import { spIcon } from './space-icons.js';
+import { openInT3Workspace } from './t3-workspace-view.js';
 import { mountModalDialog, closeTopLayerDialog } from './cellar-dialog.js';
 import {
   fetchWorkshopCurtain,
   actOnDeliverable,
-  explainDeliverable,
-  requestGateBrief,
   cleanSpaceCopy,
   formatWhen,
   nameThen,
@@ -155,7 +154,7 @@ function openShotLightbox(shots, initialIndex = 0) {
 
 // onDismiss：没做决定就关掉（Esc、×、点外面）时调；从「等你定」点进来的，靠它退回那一层，而不是全关。
 export function openWorkshopDrawer(item, { onUpdated = null, onAskNijika = null, onDismiss = null } = {}) {
-  // 气泡说话栏开着时先收起，别和工房弹层叠两层（）
+  // 气泡说话栏开着时先收起，别和工房弹层叠两层（ref）
   try { window.dispatchEvent(new CustomEvent('hakoniwa:dismiss-speak-bar')); } catch { /* ignore */ }
   let curtainStream = null;
   let cachedSnap = null;
@@ -204,11 +203,18 @@ export function openWorkshopDrawer(item, { onUpdated = null, onAskNijika = null,
 
   // 这件活叫什么：用当初派给它的那件事的名字；它自己起的标题常常看不懂
   const taskName = item.taskTitle || item.title;
-  // 上线前照实说检查和复查的情况，不一律写「检查已通过」。说法和旧桌面是同一张表里的。
-  const checkFacts = [
-    checksWords(item.testPassed, item.testFailed),
-    item.reviewWords || (item.reviewed ? '' : NO_REVIEW_WORDS),
-  ].filter(Boolean).join('，');
+  // 上线前照实说检查和复查的情况，每次随最新拉到的 deliverable 重算，不再停在打开瞬间的旧快照
+  const getCheckFacts = (d = null) => {
+    const src = d || cachedSnap?.deliverable || item;
+    const passed = src.test_passed ?? src.testPassed ?? item.testPassed;
+    const failed = src.test_failed ?? src.testFailed ?? item.testFailed;
+    const revWords = src.review_words || src.reviewWords || item.reviewWords;
+    const reviewed = src.reviewed ?? item.reviewed;
+    return [
+      checksWords(passed, failed),
+      revWords || (reviewed ? '' : NO_REVIEW_WORDS),
+    ].filter(Boolean).join('，');
+  };
 
   // 不要这份：和「让它改」「上线」并列的第三个决定。原来新空间里只能上线或重改，重复的、不想要的交付没处放。
   const discardBtn = item.deliverableId ? el('button', {
@@ -230,18 +236,77 @@ export function openWorkshopDrawer(item, { onUpdated = null, onAskNijika = null,
     },
   }, DELIVERABLE_ACTIONS.discard) : null;
 
+  const ACTIONABLE_DRAWER_STATES = new Set(['ready', 'ready_unreviewed', 'needs_fix', 'conflict_blocked', 'failed']);
+  let currentMergeable = false;
+  let currentBlockReason = '';
+  let currentHeadSha = String(item.head_sha || item.headSha || '').trim();
+
+  const mergeBlockNote = el('p', {
+    class: 'sp-ws-merge-blocked',
+    role: 'status',
+    'data-merge-block-reason': '',
+    hidden: true,
+  });
+
+  const requestReviewLabel = el('span', {}, '请求复查');
+  const requestReviewBtn = el('button', {
+    type: 'button',
+    class: 'sp-btn sp-btn-tonal sp-ws-request-review',
+    'data-action': 'request-review',
+    hidden: true,
+    onclick: async () => {
+      if (requestReviewBtn.disabled) return;
+      requestReviewBtn.disabled = true;
+      try {
+        if (item.deliverableId) {
+          const res = await actOnDeliverable(item.deliverableId, 'request-review', {
+            reason: currentBlockReason || '请求安排独立复查',
+          });
+          toast(res?.enqueued ? '已排审并通知小夏安排独立复查' : '已登记排审请求，等待独立复查');
+          const fresh = res?.item
+            ? { ...(cachedSnap || {}), deliverable: res.item }
+            : await fetchWorkshopCurtain(item.deliverableId);
+          cachedSnap = fresh;
+          syncActions(fresh?.deliverable || item);
+          renderCurtainMode();
+          if (onUpdated) onUpdated();
+        } else if (onAskNijika) {
+          acted = true;
+          modal.close();
+          onAskNijika({
+            area: item.project,
+            title: taskName,
+            prompt: `请为「${taskName}」安排一次独立复查（不要由原开发会话自审）。`,
+            autoSend: true,
+          });
+        }
+      } catch (e) {
+        toast(e.message || '没能提交排审请求，请稍后再试', 'error');
+      } finally {
+        syncActions(cachedSnap?.deliverable || item);
+      }
+    },
+  }, spIcon('sparkles'), requestReviewLabel);
+
   const mergeBtn = el('button', {
     type: 'button',
     class: 'sp-btn sp-btn-primary',
+    'data-action': 'merge',
     onclick: async () => {
+      if (mergeBtn.disabled || !currentMergeable) return;
       const ok = await confirmDialog(`采纳「${taskName}」并上线？`, {
-        detail: `${item.project} · ${checkFacts}。上线以后不合适可以撤回。`,
+        detail: `${item.project} · ${getCheckFacts()}。上线以后不合适可以撤回。`,
         confirm: DELIVERABLE_ACTIONS.merge,
       });
       if (!ok) return;
+      if (!currentMergeable) {
+        toast(currentBlockReason || '该交付单当前未通过审查门禁，暂不可采纳', 'error');
+        return;
+      }
       mergeBtn.disabled = true;
       try {
-        await actOnDeliverable(item.deliverableId || item.id, 'merge');
+        const mergePayload = currentHeadSha ? { expected_head_sha: currentHeadSha } : {};
+        await actOnDeliverable(item.deliverableId || item.id, 'merge', mergePayload);
         toast('正在上线');
         acted = true;
         modal.close();
@@ -249,17 +314,57 @@ export function openWorkshopDrawer(item, { onUpdated = null, onAskNijika = null,
       } catch (e) {
         toast(e.message || '没能上线，请稍后再试', 'error');
       } finally {
-        mergeBtn.disabled = false;
+        mergeBtn.disabled = !currentMergeable;
       }
     },
   }, spIcon('check'), el('span', {}, DELIVERABLE_ACTIONS.merge));
 
   function syncActions(d) {
-    const state = d.state || item.state;
-    const mergeable = d.can_merge ?? ['ready', 'ready_unreviewed', 'conflict_blocked', 'failed'].includes(state);
-    const revisable = d.can_revise ?? ['ready', 'ready_unreviewed', 'needs_fix', 'conflict_blocked', 'failed'].includes(state);
-    const discardable = d.can_discard ?? ['ready', 'ready_unreviewed', 'needs_fix', 'conflict_blocked', 'failed', 'queued_mac'].includes(state);
-    mergeBtn.hidden = !mergeable; mergeBtn.disabled = !mergeable;
+    const src = d || item;
+    const state = String(src.state || item.state || '').trim();
+    const actionable = ACTIONABLE_DRAWER_STATES.has(state);
+    const hasExplicitMerge = typeof src.can_merge === 'boolean' || typeof src.canMerge === 'boolean';
+    const mergeable = hasExplicitMerge ? Boolean(src.can_merge ?? src.canMerge) : state === 'ready';
+    const hasExplicitRevise = typeof src.can_revise === 'boolean' || typeof src.canRevise === 'boolean';
+    const revisable = hasExplicitRevise ? Boolean(src.can_revise ?? src.canRevise) : actionable;
+    const hasExplicitDiscard = typeof src.can_discard === 'boolean' || typeof src.canDiscard === 'boolean';
+    const discardable = hasExplicitDiscard
+      ? Boolean(src.can_discard ?? src.canDiscard)
+      : (actionable || state === 'queued_mac');
+    const blockReason = cleanSpaceCopy(
+      src.merge_block_reason ?? src.mergeBlockReason ?? src.status_reason ?? src.whyWaiting ?? ''
+    ) || (state === 'ready_unreviewed' ? '尚未在当前提交完成独立审查，禁止跳过放行' : '');
+    const hasExplicitReq = typeof src.can_request_review === 'boolean' || typeof src.canRequestReview === 'boolean';
+    const canRequestReview = actionable && !mergeable && (
+      hasExplicitReq
+        ? Boolean(src.can_request_review ?? src.canRequestReview)
+        : (state === 'ready_unreviewed' || state === 'needs_fix')
+    );
+    const requestedAt = String(src.review_requested_at ?? src.reviewRequestedAt ?? '').trim();
+
+    currentMergeable = actionable && mergeable;
+    currentBlockReason = blockReason;
+    currentHeadSha = String(src.head_sha ?? src.headSha ?? item.head_sha ?? item.headSha ?? '').trim();
+
+    mergeBtn.hidden = !actionable;
+    mergeBtn.disabled = !currentMergeable;
+    mergeBtn.setAttribute('aria-disabled', String(!currentMergeable));
+    mergeBtn.classList.toggle('is-blocked', actionable && !currentMergeable);
+    if (actionable && !currentMergeable && blockReason) {
+      mergeBtn.title = blockReason;
+    } else {
+      mergeBtn.removeAttribute('title');
+    }
+
+    const showBlockNote = actionable && !currentMergeable && Boolean(blockReason);
+    mergeBlockNote.hidden = !showBlockNote;
+    mergeBlockNote.textContent = showBlockNote ? `暂不可采纳：${blockReason}` : '';
+    mergeBlockNote.setAttribute('data-merge-block-reason', showBlockNote ? blockReason : '');
+
+    requestReviewBtn.hidden = !canRequestReview;
+    requestReviewBtn.disabled = !canRequestReview;
+    requestReviewLabel.textContent = requestedAt ? '已排审 · 再次提醒' : '请求复查';
+
     reviseBtn.hidden = !revisable; reviseInput.hidden = !revisable;
     if (discardBtn) discardBtn.hidden = !discardable;
   }
@@ -544,7 +649,7 @@ export function openWorkshopDrawer(item, { onUpdated = null, onAskNijika = null,
         : (item.screenshots || []);
       const diffText = String(snap?.diff || '').trim();
       const changed = el('div', { class: 'sp-ws-facts' },
-        el('details', { class: 'sp-diff-fold' }, el('summary', {}, '检查详情'), el('p', { class: 'sp-ws-facts-said' }, `${[item.coderHand ? nameThen(item.coderHand, '改的') : '', deliv?.diff_stat ? diffWords(deliv.diff_stat) : '', checkFacts].filter(Boolean).join('，')}。`)),
+        el('details', { class: 'sp-diff-fold' }, el('summary', {}, '检查详情'), el('p', { class: 'sp-ws-facts-said' }, `${[item.coderHand ? nameThen(item.coderHand, '改的') : '', deliv?.diff_stat ? diffWords(deliv.diff_stat) : '', getCheckFacts(deliv)].filter(Boolean).join('，')}。`)),
         files.length ? el('div', { class: 'sp-ws-files' }, ...files.map((f) => el('span', { class: 'sp-file-pill' }, f))) : null,
         diffText ? diffFold(diffText) : null,
       );
@@ -556,10 +661,26 @@ export function openWorkshopDrawer(item, { onUpdated = null, onAskNijika = null,
             el('h3', { class: 'sp-sub-heading' }, 'T3 改动说明'),
             el('p', { class: 'sp-ws-facts-said' }, summaryText))
         : null;
+      const t3ThreadId = String(deliv?.t3_thread_id || item.t3_thread_id || item.t3ThreadId || '').trim();
+      const openT3Btn = el('button', {
+        type: 'button',
+        class: 'sp-chip-btn is-accent',
+        onclick: () => {
+          acted = true;
+          modal.close();
+          openInT3Workspace({ threadId: t3ThreadId, project: deliv?.project || item.project || '' });
+        },
+      }, t3ThreadId ? '进工坊看原会话 / 接手' : '进工坊工作台');
+      const reasonText = cleanSpaceCopy(deliv?.merge_block_reason || deliv?.status_reason || currentBlockReason || '');
       const status = el('div', { class: 'sp-ws-current', role: 'status' },
-        el('strong', {}, deliv?.status_label || stateWords(currentState).label),
+        el('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap' },
+          el('strong', {}, deliv?.status_label || stateWords(currentState).label),
+          openT3Btn,
+        ),
         currentState === 'revising' ? el('p', {}, `已${DELIVERABLE_ACTIONS.revise}，T3 正在原会话继续修改。`) : null,
-        deliv?.status_reason ? el('details', { class: 'sp-diff-fold' }, el('summary', {}, '原因'), el('p', {}, cleanSpaceCopy(deliv.status_reason))) : null);
+        !currentMergeable && reasonText
+          ? el('p', { class: 'sp-ws-status-block' }, reasonText)
+          : (reasonText ? el('details', { class: 'sp-diff-fold' }, el('summary', {}, '原因'), el('p', {}, reasonText)) : null));
       stageArea.replaceChildren(...[
         status,
         didWhat,
@@ -581,7 +702,13 @@ export function openWorkshopDrawer(item, { onUpdated = null, onAskNijika = null,
     try {
       const fresh = await fetchWorkshopCurtain(item.deliverableId || item.id);
       if (closed) return;
-      const signature = snap => JSON.stringify([snap?.deliverable?.state, snap?.deliverable?.updated_at]);
+      const signature = snap => JSON.stringify([
+        snap?.deliverable?.state,
+        snap?.deliverable?.updated_at,
+        snap?.deliverable?.can_merge,
+        snap?.deliverable?.merge_block_reason,
+        snap?.deliverable?.review_requested_at,
+      ]);
       if (signature(fresh) !== signature(cachedSnap)) {
         cachedSnap = fresh;
         syncActions(fresh.deliverable || item);
@@ -594,8 +721,9 @@ export function openWorkshopDrawer(item, { onUpdated = null, onAskNijika = null,
   if (!isFixtureMode()) refreshTimer = setTimeout(refreshStatus, 8000);
 
   const footer = el('div', { class: 'sp-ws-footer' },
+    mergeBlockNote,
     el('div', { class: 'sp-ws-revise-row' }, reviseInput, reviseBtn),
-    el('div', { class: 'sp-dialog-actions' }, discardBtn, mergeBtn),
+    el('div', { class: 'sp-dialog-actions' }, discardBtn, requestReviewBtn, mergeBtn),
   );
 
   const modal = mountModalDialog({

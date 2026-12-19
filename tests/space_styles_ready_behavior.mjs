@@ -1,4 +1,4 @@
-// 新空间顶栏顺序（2026-11-13 需求说明：「顶部菜单我感觉音乐可以放到2」）。
+// 新空间顶栏顺序（2026-11-13 需求：「顶部菜单我感觉音乐可以放到2」）。
 // 用夹具页把 space-shell 真的画出来：看第 1、第 2 个入口，点图标，再按数字键。
 // 用法：node tests/space_nav_order_behavior.mjs
 import assert from 'node:assert/strict';

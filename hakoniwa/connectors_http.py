@@ -6,7 +6,7 @@ import json
 from typing import Any
 
 from starlette.requests import Request
-from starlette.responses import Response
+from starlette.responses import RedirectResponse, Response
 from starlette.routing import Route
 
 from . import (
@@ -21,22 +21,28 @@ from . import (
     fanear_dav,
     gdrive,
     github_hook,
+    google_oauth,
     views,
     voice,
 )
 from .auth import Principal
 from .http_core import _body, _json, api, audit, now, state, today
-from .mail_http import _google_http
+
+
+def _google_http() -> Any:
+    return google_oauth.google_http_for_state(state)
 
 # ---------- 连接器（Apple Health & TLS 证书到期） ----------
 
-@api("sealed")
+@api("write")
 async def api_apple_health(request: Request, who: Principal) -> Response:
-    if not who.can("write"):
-        return _json(403, {"error": "forbidden", "detail": "要 write 作用域"})
-    b = await _body(request)
+    if not auth_gate.allows(who, "write"):
+        return _json(403, {"error": "forbidden", "detail": auth_gate.RESOURCE_HINTS["write"]})
+    b, err = await _connector_body(request)
+    if err is not None:
+        return err
     async with state.pool.acquire() as conn:
-        out = await connectors.ingest_apple_health(conn, state.sealer, b, who.actor, today())
+        out = await connectors.ingest_apple_health(conn, state.sealer, b or {}, who.actor, today())
     await audit(who, "apple_health_ingest", {}, out)
     return _json(200, out)
 
@@ -48,13 +54,7 @@ async def _connector_body(request: Request) -> tuple[dict[str, Any] | None, Resp
     raw = await request.body()
     if len(raw) > _CONNECTOR_MAX_BYTES:
         return None, _json(413, {"error": "payload_too_large", "detail": f"单次请求不得超过 {_CONNECTOR_MAX_BYTES // (1024 * 1024)}MB"})
-    try:
-        data = json.loads(raw or b"{}")
-    except ValueError:
-        return None, _json(400, {"error": "invalid", "detail": "请求体不是合法 JSON"})
-    if not isinstance(data, dict):
-        return None, _json(400, {"error": "invalid", "detail": "请求体必须是 JSON 对象"})
-    return data, None
+    return await _body(request), None
 
 
 @api("write")
@@ -321,8 +321,56 @@ async def api_sync_business(request: Request, who: Principal) -> Response:
 
 
 
+@api("sealed", owner_only=True)
+async def api_google_oauth_callback(request: Request, who: Principal) -> Response:
+    """统一 Google OAuth 回调宿主路由（/api/connect/gmail/callback）：经 google_oauth 注册表平等派发给 gmail/gdrive/gphotos。"""
+    q = request.query_params
+    state_token = q.get("state", "")
+    async with state.pool.acquire() as conn:
+        handler = await google_oauth.match_callback_handler(conn, state_token)
+    if handler is not None:
+        return await handler.handle_callback_fn(
+            q, who, state=state, google_http=_google_http, audit_fn=audit,
+        )
+    gmail_handler = google_oauth.get_callback_handler("gmail")
+    if gmail_handler is not None:
+        return await gmail_handler.handle_callback_fn(
+            q, who, state=state, google_http=_google_http, audit_fn=audit,
+        )
+    if q.get("error"):
+        return RedirectResponse(f"/#/settings?mail={q.get('error')}", status_code=302)
+    return _json(400, {"error": "oauth_state_invalid", "detail": "授权已过期或对应连接器未启用，请重新发起连接"})
+
+
+@api("sealed", owner_only=True)
+async def api_gdrive_start(request: Request, who: Principal) -> Response:
+    mode = str(request.query_params.get("mode") or "primary").strip().lower()
+    login_hint = str(request.query_params.get("login_hint") or "").strip()
+    try:
+        async with state.pool.acquire() as conn:
+            url = await gdrive.start(conn, state.sealer, state.settings, who.actor, mode=mode, login_hint=login_hint)
+    except gdrive.DriveError as exc:
+        return _json(400, {"error": "gdrive", "detail": str(exc)})
+    return RedirectResponse(url, status_code=302, headers={"Cache-Control": "no-store"})
+
+
+@api("sealed", owner_only=True)
+async def api_gdrive(request: Request, who: Principal) -> Response:
+    """GET 看连没连（含多账号列表）；DELETE 断开（支持 ?email= 按账号解绑）。"""
+    email = str(request.query_params.get("email") or "").strip().lower()
+    async with state.pool.acquire() as conn:
+        if request.method == "DELETE":
+            async with _google_http() as http:
+                gone = await gdrive.disconnect(conn, state.sealer, http, email=email)
+            await audit(who, "gdrive_disconnect", {"email": email} if email else {}, {"ok": gone})
+        return _json(200, await gdrive.status(conn))
+
+
 def routes() -> list[Route]:
     return [
+        Route("/api/connect/gmail/callback", api_google_oauth_callback),
+        Route("/api/connect/gdrive/start", api_gdrive_start),
+        Route("/api/connect/gdrive", api_gdrive, methods=["GET", "DELETE"]),
         Route("/api/connectors/apple-health", api_apple_health, methods=["POST"]),
         Route("/api/connectors/apple-pay", api_apple_pay, methods=["POST"]),
         Route("/api/gps/overland", api_gps_overland, methods=["POST"]),

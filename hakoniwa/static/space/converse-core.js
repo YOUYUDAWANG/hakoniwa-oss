@@ -1,7 +1,13 @@
 // 新空间对话的纯逻辑（不碰 DOM，node 可以直接测）。
 // 2026-11-12：/api/butler/run 返回的是 {run: 编号}，旧代码把它当成对象读，取不到回复就落到写死的
-// 「已经替你办妥啦！」，助手的真回复被丢掉。这里把「这一轮的编号」「跑着时显示什么」「跑完显示什么」分开，
+// 「已经替你办妥啦！」，虹夏的真回复被丢掉。这里把「这一轮的编号」「跑着时显示什么」「跑完显示什么」分开，
 // 并且不留假成功：没有回复就照实说没有，失败就说失败。
+
+// 旧版附件、画桌图曾按原地址长期缓存。普通链接会绕过灯箱；仅展示时换一次缓存键，原消息不改。
+/** @param {string} href */
+export const attachmentHref = href =>
+  /^\/api\/(?:chat\/files\/[\w-]+|atelier\/images\/[1-9]\d*\/image(?:\?thumb=1)?)$/.test(href)
+    ? href + (href.includes('?') ? '&' : '?') + 'protected=09' : href;
 
 /** 从 /api/butler/run 的返回里取这一轮的编号；取不到返回 null。 */
 export function runIdOf(started) {
@@ -143,7 +149,7 @@ function isProbeSaid(text) {
 
 /** 按 root 分组的会话列表（新在前）。用户 2026-11-14：对话要管理，不能全局共用一个。
  *  archived：/api/butler 的 chat_archived（root id 字符串列表）；有则标 archived，侧栏进归档区。
- *  默认不列纯验收会话（2026-11-16 ）；includeProbe=true 才保留。 */
+ *  默认不列纯验收会话（2026-11-16 ref）；includeProbe=true 才保留。 */
 export function ownerThreads(rawTurns, { rootLimit = 40, titles = null, archived = null, includeProbe = false } = {}) {
   const archivedSet = new Set((archived || []).map((x) => String(x)));
   const groups = new Map();
@@ -178,23 +184,31 @@ export function visiblePath(turns, { rootId = null, picks = new Map() } = {}) {
   const sorted = [...(turns || [])].sort((a, b) => (a.id ?? Infinity) - (b.id ?? Infinity));
   if (!sorted.length) return { turns: [], leafId: null };
   const ids = new Set(sorted.map((t) => t.id).filter(Boolean));
-  const keyOf = (t) => t.id ?? `local:${t.at}`;
+  const indexOf = new Map(sorted.map((t, i) => [t, i]));
+  const keyOf = (t) => t.id ?? `local:${indexOf.get(t) ?? 0}:${t.at}`;
   const first = sorted.find((t) => t.id === rootId) || sorted[0];
   const kids = new Map();
   sorted.forEach((t, i) => {
     if (t === first) return;
-    const parent = t.parentId && ids.has(t.parentId) ? t.parentId : (i > 0 ? keyOf(sorted[i - 1]) : keyOf(first));
+    const selfKey = keyOf(t);
+    const candidate = t.parentId && ids.has(t.parentId) && t.parentId !== selfKey
+      ? t.parentId
+      : (i > 0 ? keyOf(sorted[i - 1]) : keyOf(first));
+    const parent = candidate === selfKey ? keyOf(first) : candidate;
     if (!kids.has(parent)) kids.set(parent, []);
     kids.get(parent).push(t);
   });
   const path = [first];
+  const visited = new Set([first]);
   first.branch = null;
   for (let cur = first, guard = 0; guard < 500; guard += 1) {
-    const list = kids.get(keyOf(cur));
+    const rawList = kids.get(keyOf(cur));
+    const list = rawList?.filter((t) => !visited.has(t));
     if (!list?.length) break;
     const want = picks.get(keyOf(cur));
     const chosen = list.find((t) => t.id === want) || list[list.length - 1];
     chosen.branch = list.length > 1 ? { index: list.indexOf(chosen) + 1, total: list.length, ids: list.map((t) => t.id), parent: keyOf(cur) } : null;
+    visited.add(chosen);
     path.push(chosen);
     cur = chosen;
   }
@@ -255,25 +269,123 @@ export function waitedWords(ms) {
 
 /** 气泡开着时，台面上哪几块真被「气泡 + 输入栏」这块矩形压到了（要退掉的）。
  *  只看有没有重叠：在输入栏下面的播放器、在气泡右边或上面的东西都不算。
- *  很高的（占了舞台一半以上，是一整栏）和自己会滚动的（歌词）往里再找，只退碰到的那几行；其余的碰到就整块退。
+ *  很高的（占了舞台一半以上）、会滚动的、横向多列分栏、以及部分被压的多项列表容器会继续往里钻，
+ *  只退真正被压到的子块；边缘轻擦或大部分露出在气泡外的巨块（如经济主图表、MV 画幅）绝不整块藏成空白。
  *  @param stage 舞台节点；box {top,bottom,left,right}；scrolls(node) 说这个节点自己会不会滚动 */
 export function blocksUnder(stage, box, { stageHeight = 1, scrolls = () => false } = {}) {
   const hit = [];
+  const boxW = Math.max(1, (box.right || 0) - (box.left || 0));
+  const hasSideBySideKids = (node) => {
+    const rects = [];
+    for (const ch of node?.children || []) {
+      const cr = ch?.getBoundingClientRect?.();
+      if (!cr || cr.width < 8 || cr.height < 8) continue;
+      for (const prev of rects) {
+        const horizGap = cr.left >= prev.right - 4 || prev.left >= cr.right - 4;
+        const vertOverlap = Math.min(cr.bottom, prev.bottom) - Math.max(cr.top, prev.top) > 16;
+        if (horizGap && vertOverlap) return true;
+      }
+      rects.push(cr);
+      if (rects.length >= 6) break;
+    }
+    return false;
+  };
   const visit = (node, depth) => {
     for (const kid of node?.children || []) {
       const r = kid.getBoundingClientRect();
       // 不占位置的包装层（display: contents，宽高是 0）：往里找，别把里面的东西整个漏掉。
       // 听歌曲库左栏的导航就包在这样一层里，原来气泡压在「曲库 / 专辑 / 歌曲」上它们也不退（docs/ux-ledger.md U06）
       if ((r.height < 8 || r.width < 8)) {
-        if (depth < 6 && kid.children?.length && r.height === 0 && r.width === 0) visit(kid, depth + 1);
+        if (depth < 12 && kid.children?.length && r.height === 0 && r.width === 0) visit(kid, depth + 1);
         continue;
       }
       if (r.bottom <= box.top || r.top >= box.bottom || r.right <= box.left || r.left >= box.right) continue;   // 没被压到
-      const openUp = depth < 6 && kid.children?.length > 0 && (r.height > stageHeight * 0.5 || scrolls(kid));
-      if (openUp) visit(kid, depth + 1);
-      else hit.push(kid);
+      const ovW = Math.min(r.right, box.right) - Math.max(r.left, box.left);
+      const ovH = Math.min(r.bottom, box.bottom) - Math.max(r.top, box.top);
+      const kidsLen = kid.children?.length || 0;
+      const tallContainer = r.height > stageHeight * 0.5;
+      const splitContainer = kidsLen >= 2 && r.width > boxW * 1.15 && hasSideBySideKids(kid);
+      const partialList = kidsLen >= 3 && r.height > Math.max(180, stageHeight * 0.25) && ovH < r.height * 0.65;
+      const openUp = kidsLen > 0 && (
+        tallContainer
+        || (depth < 12 && (scrolls(kid) || splitContainer || partialList))
+      );
+      if (openUp) {
+        visit(kid, depth + 1);
+        continue;
+      }
+      // 不可再拆的巨型画幅/大图表卡（如 MV 视频框、经济页主图表）仅边角微擦或大部分露出时，不整块抹成空白
+      const areaRatio = (ovW * ovH) / Math.max(1, r.width * r.height);
+      const edgeGraze = r.height >= 240 && ovH < 18 && ovH / r.height < 0.08;
+      const giantMostlyOutside = r.height > stageHeight * 0.38 && areaRatio < 0.35;
+      if (edgeGraze || giantMostlyOutside) continue;
+      hit.push(kid);
     }
   };
   visit(stage, 0);
   return hit;
+}
+
+// 两个对话入口共用同一张待定卡。只认本次读到的卡片，不从预览猜动作。
+export function currentDecision(item, id) {
+  if (item?.id !== id || !item.status) throw new Error('没能核对这张卡，请重新打开');
+  return item;
+}
+
+export function decisionState(item) {
+  if (item.status === 'failed' && (item.exec?.effect_state === 'unknown' || item.exec?.state === 'uncertain')) return 'uncertain';
+  return item.status === 'accepted' && item.action?.type === 'inquire' ? 'answered' : item.status;
+}
+
+export function decisionLabel(state) {
+  switch (state) {
+    case 'uncertain': return '结果待核对';
+    case 'failed': return '没办成';
+    case 'partial': return '部分办成';
+    case 'running': return '正在办';
+    case 'later': return '以后再说';
+    case 'answered': return '已回答';
+    case 'accepted': return '已拍板';
+    case 'rejected': return '已拒绝';
+    case 'expired': case 'unclear': return '已收起';
+    default: return '状态待核对';
+  }
+}
+
+export function savedInquiryAnswer(item) {
+  const answer = item?.action?.answer;
+  return item && decisionState(item) === 'answered' && typeof answer === 'string' ? answer.trim() : '';
+}
+
+// 按钮只是意向。即使 HTTP 200，也要按回执区分延后、失败和已回答。
+export function decisionReceipt(res, id, label) {
+  const item = currentDecision(res?.item, id);
+  const state = decisionState(item);
+  const result = ['accepted', 'answered', 'rejected'].includes(state) ? (savedInquiryAnswer(item) || label) : '';
+  let next = '';
+  if (state === 'answered') {
+    if (res.processing === 'not_started') next = '；后续未开始，不用重复回答';
+    else if (res.processing === 'queued_offline') next = '；等待小夏上线后处理';
+    else if (res.processing === 'failed') next = '；后续处理未完成，不用重复回答';
+  }
+  return {state, result, text: decisionLabel(state) + (result ? '：' + result : '') + next};
+}
+
+
+// 跨表单、气泡、整页，只用本人看见的选项文字做临时回显，不把选项的内部编号当答案。
+export function ordinaryChoice(card) {
+  return !card?.t3_target && !card?.relayed_consent_id;
+}
+
+export function visibleMultiChoice(options, values, ordinary) {
+  return values.map((v) => {
+    const option = options.find((o) => o?.value === v);
+    if (!option) return v;
+    const description = ordinary && typeof option.description === 'string' ? option.description.trim() : '';
+    return description ? `${option.label}〔选项说明：${description}〕` : option.label || v;
+  }).join('、');
+}
+
+export function boundedChoiceDisplay(text, limit, fallback) {
+  return Array.from(text).length > limit ? fallback : text;
 }

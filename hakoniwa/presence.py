@@ -5,8 +5,8 @@
    观测透镜、双轨财务切换态、视觉卡带、正在听的曲目与歌词行、正在注视的卡片/图表）；
 2. 状态会过期：页面超过 30 分钟没有新的上报，就不再说「正在看」和「眼前这张卡」；
    「正在听」只认播放器的心跳（`music_talk.now_playing`，30 秒内报告过且在放），不看这里存过的歌名，也不拿播放记录补；
-3. `build_chat_presence_block`：生成简短、克制的现场快照，在对话入口注入 `Brain` 系统上下文与 agent_host_15 助手桥接 `context`，
-   **绝不污染 `butler_runs.input` 设计说明**，100% 保护 `daytalk.py` 每日原话日记提取。
+3. `build_chat_presence_block`：生成简短、克制的现场快照，在对话入口注入 `Brain` 系统上下文与 WSL 虹夏桥接 `context`，
+   **绝不污染 `butler_runs.input` 设计约定**，100% 保护 `daytalk.py` 每日原话日记提取。
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import music_talk
+from . import music_runtime_adapter
 from .auth import Principal
 from .seal import Sealer
 
@@ -27,13 +27,13 @@ from .seal import Sealer
 ACTIVE_MINUTES = 30
 
 # 名字和网页上看到的一致（2026-11-12）：原来没有 "music"，用户在听歌页时被记成在台面；
-# 标签用的是内部叫法（活态书桌、全景观测台），助手照着念出来，用户在界面上找不到这些名字。
-# 2026-11-13 顶部导航拆开（需求说明：「全景视界里面功能太多了」）：原来全景视界里的五块各是一个入口，
+# 标签用的是内部叫法（活态书桌、全景观测台），虹夏照着念出来，用户在界面上找不到这些名字。
+# 2026-11-13 顶部导航拆开（需求：「全景视界里面功能太多了」）：原来全景视界里的五块各是一个入口，
 # 新的页面直接报这五个名字；"observatory" 加透镜的旧报法留着，给还没刷新的页面用。
-# 2026-11-16：顶栏新页（看图 / 放映厅）以前没登记，报上来会掉成 desk，助手以为他还在台面（整体性 ）。
+# 2026-11-16：顶栏新页（看图 / 放映厅）以前没登记，报上来会掉成 desk，虹夏以为他还在台面（整体性 ref）。
 VALID_POSTURES = ("desk", "economy", "mercari", "ledger", "rhythm", "projects", "fleet",
                   "observatory", "music", "workshop", "atelier", "gallery", "cinema",
-                  "sanctuary", "cellar", "talk", "calendar", "mail", "review", "screen", "growth")
+                  "sanctuary", "cellar", "talk", "calendar", "mail", "review", "growth", "books")
 # 2026-11-17 顶栏改名（只去修饰语，见 space-shell.js 的 POSTURES）：这里照顶栏的名字，一页一个叫法。
 POSTURE_LABELS: dict[str, str] = {
     "desk": "台面",
@@ -56,7 +56,7 @@ POSTURE_LABELS: dict[str, str] = {
     "calendar": "日历",
     "mail": "邮箱",
     "review": "复盘",
-    "screen": "助手的屏幕",
+    "books": "阅读",
 }
 CARTRIDGE_LABELS: dict[str, str] = {"sunlit": "晴窗琉璃", "midnight": "雨夜暗房", "zine": "画报折页"}
 LENS_LABELS: dict[str, str] = {"finance": "收支", "rhythm": "身心节律", "projects": "主线与算力"}
@@ -85,9 +85,9 @@ async def _song_playing_now(conn: asyncpg.Connection, stored: dict[str, Any], ly
     """现在在放的歌。「在不在放」全站只有一个口径：播放器的心跳（music_talk.now_playing）。
 
     2026-11-15 以前这里另有一套：页面上报过的歌名一直留着（关掉播放器、过了一夜也还在），没有歌名时再拿
-    20 分钟内的播放记录补——那条查询用的两个列名表里没有，从来没查成过。结果助手的上下文里一边写「正在听：《…》」，
+    20 分钟内的播放记录补——那条查询用的两个列名表里没有，从来没查成过。结果虹夏的上下文里一边写「正在听：《…》」，
     另一边按心跳判断是没在放。歌词行是页面报的：同一首歌、且刚报上来（和心跳同一个时限）才带上。"""
-    now = await music_talk.now_playing(conn)
+    now = await music_runtime_adapter.now_playing(conn)
     if not now or not now.get("playing"):   # 播放器没在报告，或者停着：都不算正在听
         return {"id": "", "title": "", "artist": "", "lyric_line": ""}
     same = bool(stored.get("title")) and (
@@ -105,8 +105,14 @@ async def get_presence(conn: asyncpg.Connection) -> dict[str, Any]:
 
     过期（页面超过 ACTIVE_MINUTES 分钟没有新的上报）以后，posture 仍是最后一次报的页面，但 focus_card 清空、stale 为真：
     调用方不要再把它说成「正在看」。song 不看这张表里存的，只看播放器心跳，见 _song_playing_now。"""
-    has_tbl = bool(await conn.fetchval("SELECT to_regclass('public.space_presence') IS NOT NULL"))
-    if not has_tbl:
+    try:
+        r = await conn.fetchrow(
+            """SELECT *, updated_at >= now() - make_interval(mins => $1) AS fresh,
+                      updated_at >= now() - make_interval(secs => $2) AS just_now
+               FROM space_presence WHERE id = 1""",
+            ACTIVE_MINUTES, music_runtime_adapter.FRESH_SECONDS,
+        )
+    except asyncpg.UndefinedTableError:
         return {
             "ok": True,
             "posture": "desk",
@@ -118,13 +124,6 @@ async def get_presence(conn: asyncpg.Connection) -> dict[str, Any]:
             "updated_at": None,
             "stale": True,
         }
-    await _ensure_presence_row(conn)
-    r = await conn.fetchrow(
-        """SELECT *, updated_at >= now() - make_interval(mins => $1) AS fresh,
-                  updated_at >= now() - make_interval(secs => $2) AS just_now
-           FROM space_presence WHERE id = 1""",
-        ACTIVE_MINUTES, music_talk.FRESH_SECONDS,
-    )
     if r is None:   # 只读旁观时不会顺手建这一行：没有上报过，就是不知道
         return {"ok": True, "posture": "desk", "posture_label": POSTURE_LABELS["desk"], "lens": "overview", "finance_track": "personal",
                 "cartridge": "sunlit", "song": await _song_playing_now(conn, {}, False),
@@ -182,17 +181,57 @@ async def update_presence(conn: asyncpg.Connection, patch: dict[str, Any]) -> di
                 "lyric_line": str(s_in.get("lyric_line") or "")[:200],
             }
 
-        # 上一次上报已经过期的话，那时盯着的卡不带到这一次：隔了一夜重新打开页面，不能还说「眼前这张卡」是昨晚那张
-        focus_card = _json_dict(cur["focus_card"]) if cur["fresh"] else {}
+        # 上一次上报已经过期、或已经切到别的页面且本轮没再报焦点卡时，不把旧页面的卡带过来
+        prev_posture = str(cur["posture"] or "desk").strip().lower()
+        posture_switched = posture != prev_posture
+        focus_card = _json_dict(cur["focus_card"]) if (cur["fresh"] and not posture_switched) else {}
+        # space_presence.focus_card 是未封存列且对 read 钥匙可读：邮件主题与录音封存标题不得落入明文 title
+        def _sanitize_focus_title(posture_key: str, raw_title: str) -> str:
+            t = str(raw_title or "").strip()[:140]
+            if not t:
+                return ""
+            if posture_key == "mail":
+                return "邮箱 · 写信" if "写信" in t else "邮箱 · 读信"
+            if posture_key == "review":
+                allowed_review = {"复盘 · 一日总览", "复盘 · 足迹轨迹", "复盘 · 身心节律", "复盘 · 录音复盘", "身心节律"}
+                return t if t in allowed_review else "复盘 · 录音复盘"
+            return t
+
         if "focus_card" in patch:
             fc_in = patch.get("focus_card")
             if isinstance(fc_in, dict) and (fc_in.get("title") or fc_in.get("id")):
+                kind_str = str(fc_in.get("kind") or posture)[:40]
+                safe_title = _sanitize_focus_title(
+                    "mail" if kind_str == "mail" else posture,
+                    str(fc_in.get("title") or ""),
+                )
                 focus_card = {
-                    "kind": str(fc_in.get("kind") or "")[:40],
+                    "kind": kind_str,
                     "id": str(fc_in.get("id") or "")[:80],
-                    "title": str(fc_in.get("title") or "")[:140],
+                    "title": safe_title,
                 }
             else:
+                focus_card = {}
+        elif "creationSlug" in patch:
+            cslug = str(patch.get("creationSlug") or "").strip()[:80]
+            ftitle = str(patch.get("focus") or "").strip()[:140]
+            focus_card = (
+                {"kind": "sanctuary", "id": cslug, "title": ftitle or cslug}
+                if cslug
+                else {}
+            )
+        elif "focus" in patch:
+            raw_focus = str(patch.get("focus") or "").strip()
+            bare_labels = set(POSTURE_LABELS.values()) | {"听歌", "读信"}
+            is_sticky_echo = raw_focus.startswith(("她", "同看 · 她", "同处 ·", "同听 ·"))
+            if raw_focus and raw_focus not in bare_labels and not is_sticky_echo:
+                obj_id = "" if posture == "mail" else str(patch.get("object_id") or patch.get("songId") or "").strip()[:80]
+                focus_card = {
+                    "kind": posture[:40],
+                    "id": obj_id,
+                    "title": _sanitize_focus_title(posture, raw_focus),
+                }
+            elif not is_sticky_echo:
                 focus_card = {}
 
         await conn.execute(
@@ -220,7 +259,7 @@ async def build_chat_presence_block(conn: asyncpg.Connection, sealer: Sealer | N
 
     - 「正在看」「眼前这张卡」：页面最近 ACTIVE_MINUTES 分钟内上报过才说；
     - 「正在听」：播放器此刻在放才说（心跳，和 music_talk 同一个口径）。
-    两样都没有就返回空串；快照照样返回，里面 stale 为真、没有卡片和歌（调用方把它当资料带给助手，她看得到已经过期）。
+    两样都没有就返回空串；快照照样返回，里面 stale 为真、没有卡片和歌（调用方把它当资料带给虹夏，她看得到已经过期）。
     2026-11-15 以前写着「仅 30 分钟内活跃才返回」，条件却是
     「不新鲜 且 没存过歌名 且 没存过卡片标题」才不返回——只要存过一次歌名，就一直说他正在看、正在听。"""
     del sealer
@@ -233,7 +272,7 @@ async def build_chat_presence_block(conn: asyncpg.Connection, sealer: Sealer | N
         if not fresh and not snap["song"].get("title"):
             return "", snap
 
-        # 这一行会进助手的对话上下文，她常常照着说给用户听：只用界面上看得到的名字，不带内部代号和编号
+        # 这一行会进虹夏的对话上下文，她常常照着说给用户听：只用界面上看得到的名字，不带内部代号和编号
         # 布景不提：2026-11-12 起界面只留一套主题，说了也是多余
         bits: list[str] = []
         if fresh:
@@ -274,9 +313,12 @@ def build_routes(
 ) -> list[Route]:
     @api_wrap("read")
     async def api_space_presence_get(request: Request, who: Principal) -> Response:
-        del request, who
+        del request
         async with state.pool.acquire() as conn:
             out = await get_presence(conn)
+        fc = out.get("focus_card")
+        if isinstance(fc, dict) and fc.get("kind") == "mail" and not who.can("mail"):
+            out = {**out, "focus_card": {**fc, "id": ""}}
         return json_fn(200, out)
 
     @api_wrap("write", audit_writes=False)   # 页面每次切换都报一次在哪，不改用户数据，不记审计

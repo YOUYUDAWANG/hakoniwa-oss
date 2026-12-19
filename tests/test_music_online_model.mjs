@@ -24,15 +24,19 @@ const page2 = [
   assert.equal(g[1].title, '晴る (Live)'); assert.equal(g[1]._variants, null);
   assert.equal(g[2]._variants, null);
 }
-// 回归：伴奏 / Remix / Cover 也各自独立，不和原版合并
+// 回归：伴奏 / Remix / Cover 以及专辑/歌手伪装的卡拉OK都各自独立，绝不和原版合并
 {
-  const g = groupTracks([], [
-    { id: 'online:netease:10', provider: 'netease', title: '夜に駆ける', artist: 'YOASOBI' },
-    { id: 'online:qq:11', provider: 'qq', title: '夜に駆ける (Off Vocal)', artist: 'YOASOBI' },
-    { id: 'online:kuwo:12', provider: 'kuwo', title: '夜に駆ける (Remix)', artist: 'YOASOBI' },
-    { id: 'online:youtube:13', provider: 'youtube', title: '夜に駆ける (Cover)', artist: 'YOASOBI' },
-  ]);
-  assert.equal(g.length, 4);
+  const g = groupTracks(
+    [{ id: 'mf_gh', title: 'golden hour', artist: 'JVKE', album: 'golden hour (Karaoke Version)' }],
+    [
+      { id: 'online:netease:10', provider: 'netease', title: '夜に駆ける', artist: 'YOASOBI' },
+      { id: 'online:qq:11', provider: 'qq', title: '夜に駆ける (Off Vocal)', artist: 'YOASOBI' },
+      { id: 'online:kuwo:12', provider: 'kuwo', title: '夜に駆ける (Remix)', artist: 'YOASOBI' },
+      { id: 'online:youtube:13', provider: 'youtube', title: '夜に駆ける (Cover)', artist: 'YOASOBI' },
+      { id: 'online:netease:14', provider: 'netease', title: 'golden hour', artist: 'JVKE', album: 'this is what ____ feels like' },
+    ],
+  );
+  assert.equal(g.length, 6);
 }
 // 回归：「加载更多」追加进来的同版本并进已有分组，重叠的那首不重复算
 {

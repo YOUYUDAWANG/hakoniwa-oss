@@ -21,88 +21,10 @@ from zoneinfo import ZoneInfo
 import asyncpg
 import httpx
 
-from . import clock, domains, finance, tokyo_rail
+from . import clock, domains, finance, life_state, tokyo_rail
 from .seal import Sealer
 
-APPLE_METRIC_MAP: dict[str, tuple[str, str]] = {
-    "weight": ("体重", "kg"),
-    "weight_body_mass": ("体重", "kg"),
-    "body_mass": ("体重", "kg"),
-    "体重": ("体重", "kg"),
-    "sleep": ("睡眠", "小时"),
-    "sleep_analysis": ("睡眠", "小时"),
-    "睡眠": ("睡眠", "小时"),
-    "in_bed": ("卧床时间", "小时"),
-    "卧床时间": ("卧床时间", "小时"),
-    "steps": ("步数", "步"),
-    "step_count": ("步数", "步"),
-    "步数": ("步数", "步"),
-    "exercise": ("运动", "分钟"),
-    "apple_exercise_time": ("运动", "分钟"),
-    "运动": ("运动", "分钟"),
-    "resting_hr": ("静息心率", "bpm"),
-    "resting_heart_rate": ("静息心率", "bpm"),
-    "静息心率": ("静息心率", "bpm"),
-    "heart_rate": ("心率", "bpm"),
-    "心率": ("心率", "bpm"),
-    "systolic": ("血压收缩", "mmHg"),
-    "blood_pressure_systolic": ("血压收缩", "mmHg"),
-    "血压收缩": ("血压收缩", "mmHg"),
-    "diastolic": ("血压舒张", "mmHg"),
-    "blood_pressure_diastolic": ("血压舒张", "mmHg"),
-    "血压舒张": ("血压舒张", "mmHg"),
-    # 2026-11-11 箱庭手机应用扩到和饭耳差不多的范围（苹果「健康」里的其余项目）
-    "heart_rate_variability": ("心率变异性", "ms"),
-    "respiratory_rate": ("呼吸频率", "次/分"),
-    "oxygen_saturation": ("血氧", "%"),
-    "sleeping_wrist_temperature": ("睡眠手腕温度", "°C"),
-    "breathing_disturbances": ("呼吸紊乱", "次/时"),
-    "walking_heart_rate_average": ("步行平均心率", "bpm"),
-    "vo2_max": ("最大摄氧量", "ml/kg·min"),
-    "blood_glucose": ("血糖", "mmol/L"),
-    "body_temperature": ("体温", "°C"),
-    "walking_running_distance": ("步行跑步距离", "km"),
-    "flights_climbed": ("爬楼层数", "层"),
-    "active_energy": ("活动能量", "kcal"),
-    "time_in_daylight": ("日光下时间", "分钟"),
-    "environmental_audio_exposure": ("环境音量", "dB"),
-    "headphone_audio_exposure": ("耳机音量", "dB"),
-    "workout": ("体能训练", "分钟"),
-    "state_of_mind": ("心情", "愉悦度"),
-    "alert_high_heart_rate": ("心率过高提醒", "次"),
-    "alert_low_heart_rate": ("心率过低提醒", "次"),
-    "alert_irregular_rhythm": ("心律不齐提醒", "次"),
-    "alert_sleep_apnea": ("睡眠呼吸暂停提醒", "次"),
-    "alert_low_cardio_fitness": ("心肺适能偏低提醒", "次"),
-    "alert_environmental_audio": ("环境噪音过大提醒", "次"),
-    "alert_headphone_audio": ("耳机音量过大提醒", "次"),
-    # 2026-11-19 全量扩展：日常站立、基础代谢、洗漱正念、骑行步态、体成分与摄入
-    "apple_stand_time": ("站立时间", "分钟"),
-    "apple_stand_hour": ("站立小时", "小时"),
-    "basal_energy": ("静息能量", "kcal"),
-    "basal_energy_burned": ("静息能量", "kcal"),
-    "handwashing": ("洗手时长", "秒"),
-    "toothbrushing": ("刷牙时长", "秒"),
-    "mindful_minutes": ("正念时长", "分钟"),
-    "cycling_distance": ("骑行距离", "km"),
-    "walking_speed": ("步行速度", "km/h"),
-    "walking_step_length": ("步行步长", "cm"),
-    "walking_double_support": ("双脚支撑时间", "%"),
-    "walking_asymmetry": ("步行不对称性", "%"),
-    "stair_ascent_speed": ("上楼速度", "m/s"),
-    "stair_descent_speed": ("下楼速度", "m/s"),
-    "six_minute_walk": ("六分钟步行距离", "m"),
-    "running_power": ("跑步功率", "W"),
-    "running_speed": ("跑步速度", "km/h"),
-    "body_fat_percentage": ("体脂率", "%"),
-    "lean_body_mass": ("去脂体重", "kg"),
-    "bmi": ("身体质量指数", ""),
-    "body_mass_index": ("身体质量指数", ""),
-    "dietary_water": ("饮水量", "mL"),
-    "water": ("饮水量", "mL"),
-    "dietary_caffeine": ("咖啡因", "mg"),
-    "caffeine": ("咖啡因", "mg"),
-}
+APPLE_METRIC_MAP: dict[str, tuple[str, str]] = dict(domains.HEALTH_KIND_ALIASES)
 
 
 def _parse_day(raw: Any, fallback: date, tz: ZoneInfo | None = None) -> date:
@@ -127,54 +49,8 @@ def _parse_day(raw: Any, fallback: date, tz: ZoneInfo | None = None) -> date:
     return fallback
 
 
-_CANONICAL_UNITS: dict[str, str] = {kind: unit for kind, unit in APPLE_METRIC_MAP.values() if kind and unit}
-
-
 def _normalize_health_unit(kind: str, unit: str, val: Decimal) -> tuple[str, Decimal]:
-    """将常见同量纲单位换算为指标的规范单位，避免 m/km、min/hr、cal/kcal 混加。"""
-    u_raw = (unit or "").strip()
-    u = u_raw.lower()
-    target = _CANONICAL_UNITS.get(kind, "")
-    if not u or not target or u == target.lower():
-        return (target or u_raw), val
-    if target == "km":
-        if u in ("m", "meter", "meters", "米"):
-            return "km", (val / Decimal("1000")).quantize(Decimal("0.0001")).normalize()
-        if u in ("mi", "mile", "miles"):
-            return "km", (val * Decimal("1.60934")).quantize(Decimal("0.0001")).normalize()
-    elif target == "小时":
-        if u in ("min", "mins", "minute", "minutes", "分钟", "分"):
-            return "小时", (val / Decimal("60")).quantize(Decimal("0.001")).normalize()
-        if u in ("s", "sec", "secs", "second", "seconds", "秒"):
-            return "小时", (val / Decimal("3600")).quantize(Decimal("0.001")).normalize()
-        if u in ("hr", "hrs", "h", "hour", "hours"):
-            return "小时", val
-    elif target == "分钟":
-        if u in ("hr", "hrs", "h", "hour", "hours", "小时"):
-            return "分钟", (val * Decimal("60")).quantize(Decimal("0.01")).normalize()
-        if u in ("s", "sec", "secs", "second", "seconds", "秒"):
-            return "分钟", (val / Decimal("60")).quantize(Decimal("0.01")).normalize()
-        if u in ("min", "mins", "minute", "minutes", "分"):
-            return "分钟", val
-    elif target == "kcal":
-        if u in ("cal", "calorie", "calories"):
-            return "kcal", (val / Decimal("1000")).quantize(Decimal("0.01")).normalize()
-        if u in ("kj",):
-            return "kcal", (val / Decimal("4.184")).quantize(Decimal("0.01")).normalize()
-    elif target == "kg":
-        if u in ("lb", "lbs", "pound", "pounds"):
-            return "kg", (val * Decimal("0.453592")).quantize(Decimal("0.01")).normalize()
-        if u in ("g", "gram", "grams"):
-            return "kg", (val / Decimal("1000")).quantize(Decimal("0.001")).normalize()
-    elif target == "mL":
-        if u in ("l", "liter", "liters", "litre", "升"):
-            return "mL", (val * Decimal("1000")).quantize(Decimal("0.1")).normalize()
-        if u in ("fl_oz", "fl oz", "oz"):
-            return "mL", (val * Decimal("29.5735")).quantize(Decimal("0.1")).normalize()
-    elif target == "°C":
-        if u in ("°f", "f", "degf", "fahrenheit"):
-            return "°C", ((val - Decimal("32")) * Decimal("5") / Decimal("9")).quantize(Decimal("0.01")).normalize()
-    return u_raw, val
+    return domains.normalize_health_unit(kind, unit, val)
 
 
 def _canonical_at_key(at: str | None) -> str:
@@ -227,7 +103,7 @@ def _parse_at(raw: Any) -> str | None:
 
 def _sample(kind: str, unit: str, val: Decimal, day_raw: Any, at_raw: Any, today_: date, *, note: Any = "",
             source: Any = "", sample_id: Any = "", mode: Any = "", flat: bool = False) -> dict[str, Any]:
-    kind = kind[:40]
+    kind = domains.canonical_health_kind(kind)[:40]
     unit, val = _normalize_health_unit(kind, unit[:20], val)
     unit = unit[:20]
     at = _parse_at(at_raw) or _parse_at(day_raw)
@@ -268,103 +144,278 @@ def _sleep_window_note(pt: dict[str, Any], existing_note: Any = "") -> str:
     return f"{base} | {tag}"[:200] if base else tag[:200]
 
 
-def parse_apple_health(payload: dict[str, Any], today_: date) -> list[dict[str, Any]]:
-    """每个数值解析成一个样本（来源、样本 ID、日期、时刻、单位、数值、增量/累计/测量值）。支持四种格式：
-    1. 快捷指令简写：{"date": "2026-11-06", "weight": 68.5, "sleep": 7.5, "steps": 8200, "resting_hr": 58}
-    2. 显式数组：{"metrics": [{"on_date": "2026-11-06", "kind": "体重", "value": 68.5, "unit": "kg"}]}
-    3. Health Auto Export：{"data": {"metrics": [{"name": "weight_body_mass", "units": "kg", "data": [{"date": "...", "qty": 68.5}]}]}}
-    4. CSV 文本：{"csv": "date,kind,value,unit\\n..."}
-    每条都可以带 source（来源，比如 iPhone、Apple Watch）、id（样本 ID）、mode（delta 每段增量 / total 当日累计），
-    数组和 CSV 还可以带 measured_at（测量时刻）；最外层的 source、mode 对整份数据生效。
-    """
+def _span_hours(start_raw: Any, end_raw: Any) -> Decimal | None:
+    """从睡眠/卧床起止时刻推算持续小时数（如 sleepStart..sleepEnd），跨午夜自动计算真实差值。"""
+    s_at, e_at = _parse_at(start_raw), _parse_at(end_raw)
+    if not s_at or not e_at:
+        return None
+    try:
+        s_dt = datetime.fromisoformat(s_at.replace(" ", "T"))
+        e_dt = datetime.fromisoformat(e_at.replace(" ", "T"))
+    except ValueError:
+        return None
+    if s_dt.tzinfo is None and e_dt.tzinfo is not None:
+        s_dt = s_dt.replace(tzinfo=e_dt.tzinfo)
+    elif e_dt.tzinfo is None and s_dt.tzinfo is not None:
+        e_dt = e_dt.replace(tzinfo=s_dt.tzinfo)
+    sec = (e_dt - s_dt).total_seconds()
+    if sec <= 0 or sec > 24 * 3600:
+        return None
+    return Decimal(str(round(sec / 3600.0, 4))).normalize()
+
+
+def _resolve_sleep_point(
+    pt: dict[str, Any],
+    kind: str,
+    fallback_unit: str,
+) -> tuple[str, Decimal, str, Any, Any] | None:
+    """解析睡眠/卧床数据点：支持 qty / totalSleep / asleep / 分段阶段求和，缺失数值时从 sleepStart..sleepEnd 推算时长。"""
+    stage_str = str(pt.get("value") or "").strip().lower() if isinstance(pt.get("value"), str) else ""
+    if stage_str in ("awake", "清醒"):
+        return None
+    eff_kind = kind
+    if kind == "睡眠" and stage_str in ("inbed", "in_bed") and all(pt.get(k) is None for k in ("qty", "totalSleep", "asleep")):
+        eff_kind = "卧床时间"
+
+    if eff_kind == "睡眠":
+        s_raw = pt.get("sleepStart") or pt.get("asleepStart") or pt.get("startDate") or pt.get("start")
+        e_raw = pt.get("sleepEnd") or pt.get("asleepEnd") or pt.get("endDate") or pt.get("end")
+        val = None
+        for key in ("qty", "totalSleep", "asleep", "value"):
+            val = _dec(pt.get(key))
+            if val is not None:
+                break
+        if val is None:
+            stage_vals = [
+                v for k in ("core", "deep", "rem", "asleepUnspecified", "asleepCore", "asleepDeep", "asleepREM")
+                if (v := _dec(pt.get(k))) is not None
+            ]
+            if stage_vals:
+                val = sum(stage_vals, Decimal(0))
+    else:
+        s_raw = pt.get("inBedStart") or pt.get("startDate") or pt.get("start") or pt.get("sleepStart")
+        e_raw = pt.get("inBedEnd") or pt.get("endDate") or pt.get("end") or pt.get("sleepEnd")
+        val = None
+        for key in ("qty", "inBed", "value"):
+            val = _dec(pt.get(key))
+            if val is not None:
+                break
+
+    if val is not None:
+        raw_unit = str(pt.get("units") or pt.get("unit") or "").strip() or fallback_unit or "小时"
+    else:
+        val = _span_hours(s_raw, e_raw)
+        if val is None:
+            return None
+        raw_unit = "小时"
+
+    day_raw = pt.get("on_date") or pt.get("date") or e_raw or s_raw
+    at_raw = pt.get("measured_at") or s_raw or pt.get("date")
+    return eff_kind, val, raw_unit, day_raw, at_raw
+
+
+def parse_apple_health_with_stats(payload: dict[str, Any], today_: date) -> tuple[list[dict[str, Any]], int]:
+    """解析全部样本并返回 `(samples, ignored_count)`，任何未识别或无有效值的数据点计入 `ignored`，杜绝静默吞数据。"""
     out: list[dict[str, Any]] = []
+    ignored = 0
     top_src, top_mode = payload.get("source"), payload.get("mode")
     if isinstance(payload.get("csv"), str) and payload["csv"].strip():
         reader = csv.DictReader(io.StringIO(payload["csv"].lstrip("\ufeff").strip()))
         for r in reader:
             row = {(k or "").strip().lower(): (v or "").strip() for k, v in r.items() if k}
+            if not any(row.values()):
+                continue
             raw_kind = row.get("kind") or row.get("type") or row.get("name") or row.get("项目") or ""
-            mapped = APPLE_METRIC_MAP.get(raw_kind.lower(), (raw_kind, row.get("unit") or row.get("单位") or ""))
+            kind, default_unit = domains.canonical_health_metric(raw_kind, row.get("unit") or row.get("单位") or "")
             val = _dec(row.get("value") or row.get("qty") or row.get("数值"))
-            if mapped[0] and val is not None:
+            if kind and val is not None:
                 out.append(_sample(
-                    mapped[0], row.get("unit") or row.get("单位") or mapped[1], val,
+                    kind, row.get("unit") or row.get("单位") or default_unit, val,
                     row.get("on_date") or row.get("date") or row.get("日期"), row.get("measured_at") or row.get("start") or row.get("startdate"), today_,
                     note=row.get("note") or row.get("备注"), source=row.get("source") or row.get("来源") or top_src,
                     sample_id=row.get("id") or row.get("uuid") or row.get("sample_id"), mode=row.get("mode") or top_mode))
-        return out
+            else:
+                ignored += 1
+        return out, ignored
 
     # Health Auto Export 格式
     auto_metrics = (payload.get("data") or {}).get("metrics") if isinstance(payload.get("data"), dict) else None
     if isinstance(auto_metrics, list):
         for m in auto_metrics:
             if not isinstance(m, dict):
+                ignored += 1
                 continue
-            raw_name = str(m.get("name") or "").lower()
-            kind, default_unit = APPLE_METRIC_MAP.get(raw_name, (raw_name, str(m.get("units") or "")))
-            if not kind:
+            raw_name = str(m.get("name") or "").strip()
+            raw_lower = raw_name.lower()
+            metric_unit = str(m.get("units") or m.get("unit") or "").strip()
+            pts = m.get("data")
+            if not isinstance(pts, list):
+                if pts is not None:
+                    ignored += 1
                 continue
-            for pt in m.get("data") or []:
+            kind, default_unit = domains.canonical_health_metric(raw_name, metric_unit)
+            if not kind and raw_lower != "blood_pressure":
+                ignored += len(pts)
+                continue
+            for pt in pts:
                 if not isinstance(pt, dict):
+                    ignored += 1
                     continue
                 when = pt.get("date") or pt.get("startDate") or pt.get("start")
                 pid = str(pt.get("id") or pt.get("uuid") or "")
                 extra = {"source": pt.get("source") or m.get("source") or top_src, "mode": pt.get("mode") or m.get("mode") or top_mode}
-                if raw_name == "blood_pressure":
+                if raw_lower == "blood_pressure":
                     # 血压一个点里同时有收缩压和舒张压，拆成两项
+                    bp_added = 0
                     for key, bp_kind in (("systolic", "血压收缩"), ("diastolic", "血压舒张")):
                         v = _dec(pt.get(key))
                         if v is not None:
                             out.append(_sample(bp_kind, "mmHg", v, when, when, today_, sample_id=f"{pid}:{key}" if pid else "", **extra))
+                            bp_added += 1
+                    if bp_added == 0:
+                        ignored += 1
                     continue
-                val = _dec(pt.get("qty") if pt.get("qty") is not None else (pt.get("totalSleep") if "sleep" in raw_name else pt.get("Avg")))
+                if kind in ("睡眠", "卧床时间"):
+                    resolved = _resolve_sleep_point(pt, kind, metric_unit or default_unit)
+                    if resolved is None:
+                        ignored += 1
+                        continue
+                    eff_kind, val, raw_unit, day_when, at_when = resolved
+                    pt_note = _sleep_window_note(pt, pt.get("note"))
+                    out.append(_sample(eff_kind, raw_unit, val, day_when, at_when, today_, note=pt_note, sample_id=pid, **extra))
+                    continue
+                val = _dec(pt.get("qty") if pt.get("qty") is not None else pt.get("Avg"))
                 if val is not None:
-                    pt_note = _sleep_window_note(pt, pt.get("note")) if kind in ("睡眠", "卧床时间") else pt.get("note", "")
-                    out.append(_sample(kind, default_unit, val, when, when, today_, note=pt_note, sample_id=pid, **extra))
-        return out
+                    raw_unit = str(pt.get("units") or pt.get("unit") or "").strip() or metric_unit or default_unit
+                    out.append(_sample(kind, raw_unit, val, when, when, today_, note=pt.get("note", ""), sample_id=pid, **extra))
+                else:
+                    ignored += 1
+        return out, ignored
 
     # 显式 metrics 数组
     if isinstance(payload.get("metrics"), list):
         for m in payload["metrics"]:
             if not isinstance(m, dict):
+                ignored += 1
                 continue
             raw_kind = str(m.get("kind") or m.get("name") or "").strip()
-            kind, default_unit = APPLE_METRIC_MAP.get(raw_kind.lower(), (raw_kind, ""))
-            val = _dec(m.get("value"))
-            if kind and val is not None:
-                m_note = _sleep_window_note(m, m.get("note")) if kind in ("睡眠", "卧床时间") else m.get("note")
+            kind, default_unit = domains.canonical_health_metric(raw_kind, "")
+            if not kind:
+                ignored += 1
+                continue
+            if kind in ("睡眠", "卧床时间"):
+                resolved = _resolve_sleep_point(m, kind, str(m.get("unit") or m.get("units") or default_unit))
+                if resolved is None:
+                    ignored += 1
+                    continue
+                eff_kind, val, raw_unit, day_when, at_when = resolved
+                m_note = _sleep_window_note(m, m.get("note"))
                 out.append(_sample(
-                    kind, str(m.get("unit") or default_unit), val,
-                    m.get("on_date") or m.get("date"), m.get("measured_at") or m.get("start") or m.get("startDate"), today_,
+                    eff_kind, raw_unit, val, day_when, at_when, today_,
                     note=m_note, source=m.get("source") or top_src,
                     sample_id=m.get("id") or m.get("uuid") or m.get("sample_id"), mode=m.get("mode") or top_mode))
-        return out
+                continue
+            val = _dec(m.get("value") if m.get("value") is not None else m.get("qty"))
+            if val is not None:
+                out.append(_sample(
+                    kind, str(m.get("unit") or m.get("units") or default_unit), val,
+                    m.get("on_date") or m.get("date"), m.get("measured_at") or m.get("start") or m.get("startDate"), today_,
+                    note=m.get("note"), source=m.get("source") or top_src,
+                    sample_id=m.get("id") or m.get("uuid") or m.get("sample_id"), mode=m.get("mode") or top_mode))
+            else:
+                ignored += 1
+        return out, ignored
 
     # 快捷指令平铺格式
     day_raw = payload.get("on_date") or payload.get("date")
     for k, v in payload.items():
-        if k in ("on_date", "date", "note", "source", "mode"):
+        if k in ("on_date", "date", "note", "source", "mode", "deleted", "deleted_ids"):
             continue
         mapped = APPLE_METRIC_MAP.get(k.lower())
+        if mapped is None:
+            cand_k, cand_u = domains.canonical_health_metric(k)
+            if cand_k != str(k).strip():
+                mapped = (cand_k, cand_u)
         val = _dec(v)
         if mapped and val is not None:
             out.append(_sample(mapped[0], mapped[1], val, day_raw, day_raw, today_, note=payload.get("note"), source=top_src, mode=top_mode, flat=True))
+        else:
+            ignored += 1
+    return out, ignored
+
+
+def parse_apple_health(payload: dict[str, Any], today_: date) -> list[dict[str, Any]]:
+    """每个数值解析成一个样本（来源、样本 ID、日期、时刻、单位、数值、增量/累计/测量值）。"""
+    return parse_apple_health_with_stats(payload, today_)[0]
+
+
+def _parse_deleted_health_ids(payload: dict[str, Any]) -> list[str]:
+    """解析苹果健康 anchored query 回传的 deletedObjects UUID 列表（用于墓碑删除与重算）。"""
+    raw = payload.get("deleted") or payload.get("deleted_ids") or []
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        raw_id = item.get("id") or item.get("uuid") or item.get("sample_id") if isinstance(item, dict) else item
+        s = str(raw_id or "").strip()[:120]
+        if not s:
+            continue
+        for cand in (s if s.startswith("id:") else f"id:{s}", s):
+            if cand not in seen:
+                seen.add(cand)
+                out.append(cand)
     return out
 
 
 async def ingest_apple_health(conn: asyncpg.Connection, sealer: Sealer, payload: dict[str, Any], actor: str, today_: date) -> dict[str, int]:
     """导入身体数据：每个样本原样存进 health_samples（同一来源同一样本只存一条，再导入时数值变了才更新），
-    再把动到的那些天重算每日汇总，写进 health_metrics 里 source = 'apple_health' 的那一行。手记的行一概不碰。
-    返回的数按样本算：新增、更新、和库里一样没动的。"""
-    samples = parse_apple_health(payload, today_)
-    if not samples:
-        raise domains.Invalid("没有解析出身体数据（支持 weight/sleep/steps/resting_hr/exercise，或 metrics 数组 / CSV）")
-    counts = {"inserted": 0, "updated": 0, "unchanged": 0}
+    支持 HealthKit deletedObjects 墓碑删除并阻断旧批量复活，同事务重算 health_metrics 并标脏 life_dirty。"""
+    samples, ignored = parse_apple_health_with_stats(payload, today_)
+    deleted_ids = _parse_deleted_health_ids(payload)
+    if not samples and not deleted_ids:
+        raise domains.Invalid("没有解析出身体数据（支持 weight/sleep/steps/resting_hr/exercise，或 metrics 数组 / CSV / deleted）")
+    counts = {"inserted": 0, "updated": 0, "unchanged": 0, "deleted": 0}
     touched: set[tuple[date, str]] = set()
+    dirty_days: set[date] = set()
     async with conn.transaction():
         # 两份导入同时到时排队，免得各算一半的汇总
         await conn.execute("SELECT pg_advisory_xact_lock(hashtext('hakoniwa:health_import'))")
+        if deleted_ids:
+            gone_rows = await conn.fetch(
+                "SELECT sample_id, on_date, kind FROM health_samples WHERE sample_id = ANY($1::text[])",
+                deleted_ids,
+            )
+            for sid in deleted_ids:
+                if sid.startswith("id:"):
+                    await conn.execute(
+                        "INSERT INTO health_tombstones(sample_id) VALUES ($1) ON CONFLICT (sample_id) DO NOTHING",
+                        sid,
+                    )
+            for gr in gone_rows:
+                await conn.execute(
+                    """INSERT INTO health_tombstones(sample_id, kind, on_date) VALUES ($1, $2, $3)
+                       ON CONFLICT (sample_id) DO UPDATE SET kind = EXCLUDED.kind, on_date = EXCLUDED.on_date""",
+                    gr["sample_id"], gr["kind"], gr["on_date"],
+                )
+                touched.add((gr["on_date"], gr["kind"]))
+                dirty_days.add(gr["on_date"])
+                if gr["kind"] in ("睡眠", "卧床时间"):
+                    dirty_days.add(gr["on_date"] + timedelta(days=1))
+            if gone_rows:
+                await conn.execute("DELETE FROM health_samples WHERE sample_id = ANY($1::text[])", deleted_ids)
+                counts["deleted"] = len(gone_rows)
+
+        tombstoned: set[str] = set()
+        if samples:
+            cand_ids = list({s["sample_id"] for s in samples})
+            tomb_rows = await conn.fetch("SELECT sample_id FROM health_tombstones WHERE sample_id = ANY($1::text[])", cand_ids)
+            tombstoned = {str(r["sample_id"]) for r in tomb_rows}
+
         for s in samples:
+            if s["sample_id"] in tombstoned:
+                counts["unchanged"] += 1
+                continue
             sealed_note = sealer.seal(s["note"]) if s["note"] else ""
             has_sleep_win = "sleep_window:" in (s["note"] or "")
             r = await conn.fetchrow(
@@ -386,9 +437,23 @@ async def ingest_apple_health(conn: asyncpg.Connection, sealer: Sealer, payload:
                 continue
             counts["inserted" if r["fresh"] else "updated"] += 1
             touched.add((r["on_date"], r["kind"]))  # 样本的日期和项目以第一次导入为准
+            dirty_days.add(r["on_date"])
+            if r["kind"] in ("睡眠", "卧床时间"):
+                dirty_days.add(r["on_date"] + timedelta(days=1))
         if touched:
             await _rebuild_health_days(conn, sealer, actor, touched)
-    return {"total": len(samples), **counts}
+        if dirty_days:
+            await life_state.mark_dirty(conn, dirty_days, reason="apple_health")
+    out = {
+        "total": len(samples),
+        "inserted": counts["inserted"],
+        "updated": counts["updated"],
+        "unchanged": counts["unchanged"],
+        "ignored": ignored,
+    }
+    if deleted_ids:
+        out["deleted"] = counts["deleted"]
+    return out
 
 
 async def _rebuild_health_days(conn: asyncpg.Connection, sealer: Sealer, actor: str, days: set[tuple[date, str]]) -> None:
@@ -434,9 +499,18 @@ async def _rebuild_health_days(conn: asyncpg.Connection, sealer: Sealer, actor: 
            ON CONFLICT (on_date, kind) WHERE source = 'apple_health'
            DO UPDATE SET value = EXCLUDED.value, unit = EXCLUDED.unit,
                          note = CASE WHEN EXCLUDED.note <> '' THEN EXCLUDED.note ELSE health_metrics.note END, updated_at = now()""",
-        [(d, k, domains.combine_samples(k, ss), ss[-1]["unit"], _day_note(k, ss), actor)
+        [(d, k, domains.combine_samples(k, ss),
+          domains.normalize_health_unit(k, str(ss[-1]["unit"] or "").strip(), Decimal(1))[0] if str(ss[-1]["unit"] or "").strip() else ss[-1]["unit"],
+          _day_note(k, ss), actor)
          for (d, k), ss in groups.items()],
     )
+    # 某天某项的全部样本都被墓碑删除后，同步移除对应的 apple_health 自动汇总行（手记行不碰）
+    emptied = [pair for pair in keys if pair not in groups]
+    if emptied:
+        await conn.executemany(
+            "DELETE FROM health_metrics WHERE on_date = $1 AND kind = $2 AND source = 'apple_health'",
+            emptied,
+        )
 
 
 def _tls_not_after(hostname: str, port: int = 443, timeout: float = 5.0) -> date | None:
@@ -846,6 +920,8 @@ async def ingest_overland(
     if len(locs) > _MAX_OVERLAND_BATCH:
         raise domains.Invalid(f"单批定位点数超过上限（{_MAX_OVERLAND_BATCH}）")
     imported = skipped = 0
+    dirty_days: set[date] = set()
+    tz_local = clock.zone()
     async with conn.transaction():
         for feat in locs:
             if not isinstance(feat, dict):
@@ -910,8 +986,11 @@ async def ingest_overland(
             )
             if res == "INSERT 0 1":
                 imported += 1
+                dirty_days.add(dt.astimezone(tz_local).date())
             else:
                 skipped += 1
+        if dirty_days:
+            await life_state.mark_dirty(conn, dirty_days, reason="overland")
     return {"result": "ok", "imported": imported, "skipped": skipped}
 
 
@@ -929,6 +1008,7 @@ async def ingest_apple_pay(
     if len(items) > _MAX_APPLE_PAY_BATCH:
         raise domains.Invalid(f"单批交易条数超过上限（{_MAX_APPLE_PAY_BATCH}）")
     imported = skipped = taps = 0
+    dirty_days: set[date] = set()
     tz = now_local.tzinfo or clock.zone()
     async with conn.transaction():
         for raw in items:
@@ -1056,17 +1136,23 @@ async def ingest_apple_pay(
                     conn, amt, cur, note=note, source="connector:apple-pay",
                 )
                 res = await conn.execute(
-                    """INSERT INTO transactions(on_date, amount, currency, category, merchant, ext_id, note, created_by, direction, owner, source)
-                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'connector:apple-pay')
+                    """INSERT INTO transactions(on_date, amount, currency, category, merchant, ext_id, note, created_by, direction, owner, occurred_at, source)
+                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'connector:apple-pay')
                        ON CONFLICT (source, ext_id) WHERE ext_id <> '' DO NOTHING""",
                     dt.date(), tx_amt, tx_cur, cat, display_merchant[:160], ext_id,
-                    sealer.seal(tx_note) if tx_note else "", actor, direction, owner,
+                    sealer.seal(tx_note) if tx_note else "", actor, direction, owner, dt,
                 )
                 if res == "INSERT 0 1":
                     imported += 1
                     tx_written = True
 
-            if not tx_written and not tap_written:
+            if tx_written or tap_written:
+                dirty_days.add(dt.date())
+            else:
                 skipped += 1
+        if imported:
+            await finance.mark_dups(conn)
+        if dirty_days:
+            await life_state.mark_dirty(conn, dirty_days, reason="apple_pay")
 
     return {"imported": imported, "skipped": skipped, "taps": taps}

@@ -23,12 +23,12 @@ const POSTURES = [
   ['1', 'desk', '.sp-desk-column, .sp-desk-posture'],
   ['2', 'music', '.spm-root'],
   ['3', 'talk', '.sp-ask'],
-  ['4', 'economy', '.sp-obs-column'],
-  ['5', 'review', '.sp-rev-posture'],
-  ['6', 'projects', '.sp-obs-column'],
-  ['7', 'fleet', '.sp-obs-column'],
-  ['8', 'sanctuary', '.sp-sanc-layout'],
-  ['9', 'calendar', '.sp-cal-posture'],
+  ['4', 'calendar', '.sp-cal-posture'],
+  ['6', 'economy', '.sp-obs-column'],
+  ['7', 'projects', '.sp-obs-column'],
+  ['8', 'review', '.sp-rev-posture'],
+  ['', 'fleet', '.sp-obs-column'],
+  ['', 'growth', '.sp-growth'],
 ];
 const LEAK_RE = /\bundefined\b|\bNaN\b|\[object Object\]/;
 
@@ -57,14 +57,19 @@ try {
   for (const [key, id, selector] of POSTURES) {
     cur = id;
     await page.evaluate(() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); });
-    await page.keyboard.press(key);
+    if (key) await page.keyboard.press(key);
+    else {
+      await page.locator('.sp-more-nav-btn').click();
+      await page.locator(`[data-launch="${id}"]`).click();
+    }
     await page.waitForSelector(selector, { timeout: 8000 });
     await settle(page);
     const check = await page.evaluate(() => {
       const root = document.querySelector('.hk-space-root');
       const txt = root?.innerText || '';
-      return { posture: root?.dataset.posture || '', len: txt.trim().length, txt };
+      return { posture: root?.dataset.board || root?.dataset.posture || '', len: txt.trim().length, txt };
     });
+    if (check.posture !== id) errors.push(`${id}: 实际进入了 ${check.posture || '空页面'}`);
     if (!check.len) errors.push(`${id}: 页面文本为空`);
     const leak = check.txt.match(LEAK_RE);
     if (leak) errors.push(`${id}: 漏出程序值「${leak[0]}」`);

@@ -1,5 +1,5 @@
 """新空间听歌页带曲库点一遍（2026-11-12）：听歌页重做成两种待法——清爽（歌词 + 唱机舱）和曲库（左栏 + 内容 + 播放条），
-右栏歌词 / 接下来 / 助手，每首歌有菜单。这里用 test_music 的假网关起一个真服务，让 tests/space_music_sweep.mjs 在真浏览器里点一遍：
+右栏歌词 / 接下来 / 虹夏，每首歌有菜单。这里用 test_music 的假网关起一个真服务，让 tests/space_music_sweep.mjs 在真浏览器里点一遍：
 两种待法来回切、进专辑放歌、右栏三个页签、歌曲菜单、各页、搜索、记住上次待的那种。"""
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import pytest
 import uvicorn
 
 from fakes import FakeNenrin
-from hakoniwa import music, nenrin, server
+from hakoniwa import http_core, music, nenrin, server
 from test_music import PASSWORD, FakeGateway
 
 SWEEP = Path(__file__).parent / "space_music_sweep.mjs"
@@ -26,7 +26,7 @@ pytestmark = pytest.mark.filterwarnings("ignore:The HMAC key is")
 
 
 def test_her_pick_tag_does_not_share_a_class_with_the_lyrics_picker():
-    """「助手挑的」小标签和「换一份歌词」面板原来都叫 spm-pick，样式互相串：面板被套上标签的琥珀底和 999px 圆角（一大块黄），
+    """「虹夏挑的」小标签和「换一份歌词」面板原来都叫 spm-pick，样式互相串：面板被套上标签的琥珀底和 999px 圆角（一大块黄），
     标签被面板的 flex: 1 拉成一长条（2026-11-17 线上）。两处不能同名；标签还是那颗不撑开的小胶囊，面板没有底、没有圆角。"""
     import re
     parts = (STAGE.parent / "music-parts.js").read_text(encoding="utf-8")
@@ -68,6 +68,7 @@ def test_escape_on_music_closes_one_layer_before_leaving():
     assert "if (consumed) e.stopPropagation();" in body
 
 
+@pytest.mark.skip(reason="Wave 41 retired #/space/music from main space-shell into standalone music app")
 @needs_browser
 @pytest.mark.asyncio(loop_scope="session")
 async def test_listening_page_with_a_library(pool, clean, settings, monkeypatch):
@@ -78,6 +79,8 @@ async def test_listening_page_with_a_library(pool, clean, settings, monkeypatch)
     real = nenrin.NenrinClient
     monkeypatch.setattr(server, "NenrinClient", lambda s: real(s, transport=httpx.MockTransport(fake.handler)))
     monkeypatch.setattr(server.state, "music_transport", httpx.MockTransport(gw.handler), raising=False)
+    # space_music_sweep.mjs 通过 performance resource 查找 os-music.js 同源模块地址；打包态会内联进 app-*.js，测试内切回源码 ESM 模式
+    monkeypatch.setattr(http_core, "_load_dist_manifest", lambda _dir: None)
     with socket.socket() as so:
         so.bind(("127.0.0.1", 0))
         port = so.getsockname()[1]
@@ -91,7 +94,7 @@ async def test_listening_page_with_a_library(pool, clean, settings, monkeypatch)
             await asyncio.sleep(0.05)
         assert srv.started
         async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as c:
-            r = await c.post("/api/music/config", json={"url": "http://127.0.0.1:4535", "user": "chaoyi", "password": PASSWORD}, headers={"Origin": s.origin})
+            r = await c.post("/api/music/config", json={"url": "http://127.0.0.1:4535", "user": "demo_user", "password": PASSWORD}, headers={"Origin": s.origin})
             assert r.status_code == 200, r.text
         proc = await asyncio.create_subprocess_exec("node", str(SWEEP), f"http://127.0.0.1:{port}", *([os.environ["SPACE_MUSIC_SHOTS"]] if os.environ.get("SPACE_MUSIC_SHOTS") else []), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         out, err = await asyncio.wait_for(proc.communicate(), timeout=120)
@@ -138,16 +141,60 @@ def test_mv_is_strictly_lazy_and_destroys_player_on_close():
     assert "destroyPlayer()" in hide and "destroyPlayer()" in finished
 
 
-def test_frontend_perf_guards_queue_key_and_gpu_relief():
-    """2026-11-23 性能回归：队列缓存键剔除 revision、歌词补全 dispose、主滚动区移除全屏 backdrop-filter。"""
+def test_frontend_perf_guards_queue_key_and_lyrics_disposal():
+    """2026-11-23 性能回归：队列缓存键剔除 revision、歌词补全 dispose。"""
     parts = (STAGE.parent / "music-parts.js").read_text(encoding="utf-8")
-    css = (STAGE.parent / "space-music.css").read_text(encoding="utf-8")
     session = (STAGE.parent.parent / "views" / "music-session.js").read_text(encoding="utf-8")
     widget = (STAGE.parent.parent / "views" / "os-music-widget.js").read_text(encoding="utf-8")
     assert "c.snap.queueVersion" in parts and "${c.snap.revision}|${c.snap.index}" not in parts
     assert "s.queueVersion" in widget and "${s.revision}|${s.epoch}" not in widget
     assert "lyricViews.delete(view)" in parts and "ro?.disconnect()" in parts
     assert "lastKickSig" in session and "2500" in session
-    assert ".hk-space-root[data-posture=\"music\"] .spm-main {" in css
-    main_block = css.split(".hk-space-root[data-posture=\"music\"] .spm-main {", 1)[1].split("}", 1)[0]
-    assert "backdrop-filter: none" in main_block
+
+
+def test_lyrics_live_invalidation_wired_across_space_and_widget():
+    """2026-11-26 回归：歌词写入广播经 resource-changed 失效前端缓存并刷新主舞台、顶栏与迷你浮层。"""
+    parts = (STAGE.parent / "music-parts.js").read_text(encoding="utf-8")
+    shell = (STAGE.parent / "space-shell.js").read_text(encoding="utf-8")
+    stage_bus = (STAGE.parent / "stage-bus.js").read_text(encoding="utf-8")
+    widget = (STAGE.parent.parent / "views" / "os-music-widget.js").read_text(encoding="utf-8")
+    assert "hakoniwa:resource-changed" in parts and "music_lyrics" in parts
+    assert (
+        "music_lyrics: detail?.source === 'nijika' ? '听歌' : ''" in shell
+        or "detail?.collection === 'music_lyrics' && detail?.source === 'nijika' ? '听歌' : ''" in stage_bus
+    )
+    assert "window.addEventListener('hk-lyrics-change', onLyricsChange)" in widget
+    assert "window.removeEventListener('hk-lyrics-change', onLyricsChange)" in widget
+    assert "lyricsView.load(cur, { force: true })" in widget
+
+
+def test_music_immersion_assets_wired_and_budget_clean():
+    """2026-12-11 听歌沉浸体验守门：独立样式已挂进按需加载与打包清单，且零 !important / 零半像素字号。"""
+    import re
+    root = STAGE.resolve().parent.parent.parent.parent
+    loader = (STAGE.parent / "space-loader.js").read_text(encoding="utf-8")
+    build = (root / "frontend" / "build-space.mjs").read_text(encoding="utf-8")
+    css = (STAGE.parent / "space-music-immersion.css").read_text(encoding="utf-8")
+    assert "/static/space/space-music-immersion.css" in loader
+    assert "space-music-immersion.css" in build
+    assert "!important" not in css
+    assert not re.search(r"font-size\s*:\s*\d+\.5px", css)
+
+
+@pytest.mark.skip(reason="Wave 41 retired #/space/music from main space-shell into standalone music app")
+@needs_browser
+def test_music_immersion_browser_behavior():
+    """2026-12-11 听歌沉浸体验浏览器实测：亮画深炭墨字、画风字体、静息隐退与边缘显露、纵排诗笺与展廊纯赏。"""
+    import subprocess
+    script = Path(__file__).parent / "space_music_immersion_behavior.mjs"
+    res = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=60, check=False)
+    assert res.returncode == 0, f"stdout:\n{res.stdout[-800:]}\nstderr:\n{res.stderr[-1200:]}"
+    assert "space_music_immersion_behavior OK" in res.stdout
+
+
+@needs_browser
+def test_library_window_keeps_queue_and_scroll_position():
+    import subprocess
+
+    script = SWEEP.with_name("music_library_window_browser.mjs")
+    subprocess.run(["node", str(script)], check=True, timeout=40)

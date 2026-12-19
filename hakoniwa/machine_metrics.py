@@ -5,7 +5,7 @@
 - 复用 inventory 的无交互 SSH 通道（BatchMode=yes）：
   - Linux：/proc/stat 双采样间隔 0.25s 算真实瞬时 CPU%，/proc/meminfo 算可用内存，/proc/loadavg 与根分区占用。
   - macOS：top -l 2 -n 0 -s 1 第 2 帧瞬时 CPU%，vm_stat + hw.memsize 算物理内存占用，磁盘占用。
-  - Windows（可带 agent_host_15 和 NVIDIA 显卡）：PowerShell CIM 读 CPU% / 物理内存 / C 盘 + nvidia-smi 读 GPU% / 显存 / 温度。
+  - Windows（可带 WSL 和 NVIDIA 显卡）：PowerShell CIM 读 CPU% / 物理内存 / C 盘 + nvidia-smi 读 GPU% / 显存 / 温度。
 - 数据写入 machine_samples，自动清理 7 天前历史样本。
 """
 
@@ -273,7 +273,7 @@ async def ingest_samples(conn: asyncpg.Connection, batches: list[dict[str, Any]]
     async with conn.transaction():
         for b in batches:
             node_id = str(b.get("node_id") or "").strip().lower()
-            if node_id == "agent_host_15-nijika":
+            if node_id == "wsl-nijika":
                 node_id = "home"
             if node_id not in MACHINE_SOURCES:
                 if node_id:

@@ -47,8 +47,8 @@ async def test_person_dossier_matches_decrypted_detail(pool, clean, settings):
     fake = FakeNenrin()
     nen = NenrinClient(settings, transport=httpx.MockTransport(fake.handler))
     async with pool.acquire() as c:
-        p = await domains.create(c, domains.COLLECTIONS["people"], {"name": "示例联系人", "relation": "合伙人"}, sealer, "owner:test", "web")
-        await domains.create(c, domains.COLLECTIONS["life_events"], {"on_date": "2026-05-01", "title": "去山里露营", "detail": "和示例联系人一起，聊了新店的事"}, sealer, "owner:test", "web")
+        p = await domains.create(c, domains.COLLECTIONS["people"], {"name": "华维", "relation": "合伙人"}, sealer, "owner:test", "web")
+        await domains.create(c, domains.COLLECTIONS["life_events"], {"on_date": "2026-05-01", "title": "去山里露营", "detail": "和华维一起，聊了新店的事"}, sealer, "owner:test", "web")
         await domains.create(c, domains.COLLECTIONS["life_events"], {"on_date": "2026-05-02", "title": "一个人看电影", "detail": "没别人"}, sealer, "owner:test", "web")
         d = await domains.person_dossier(c, nen, sealer, p["id"])
     await nen.aclose()

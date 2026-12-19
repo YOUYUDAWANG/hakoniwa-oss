@@ -16,7 +16,7 @@ function loadChromium() {
   throw new Error('找不到 playwright-core');
 }
 const [, , BASE, THEME = 'night'] = process.argv;
-const APPS = ['助手', '今天', '目标', '项目', '人', '邮件', '钱', '健康', '回忆', '音乐', '设备与服务', '设置'];
+const APPS = ['虹夏', '今天', '目标', '项目', '人', '邮件', '钱', '健康', '回忆', '音乐', '设备与服务', '设置'];
 const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const b = await loadChromium().launch({ executablePath: fs.existsSync(CHROME) ? CHROME : undefined });
 const ctx = await b.newContext({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });

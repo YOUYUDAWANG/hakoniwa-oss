@@ -1,4 +1,4 @@
-"""思考层（Hindsight）同步和助手的两个工具。Hindsight 用假的：content_hash 就是正文的 sha256，和真的一样。"""
+"""思考层（Hindsight）同步和虹夏的两个工具。Hindsight 用假的：content_hash 就是正文的 sha256，和真的一样。"""
 
 from __future__ import annotations
 
@@ -69,7 +69,7 @@ class FakeHindsight:
             self.recalls.append(json.loads(req.content))
             return httpx.Response(200, json={"results": [
                 {"type": "observation", "text": "用户常用造工具代替用工具", "document_id": None},
-                {"type": "world", "text": "用户和示例联系人用示例公司包装开 eBay 企业账户", "occurred_start": "2026-11-02T00:00:00+09:00", "document_id": "event:3"},
+                {"type": "world", "text": "用户和华维用緑華包装开 eBay 企业账户", "occurred_start": "2026-11-02T00:00:00+09:00", "document_id": "event:3"},
             ]})
         return httpx.Response(404, json={"detail": f"{m} {path}"})
 
@@ -101,7 +101,7 @@ async def test_sync_sends_decrypted_records_once_and_follows_edits_and_deletes(p
     sealer = Sealer(settings.seal_key.get_secret_value())
     async with pool.acquire() as c:
         g = await domains.create(c, domains.get_collection("goals"), {"title": "修士论文", "area": "学习", "status": "进行中"}, sealer, "owner:me", "web")
-        p = await domains.create(c, domains.get_collection("people"), {"name": "示例联系人", "relation": "合伙人", "note": "一起做代行"}, sealer, "owner:me", "web")
+        p = await domains.create(c, domains.get_collection("people"), {"name": "华维", "relation": "合伙人", "note": "一起做代行"}, sealer, "owner:me", "web")
         await domains.create(c, domains.get_collection("promises"), {"person_id": p["id"], "direction": "对方答应的", "what": "寄住民票"}, sealer, "owner:me", "web")
         j = await domains.create(c, domains.get_collection("journal"), {"on_date": "2026-11-07", "mood": 2, "body": "又在造工具，论文没动"}, sealer, "owner:me", "web")
         assert (await c.fetchval("SELECT body FROM journal WHERE id=$1", j["id"])).startswith("enc:v1:")   # 库里是密文
@@ -116,7 +116,7 @@ async def test_sync_sends_decrypted_records_once_and_follows_edits_and_deletes(p
     assert ids == {f"goal:{g['id']}", f"person:{p['id']}", "promise:1", f"journal:{j['id']}", "nenrin:1", "nenrin:3"}   # 别的项目只收决定
     assert "又在造工具，论文没动" in fake.texts[f"journal:{j['id']}"] and "心情 2/5" in fake.texts[f"journal:{j['id']}"]
     assert "一起做代行" in fake.texts[f"person:{p['id']}"]
-    assert fake.texts["promise:1"].startswith("示例联系人答应我的事：寄住民票")
+    assert fake.texts["promise:1"].startswith("华维答应我的事：寄住民票")
     assert all(it["timestamp"] and it["tags"] for it in fake.retained)
 
     fake.retained.clear()
@@ -169,17 +169,17 @@ def test_mail_addresses_of_others_are_reduced_to_domain():
     assert insight._mask_mail("fayeliu@example.com 发来合同") == "（outlook.com 的邮箱） 发来合同"
 
 
-async def test_models_are_created_once_and_stale_ones_rewritten_at_most_every_12h(settings, on):
+async def test_models_are_created_once_and_stale_ones_rewritten_at_most_every_7d(settings, on):
     fake = FakeHindsight()
     now = datetime(2026, 11, 8, 3, 0, tzinfo=timezone.utc)
     fake.models = {
-        "mainline": {"id": "mainline", "name": "人生主线", "is_stale": True, "last_refreshed_at": (now - timedelta(hours=13)).isoformat()},
+        "mainline": {"id": "mainline", "name": "人生主线", "is_stale": True, "last_refreshed_at": (now - timedelta(days=8)).isoformat()},
         "patterns": {"id": "patterns", "name": "反复出现的模式", "is_stale": True, "last_refreshed_at": (now - timedelta(hours=1)).isoformat()},
-        "people": {"id": "people", "name": "重要的人", "is_stale": False, "last_refreshed_at": (now - timedelta(days=3)).isoformat()},
+        "people": {"id": "people", "name": "重要的人", "is_stale": False, "last_refreshed_at": (now - timedelta(days=10)).isoformat()},
     }
     tr = httpx.MockTransport(fake.handler)
     r = await insight.ensure_models(on, now=now, transport=tr)
-    assert sorted(r["created"]) == ["brief", "desire", "gaps", "shaping"] and r["refreshed"] == ["mainline"]   # desire、brief：2026-11-10 加的
+    assert sorted(r["created"]) == ["brief", "crosslinks", "desire", "gaps", "shaping"] and r["refreshed"] == ["mainline"]   # desire、brief：2026-11-10 加的；crosslinks：2026-12-06 加的
     assert {b["id"]: b["max_tokens"] for b in fake.created}["brief"] == insight.BRIEF_MAX_TOKENS       # 速写是短的
     assert all(b["max_tokens"] == insight.MODEL_MAX_TOKENS for b in fake.created if b["id"] != "brief")
     assert (await insight.ensure_models(on, refresh=False, transport=tr))["created"] == []
@@ -220,7 +220,7 @@ async def test_incomplete_change_feed_causes_no_remote_mutation(pool,clean,setti
 
 
 async def test_unstick_cancels_only_background_work_that_stopped_moving(on, settings):
-    """回归（2026-11-08，年轮 ）：Hindsight 重启时正在跑的那轮合成一直停在 processing，后面的合成排了 18 小时，什么都不报。
+    """回归（2026-11-08，年轮 ref）：Hindsight 重启时正在跑的那轮合成一直停在 processing，后面的合成排了 18 小时，什么都不报。
     超过 30 分钟没有进度的合成、洞察重写要取消；还在动的、存储类的、刚停一会儿的不碰。"""
     now = datetime(2026, 11, 8, 10, 0, tzinfo=timezone.utc)
     ago = lambda **kw: (now - timedelta(**kw)).isoformat()

@@ -126,31 +126,40 @@ export function stagger(nodes, { step = 24, max = 8, ...opts } = {}) {
   [...nodes].forEach((n, i) => enter(n, { ...opts, delay: Math.min(i, max) * step }));
 }
 
+const indicatorRuns = new WeakMap();
+
 /** 选中底从上一个位置滑到 target。indicator 是和 target 同一个定位容器里的绝对定位元素（left:0; top:0; transform-origin:0 0）。
  *  from：重画会把节点拆掉再装回的地方，重画前先量 indicator.getBoundingClientRect()，重画后传进来。
  *  instant：窗口变宽变窄时只挪位置，不滑。
  *  underline：复盘那种底边 2px 线；underlineGap 是线相对 target 底边再往下挪多少（对应旧 ::after 的 inset-block-end）。 */
 export function slideIndicator(indicator, target, { from = null, instant = false, underline = false, underlineGap = 0 } = {}) {
   if (!indicator || !target) return;
-  const prev = from || (indicator.isConnected ? indicator.getBoundingClientRect() : null);
-  indicator.getAnimations?.().forEach((a) => a.cancel());
+  const w = target.offsetWidth;
   const h = underline ? 2 : target.offsetHeight;
   const y = underline ? target.offsetTop + target.offsetHeight + underlineGap - h : target.offsetTop;
   const base = `translate(${target.offsetLeft}px, ${y}px)`;
-  Object.assign(indicator.style, { width: `${target.offsetWidth}px`, height: `${h}px`, transform: base });
-  if (instant || reduced() || !prev || !prev.width) return;
+  const state = { key: `${w}:${h}:${base}` };
+  const settleNow = instant || reduced();
+  const last = indicatorRuns.get(indicator);
+  if (last?.key === state.key && (!settleNow || indicator.style.transform === base)) return;
+  const prev = !settleNow && (from || (indicator.isConnected ? indicator.getBoundingClientRect() : null));
+  indicatorRuns.set(indicator, state);
+  indicator.getAnimations?.().forEach((a) => { if (a.id === 'hk-slide') a.cancel(); });
+  Object.assign(indicator.style, { width: `${w}px`, height: `${h}px`, transform: base });
+  if (!prev?.width) return;
   const now = indicator.getBoundingClientRect();
   const dx = prev.left - now.left, dy = prev.top - now.top, sx = prev.width / (now.width || 1);
   if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5 && Math.abs(sx - 1) < 0.01) return;
   // 先落到旧视觉位置再滑过去，避免先闪一帧终点再倒回去
   const fromTf = `translate(${dx}px, ${dy}px) ${base} scaleX(${sx})`;
   indicator.style.transform = fromTf;
-  const anim = play(indicator, [{ transform: fromTf }, { transform: base }], curve('snappy'), 'hk-slide');
+  const anim = play(indicator, [{ transform: fromTf }, { transform: base }], curve('out', 1), 'hk-slide');
   if (!anim) { indicator.style.transform = base; return; }
-  anim.finished.then(
-    () => { indicator.style.transform = base; try { anim.cancel(); } catch { /* */ } },
-    () => { indicator.style.transform = base; },
-  );
+  const settle = () => {
+    // 取消旧动画会异步回调；只允许最新一次写回终点。
+    if (indicatorRuns.get(indicator) === state) indicator.style.transform = base;
+  };
+  anim.finished.then(settle, settle);
 }
 
 const FLAT = { height: '0px', paddingTop: '0px', paddingBottom: '0px', marginTop: '0px', marginBottom: '0px', opacity: 0 };
@@ -332,12 +341,12 @@ export function createSpringPool() {
   let raf = 0;
   let lastAt = 0;
 
-  function ensure(node, initialY = 0, initialScale = 96.5) {
+  function ensure(node, initialY = 0, initialScale = 90) {
     let e = entries.get(node);
     if (!e) {
       e = {
         posY: new AnalyticSpring(initialY, { stiffness: 170, damping: 28.7, mass: 1 }),
-        scale: new AnalyticSpring(initialScale, { stiffness: 120, damping: 19, mass: 1 }),
+        scale: new AnalyticSpring(initialScale, { stiffness: 135, damping: 21, mass: 1 }),
         restY: initialY,
         scaleNode: node.querySelector?.('.sp-lyric-text-btn') || null,
         active: false,

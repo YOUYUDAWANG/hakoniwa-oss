@@ -23,22 +23,25 @@ from . import viewer
 PURPOSE = "music.lyrics_check"      # 和歌词核对算同一类后台用途、同一个每日上限
 FIELD_MAX = 100
 
-_COVER = r"歌ってみた|うたってみた|歌わせて(?:いただき|頂き)ました|\bcovered?\b|\bcover\b|カバー|翻唱|翻自"
-_NOISE = r"\bofficial\b|公式|\bmusic\s*video\b|\bmv\b|オリジナル|\blyrics?\b|歌詞|字幕|\bfull\b|フル|歌枠|\blive\b|ライブ|\baudio\b|\b4k\b|\bhd\b"
+_COVER = r"歌ってみた|うたってみた|歌いました|歌わせて(?:いただき|頂き)ました|(?<![a-z])cover(?:e?d)?(?![a-z])|カバー|翻唱|翻自"
+_NOISE = r"\bofficial\b|公式|\bmusic\s*video\b|(?<![a-z])mv(?![a-z])|オリジナル|\blyrics?\b|歌詞|字幕|\bfull\b|フル|歌枠|(?<![a-z])live(?![a-z])|ライブ|\baudio\b|\b4k\b|\bhd\b"
 _BRACKET = re.compile(r"[【\[［〖](.*?)[】\]］〗]")
 _QUOTED = re.compile(r"[「『](.+?)[」』]")
 _COVER_RE = re.compile(_COVER, re.I)
 _DIRTY_RE = re.compile(rf"[【】［］〖〗｜|]|{_COVER}|\s[-–—]\s|\sby\s|#\s*\d+|{_NOISE}", re.I)
-_COVERED_BY = re.compile(r"^(.*?)[\s/／\-–—(（]*\bcover(?:ed)?\s+by\s+(.+?)[)）]?$", re.I)
+_COVERED_BY = re.compile(r"^(.*?)[\s/／\-–—(（]*(?<![a-z])cover(?:e?d)?\s+by\s+(.+?)[)）]?$", re.I)
 _PLAIN_BY = re.compile(r"^(.*\S)\s+by\s+(\S.*)$", re.I)
-_TAIL_COVER = re.compile(r"[\s(（]*(?:cover(?:ed)?|カバー|歌ってみた|翻唱)(?:\s*ver(?:sion)?\.?)?[)）\s]*$", re.I)
+_TAIL_COVER = re.compile(r"[\s(（]*(?:cover(?:e?d)?|カバー|歌ってみた|歌いました|翻唱)(?:\s*ver(?:sion)?\.?)?[)）\s]*$", re.I)
 _DASH = re.compile(r"\s+[-–—]\s+")
+_LIVE_EVENT_RE = re.compile(r"(?i)(?<![a-z])live(?![a-z])|ライブ|ライヴ|concert|コンサート|歌枠|ワンマン|tour|ツアー")
+_BAD_ORIGIN_RE = re.compile(r"(?i)(?<![a-z])(?:live|cover(?:e?d)?)(?![a-z])|ライブ|ライヴ|カバー|翻唱|歌ってみた|concert|コンサート|歌枠")
+_AT_LIVE_RE = re.compile(r"(?i)\s+at\s+.+?(?:(?<![a-z])live(?![a-z])|ライブ|ライヴ|concert|virtual|fes|tour).*$")
 
 SYSTEM = """你在替一个听歌页整理歌名。给你的是视频网站上一首歌的标题和上传者/歌手名，标题里常混着「歌ってみた」「cover」「MV」、
-翻唱者、原唱、频道名。请拆出：
-- title：这首歌的正式歌名。通常直接取标题里的歌名部分；如果标题用了缩写、错字或罗马音，可规范化为正式原曲歌名。
+演唱会/现场活动名（如「サンライトLIVE 2」「I SCREAM LIVE」「CANDY LIVE」）、翻唱者、原唱、频道名。请拆出：
+- title：这首歌的正式歌名。通常直接取标题里的歌名部分；演唱会/现场活动名绝不是歌名，直接去掉。如果标题用了缩写、错字或罗马音，可规范化为正式原曲歌名。
 - performer：这个视频里唱的人（翻唱者）。看不出就用给你的歌手名。
-- original_artist：原唱或原作者。标题里写了就照写；标题没写但你确实知道这首歌的原唱也可以写；没有把握写空串。
+- original_artist：原唱或原作者。标题里明确写了原唱就照写；演唱会/现场活动名绝不是原唱；标题没写时只有你有绝对把握才写，遇到重名歌或不确定时必须写空串，绝不猜测。
 - cover：这是不是翻唱（true / false）。注意双语标题（如「光 / Hikari」）不是翻唱。
 只回一个 JSON，不要别的字：{"title": "...", "performer": "...", "original_artist": "...", "cover": true}"""
 
@@ -66,6 +69,35 @@ def looks_dirty(title: str) -> bool:
 
 def _strip(text: str) -> str:
     return text.strip(" \t/／-–—|｜:：・,，")
+
+
+_MV_RE = re.compile(r"(?i)(?<![a-z])(?:mv|pv|music\s*video)(?![a-z])")
+_NOT_MUSIC_RE = re.compile(r"(?i)(?<![a-z])(?:xfd|crossfade|trailer|teaser|shorts)(?![a-z])|クロスフェード|試聴動画|告知|お知らせ|予告")
+FORMS = ("mv", "cover", "live", "song")
+
+
+def work_form(title: Any, video_type: Any = "") -> str:
+    """一首作品是哪种演绎：cover 翻唱、live 现场、mv 音乐视频（YouTube Music 上传的视频 OMV/UGC，或标题写着 MV）、song 普通发行。
+    看原始标题判（清洗前），翻唱优先于现场和 MV。"""
+    raw = _nfkc(title)
+    if _COVER_RE.search(raw):
+        return "cover"
+    if _LIVE_EVENT_RE.search(raw):
+        return "live"
+    if str(video_type or "").upper().endswith(("_OMV", "_UGC")) or _MV_RE.search(raw):
+        return "mv"
+    return "song"
+
+
+def is_music_video(title: Any, duration: Any = 0) -> bool:
+    """歌手频道「视频」里混着的不是一首歌的：试听串烧（XFD）、预告、告知、Shorts，太短或长成直播回放的。"""
+    try:
+        sec = float(duration or 0)
+    except (TypeError, ValueError):
+        sec = 0.0
+    if sec and not 60 <= sec <= 20 * 60:
+        return False
+    return not _NOT_MUSIC_RE.search(_nfkc(title))
 
 
 def rule_clean(title: str, artist: str = "") -> dict[str, Any] | None:
@@ -100,9 +132,16 @@ def rule_clean(title: str, artist: str = "") -> dict[str, Any] | None:
             elif artist and _key(tail_clean) and _key(tail_clean) == _key(clean_artist(artist)):
                 s, performer = _strip(head), performer or tail_clean
     s = _strip(_TAIL_COVER.sub("", s))
+    at_stripped = _strip(_AT_LIVE_RE.sub("", s))
+    if at_stripped and len(_key(at_stripped)) >= 2:
+        s = at_stripped
     parts = _DASH.split(s, maxsplit=1)
-    if len(parts) == 2 and cover and all(p.strip() for p in parts):   # 歌名 - 原唱
-        s, origin = _strip(parts[0]), _strip(_TAIL_COVER.sub("", parts[1]))
+    if len(parts) == 2 and all(p.strip() for p in parts):
+        right = _strip(_TAIL_COVER.sub("", parts[1]))
+        if _LIVE_EVENT_RE.search(right):            # 歌名 - サンライトLIVE 2：右侧是演唱会/现场名，直接剥掉不当原唱
+            s = _strip(parts[0])
+        elif cover:                                 # 歌名 - 原唱
+            s, origin = _strip(parts[0]), right
     return _result(s, performer or artist, origin, cover, raw)
 
 
@@ -115,6 +154,12 @@ def _result(song: str, performer: str, origin: str, cover: bool, raw: str, by: s
         return None
     origin = _strip(_nfkc(origin))[:FIELD_MAX]
     performer = _strip(_nfkc(performer))[:FIELD_MAX]
+    # 模型把演唱会/现场名当成歌名（如「Surges - サンライトLIVE (Cover)」洗成 title=サンライトLIVE）：拒绝该结果
+    raw_head = _DASH.split(_AT_LIVE_RE.sub("", _nfkc(raw)), maxsplit=1)[0]
+    if by == "model" and _LIVE_EVENT_RE.search(song) and not _LIVE_EVENT_RE.search(raw_head):
+        return None
+    if origin and _BAD_ORIGIN_RE.search(origin):
+        origin = ""
     if origin and _key(origin) == _key(performer):
         origin = ""
     return {"title": song, "performer": performer, "origin": origin, "cover": bool(cover), "by": by}
@@ -138,7 +183,7 @@ def format_cover_title(title: str, *, origin: str = "", cover: bool = False) -> 
     orig = _strip(_nfkc(origin))
     if orig and _key(orig) not in _key(out):
         out += f" (原唱: {orig})"
-    if (cover or orig) and "cover" not in out.casefold():
+    if (cover or orig) and not re.search(r"(?<![a-z])cover(?![a-z])", out, re.I):
         out += " (Cover)"
     return out
 

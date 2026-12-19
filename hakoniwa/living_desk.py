@@ -25,18 +25,17 @@ from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route
 
 from .auth import NIJIKA_SCOPE_HINT, Principal, can_nijika
-from . import domains, heart, t3_dispatch, viewer, words, chat_interact
+from . import atelier, calendar_hub, domains, gcal, heart, ics_recurrence, jimoty, mail_projection, t3_dispatch, viewer, words, chat_interact, workshop_state
 from . import card_actions as actions, confirm_cards as butler_items
 from .brain import plain
-from .seal import Sealer
+from .seal import Sealer, SealError
 from . import streams
 from .sanctuary import SAMPLE_SLUGS
 from . import event_coalescer
 from . import life_sense
 from . import presence
 from . import nijika_drawings
-from . import views
-from .views import norm
+from . import desk_due, desk_marks, desk_workshop_target
 from . import space_wallpaper
 from . import http_core as _hc
 
@@ -44,8 +43,7 @@ MAX_CURATED_CARDS = 3
 MAX_HISTORY_VERSIONS = 30
 SPACE_STREAM_PING = 15.0   # 新空间实时流多久没动静发一行保活（测试里调小）
 DAY_START = time(0, 0)     # 全系统统一自然日 00:00 切日
-DUE_WITHIN_DAYS = 3        # 台面上的「快到期」：今天起 3 天内（agent 定的，不是设计说明）
-RENEWAL_CACHE_SECONDS = 600.0
+DUE_WITHIN_DAYS = desk_due.DUE_WITHIN_DAYS
 
 DESK_MODES = ("morning", "deep_work", "observatory", "evening", "weekend", "auto")
 _DESK_MODE_ALIASES = {
@@ -84,73 +82,22 @@ _SAFE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 
 BUILTIN_CARTRIDGES: tuple[dict[str, Any], ...] = (
     {
-        "slug": "sunlit",
-        "name": "晴窗琉璃",
-        "subtitle": "暖米白纸感与示例街区晨光，适合白昼清朗推进",
-        "author": "builtin",
-        "tokens": {
-            "theme": "light",
-            "layout_grid": "editorial-airy",
-            "paper_grain": 0.06,
-            "accent_mood": "shimokitazawa-gold",
-        },
-        "css_vars": {
-            "--space-bg": "#fbfaf6",
-            "--space-surface": "rgba(255,253,248,0.82)",
-            "--space-ink": "#1f2328",
-            "--space-accent": "#e6a817",
-            "--space-secondary": "#3a7ca5",
-        },
-        "is_active": True,
-        "is_locked": False,
-        "previous_slug": "sunlit",
-        "reason_note": "清晨默认晴窗母版",
+        "slug": "sunlit", "name": "晴窗琉璃", "subtitle": "暖米白纸感与晴窗晨光，适合白昼清朗推进", "author": "builtin",
+        "tokens": {"theme": "light", "layout_grid": "editorial-airy", "paper_grain": 0.06, "accent_mood": "shimokitazawa-gold"},
+        "css_vars": {"--space-bg": "#fbfaf6", "--space-surface": "rgba(255,253,248,0.82)", "--space-ink": "#1f2328", "--space-accent": "#e6a817", "--space-secondary": "#3a7ca5"},
+        "is_active": True, "is_locked": False, "previous_slug": "sunlit", "reason_note": "清晨默认晴窗母版",
     },
     {
-        "slug": "midnight",
-        "name": "雨夜暗房",
-        "subtitle": "暖调深炭与琥珀台灯，深夜写代码与听歌不刺眼",
-        "author": "builtin",
-        "tokens": {
-            "theme": "dark",
-            "layout_grid": "studio-focus",
-            "paper_grain": 0.04,
-            "accent_mood": "amber-lamp",
-        },
-        "css_vars": {
-            "--space-bg": "#141619",
-            "--space-surface": "rgba(28,31,36,0.86)",
-            "--space-ink": "#f2efe9",
-            "--space-accent": "#f0b429",
-            "--space-secondary": "#6cb2eb",
-        },
-        "is_active": False,
-        "is_locked": False,
-        "previous_slug": "sunlit",
-        "reason_note": "深夜护眼暗房母版",
+        "slug": "midnight", "name": "雨夜暗房", "subtitle": "暖调深炭与琥珀台灯，深夜写代码与听歌不刺眼", "author": "builtin",
+        "tokens": {"theme": "dark", "layout_grid": "studio-focus", "paper_grain": 0.04, "accent_mood": "amber-lamp"},
+        "css_vars": {"--space-bg": "#141619", "--space-surface": "rgba(28,31,36,0.86)", "--space-ink": "#f2efe9", "--space-accent": "#f0b429", "--space-secondary": "#6cb2eb"},
+        "is_active": False, "is_locked": False, "previous_slug": "sunlit", "reason_note": "深夜护眼暗房母版",
     },
     {
-        "slug": "zine",
-        "name": "画报折页",
-        "subtitle": "独立杂志衬线标题与大留白折页，适合周末慢读与复盘",
-        "author": "builtin",
-        "tokens": {
-            "theme": "light",
-            "layout_grid": "magazine-spread",
-            "paper_grain": 0.10,
-            "accent_mood": "editorial-vermilion",
-        },
-        "css_vars": {
-            "--space-bg": "#f6f2e9",
-            "--space-surface": "rgba(252,249,242,0.92)",
-            "--space-ink": "#1b1917",
-            "--space-accent": "#d9534f",
-            "--space-secondary": "#2b6cb0",
-        },
-        "is_active": False,
-        "is_locked": False,
-        "previous_slug": "sunlit",
-        "reason_note": "周末画报慢读母版",
+        "slug": "zine", "name": "画报折页", "subtitle": "独立杂志衬线标题与大留白折页，适合周末慢读与复盘", "author": "builtin",
+        "tokens": {"theme": "light", "layout_grid": "magazine-spread", "paper_grain": 0.10, "accent_mood": "editorial-vermilion"},
+        "css_vars": {"--space-bg": "#f6f2e9", "--space-surface": "rgba(252,249,242,0.92)", "--space-ink": "#1b1917", "--space-accent": "#d9534f", "--space-secondary": "#2b6cb0"},
+        "is_active": False, "is_locked": False, "previous_slug": "sunlit", "reason_note": "周末画报慢读母版",
     },
 )
 
@@ -300,12 +247,40 @@ def _format_cartridge_row(r: asyncpg.Record) -> dict[str, Any]:
 
 
 async def list_cartridges(conn: asyncpg.Connection) -> list[dict[str, Any]]:
-    await ensure_builtin_cartridges(conn)
+    """纯只读获取视觉演出卡带列表；空表或无激活项时直接内存回退内置母版，绝不在 GET 热路径顺手写库。"""
     rows = await conn.fetch(
         """SELECT * FROM stage_cartridges
            ORDER BY CASE slug WHEN 'sunlit' THEN 1 WHEN 'midnight' THEN 2 WHEN 'zine' THEN 3 ELSE 9 END, slug ASC"""
     )
-    return [_format_cartridge_row(r) for r in rows]
+    if not rows:
+        return [
+            {
+                "id": c["slug"],
+                "slug": c["slug"],
+                "name": c["name"],
+                "title": c["name"],
+                "subtitle": c["subtitle"],
+                "author": c["author"],
+                "tokens": dict(c["tokens"]),
+                "css_vars": dict(c["css_vars"]),
+                "is_active": bool(c["is_active"]),
+                "locked": bool(c["is_locked"]),
+                "is_locked": bool(c["is_locked"]),
+                "previous_slug": c["previous_slug"] or "sunlit",
+                "reason_note": c["reason_note"] or "",
+                "updated_at": None,
+            }
+            for c in BUILTIN_CARTRIDGES
+        ]
+    cards = [_format_cartridge_row(r) for r in rows]
+    if not any(c["is_active"] for c in cards):
+        for c in cards:
+            if c["slug"] == "sunlit":
+                c["is_active"] = True
+                break
+        else:
+            cards[0]["is_active"] = True
+    return cards
 
 
 async def get_active_cartridge(conn: asyncpg.Connection) -> dict[str, Any]:
@@ -331,12 +306,11 @@ async def stage_op(
 ) -> dict[str, Any]:
     """切换、锁定、解锁、回退或注册动态视觉演出卡带。"""
     act = (op or "list").strip().lower()
-    await ensure_builtin_cartridges(conn)
-
     if act == "list":
         cards = await list_cartridges(conn)
         active = next((c for c in cards if c["is_active"]), cards[0])
         return {"ok": True, "cartridge": active["slug"], "active": active, "cartridges": cards}
+    await ensure_builtin_cartridges(conn)
 
     if act == "register":
         slug = _normalize_slug(cartridge_id or name, "stage")
@@ -784,6 +758,7 @@ def format_deliverable_for_space(rd: dict[str, Any], sealer: Sealer | None = Non
     return {
         "id": base["id"],
         "deliverable_id": base["id"],
+        "mark_token": desk_workshop_target.token(f"ws:{base['id']}", rd, sealer),
         "item_id": base["item_id"],
         "project": base["project"],
         "title": sanitize_plain_text(rd.get("title") or "T3 改动", max_len=80) or "T3 改动",
@@ -797,7 +772,7 @@ def format_deliverable_for_space(rd: dict[str, Any], sealer: Sealer | None = Non
         "state_fact": words.state_words(state).fact,
         "awaiting": bool(base["awaiting"]),
         "why_waiting": sanitize_plain_text(base["status_reason"] or base["sensitivity_reason"] or "", max_len=100)
-                       if state in t3_dispatch.AWAITING_STATES else "",
+                       if state in t3_dispatch.ACTIONABLE_STATES else "",
         "files_count": base["files_count"],
         "files_changed": base["files_changed"][:20],
         "reviewed": state not in ("ready_unreviewed", "review_later") and words.review_happened(rd.get("review_verdict")),
@@ -815,10 +790,10 @@ def format_deliverable_for_space(rd: dict[str, Any], sealer: Sealer | None = Non
         "test_passed": base["test_passed"],
         "test_failed": base["test_failed"],
         "gate_problems": [],
-        "can_merge": base["can_merge"],
-        "can_revise": base["can_revise"],
-        "can_revert": base["can_revert"],
-        "can_discard": base["can_discard"],
+        "can_merge": base["can_merge"], "merge_block_reason": base["merge_block_reason"],
+        "can_request_review": base["can_request_review"], "review_requested_at": base["review_requested_at"],
+        "head_sha": base["head_sha"], "review_policy": base["review_policy"],
+        "can_revise": base["can_revise"], "can_revert": base["can_revert"], "can_discard": base["can_discard"],
         "preview_url": "",
         "updated_at": updated_at.isoformat() if isinstance(updated_at, datetime) else (str(updated_at) if updated_at else ""),
     }
@@ -828,7 +803,11 @@ STRIP_LIMIT = 6
 
 
 async def _awaiting_handoffs(conn: asyncpg.Connection, sealer: Sealer | None, strip_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    on_strip = {int(w["deliverable_id"]): w for w in strip_items}
+    on_strip = {
+        int(w["deliverable_id"]): w
+        for w in strip_items
+        if isinstance(w, dict) and str(w.get("deliverable_id") or "").isdigit()
+    }
     rows = await conn.fetch(
         """SELECT d.*, i.title AS item_title
            FROM dev_deliverables d LEFT JOIN butler_items i ON i.id = d.item_id
@@ -857,15 +836,28 @@ async def _build_live_workshop_strip(conn: asyncpg.Connection, sealer: Sealer | 
            WHERE d.state = ANY($1::text[])
            ORDER BY d.updated_at DESC, d.id DESC
            LIMIT $2""",
-        sorted(words.OPEN_STATES),   # 只列还没了结的：原来只排除了已上线的，不要了的、撤回了的也会被当成「等你看」
-        STRIP_LIMIT,
+        sorted(words.OPEN_STATES - t3_dispatch.DESK_HIDDEN_STATES),   # 仅列真需关注的进行中/待定项：冲突、失败与非敏感自进化留在后台/工坊页，不占首页台面
+        max(STRIP_LIMIT * 4, 24),
     )
-    items = [format_deliverable_for_space(dict(r), sealer) for r in rows]
+    items = [
+        format_deliverable_for_space(dict(r), sealer)
+        for r in rows
+        if t3_dispatch.visible_on_desk_strip(r)
+    ][:STRIP_LIMIT]
+    try:
+        seen_tids = {str(it.get("t3_thread_id") or "") for it in items if it.get("t3_thread_id")}
+        live_t3 = await workshop_state.build_desk_live_threads(conn, sealer, limit=max(1, STRIP_LIMIT - len(items) + 2))
+        for lt in live_t3:
+            if lt["t3_thread_id"] not in seen_tids and len(items) < STRIP_LIMIT:
+                items.append(lt)
+                seen_tids.add(lt["t3_thread_id"])
+    except Exception:  # noqa: BLE001
+        pass
     return {"active_count": len(items), "items": items}
 
 
 async def _build_live_sanctuary_peek(conn: asyncpg.Connection, sealer: Sealer) -> dict[str, Any]:
-    """台面上那句「自留地有新东西」：只为助手自己做的东西亮。样品不算，什么都没有就不出现，不编句子。"""
+    """台面上那句「自留地有新东西」：只为虹夏自己做的东西亮。样品不算，什么都没有就不出现，不编句子。"""
 
     samples = list(SAMPLE_SLUGS)
     if await _table_exists(conn, "sanctuary_creations"):
@@ -913,13 +905,7 @@ async def build_shield_whisper(conn: asyncpg.Connection, today_d: date) -> dict[
 
     stats = await event_coalescer.shield_stats_today(conn, today_d=today_d)
     muted_cnt, archived_cnt = stats["muted"], stats["archived"]
-    ledger_today = int(
-        await conn.fetchval(
-            "SELECT count(*) FROM transactions WHERE on_date = $1 AND dup_of IS NULL AND void_reason = '' AND book = '个人收支'",
-            today_d,
-        )
-        or 0
-    )
+    ledger_today = len(await domains.personal_day_cashflow(conn, today_d))
 
     parts: list[str] = []
     if muted_cnt > 0:
@@ -950,8 +936,9 @@ async def synthesize_default_manifest(
     sealer: Sealer,
     *,
     today_d: date,
+    lead_only: bool = False,
 ) -> dict[str, Any]:
-    """当 `desk_state` 尚无记录时，从真实业务表优雅合成高品味首屏 `DeskManifest`。"""
+    """从同一批事实合成台面。聊天只取主卡，不读附卡、邮件、工坊或视觉装饰。"""
     active_dossiers = await list_dossiers(conn, sealer, statuses=("active", "waiting"), limit=4)
     lead: dict[str, Any] | None = None
     cards: list[dict[str, Any]] = []
@@ -968,6 +955,8 @@ async def synthesize_default_manifest(
             "action_payload": top["action_payload"],
             "evidence_refs": top["evidence_refs"],
         }
+        if lead_only:
+            return {"lead_compass": lead}
         for d in active_dossiers[1 : 1 + MAX_CURATED_CARDS]:
             cards.append({
                 "id": f"dossier:{d['slug']}",
@@ -1003,6 +992,8 @@ async def synthesize_default_manifest(
                     "action_payload": {"kind": "butler_item", "item_id": int(r["id"])},
                     "evidence_refs": ref,
                 }
+                if lead_only:
+                    return {"lead_compass": lead}
             elif len(cards) < MAX_CURATED_CARDS:
                 cards.append({
                     "id": f"item:{r['id']}",
@@ -1015,11 +1006,12 @@ async def synthesize_default_manifest(
                     "evidence_refs": ref,
                 })
 
+    if lead_only:
+        return {"lead_compass": None}
+
     # 3. 从信件草稿或重要来信补充
-    if len(cards) < MAX_CURATED_CARDS and await _table_exists(conn, "mail_outbox"):
-        draft = await conn.fetchrow(
-            "SELECT id, to_addrs, subject FROM mail_outbox WHERE status = 'pending' ORDER BY created_at DESC LIMIT 1"
-        )
+    if len(cards) < MAX_CURATED_CARDS:
+        draft = await mail_projection.fetch_latest_pending_outbox(conn)
         if draft is not None:
             subj = sanitize_plain_text(sealer.open(draft["subject"]) if draft["subject"] and str(draft["subject"]).startswith("enc:v1:") else (draft["subject"] or "回信草稿"), max_len=64)
             raw_tos = draft["to_addrs"] or []
@@ -1054,7 +1046,7 @@ async def synthesize_default_manifest(
             })
 
     # 5. 什么都没有：照实说台面是空的。
-    # 原来这里会把一个「进行中」的目标顶上来当主线，再不行就摆一张迎宾卡，口吻都是助手的。
+    # 原来这里会把一个「进行中」的目标顶上来当主线，再不行就摆一张迎宾卡，口吻都是虹夏的。
     # 用户 2026-11-10 说过现有三个目标「完全没有想去做的感觉」；程序不替她挑主线，也不替她说话。
     if lead is None:
         lead = {
@@ -1064,23 +1056,13 @@ async def synthesize_default_manifest(
             "title": "现在没有等你定的事",
             "why_now": "",
             "half_step": "",
-            "next_label": "跟助手说说话",
+            "next_label": "跟小夏说说话",
             "dossier_slug": "",
             "action_payload": {"kind": "chat_focus", "prompt": ""},
             "evidence_refs": [],
         }
 
-    workshop_strip = await _build_live_workshop_strip(conn, sealer)
-    sanctuary_peek = await _build_live_sanctuary_peek(conn, sealer)
-    shield_whisper = await build_shield_whisper(conn, today_d)
-
-    return {
-        "lead_compass": lead,
-        "curated_cards": cards[:MAX_CURATED_CARDS],
-        "workshop_strip": workshop_strip,
-        "sanctuary_peek": sanctuary_peek,
-        "shield_whisper": shield_whisper,
-    }
+    return {"lead_compass": lead, "curated_cards": cards[:MAX_CURATED_CARDS]}
 
 
 def _normalize_manifest(raw: dict[str, Any], *, strict_plain: bool) -> dict[str, Any]:
@@ -1149,8 +1131,8 @@ def _normalize_manifest(raw: dict[str, Any], *, strict_plain: bool) -> dict[str,
 
 
 def desk_patch_payload(snap: dict[str, Any]) -> dict[str, Any]:
-    """推给网页的台面变更。要带上是谁摆的：2026-11-12 助手摆出第一版后，页面内容换成了她的，
-    最上面却还写着「助手还没摆台面」——推送里没有 actor，前端当成了程序兜底。"""
+    """推给网页的台面变更。要带上是谁摆的：2026-11-12 虹夏摆出第一版后，页面内容换成了她的，
+    最上面却还写着「虹夏还没摆台面」——推送里没有 actor，前端当成了程序兜底。"""
     return {
         "version": snap["version"],
         "mode": snap["mode"],
@@ -1162,6 +1144,7 @@ def desk_patch_payload(snap: dict[str, Any]) -> dict[str, Any]:
         "can_rollback": snap["can_rollback"],
         "reason_hidden": snap.get("reason_hidden", False),
         "cleared": snap.get("cleared", False),
+        "marked_titles": snap.get("marked_titles", []),
         "awaiting_handoffs": snap.get("awaiting_handoffs", []),
         "manifest": snap["manifest"],
     }
@@ -1170,89 +1153,175 @@ def desk_patch_payload(snap: dict[str, Any]) -> dict[str, Any]:
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
-async def _marks_for(conn: asyncpg.Connection, version: int, stamp: datetime | None) -> dict[str, str]:
-    """这一版台面上他点过的标记。按「版本号 + 那一版的创建时间」认：版本号会重用（退回上一版后再摆）。"""
+async def _mark_rows(conn: asyncpg.Connection, version: int, stamp: datetime | None):
     if not await _table_exists(conn, "desk_card_marks"):
-        return {}
-    return {r["card_id"]: r["verdict"] for r in await conn.fetch(
-        "SELECT card_id, verdict FROM desk_card_marks WHERE desk_version = $1 AND desk_stamp = $2", version, stamp or _EPOCH)}
+        return []
+    return await conn.fetch(
+        """SELECT card_id, verdict, created_at FROM desk_card_marks
+           WHERE desk_version = $1 AND desk_stamp = $2""", version, stamp or _EPOCH)
 
 
-def _apply_marks(manifest: dict[str, Any], marks: dict[str, str]) -> bool:
-    """把他点了「做完了」或「收起」的卡从这一版里拿掉。返回这一版原本有卡、现在是不是全处理完了。"""
-    if not marks:
-        return False
-    had = 0
-    left = 0
-    lead = manifest.get("lead_compass")
-    if isinstance(lead, dict) and lead.get("title") and lead.get("id") != "empty":
-        had += 1
-        if str(lead.get("id") or "") in marks:
-            manifest["lead_compass"] = None
-        else:
-            left += 1
-    cards = [c for c in manifest.get("curated_cards") or [] if isinstance(c, dict)]
-    had += len(cards)
-    kept = [c for c in cards if str(c.get("id") or "") not in marks]
-    manifest["curated_cards"] = kept
-    left += len(kept)
-    ws = manifest.get("workshop_strip") if isinstance(manifest.get("workshop_strip"), dict) else {"items": []}
-    items = [w for w in ws.get("items") or [] if isinstance(w, dict)]
-    had += len(items)
-    kept_ws = [w for w in items if f"ws:{w.get('deliverable_id')}" not in marks]
-    manifest["workshop_strip"] = {"active_count": len(kept_ws), "items": kept_ws}
-    left += len(kept_ws)
-    return had > 0 and left == 0
+async def _marks_for(conn: asyncpg.Connection, version: int, stamp: datetime | None, *, previous=None, generated=None, workshop=()) -> dict[str, str]:
+    """按版本及创建时间取原始标记；跨夜合成台面还需核对手摆卡实际指向。"""
+    return desk_marks.project(await _mark_rows(conn, version, stamp), previous, generated=generated, workshop=workshop)
 
 
-async def mark_card(conn: asyncpg.Connection, sealer: Sealer, *, card_id: str, verdict: str, today_d: date) -> dict[str, Any]:
-    """他在台面上点了「做完了」（done）或「收起」（hide）。只记他的这一下，不改她摆的那一版；
-    做完的如果连着一份卷宗，卷宗一并结案，免得下次又被摆上来。"""
-    cid = str(card_id or "").strip()[:120]
+async def _dynamic_card(conn: asyncpg.Connection, sealer: Sealer, cid: str) -> tuple[str, str, bool, str] | None:
+    """从原事项找回动态卡，返回标题、卷宗 slug、是否已结案及到期依据。"""
+    kind, _, key = cid.partition(":")
+    evidence = ""
+    row = None
+    match kind:
+        case "item" if key.isdigit():
+            sql = """SELECT title, mode <> 'suggested' OR status NOT IN ('open', 'later') AS settled
+                     FROM butler_items WHERE id = $1"""
+            row = await conn.fetchrow(sql, int(key))
+        case "dossier" if key:
+            # 版戳只保护台面，同卷宗可原地换期。等写者提交后再从同一行读取标题、状态及依据，锁至落标与结案完成。
+            row = await conn.fetchrow(
+                "SELECT title, status IN ('resolved', 'archived') AS settled, evidence_refs, action_payload FROM dossiers WHERE slug = $1 FOR UPDATE", key)
+            if row:
+                evidence = desk_marks.occurrence(_clean_evidence_refs(row["evidence_refs"]), _json_dict(row["action_payload"]))
+        case "outbox" if key.isdigit():
+            row = await mail_projection.fetch_outbox_mark_status(conn, int(key))
+        case "wish" if key:
+            row = await conn.fetchrow("SELECT title, status IN ('fulfilled', 'archived') AS settled FROM wishes WHERE slug = $1", key)
+    if row is None:
+        return None
+    title = sanitize_plain_text(_safe_open_str(sealer, row["title"]), max_len=200)
+    return title or "台面事项", key if kind == "dossier" else "", row["settled"], evidence
+
+
+async def mark_card(
+    conn: asyncpg.Connection, sealer: Sealer, *, card_id: str, verdict: str, today_d: date,
+    expected: tuple[int, str | None] | None = None, expected_mark_token: str | None = None,
+) -> dict[str, Any]:
+    """他点「做完了」或「收起」。已结案的动态卡和重复提交按幂等返回最新台面。"""
+    raw_id = str(card_id or "")
+    if raw_id != desk_marks.public_id(raw_id):
+        raise ValueError("请使用台面上的卡片编号。")
+    cid = raw_id.strip()[:120]
     if verdict not in ("done", "hide") or not cid:
         raise ValueError("verdict 只能是 done 或 hide，card_id 不能为空")
-    cur = await conn.fetchrow("SELECT * FROM desk_state WHERE is_current = true ORDER BY version DESC LIMIT 1")
-    version = int(cur["version"]) if cur is not None else 0
-    stamp = cur["created_at"] if cur is not None else _EPOCH
-    before = await get_desk_snapshot(conn, sealer, today_d=today_d)
-    m = before["manifest"]
-    title, dossier_slug = "", ""
-    lead = m.get("lead_compass") or {}
-    if cid == "reason":
-        title = "台面最上面那句话"
-    elif str(lead.get("id") or "") == cid:
-        title, dossier_slug = str(lead.get("title") or ""), str(lead.get("dossier_slug") or (lead.get("action_payload") or {}).get("slug") or "")
-    else:
-        for c in m.get("curated_cards") or []:
-            if str(c.get("id") or "") == cid:
-                title = str(c.get("title") or "")
-                ap = c.get("action_payload") or {}
-                dossier_slug = str(ap.get("slug") or "") if ap.get("kind") == "open_dossier" else ""
-        for w in (m.get("workshop_strip") or {}).get("items") or []:
-            if f"ws:{w.get('deliverable_id')}" == cid:
-                title = str(w.get("task_title") or w.get("title") or "")
-    if not title:
+    if cid in desk_marks.PLACEHOLDER_LEAD_IDS:
         raise ValueError("台面上没有这张卡（可能已经处理过了）")
     async with conn.transaction():
-        await conn.execute(
-            """INSERT INTO desk_card_marks(desk_version, desk_stamp, card_id, title_sealed, verdict) VALUES ($1, $2, $3, $4, $5)
-               ON CONFLICT (desk_version, desk_stamp, card_id) DO UPDATE SET verdict = EXCLUDED.verdict, created_at = now()""",
-            version, stamp, cid, sealer.seal(title[:200]), verdict)
-        if verdict == "done" and dossier_slug:
-            await conn.execute("UPDATE dossiers SET status = 'resolved', updated_at = now() WHERE slug = $1 AND status IN ('active', 'waiting')", dossier_slug)
+        # 换版/回退持有 EXCLUSIVE。共享锁保护从核对展示版到落标记，允许同版各卡同时操作。
+        await conn.execute("LOCK TABLE desk_state IN SHARE MODE")
+        before = await get_desk_snapshot(conn, sealer, today_d=today_d)
+        if expected is not None and expected != (before["version"], before["updated_at"]):
+            raise ValueError("台面已更新，请刷新后再确认这张卡。")
+        changed = await _mark_current_card(conn, sealer, cid, verdict, before, legacy=expected is None,
+                                           expected_mark_token=expected_mark_token)
+    # 两端同点一张卡时，幂等一方的 before 可能早于另一端的提交。
     snap = await get_desk_snapshot(conn, sealer, today_d=today_d)
-    streams.publish_space_event("desk_patch", desk_patch_payload(snap))
+    if changed:
+        streams.publish_space_event("desk_patch", desk_patch_payload(snap))
     return snap
 
 
+async def _mark_current_card(
+    conn: asyncpg.Connection, sealer: Sealer, cid: str, verdict: str, before: dict[str, Any], *, legacy: bool, expected_mark_token: str | None,
+) -> bool:
+    cur = await conn.fetchrow("SELECT * FROM desk_state WHERE is_current = true ORDER BY version DESC LIMIT 1")
+    version, stamp = (cur["version"], cur["created_at"]) if cur is not None else (0, _EPOCH)
+    title, dossier_slug = desk_marks.find_card(before["manifest"], cid, system_generated=before["actor"] == "system")
+    # 先收起再做完时，按封存卡的明确链接取原件，而不是把自定义编号当作系统卷宗。
+    manual = before["manifest"] if before["actor"] != "system" else None
+    if manual is not None and not title and cur is not None:
+        manual = _json_dict(sealer.open(cur["manifest_sealed"]))
+        title, dossier_slug = desk_marks.find_card(manual, cid)
+    system_dossier = before["actor"] == "system" and cid.startswith("dossier:")
+    workshop = desk_marks.workshop_source(manual, cid)
+    if workshop:
+        source = await desk_workshop_target.locked_card(conn, cid, sealer)
+        if not source or source[1]:
+            return False  # 已撤回、结束或不再等答复，迟到的收起不产生记录。
+        token = source[2]
+        evidence = "@" + token if token else ""
+        dynamic = (_safe_open_str(sealer, source[0]) or "台面事项", "", False, evidence)
+    else:
+        dynamic = await _dynamic_card(conn, sealer, cid) if not title or system_dossier else None
+        evidence = dynamic[3] if dynamic else ""
+        token = desk_marks.mark_token(cid, evidence)
+    if expected_mark_token != token:
+        raise ValueError("这张卡的事项已变化或无法核对，请刷新后再确认。")
+    if system_dossier or workshop:
+        if title and not dynamic:
+            raise ValueError("这件事已不在台面上，请刷新后再确认。")
+        title = ""  # 不沿用等待锁前的快照，下面按锁定的原件和既有标记判定。
+    previous = _overnight_manifest(cur, sealer, before["overnight_replaced"])
+    # 仅无戳旧端允许按独立手摆旧卡回退；明示晨间版不能借昨晚的记录升级。
+    key = cid if legacy and not title and not dynamic else desk_marks.storage_key(cid, previous, evidence)
+    if legacy and key != cid:
+        raise ValueError("台面已更新，请刷新后再确认这张卡。")
+    if not title:
+        prior = await conn.fetchrow(
+            "SELECT title_sealed, verdict FROM desk_card_marks WHERE desk_version = $1 AND desk_stamp = $2 AND card_id = $3",
+            version, stamp, key,
+        )
+        if prior and prior["verdict"] == "done":
+            return False
+        if dynamic is not None and dynamic[2] and prior is None:
+            return False
+        if previous and legacy and not dynamic:
+            manual = previous
+            title, dossier_slug = desk_marks.find_card(manual, cid)
+        if not title and dynamic is not None:
+            title, dossier_slug = dynamic[:2]
+        if not title and prior:
+            title = sealer.open(prior["title_sealed"])
+        if not title and legacy and cur is not None:
+            for prev in await conn.fetch(
+                """SELECT version, created_at, manifest_sealed FROM desk_state
+                   WHERE is_current = false AND actor <> 'system' ORDER BY version DESC LIMIT 3"""
+            ):
+                manual = _json_dict(sealer.open(prev["manifest_sealed"]))
+                title, dossier_slug = desk_marks.find_card(manual, cid)
+                if title:
+                    version, stamp = prev["version"], prev["created_at"]
+                    break
+        if not title:
+            raise ValueError("台面上没有这张卡（可能已经处理过了）")
+
+    # 保留手摆原卡的标记。明确的处理对象更换、出现或消失，都不能顺带结束另一个事项。
+    if manual and dossier_slug and verdict == "done":
+        linked = await _dynamic_card(conn, sealer, f"dossier:{dossier_slug}")
+        if not linked or linked[3] != desk_marks.card_occurrence(manual, cid):
+            dossier_slug = ""
+
+    # 同版同卡只允许从「收起」升级到「做完了」。在冲突行上判断，迟到的收起不是撤销。
+    # 做完请求可能先开事务、后拿到冲突行；升级时间不能用事务开始时的 now()。
+    marked_at = await conn.fetchval(
+        """INSERT INTO desk_card_marks(desk_version, desk_stamp, card_id, title_sealed, verdict) VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (desk_version, desk_stamp, card_id) DO UPDATE SET verdict = EXCLUDED.verdict, created_at = clock_timestamp()
+           WHERE desk_card_marks.verdict = 'hide' AND EXCLUDED.verdict = 'done' RETURNING created_at""",
+        version, stamp, key, sealer.seal(title[:200]), verdict)
+    if marked_at is not None and verdict == "done" and dossier_slug:
+        d_row = await conn.fetchrow(
+            """UPDATE dossiers d SET status = 'resolved', updated_at = $2
+               FROM (SELECT id, updated_at AS prev_updated_at FROM dossiers WHERE slug = $1 AND status IN ('active', 'waiting') FOR UPDATE) old
+               WHERE d.id = old.id
+               RETURNING d.action_payload, d.evidence_refs, d.created_at, old.prev_updated_at""",
+            dossier_slug, marked_at,
+        )
+        await jimoty.close_mail_todos_for_resolved_dossier(conn, sealer, dossier_slug, d_row)
+    return marked_at is not None
+
+
 async def recent_marks(conn: asyncpg.Connection, sealer: Sealer, days: int = 3) -> list[dict[str, Any]]:
-    """他最近在台面上点过的：给助手下次摆台面时看。"""
+    """他最近在台面上点过的：给虹夏下次摆台面时看。"""
     if not await _table_exists(conn, "desk_card_marks"):
         return []
     rows = await conn.fetch(
-        "SELECT card_id, title_sealed, verdict, created_at FROM desk_card_marks WHERE created_at > now() - make_interval(days => $1) ORDER BY created_at DESC LIMIT 20", days)
+        """SELECT card_id, title_sealed, verdict, created_at FROM desk_card_marks
+           WHERE created_at > now() - make_interval(days => $1)
+             AND card_id <> ALL($2::text[])
+           ORDER BY created_at DESC LIMIT 20""",
+        days, sorted(desk_marks.PLACEHOLDER_LEAD_IDS),
+    )
     return [{"title": sealer.open(r["title_sealed"]) if r["title_sealed"] else "", "he": "做完了" if r["verdict"] == "done" else "收起了",
-             "at": r["created_at"].isoformat(), "card_id": r["card_id"]} for r in rows]
+             "at": r["created_at"].isoformat(), "card_id": desk_marks.public_id(r["card_id"])} for r in rows]
 
 
 DESKTOP_PINS_KEY = "desk_desktop_pins"
@@ -1338,6 +1407,106 @@ async def set_desktop_pin(
     return {"ok": True, "desktop_pins": current}
 
 
+DESK_DISMISSED_WHISPERS_KEY = "desk_dismissed_whispers"
+_DISMISSED_WHISPER_MAX = 120
+_DISMISSED_WHISPER_DEFAULT_DAYS = 14
+
+
+def _parse_whisper_expiry(raw: Any, now_utc: datetime) -> datetime:
+    default_exp = now_utc + timedelta(days=_DISMISSED_WHISPER_DEFAULT_DAYS)
+    s = str(raw or "").strip()
+    if not s:
+        return default_exp
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+    except ValueError:
+        return default_exp
+    min_exp = now_utc + timedelta(days=1)
+    max_exp = now_utc + timedelta(days=35)
+    return max(min_exp, min(dt, max_exp))
+
+
+async def _load_dismissed_whisper_map(
+    conn: asyncpg.Connection, sealer: Sealer, *, now_dt: datetime | None = None,
+) -> dict[str, str]:
+    if not await _table_exists(conn, "settings"):
+        return {}
+    raw = await conn.fetchval("SELECT value FROM settings WHERE key = $1", DESK_DISMISSED_WHISPERS_KEY)
+    if not raw:
+        return {}
+    try:
+        data = json.loads(sealer.open(raw))
+    except Exception:  # noqa: BLE001
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    now_utc = (now_dt or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    active: dict[str, str] = {}
+    for k, exp_s in data.items():
+        ks = str(k or "").strip()[:160]
+        if not ks:
+            continue
+        try:
+            exp_dt = datetime.fromisoformat(str(exp_s or "").replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            if exp_dt <= now_utc:
+                continue
+        except ValueError:
+            continue
+        active[ks] = exp_dt.astimezone(timezone.utc).isoformat()
+    if len(active) > _DISMISSED_WHISPER_MAX:
+        # 仅保留最晚到期的若干条，避免 settings 无限增长
+        ordered = sorted(active.items(), key=lambda kv: kv[1], reverse=True)[:_DISMISSED_WHISPER_MAX]
+        return dict(ordered)
+    return active
+
+
+async def list_dismissed_whispers(
+    conn: asyncpg.Connection, sealer: Sealer, *, now_dt: datetime | None = None,
+) -> list[str]:
+    """读取尚未过期的台面低语（快到期/日程/好价）收起记录。"""
+    return list((await _load_dismissed_whisper_map(conn, sealer, now_dt=now_dt)).keys())
+
+
+async def dismiss_desk_whisper(
+    conn: asyncpg.Connection,
+    sealer: Sealer,
+    *,
+    keys: str | list[str],
+    expires_at: str | None = None,
+    actor: str = "owner",
+    now_dt: datetime | None = None,
+) -> dict[str, Any]:
+    """持久化收起一条或多条台面低语提醒，跨设备与刷新生效，到期后自动清理。"""
+    raw_list = [keys] if isinstance(keys, str) else (list(keys) if isinstance(keys, list) else [])
+    clean_keys = [str(k or "").strip()[:160] for k in raw_list if str(k or "").strip()]
+    if not clean_keys:
+        raise ValueError("需要提供有效的提醒标识 key")
+    now_utc = (now_dt or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    exp_iso = _parse_whisper_expiry(expires_at, now_utc).isoformat()
+    current = await _load_dismissed_whisper_map(conn, sealer, now_dt=now_utc)
+    for k in clean_keys:
+        current[k] = exp_iso
+    if len(current) > _DISMISSED_WHISPER_MAX:
+        current = dict(sorted(current.items(), key=lambda kv: kv[1], reverse=True)[:_DISMISSED_WHISPER_MAX])
+    sealed = sealer.seal(json.dumps(current, ensure_ascii=False))
+    await conn.execute(
+        """INSERT INTO settings(key, value, updated_by)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (key) DO UPDATE
+           SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()""",
+        DESK_DISMISSED_WHISPERS_KEY,
+        sealed,
+        str(actor or "owner")[:80],
+    )
+    return {"ok": True, "dismissed_whispers": list(current.keys())}
+
+
 def day_start_before(now_dt: datetime) -> datetime:
     """now_dt 所在自然日的起点（00:00）。"""
     start = datetime.combine(now_dt.date(), DAY_START, now_dt.tzinfo)
@@ -1359,7 +1528,58 @@ async def _left_over_from_last_night(conn: asyncpg.Connection, sealer: Sealer, c
     if (cur["mode"] or "") == "evening":
         return True
     her = _json_dict(sealer.open(cur["manifest_sealed"]))
-    return _apply_marks(her, await _marks_for(conn, int(cur["version"]), cur["created_at"]))
+    return desk_marks.apply_marks(her, await _marks_for(conn, int(cur["version"]), cur["created_at"]))
+
+
+def _overnight_manifest(cur, sealer: Sealer, overnight: bool) -> dict[str, Any] | None:
+    if overnight and cur is not None and cur["actor"] != "system":
+        return _json_dict(sealer.open(cur["manifest_sealed"]))
+    return None
+
+
+def _select_workshop_strip(manifest_data, system_owned, live_ws, awaiting_handoffs):
+    """按实际展示范围取原件；未上台面的候选不能占用同编号手摆卡的标记。"""
+    if system_owned:
+        manifest_data["workshop_strip"] = live_ws
+    elif manifest_data.get("workshop_by_her") and isinstance(manifest_data.get("workshop_strip"), dict):
+        # 她自己放上去的交付卡：按编号取现在的状态和说明（存的是摆那一刻的样子）
+        # 在等他定的那些不受台面张数限制：她放上去的卡不会因为后来又多了几份没了结的就从台面上掉下去
+        live = {
+            int(w["deliverable_id"]): w
+            for w in [*awaiting_handoffs, *live_ws["items"]]
+            if isinstance(w, dict) and str(w.get("deliverable_id") or "").isdigit()
+        }
+        kept = [{**live[int(w["deliverable_id"])], "nijika_note": str(w.get("note") or "")}   # 她写的那句话跟着卡走
+                for w in manifest_data["workshop_strip"].get("items") or []
+                if isinstance(w, dict) and str(w.get("deliverable_id") or "").isdigit() and int(w["deliverable_id"]) in live]
+        manifest_data["workshop_strip"] = {"active_count": len(kept), "items": kept}
+    else:
+        # 没有「她放的」标记的，都是旧代码在她摆的那一刻顺手存进去的（第 4、5 版里各存着一两张）：不算她摆的，不显示
+        manifest_data["workshop_strip"] = {"active_count": 0, "items": []}
+
+
+async def read_desk_present(conn, sealer, *, today_d: date, now_dt: datetime, lead_only: bool = False, workshop=None):
+    """台面与聊天共用同一时点、版本和主卡；只读，不替用户保存一版新台面。"""
+    cur = await conn.fetchrow("SELECT * FROM desk_state WHERE is_current = true ORDER BY version DESC LIMIT 1")
+    overnight = await _left_over_from_last_night(conn, sealer, cur, now_dt)
+    system_owned = cur is None or (cur["actor"] or "system") == "system" or overnight
+    m = (await synthesize_default_manifest(conn, sealer, today_d=today_d, lead_only=lead_only)
+         if system_owned else _json_dict(sealer.open(cur["manifest_sealed"])))
+    mode = resolve_desk_mode("auto", now_dt) if system_owned else resolve_desk_mode(cur["mode"] or "", now_dt)
+    if workshop:
+        _select_workshop_strip(m, system_owned, *workshop)
+    marks = await _marks_for(conn, int(cur["version"]) if cur else 0, cur["created_at"] if cur else None,
+                             previous=_overnight_manifest(cur, sealer, overnight), generated=m if system_owned else None,
+                             workshop=m["workshop_strip"]["items"] if workshop else ())
+    return cur, m, mode, system_owned, overnight, marks
+
+
+async def desk_pulse_focus(conn, sealer, *, now_dt: datetime) -> tuple[str, str]:
+    _, manifest, mode, _, _, marks = await read_desk_present(conn, sealer, today_d=now_dt.date(), now_dt=now_dt, lead_only=True)
+    desk_marks.apply_marks(manifest, marks)
+    lead = manifest.get("lead_compass") or {}
+    title = " ".join(str(lead.get("title") or "").split())[:60]
+    return mode, "" if desk_marks.is_placeholder_lead(lead) or title.startswith("gAAAAA") else title
 
 
 async def get_desk_snapshot(
@@ -1373,18 +1593,7 @@ async def get_desk_snapshot(
     """读取当前活态书桌状态；若 `desk_state` 为空，自动合成熟食首屏并持久化为第 1 版。"""
     cards = await list_cartridges(conn)
     active_card = next((c for c in cards if c["is_active"]), cards[0])
-    cur = await conn.fetchrow("SELECT * FROM desk_state WHERE is_current = true ORDER BY version DESC LIMIT 1")
-    now_local = (now_dt or datetime.now(timezone.utc)).astimezone(ZoneInfo(tz_name))   # 按用户的时区算凌晨 4 点，库的时区是 UTC
-
-    # 助手（或用户本人）摆过，才算有台面。还没人摆时每次现合成一份「等你看的事」，不落库、不署她的名：
-    # 原来第一次读就把程序合成的结果存成第 1 版，写着「清晨自动为你摆好首屏台面」，之后一直是那一版（2026-11-12）。
-    # 前一天晚上的那一版（夜间档或已全部处理完）到了新的一天也按没人摆算，换成白天这一份；她今天重新摆了就用她的。
-    overnight = await _left_over_from_last_night(conn, sealer, cur, now_local)
-    system_owned = cur is None or (cur["actor"] or "system") == "system" or overnight
-    if system_owned:
-        manifest_data = await synthesize_default_manifest(conn, sealer, today_d=today_d)
-    else:
-        manifest_data = _json_dict(sealer.open(cur["manifest_sealed"]))
+    now_local = (now_dt or datetime.now(timezone.utc)).astimezone(ZoneInfo(tz_name))
     # 动态刷新工坊条、自留地微光与静音护盾计数，确保实时性
     # 编程手交回来的东西：还没人摆台面时照实列出来；她摆过以后只显示她自己放上去的。
     # 原来不管谁摆的都实时挂上来——18:32 她刚写了「今晚只把立牌寄掉就行」，底下就被挂了一张 Codex 的交付卡。
@@ -1393,19 +1602,9 @@ async def get_desk_snapshot(
     # 等他定的按全量列：原来是从台面那最近 6 份没了结的里面筛，「在重改」「正在上线」也占名额，
     # 等他定的排到第 7 份以后顶栏就不数了，和项目看板的「N 份等你点头」对不上（2026-11-15）
     awaiting_handoffs = await _awaiting_handoffs(conn, sealer, live_ws["items"])
-    if system_owned:
-        manifest_data["workshop_strip"] = live_ws
-    elif manifest_data.get("workshop_by_her") and isinstance(manifest_data.get("workshop_strip"), dict):
-        # 她自己放上去的交付卡：按编号取现在的状态和说明（存的是摆那一刻的样子）
-        # 在等他定的那些不受台面张数限制：她放上去的卡不会因为后来又多了几份没了结的就从台面上掉下去
-        live = {w["deliverable_id"]: w for w in [*awaiting_handoffs, *live_ws["items"]]}
-        kept = [{**live[int(w["deliverable_id"])], "nijika_note": str(w.get("note") or "")}   # 她写的那句话跟着卡走
-                for w in manifest_data["workshop_strip"].get("items") or []
-                if isinstance(w, dict) and str(w.get("deliverable_id") or "").isdigit() and int(w["deliverable_id"]) in live]
-        manifest_data["workshop_strip"] = {"active_count": len(kept), "items": kept}
-    else:
-        # 没有「她放的」标记的，都是旧代码在她摆的那一刻顺手存进去的（第 4、5 版里各存着一两张）：不算她摆的，不显示
-        manifest_data["workshop_strip"] = {"active_count": 0, "items": []}
+    cur, manifest_data, mode, system_owned, overnight, marks = await read_desk_present(
+        conn, sealer, today_d=today_d, now_dt=now_local, workshop=(live_ws, awaiting_handoffs),
+    )
     # 「自留地有新东西」是现在的状态，每次现查，不用摆台面那一刻存下来的：
     # 她 17:12 摆的那一版里存着当时亮着的样品「代购汇率速算器」，样品不再算数以后还一直挂在台面上（2026-11-12）
     manifest_data["sanctuary_peek"] = await _build_live_sanctuary_peek(conn, sealer)
@@ -1414,8 +1613,15 @@ async def get_desk_snapshot(
     manifest_data["shield_whisper"] = await build_shield_whisper(conn, today_d)
 
     cur_version = int(cur["version"]) if cur is not None else 0
-    marks = await _marks_for(conn, cur_version, cur["created_at"] if cur is not None else None)
-    cleared = _apply_marks(manifest_data, marks)
+    marked_titles: list[str] = []
+    if marks:
+        lead_pre = manifest_data.get("lead_compass")
+        if isinstance(lead_pre, dict) and not desk_marks.is_placeholder_lead(lead_pre) and str(lead_pre.get("id") or "") in marks:
+            marked_titles.extend(s for s in (lead_pre.get("title"), lead_pre.get("why_now")) if isinstance(s, str) and s.strip())
+        for c_pre in manifest_data.get("curated_cards") or []:
+            if isinstance(c_pre, dict) and str(c_pre.get("id") or "") in marks:
+                marked_titles.extend(s for s in (c_pre.get("title"), c_pre.get("summary")) if isinstance(s, str) and s.strip())
+    cleared = desk_marks.apply_marks(manifest_data, marks)
     older_cnt = 0 if system_owned else int(
         await conn.fetchval("SELECT count(*) FROM desk_state WHERE version < $1 AND actor <> 'system'", cur_version) or 0
     )
@@ -1426,7 +1632,7 @@ async def get_desk_snapshot(
         "version": cur_version,
         "can_rollback": older_cnt > 0,
         "history_depth": total_depth,
-        "mode": resolve_desk_mode("auto", now_local) if overnight else ((cur["mode"] if cur is not None else "") or "morning"),
+        "mode": mode,
         "overnight_replaced": overnight,   # 前一晚那一版到了新的一天自动换下了（不是她今天摆的）
         "cartridge": active_card["slug"],
         "active_cartridge": active_card,
@@ -1435,6 +1641,7 @@ async def get_desk_snapshot(
         "curated_by": "system" if system_owned else (cur["actor"] or "nijika"),
         "reason_hidden": "reason" in marks,
         "cleared": cleared,   # 这一版上的卡他都处理了
+        "marked_titles": marked_titles,
         "awaiting_handoffs": awaiting_handoffs,   # 当前等他拍板的全部交付单，不限量（供顶栏「等你定」按需点开，不侵占台面）
         "desktop_pins": await list_desktop_pins(conn, sealer),   # 手机端标为「留回电脑处理」的置顶清单
         "updated_at": cur["created_at"].isoformat() if (cur is not None and not system_owned and cur["created_at"]) else None,
@@ -1764,7 +1971,7 @@ build_secret_request_card = chat_interact.build_secret_request_card
 
 
 def resolve_goto_posture(raw: str, *, lens: str = "", track: str = "") -> dict[str, Any]:
-    """把助手说的页面名收成前端 resolvePosture 能认的目标。非法则抛 ValueError。"""
+    """把虹夏说的页面名收成前端 resolvePosture 能认的目标。非法则抛 ValueError。"""
 
     text = (raw or "").strip().lower()
     label_map = {v: k for k, v in presence.POSTURE_LABELS.items()}
@@ -1775,7 +1982,8 @@ def resolve_goto_posture(raw: str, *, lens: str = "", track: str = "") -> dict[s
         "放映": "cinema", "电影": "cinema", "片子": "cinema",
         "台面": "desk", "主页": "desk", "当下": "desk",
         "自留地": "sanctuary", "聊天": "talk", "对话": "talk",
-        "画桌": "atelier", "日历": "calendar", "邮箱": "mail", "复盘": "review",
+        "画桌": "atelier", "工坊": "workshop", "工作台": "workshop", "t3": "workshop",
+        "日历": "calendar", "邮箱": "mail", "复盘": "review",
         "经济": "economy", "项目": "projects", "机器": "fleet", "算力": "fleet",
         "煤炉": "economy", "账本": "economy",
     }
@@ -1821,11 +2029,19 @@ async def nijika_stage_goto(
     tab: str = "",
     date: str = "",
     slug: str = "",
+    thread_id: str = "",
+    env_id: str = "",
+    work_id: int = 0,
+    version_id: int = 0,
+    message_id: str = "",
+    session_id: int = 0,
+    item_id: int = 0,
+    project: str = "",
     wait_s: float = 2.5,
 ) -> dict[str, Any]:
     """发布 space_action navigate，短等 presence 对齐后返回回执。
 
-    date / slug 只作安全指针：日历翻到 YYYY-MM-DD，自留地打开某个造物；不带金额备注。
+    date / slug / thread_id / work_id / message_id / session_id 只作安全指针，不带金额备注。
     """
     import asyncio
     import re
@@ -1838,6 +2054,14 @@ async def nijika_stage_goto(
     if day and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
         day = ""
     clean_slug = re.sub(r"[^a-zA-Z0-9_.-]", "", str(slug or "").strip())[:100]
+    clean_tid = re.sub(r"[^a-zA-Z0-9_.-]", "", str(thread_id or "").strip())[:100]
+    clean_env = re.sub(r"[^a-zA-Z0-9_.-]", "", str(env_id or "").strip())[:100]
+    clean_mid = re.sub(r"[^a-zA-Z0-9_:.-]", "", str(message_id or "").strip())[:100]
+    clean_proj = str(project or "").strip()[:60]
+    wid = int(work_id) if isinstance(work_id, int) or str(work_id).isdigit() else 0
+    vid = int(version_id) if isinstance(version_id, int) or str(version_id).isdigit() else 0
+    sid = int(session_id) if isinstance(session_id, int) or str(session_id).isdigit() else 0
+    iid = int(item_id) if isinstance(item_id, int) or str(item_id).isdigit() else 0
     payload = {
         "op": "navigate",
         "action_id": action_id,
@@ -1846,6 +2070,14 @@ async def nijika_stage_goto(
         **({"tab": str(tab).strip()[:40]} if tab else {}),
         **({"date": day} if day else {}),
         **({"slug": clean_slug} if clean_slug else {}),
+        **({"thread_id": clean_tid} if (clean_tid and target["posture"] == "workshop") else {}),
+        **({"env_id": clean_env} if (clean_env and target["posture"] == "workshop") else {}),
+        **({"work_id": wid} if (wid > 0 and target["posture"] == "atelier") else {}),
+        **({"version_id": vid} if (vid > 0 and target["posture"] == "atelier") else {}),
+        **({"message_id": clean_mid} if (clean_mid and target["posture"] == "mail") else {}),
+        **({"session_id": sid} if (sid > 0 and target["posture"] == "review") else {}),
+        **({"item_id": iid} if (iid > 0 and target["posture"] == "projects") else {}),
+        **({"project": clean_proj} if (clean_proj and target["posture"] == "projects") else {}),
     }
     streams.publish_space_event("space_action", payload)
     confirmed = False
@@ -1993,7 +2225,30 @@ async def nijika_stage_op(
             tab=tab or str(bag.get("tab") or ""),
             date=str(bag.get("date") or ""),
             slug=str(bag.get("slug") or bag.get("creation_id") or ""),
+            thread_id=str(bag.get("thread_id") or bag.get("thread") or ""),
+            env_id=str(bag.get("env_id") or bag.get("env") or ""),
+            work_id=int(bag.get("work_id") or bag.get("workId") or 0) if str(bag.get("work_id") or bag.get("workId") or "").isdigit() else 0,
+            version_id=int(bag.get("version_id") or bag.get("versionId") or 0) if str(bag.get("version_id") or bag.get("versionId") or "").isdigit() else 0,
+            message_id=str(bag.get("message_id") or bag.get("messageId") or ""),
+            session_id=int(bag.get("session_id") or bag.get("sessionId") or 0) if str(bag.get("session_id") or bag.get("sessionId") or "").isdigit() else 0,
+            item_id=int(bag.get("item_id") or bag.get("itemId") or 0) if str(bag.get("item_id") or bag.get("itemId") or "").isdigit() else 0,
+            project=str(bag.get("project") or ""),
         )
+    if act == "rollback_wallpaper":
+        async with st.pool.acquire() as conn:
+            return await space_wallpaper.rollback_image(conn, actor=who.actor)
+    if act == "set_wallpaper":
+        bag = tokens if isinstance(tokens, dict) else {}
+        atl_id = int(bag.get("atelier_image_id") or bag.get("image_id") or 0) if str(bag.get("atelier_image_id") or bag.get("image_id") or "").isdigit() else 0
+        draw_id = int(drawing_id or bag.get("drawing_id") or 0) if str(drawing_id or bag.get("drawing_id") or "").isdigit() else 0
+        if atl_id > 0:
+            async with st.pool.acquire() as conn:
+                return await atelier.mount(conn, atl_id, actor=who.actor, state=st)
+        if draw_id > 0:
+            return await nijika_drawings.stage_drawing_op(
+                st, who, op="mount_drawing", drawing_id=draw_id, note=reason_note, tokens=bag,
+            )
+        raise ValueError("set_wallpaper 需要传 tokens.atelier_image_id 或 drawing_id")
     if act in nijika_drawings.DRAWING_OPS:
         return await nijika_drawings.stage_drawing_op(
             st, who, op=op, prompt=prompt, size=size, note=reason_note,
@@ -2035,7 +2290,7 @@ _HEALTH_METRIC_SPECS: tuple[tuple[tuple[str, ...], tuple[str, str, str, str, str
     (("sleeping_wrist_temperature", "wrist_temperature", "睡眠手腕温度"), ("sleeping_wrist_temperature", "睡眠手腕温度", "睡眠与恢复", "°C", "睡眠手腕温度")),
     (("breathing_disturbances", "呼吸紊乱", "夜间呼吸紊乱"), ("breathing_disturbances", "夜间呼吸紊乱", "睡眠与恢复", "次/时", "呼吸紊乱")),
     (("respiratory_rate", "呼吸频率"), ("respiratory_rate", "呼吸频率", "睡眠与恢复", "次/分", "呼吸频率")),
-    (("mindful_minutes", "mindfulness", "apple_mindful_session", "正念", "正念时长"), ("mindful_minutes", "正念时长", "睡眠与恢复", "分钟", "运动")),
+    (("mindful_minutes", "mindfulness", "apple_mindful_session", "正念", "正念时长"), ("mindful_minutes", "正念时长", "睡眠与恢复", "分钟", "正念时长")),
     # 二、心肺与体征（9 类核心）
     (("heart_rate_variability", "hrv", "heart_rate_variability_sdnn", "心率变异性"), ("heart_rate_variability", "心率变异性", "心肺与体征", "ms", "心率变异性")),
     (("resting_heart_rate", "resting_hr", "静息心率"), ("resting_heart_rate", "静息心率", "心肺与体征", "bpm", "静息心率")),
@@ -2061,7 +2316,7 @@ _HEALTH_METRIC_SPECS: tuple[tuple[tuple[str, ...], tuple[str, str, str, str, str
     (("handwashing", "洗手时长"), ("handwashing", "洗手时长", "身心与环境", "秒", "洗手时长")),
     (("toothbrushing", "刷牙时长"), ("toothbrushing", "刷牙时长", "身心与环境", "秒", "刷牙时长")),
     (("dietary_caffeine", "caffeine", "咖啡因"), ("dietary_caffeine", "咖啡因", "身体与代谢", "mg", "咖啡因")),
-    (("basal_energy", "basal_energy_burned", "resting_energy", "静息能量", "基础代谢"), ("basal_energy", "静息能量", "日常活动", "kcal", "活动能量")),
+    (("basal_energy", "basal_energy_burned", "resting_energy", "静息能量", "基础代谢"), ("basal_energy", "静息能量", "日常活动", "kcal", "静息能量")),
     (("walking_speed", "步行速度"), ("walking_speed", "步行速度", "日常活动", "km/h", "步行速度")),
     (("walking_step_length", "步行步长"), ("walking_step_length", "步行步长", "日常活动", "cm", "步行步长")),
     (("walking_asymmetry", "walking_asymmetry_percentage", "步行不对称性"), ("walking_asymmetry", "步行不对称度", "日常活动", "%", "步行不对称性")),
@@ -2076,8 +2331,8 @@ _HEALTH_METRIC_SPECS: tuple[tuple[tuple[str, ...], tuple[str, str, str, str, str
     (("bmi", "body_mass_index", "身体质量指数"), ("bmi", "身体质量指数", "身体与代谢", "", "身体质量指数")),
     (("lean_body_mass", "去脂体重"), ("lean_body_mass", "去脂体重", "身体与代谢", "kg", "去脂体重")),
     (("waist_circumference", "腰围"), ("waist_circumference", "腰围", "身体与代谢", "cm", "腰围")),
-    (("dietary_water", "water", "饮水量", "喝水"), ("dietary_water", "饮水量", "身体与代谢", "mL", "步数")),
-    (("dietary_energy", "dietary_energy_consumed", "膳食能量", "摄入热量"), ("dietary_energy", "摄入热量", "身体与代谢", "kcal", "活动能量")),
+    (("dietary_water", "water", "饮水量", "喝水"), ("dietary_water", "饮水量", "身体与代谢", "mL", "饮水量")),
+    (("dietary_energy", "dietary_energy_consumed", "膳食能量", "摄入热量"), ("dietary_energy", "摄入热量", "身体与代谢", "kcal", "膳食能量")),
     # 五、身心与环境（4 类核心）
     (("time_in_daylight", "daylight", "日光下时间"), ("time_in_daylight", "日光下时间", "身心与环境", "分钟", "日光下时间")),
     (("environmental_audio_exposure", "环境音量"), ("environmental_audio_exposure", "环境音量", "身心与环境", "dB", "环境音量")),
@@ -2275,64 +2530,35 @@ async def _conn_tz(conn: asyncpg.Connection, fallback_tz: str = "Asia/Tokyo") ->
 _renewal_cache: dict[str, Any] = {"day": None, "at": 0.0, "items": []}
 
 
-async def _account_renewals(nenrin: Any, today_d: date) -> list[dict[str, Any]]:
-    """年轮里记着续费日的账号（ChatGPT Team 这类），按天缓存 10 分钟：脉搏会反复取，不必每次都去年轮。取不到就用上一次的。"""
-    from time import monotonic
-    if nenrin is None:   # 给助手拼 [实时脉搏] 时不去年轮现取（那条路要毫秒级）：用今天网页取过的那份
-        return _renewal_cache["items"] if _renewal_cache["day"] == today_d else []
-    if _renewal_cache["day"] == today_d and monotonic() - _renewal_cache["at"] < RENEWAL_CACHE_SECONDS:
-        return _renewal_cache["items"]
+async def _marked_due_keys(conn, sealer) -> tuple[set[str], set[str]]:
+    cur = await conn.fetchrow("SELECT version, created_at, manifest_sealed, actor FROM desk_state WHERE is_current = true")
+    rows = await _mark_rows(conn, cur["version"] if cur else 0, cur["created_at"] if cur else None)
+    if not rows:
+        return set(), set()
     try:
-        accounts = views.resources(await nenrin.graph(views.GRAPH_TYPES), today_d)["accounts"]
-    except Exception:
-        return _renewal_cache["items"] if _renewal_cache["day"] == today_d else []
-    items = [{"name": a["name"], "plan": a.get("plan") or "", "date": a["renews_on"], "days_left": a["days_left"]}
-             for a in accounts if a.get("days_left") is not None and 0 <= a["days_left"] <= DUE_WITHIN_DAYS]
-    _renewal_cache.update(day=today_d, at=monotonic(), items=items)
-    return items
+        raw = _json_dict(sealer.open(cur["manifest_sealed"])) if cur and cur["actor"] != "system" else {}
+    except SealError:
+        return set(), set()  # 台面原件不可读时，独立的到期来源仍可显示。
+    # 手摆卡只认封存时附上的凭据，不拿今天的卷宗反推昨天。
+    cards = [raw.get("lead_compass"), *(raw.get("curated_cards") or [])]
+    manual = desk_marks.project(rows, None)
+    sources = [c.get("evidence_refs") for c in cards if isinstance(c, dict) and str(c.get("id") or "") in manual]
+    # 自动卷宗在结案后仍可能被改名、换期、移除，不用现在的内容或更新时间猜旧标记。
+    sealed = {r["id"] for refs in sources for r in _clean_evidence_refs(refs)
+              if r["kind"] == "due" and r["id"].startswith("due:")}
+    return sealed, desk_marks.marked_occurrences(rows)
 
 
-async def build_due_soon(conn: asyncpg.Connection, sealer: Sealer, today_d: date, *, nenrin: Any = None,
-                         within: int = DUE_WITHIN_DAYS) -> list[dict[str, Any]]:
-    """台面上的「快到期」：今天起 within 天内要续费、扣费、过期、兑现的事（用户 2026-11-15 决定早上台面放到期提醒，年轮 ）。
-    来源：年轮里记的账号续费日、固定订阅的下次扣费、证件到期、保修到期、我答应别人的事、生日。只给标题和日子，不带金额和备注。"""
-    out: list[dict[str, Any]] = []
-    seen: set[str] = set()
+async def read_due_present(conn, sealer, today_d: date, *, nenrin=None, within=DUE_WITHIN_DAYS, now_dt=None):
+    muted = await list_dismissed_whispers(conn, sealer, now_dt=now_dt)
+    marked, occurrences = await _marked_due_keys(conn, sealer)
+    due = await desk_due.project(conn, sealer, today_d, nenrin=nenrin, cache=_renewal_cache, within=within,
+                                 dismissed={*muted, *marked}, marked_occurrences=occurrences)
+    return {**due, "dismissed_whispers": muted}
 
-    def add(kind: str, label: str, title: str, on: Any, days_left: int) -> None:
-        key = norm(title)
-        if not title or key in seen or days_left is None or not 0 <= days_left <= within:
-            return
-        seen.add(key)
-        out.append({"kind": kind, "label": label, "title": title, "date": str(on or ""), "days_left": int(days_left)})
 
-    accounts = await _account_renewals(nenrin, today_d)
-    names = {norm(a["name"]) for a in accounts}
-    for a in accounts:
-        if a["plan"] and norm(a["plan"]) in names and norm(a["plan"]) != norm(a["name"]):
-            continue   # 同一份订阅在年轮里另记了一个工作区名（myWorkspace，方案是 ChatGPT Team）：只留一条
-        add("renew", "续费", a["name"], a["date"], a["days_left"])
-    if await _table_exists(conn, "manual_subscriptions"):
-        for r in await conn.fetch(
-            "SELECT service, next_renewal FROM manual_subscriptions WHERE active AND next_renewal BETWEEN $1 AND $2 ORDER BY next_renewal",
-            today_d, today_d + timedelta(days=within)):
-            add("renew", "扣费", r["service"], r["next_renewal"], (r["next_renewal"] - today_d).days)
-    try:
-        for doc in (await domains.documents_digest(conn, sealer, today_d))["due"]:
-            add("doc", "到期", doc.get("title") or "", doc.get("expires_on") or "", doc.get("in_days"))
-        for w in (await domains.devices_digest(conn, sealer, today_d))["warranty_due"]:
-            add("warranty", "保修到期", w.get("name") or "", w.get("warranty_until") or "", w.get("in_days"))
-        people = await domains.people_digest(conn, sealer, today_d)
-        for pr in people["promises"]:
-            if pr.get("direction") == "我答应的":
-                who = f"（{pr['person']}）" if pr.get("person") else ""
-                add("promise", "答应的事", f"{pr.get('what') or ''}{who}"[:60], pr.get("due") or "", pr.get("in_days"))
-        for b in people["birthdays"]:
-            add("birthday", "生日", b.get("name") or "", b.get("birthday") or "", b.get("in_days"))
-    except Exception:
-        pass   # 这几类是锦上添花，取不到不影响续费那几条
-    out.sort(key=lambda x: (x["days_left"], x["kind"] != "renew"))
-    return out[:5]
+async def build_due_soon(conn, sealer, today_d: date, *, nenrin=None, within=DUE_WITHIN_DAYS):
+    return (await read_due_present(conn, sealer, today_d, nenrin=nenrin, within=within))["items"]
 
 
 async def get_companion_pulse(
@@ -2383,28 +2609,20 @@ async def get_companion_pulse(
 
     upcoming_schedule: list[dict[str, Any]] = []
     if await _table_exists(conn, "calendar_events"):
-        cal_rows = await conn.fetch(
-            """SELECT id, account, summary, location, start_at, end_at, all_day
-               FROM calendar_events
-               WHERE status <> 'cancelled'
-                 AND start_at < $2
-                 AND coalesce(end_at, CASE WHEN all_day THEN start_at + interval '1 day' ELSE start_at END) >= $1
-               ORDER BY start_at ASC, id ASC
-               LIMIT 20""",
-            window_start,
-            window_end,
-        )
-        for cr in cal_rows:
+        expanded_cal = (
+            await calendar_hub.events_in_window(conn, sealer, window_start, window_end, tz_name=tz.key, all_day_first=False)
+        )[:20]
+        for cr in expanded_cal:
             ev_id = str(cr["id"])
             matched_undo = undo_item_by_event_id.get(ev_id)
             is_local = cr["account"] == "local"
             upcoming_schedule.append({
                 "id": ev_id,
-                "title": _safe_open_str(sealer, cr["summary"]),
+                "title": cr.get("_plain_summary") or _safe_open_str(sealer, cr["summary"]),
                 "start_at": cr["start_at"].astimezone(tz).isoformat() if cr["start_at"] else "",
                 "end_at": cr["end_at"].astimezone(tz).isoformat() if cr["end_at"] else "",
                 "all_day": bool(cr["all_day"]),
-                "location": _safe_open_str(sealer, cr["location"]),
+                "location": cr["_plain_location"] if "_plain_location" in cr else _safe_open_str(sealer, cr["location"]),
                 "is_local": bool(is_local),
                 "undo_item_id": matched_undo if is_local else None,
             })
@@ -2676,16 +2894,10 @@ def build_routes(
         try:
             async with state.pool.acquire() as conn:
                 d = await upsert_dossier(
-                    conn,
-                    state.sealer,
-                    slug=str(b.get("slug") or ""),
-                    title=str(b.get("title") or ""),
-                    narrative=str(b.get("narrative") or ""),
-                    half_step=str(b.get("half_step") or ""),
-                    status=str(b.get("status") or "active"),
-                    priority=int(b.get("priority") or 50),
-                    due_date=b.get("due_date"),
-                    project=str(b.get("project") or ""),
+                    conn, state.sealer, slug=str(b.get("slug") or ""), title=str(b.get("title") or ""),
+                    narrative=str(b.get("narrative") or ""), half_step=str(b.get("half_step") or ""),
+                    status=str(b.get("status") or "active"), priority=int(b.get("priority") or 50),
+                    due_date=b.get("due_date"), project=str(b.get("project") or ""),
                     next_label=str(b.get("next_label") or "交给我拍板"),
                     action_payload=b.get("action_payload") if isinstance(b.get("action_payload"), dict) else None,
                     evidence_refs=b.get("evidence_refs") if isinstance(b.get("evidence_refs"), list) else None,
@@ -2708,18 +2920,12 @@ def build_routes(
         try:
             async with state.pool.acquire() as conn:
                 w = await upsert_wish(
-                    conn,
-                    state.sealer,
-                    slug=str(b.get("slug") or ""),
-                    kind=str(b.get("kind") or "wish"),
-                    title=str(b.get("title") or ""),
-                    query_hint=str(b.get("query_hint") or ""),
+                    conn, state.sealer, slug=str(b.get("slug") or ""), kind=str(b.get("kind") or "wish"),
+                    title=str(b.get("title") or ""), query_hint=str(b.get("query_hint") or ""),
                     target_price=float(b["target_price"]) if b.get("target_price") is not None else None,
                     current_price=float(b["current_price"]) if b.get("current_price") is not None else None,
-                    currency=str(b.get("currency") or "JPY"),
-                    status=str(b.get("status") or "watching"),
-                    note=str(b.get("note") or ""),
-                    hit_summary=str(b.get("hit_summary") or ""),
+                    currency=str(b.get("currency") or "JPY"), status=str(b.get("status") or "watching"),
+                    note=str(b.get("note") or ""), hit_summary=str(b.get("hit_summary") or ""),
                     url=str(b.get("url") or ""),
                     evidence_refs=b.get("evidence_refs") if isinstance(b.get("evidence_refs"), list) else None,
                 )
@@ -2739,10 +2945,31 @@ def build_routes(
                 now_dt=now_dt,
                 tz_name=tz_name,
             )
-            # 快到期的事只给本人（带 sealed 的会话）：只读旁观看不到订阅、证件这些
-            pulse_data["due_soon"] = (await build_due_soon(conn, state.sealer, today_fn(), nenrin=getattr(state, "nenrin", None))
-                                      if who.can("sealed") else [])
+            # 快到期的事与已收起的台面提醒只给本人（带 sealed 的会话）：只读旁观看不到订阅、证件这些
+            due = await read_due_present(conn, state.sealer, today_fn(), nenrin=getattr(state, "nenrin", None), now_dt=now_dt) if who.can("sealed") else {}
+            pulse_data["due_soon"] = due.get("items", [])
+            if due:
+                pulse_data["renewal_source"] = due["renewal_source"]
+                pulse_data["calendar_source"] = await gcal.pulse_source(conn, now_dt)
+            pulse_data["dismissed_whispers"] = due.get("dismissed_whispers", [])
         return json_fn(200, pulse_data)
+
+    @api_wrap("write")
+    async def api_space_whisper_dismiss_post(request: Request, who: Principal) -> Response:
+        if who.kind != "owner" or who.via == "viewer" or not viewer.writes_allowed():
+            return json_fn(403, {"ok": False, "error": "read_only", "detail": "只有本人能收起台面提醒"})
+        b = await body_fn(request)
+        b = b if isinstance(b, dict) else {}
+        keys = b.get("keys") if isinstance(b.get("keys"), list) else str(b.get("key") or "")
+        expires_at = b.get("expires_at") if isinstance(b.get("expires_at"), str) else None
+        try:
+            async with state.pool.acquire() as conn:
+                out = await dismiss_desk_whisper(
+                    conn, state.sealer, keys=keys, expires_at=expires_at, actor=who.actor,
+                )
+        except ValueError as exc:
+            return json_fn(400, {"ok": False, "error": "invalid", "detail": str(exc)})
+        return json_fn(200, out)
 
     @api_wrap("write")
     async def api_space_schedule_undo_post(request: Request, who: Principal) -> Response:
@@ -2782,41 +3009,22 @@ def build_routes(
     @api_wrap("read")
     async def api_space_stream(request: Request, who: Principal) -> Response:
         once = request.query_params.get("once") in ("1", "true", "yes")
-        since_raw = request.query_params.get("since") or request.headers.get("last-event-id") or "0"
-        since_id = int(since_raw) if str(since_raw).isdigit() else 0
+        since_raw = (request.query_params.get("since") or request.headers.get("last-event-id") or "").strip()
 
-        async def gen():
+        async def _load_desk_patch() -> dict[str, Any]:
             async with state.pool.acquire() as conn:
-                initial = await get_desk_snapshot(conn, state.sealer, today_d=today_fn())
-            yield streams.format_sse(
-                "desk_patch",
-                desk_patch_payload(initial),
-            )
-            if since_id > 0:
-                for ev in streams.recent_space_events(since_id=since_id):
-                    yield streams.format_sse(ev["event"], ev["data"], event_id=ev["id"])
-            if once:
-                return
-            # 停服务时要自己收尾（2026-11-15 回归）：原来这里一等 15 秒、不看服务在不在停，
-            # 每个开着的新空间页面都把部署重启拖满 10 秒宽限期，期间公网 502。照 /api/events/stream 的做法半秒看一次。
-            loop = asyncio.get_running_loop()
-            async with streams.subscribe_space_events() as q:
-                last_sent = loop.time()
-                while not _hc.server_stopping():
-                    if await request.is_disconnected():
-                        break
-                    try:
-                        ev = await asyncio.wait_for(q.get(), timeout=_hc.STOP_POLL)
-                    except asyncio.TimeoutError:
-                        if loop.time() - last_sent >= SPACE_STREAM_PING:
-                            last_sent = loop.time()
-                            yield ": keepalive\n\n"
-                        continue
-                    last_sent = loop.time()
-                    yield streams.format_sse(ev["event"], ev["data"], event_id=ev["id"])
+                return desk_patch_payload(await get_desk_snapshot(conn, state.sealer, today_d=today_fn()))
 
         return StreamingResponse(
-            gen(),
+            streams.iter_space_sse(
+                snapshot_fn=_load_desk_patch,
+                since_raw=since_raw,
+                once=once,
+                is_disconnected=request.is_disconnected,
+                server_stopping=_hc.server_stopping,
+                stop_poll=_hc.STOP_POLL,
+                ping_interval=SPACE_STREAM_PING,
+            ),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -2832,7 +3040,15 @@ def build_routes(
         b = b if isinstance(b, dict) else {}
         try:
             async with state.pool.acquire() as conn:
-                snap = await mark_card(conn, state.sealer, card_id=str(b.get("card_id") or ""), verdict=str(b.get("verdict") or ""), today_d=today_fn())
+                expected = None
+                if "expected_version" in b or "expected_updated_at" in b:
+                    version, stamp = b.get("expected_version"), b.get("expected_updated_at")
+                    if type(version) is not int or "expected_updated_at" not in b or not isinstance(stamp, (str, type(None))):
+                        raise ValueError("台面版本信息不完整，请刷新后再试。")
+                    expected = (version, stamp)
+                snap = await mark_card(conn, state.sealer, card_id=str(b.get("card_id") or ""),
+                                       verdict=str(b.get("verdict") or ""), today_d=today_fn(), expected=expected,
+                                       expected_mark_token=b.get("expected_mark_token"))
         except ValueError as exc:
             return json_fn(409, {"ok": False, "detail": str(exc)})
         return json_fn(200, snap)
@@ -2882,6 +3098,7 @@ def build_routes(
         Route("/api/space/wishes", api_space_wishes_get, methods=["GET"]),
         Route("/api/space/wishes", api_space_wishes_post, methods=["POST"]),
         Route("/api/space/companion_pulse", api_space_companion_pulse_get, methods=["GET"]),
+        Route("/api/space/whisper/dismiss", api_space_whisper_dismiss_post, methods=["POST"]),
         Route("/api/space/schedule/undo", api_space_schedule_undo_post, methods=["POST"]),
         Route("/api/space/stream", api_space_stream, methods=["GET"]),
     ]

@@ -1,4 +1,4 @@
-"""助手挂念（concerns）与 agent_host_15 双端容灾状态测试（Wave I 对齐单主脑架构）。"""
+"""虹夏挂念（concerns）与 WSL 双端容灾状态测试（Wave I 对齐单主脑架构）。"""
 
 from __future__ import annotations
 
@@ -97,3 +97,45 @@ async def test_schedule_retires_heavy_evening_when_heart_disabled(pool, clean, s
     ran = await butler_schedule.tick(brain, sat_night)
     assert [j for j, _, _ in ran] == []
     await brain.nenrin.aclose()
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_wsl_status_uses_bridge_heartbeat_and_ops_exposes_sources_down(pool, clean, settings):
+    """回归（2026-12-04 #11-6 & #13-3）：
+    1. WSL 桥心跳在线但空闲 >18h 无 butler_runs / events 时，heart.wsl_status 不得误判 wsl_unreachable；
+       桥心跳超时断连后如实标 stale=True、reason='wsl_unreachable'。
+    2. /api/butler/ops 返回超期采集源 sources_down（如 wallet 停报 96 小时），供机器页『运行与维护』展示。"""
+    from datetime import timezone
+    async with pool.acquire() as c:
+        await c.execute(
+            """INSERT INTO nijika_bridge_state(id, host, last_seen_at)
+               VALUES (1, 'wsl-niji', now())
+               ON CONFLICT (id) DO UPDATE SET host='wsl-niji', last_seen_at=now()"""
+        )
+        st_online = await heart.wsl_status(c, NOON)
+        assert st_online["online"] is True
+        assert st_online["stale"] is False and st_online["active"] is False and st_online["reason"] == "standby"
+
+        await c.execute("UPDATE nijika_bridge_state SET last_seen_at = now() - interval '5 minutes' WHERE id = 1")
+        st_offline = await heart.wsl_status(c, NOON)
+        assert st_offline["online"] is False
+        assert st_offline["stale"] is True and st_offline["active"] is True and st_offline["reason"] == "wsl_unreachable"
+
+        # 构造 wallet 采集源 96 小时未上报且期望周期 86400s
+        old_ts = datetime.now(timezone.utc) - timedelta(hours=96)
+        await c.execute(
+            "INSERT INTO settings(key, value, updated_by) VALUES ('source.expect.wallet', '86400', 'owner') "
+            "ON CONFLICT (key) DO UPDATE SET value='86400'"
+        )
+        await c.execute(
+            "INSERT INTO events(source, kind, hash, received_at, occurred_at, actor, title, payload, urgency) "
+            "VALUES ('wallet', 'tx', 'w96', $1, $1, 'iphone', '', '{}', 'quiet')",
+            old_ts,
+        )
+
+    with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True})), client=("127.0.0.1", 5000)) as tc:
+        ops = tc.get("/api/butler/ops").json()
+        down = {item["source"]: item for item in ops.get("sources_down", [])}
+        assert "wallet" in down
+        assert down["wallet"]["label"] == "Apple Pay 流水"
+        assert 95 <= down["wallet"]["hours"] <= 97

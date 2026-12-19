@@ -220,3 +220,25 @@ test('renders bilingual translation sub-lines cleanly when provided', async () =
   assert.equal(view.scroller.children[1].textContent, '♪');
   view.dispose();
 });
+
+test('skips blank LRC separator rows so mini player never renders ghost ♪ with duplicated translations', async () => {
+  const view = createLyricsView({
+    fetchLyrics: async () => ({
+      synced: true,
+      lines: [
+        { t: 1000, text: '夜明けの月が靄の中', sub: '黎明的月光朦朦胧胧' },
+        { t: 4800, text: '', sub: '凛冬的寒风让人怀念' },
+        { t: 5000, text: '真冬の風が懐かしく', sub: '凛冬的寒风让人怀念' },
+        { t: 9000, text: '   ' },
+      ],
+    }),
+    getPosition: () => 5.2,
+    reducedMotion: () => true,
+  });
+  await view.load({ id: 'so-gap-sub' });
+  assert.equal(view.scroller.children.length, 2);
+  assert.equal(view.scroller.children[0].children[0].textContent, '夜明けの月が靄の中');
+  assert.equal(view.scroller.children[1].children[0].textContent, '真冬の風が懐かしく');
+  assert.equal(view.scroller.children[1].classList.contains('is-current'), true);
+  view.dispose();
+});

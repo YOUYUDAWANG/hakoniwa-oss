@@ -65,7 +65,7 @@ const TYPES = {
 };
 
 const song = {
-  id: 's1', title: '青春コンプレックス', artist: '示例乐队', album: '青春コンプレックス',
+  id: 's1', title: '青春コンプレックス', artist: '結束バンド', album: '青春コンプレックス',
   duration: 210, starred: false, by: 'user',
 };
 
@@ -97,8 +97,8 @@ const API = {
   '/api/subscriptions': [],
   '/api/music': {
     now: song, queue: [song], recent: [song], liked: [song],
-    albums: [{ id: 'a1', name: '青春コンプレックス', artist: '示例乐队', song_count: 1 }],
-    playlists: [], artists: [{ id: 'ar1', name: '示例乐队', song_count: 1 }],
+    albums: [{ id: 'a1', name: '青春コンプレックス', artist: '結束バンド', song_count: 1 }],
+    playlists: [], artists: [{ id: 'ar1', name: '結束バンド', song_count: 1 }],
     brought: [], status: { ok: true },
   },
   '/api/music/autocontinue': { on: false },
@@ -322,12 +322,12 @@ try {
   });
 
   await blur();
-  await page.keyboard.press('5');
+  await page.keyboard.press('8');
   await wait(400);
   s = await snap();
   record({
-    scene: '台面', key: '5', expect: '进入复盘', actual: `posture=${s.posture}`,
-    ok: s.posture === 'review', evidence: 'keyboard.press 5',
+    scene: '台面', key: '8', expect: '进入复盘', actual: `posture=${s.posture}`,
+    ok: s.posture === 'review', evidence: 'keyboard.press 8',
   });
 
   await goTab('desk');
@@ -340,7 +340,7 @@ try {
     ok: s.posture === 'review', evidence: 'keyboard.press r / global.review_quick',
   });
 
-  // —— 左右键切姿态（非听歌/看图）——
+  // —— 左右键切姿态 ——
   await goTab('desk');
   await blur();
   await page.keyboard.press('ArrowRight');
@@ -348,29 +348,29 @@ try {
   s = await snap();
   record({
     scene: '台面', key: '→', expect: '切到听歌（顶栏下一项）', actual: `posture=${s.posture}`,
-    ok: s.posture === 'music', evidence: ' 左右切页',
+    ok: s.posture === 'music', evidence: 'ref 左右切页',
   });
 
-  // —— 听歌：左右应 seek，不切页 ——
+  // —— 听歌：默认左右键切姿态 ——
   await goTab('music');
   await blur();
-  const beforeMusic = (await snap()).posture;
   await page.keyboard.press('ArrowLeft');
   await wait(250);
   s = await snap();
   record({
-    scene: '听歌', key: '←', expect: '退 5 秒且仍在听歌（不切姿态）', actual: `posture=${s.posture}`,
-    ok: s.posture === 'music' && s.posture === beforeMusic, evidence: ' seek',
+    scene: '听歌', key: '←', expect: '回台面（顶栏上一项）', actual: `posture=${s.posture}`,
+    ok: s.posture === 'desk', evidence: '默认左右键切页',
   });
 
   // —— 听歌：/ 搜歌，不进底册 ——
+  await goTab('music');
   await blur();
   await page.keyboard.press('/');
   await wait(600);
   s = await snap();
   record({
     scene: '听歌', key: '/', expect: '曲库搜歌（本页速查）；不打开底册', actual: `mode=${s.mode}, musicSearchFocused=${s.musicSearchFocused}, cellar=${s.cellar}`,
-    ok: s.mode === 'library' && s.musicSearchFocused && !s.cellar, evidence: ' / 搜歌；# 分流底册',
+    ok: s.mode === 'library' && s.musicSearchFocused && !s.cellar, evidence: 'ref / 搜歌；# 分流底册',
   });
   await page.screenshot({ path: path.join(SHOTS, 'music-slash-search.png') });
 
@@ -412,7 +412,7 @@ try {
   const loaded = await page.evaluate(async () => {
     const mod = await import('/static/views/os-music.js');
     await mod.musicPlayer.play([{
-      id: 's1', title: '青春コンプレックス', artist: '示例乐队', album: '青春コンプレックス', duration: 3,
+      id: 's1', title: '青春コンプレックス', artist: '結束バンド', album: '青春コンプレックス', duration: 3,
     }], 0);
     // 等引擎吃到 playing / paused / blocked（autoplay 策略）
     for (let i = 0; i < 40; i += 1) {
@@ -444,7 +444,7 @@ try {
   const flippedBack = midPlay && afterPlay && midPlay !== afterPlay;
   record({
     scene: '听歌', key: '空格×2', expect: '有曲时播放↔暂停真翻转，仍在听歌', actual: `${beforePlay||'∅'}→${midPlay||'∅'}→${afterPlay||'∅'}, posture=${(await snap()).posture}, engine=${loaded.status}`,
-    ok: (await snap()).posture === 'music' && flipped && flippedBack, evidence: ' 真音频',
+    ok: (await snap()).posture === 'music' && flipped && flippedBack, evidence: 'ref 真音频',
   });
 
   // —— ⌘K 叫出对话栏，页面不跳 ——
@@ -455,7 +455,7 @@ try {
   s = await snap();
   record({
     scene: '听歌', key: '⌘K', expect: '叫出对话栏且仍在听歌', actual: `chat=${s.chat}, posture=${s.posture}, focus=${s.focusTag}`,
-    ok: s.chat && s.posture === 'music', evidence: ' 叫出对话栏页面不跳',
+    ok: s.chat && s.posture === 'music', evidence: 'ref 叫出对话栏页面不跳',
   });
   record({
     scene: '听歌·对话栏', key: '呼出后焦点', expect: '输入框获得焦点', actual: `focus=${s.focusTag}`,
@@ -475,7 +475,7 @@ try {
   s = await snap();
   record({
     scene: '对话栏打字', key: '2', expect: '不切到听歌，留在输入', actual: `posture=${s.posture}, chat=${s.chat}`,
-    ok: s.posture === 'music' && s.chat, evidence: ' 打字让路',
+    ok: s.posture === 'music' && s.chat, evidence: 'ref 打字让路',
   });
 
   // —— Esc：回答中应停答（夹具发一句）——
@@ -539,7 +539,7 @@ try {
   s = await snap();
   record({
     scene: '看图', key: '/', expect: '打开 Spotlight 搜图，不切页、不开底册（优先本页）', actual: `spot=${s.spot}, cellar=${s.cellar}, posture=${s.posture}`,
-    ok: s.posture === 'gallery' && (s.spot || !s.cellar), evidence: ' Spotlight',
+    ok: s.posture === 'gallery' && (s.spot || !s.cellar), evidence: 'ref Spotlight',
   });
   // 更严：应开 spot
   if (!s.spot) {
@@ -550,24 +550,26 @@ try {
   await wait(200);
   await blur();   // Spotlight 关掉后必须失焦，否则方向键被当成「还在搜框打字」
 
-  // 方向键网格选框
-  await page.keyboard.press('ArrowRight');
-  await wait(250);
-  s = await snap();
-  record({
-    scene: '看图网格', key: '→', expect: '移动选框，不切姿态', actual: `posture=${s.posture}, sel=${s.sel}`,
-    ok: s.posture === 'gallery' && s.sel, evidence: ' ',
-  });
-
+  // 2026-12-03：网格里左右键切普通菜单，不再截走；上下键仍可移动选框。
   await page.keyboard.press('ArrowDown');
   await wait(200);
   s = await snap();
   record({
     scene: '看图网格', key: '↓', expect: '仍在看图且有选框', actual: `posture=${s.posture}, sel=${s.sel}`,
-    ok: s.posture === 'gallery' && s.sel, evidence: '',
+    ok: s.posture === 'gallery' && s.sel, evidence: 'ref',
   });
 
-  // 空格：按住 >280ms 预览，松开回网格（ Quick Look）
+  await page.keyboard.press('ArrowRight');
+  await wait(250);
+  s = await snap();
+  record({
+    scene: '看图网格', key: '→', expect: '切到放映厅（不捕获左右键）', actual: `posture=${s.posture}`,
+    ok: s.posture === 'cinema', evidence: '2026-12-03 左右键畅通切菜单',
+  });
+  await page.keyboard.press('ArrowLeft');
+  await wait(250);
+
+  // 空格：按住 >280ms 预览，松开回网格（ref Quick Look）
   await blur();
   await page.keyboard.down(' ');
   await wait(400);
@@ -575,14 +577,14 @@ try {
   const holdOpen = s.viewerOpen;
   record({
     scene: '看图网格', key: '空格按住', expect: '打开大图预览', actual: `viewerOpen=${s.viewerOpen}`,
-    ok: s.viewerOpen, evidence: ' hold',
+    ok: s.viewerOpen, evidence: 'ref hold',
   });
   await page.keyboard.up(' ');
   await wait(250);
   s = await snap();
   record({
     scene: '看图网格', key: '空格松开', expect: '按住超过 280ms 后松开回网格', actual: `viewerOpen=${s.viewerOpen}, heldOpen=${holdOpen}`,
-    ok: holdOpen && !s.viewerOpen && s.posture === 'gallery', evidence: ' release',
+    ok: holdOpen && !s.viewerOpen && s.posture === 'gallery', evidence: 'ref release',
   });
   await page.screenshot({ path: path.join(SHOTS, 'gallery-space-preview.png') });
 
@@ -595,7 +597,7 @@ try {
   s = await snap();
   record({
     scene: '看图网格', key: '空格点按', expect: '短按打开并留在大图', actual: `viewerOpen=${s.viewerOpen}`,
-    ok: s.viewerOpen, evidence: ' tap stays',
+    ok: s.viewerOpen, evidence: 'ref tap stays',
   });
 
   // 大图时 r 应相关图，不应切到复盘
@@ -612,7 +614,7 @@ try {
     s = await snap();
     record({
       scene: '看图大图', key: 'Esc', expect: '回到网格，不离开看图页', actual: `posture=${s.posture}, viewerOpen=${s.viewerOpen}`,
-      ok: s.posture === 'gallery' && !s.viewerOpen, evidence: ' 能回到原视图',
+      ok: s.posture === 'gallery' && !s.viewerOpen, evidence: 'ref 能回到原视图',
     });
   } else {
     record({
@@ -629,7 +631,7 @@ try {
   s = await snap();
   record({
     scene: '看图网格', key: '⌘-', expect: '列数变多（疏→密，同捏合缩小）', actual: `cols ${colsBefore}→${s.galCols}`,
-    ok: s.posture === 'gallery' && s.galCols > colsBefore, evidence: ' pinch/⌘±',
+    ok: s.posture === 'gallery' && s.galCols > colsBefore, evidence: 'ref pinch/⌘±',
   });
   // ctrl+wheel 捏合
   const colsMid = s.galCols;
@@ -646,7 +648,7 @@ try {
   s = await snap();
   record({
     scene: '看图网格', key: 'ctrl+wheel 捏合', expect: '列数再变（触控板捏合通路）', actual: `cols ${colsMid}→${s.galCols}`,
-    ok: s.posture === 'gallery' && s.galCols !== colsMid, evidence: ' pinchAcc',
+    ok: s.posture === 'gallery' && s.galCols !== colsMid, evidence: 'ref pinchAcc',
   });
 
   // 网格上按 r：也不应跳复盘（若无选中相关动作）
@@ -683,7 +685,7 @@ try {
   record({
     scene: '快捷键设置', key: '注册表', expect: '有「本页搜索」=/ 与「搜索」=⌘/', actual: `本页搜索=${pageChord || '∅'}, 搜索=${cellarChord || '∅'}, 说明用新名字=${/本页搜索/.test(panel.lead) && !/速查|底册/.test(panel.lead)}`,
     ok: hasCellar && (hasPageSearch || pageChord === '/') && (cellarChord.includes('⌘') || cellarChord.includes('Ctrl'))
-      && /本页搜索/.test(panel.lead) && !/速查|底册/.test(panel.lead), evidence: '',
+      && /本页搜索/.test(panel.lead) && !/速查|底册/.test(panel.lead), evidence: 'ref',
   });
   await page.screenshot({ path: path.join(SHOTS, 'shortcuts-panel.png') });
   await page.keyboard.press('Escape');
@@ -705,8 +707,8 @@ try {
     await wait(300);
     s = await snap();
     record({
-      scene: '放映厅·未开播', key: '→', expect: '与其它页一致：切顶栏下一姿态（）', actual: `posture=${s.posture}`,
-      ok: s.posture !== 'cinema', evidence: 'player 未开时 cinema.key 返回 false，壳切页',
+      scene: '放映厅·未开播', key: '→', expect: '切到机器', actual: `posture=${s.posture}`,
+      ok: s.posture === 'fleet', evidence: '按当前姿态顺序切页',
     });
 
     await goTab('cinema');
@@ -720,10 +722,10 @@ try {
     s = await snap();
     record({
       scene: '放映厅·开播', key: '进入播放器', expect: '播放器 open', actual: `cinemaOpen=${s.cinemaOpen}, play=${s.cinemaPlayLabel||'∅'}`,
-      ok: s.cinemaOpen, evidence: '',
+      ok: s.cinemaOpen, evidence: 'ref',
     });
     if (s.cinemaOpen) {
-      // 空 mp4 会 error→失败面板，toggle 故意不理空格。收起面板并给 video 接可翻转桩，专测键位（）
+      // 空 mp4 会 error→失败面板，toggle 故意不理空格。收起面板并给 video 接可翻转桩，专测键位（ref）
       await page.evaluate(() => {
         const root = document.querySelector('.sp-cin-player');
         const video = root?.querySelector('.sp-cin-video');
@@ -748,8 +750,8 @@ try {
       await wait(250);
       const labelC = (await snap()).cinemaPlayLabel;
       record({
-        scene: '放映厅·开播', key: '空格×2', expect: '播放↔暂停（），焦点在播放键也不被 keyup 抵消', actual: `${labelA||'∅'}→${labelB||'∅'}→${labelC||'∅'}, posture=${(await snap()).posture}`,
-        ok: (await snap()).posture === 'cinema' && labelA === '暂停' && labelB === '播放' && labelC === '暂停', evidence: ' space=play/pause + keyup guard',
+        scene: '放映厅·开播', key: '空格×2', expect: '播放↔暂停（ref），焦点在播放键也不被 keyup 抵消', actual: `${labelA||'∅'}→${labelB||'∅'}→${labelC||'∅'}, posture=${(await snap()).posture}`,
+        ok: (await snap()).posture === 'cinema' && labelA === '暂停' && labelB === '播放' && labelC === '暂停', evidence: 'ref space=play/pause + keyup guard',
       });
       // 开播时数字键不切页
       await blur();
@@ -791,7 +793,7 @@ try {
   s = await snap();
   record({
     scene: '对话栏 IME', key: '2（isComposing）', expect: '组字时不切到听歌', actual: `posture ${imeBlocked.before}→${s.posture}, chat=${s.chat}`,
-    ok: s.posture === 'desk' && s.chat, evidence: ' IME yield',
+    ok: s.posture === 'desk' && s.chat, evidence: 'ref IME yield',
   });
   await page.keyboard.press('Escape');
   await wait(200);

@@ -2,7 +2,8 @@
 
 - 曲库这位歌手的歌：Navidrome 参与者表里 role=artist 的，加上主歌手是他的；同一首的几份（单曲、专辑、合集里各一份）归成一条。
 - 网易云、QQ 有歌手作品接口：按名字（含别名）自动找同名的那位，取热门、按时间翻的全部歌和专辑。找错了可以换一位，记在 music_artist_links。
-- 酷我、YouTube Music 没有歌手作品接口：按歌手名搜，留下歌手对得上的（music_match 的判法）。
+- 酷我没有歌手作品接口：按歌手名搜，留下歌手对得上的（music_match 的判法）。
+- YouTube Music：按名字找到同名歌手的频道，取频道里的全部歌曲和上传的视频（翻唱 MV 这类只以视频发的也算）；没登录或没找到同名频道时退回按名字搜。
 - 合成：同一首只出一条（music_match），曲库有的用曲库那首（他的播放次数、红心）；网上那首在曲库里挂在别的歌手名下
   （罗马字、别名）的也认作曲库已有。每条带 sources：哪几家有这首，_variants：各家的那一份，可以切着放。
 - 专辑：各家和曲库的按专辑名对上，对上的用曲库那张（带上网上的发行日期和类型），网上之间也并。
@@ -22,7 +23,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import music, music_match, music_online, music_recs
+from . import http_core, music, music_match, music_online, music_recs, music_title_clean, viewer
 
 SOURCES = ("netease", "qq", "kuwo", "youtube")
 CATALOG = ("netease", "qq")          # 有歌手作品接口的两家
@@ -36,7 +37,7 @@ RELINK_DAYS = 7                      # 自动没找到的，过几天再找一�
 _ONLINE_CAP = 128
 _ONLINE: OrderedDict[tuple[str, ...], tuple[float, float, dict[str, Any]]] = OrderedDict()
 
-# 轻护栏（workstation_3 网关已放宽并发）：防瞬间突刺，不再人为把首屏拖死。每个事件循环一份（测试里会换循环）。
+# 轻护栏（Mac mini 网关已放宽并发）：防瞬间突刺，不再人为把首屏拖死。每个事件循环一份（测试里会换循环）。
 CATALOG_GATE = (8, 0.08)
 SEARCH_GATE = (4, 0.15)
 _GATES: dict[tuple[int, str], "_Gate"] = {}
@@ -226,8 +227,13 @@ def _item(s: dict[str, Any]) -> music_match.Item:
 
 
 def _neg_date(d: str) -> str:
-    """新的排前面：日期里的数字换成 9-x，字符串升序就是日期降序；没日期的排最后。"""
-    return "".join(str(9 - int(ch)) if ch.isdigit() else ch for ch in d) if d else "~"
+    """新的排前面：日期里的 ASCII 数字换成 9-x，字符串升序就是日期降序；没日期的排最后。"""
+    return "".join(str(9 - int(ch)) if "0" <= ch <= "9" else ch for ch in d) if d else "~"
+
+
+def _form(s: dict[str, Any]) -> str:
+    """这一份是哪种演绎（翻唱、现场、MV、普通发行）：网上的在取回时就判好了，曲库的看歌名。"""
+    return str(s.get("form") or music_title_clean.work_form(s.get("title")))
 
 
 def _entry(group: list[music_match.Item]) -> dict[str, Any]:
@@ -251,10 +257,22 @@ def _entry(group: list[music_match.Item]) -> dict[str, Any]:
             seen.add(sid)
             songs.append(s)
     lib = sorted((s for s in songs if not _is_online(s)),
-                 key=lambda s: (bool(s.get("starred")), int(s.get("playCount") or 0), -len(str(s.get("title") or ""))), reverse=True)
-    onl = [s for s in songs if _is_online(s)]
+                 key=lambda s: (not music_match.is_karaoke_or_inst(s.get("title"), s.get("artist"), s.get("album")),
+                                bool(s.get("starred")), int(s.get("playCount") or 0), -len(str(s.get("title") or ""))), reverse=True)
+    onl = sorted((s for s in songs if _is_online(s)),
+                 key=lambda s: not music_match.is_karaoke_or_inst(s.get("title"), s.get("artist"), s.get("album")), reverse=True)
     head = dict((lib or onl)[0])
+    if lib:
+        onl_cov = next((s.get("onlineCover") or s.get("coverArt") for s in [*lib, *onl] if str(s.get("onlineCover") or s.get("coverArt") or "").startswith("online:")), "")
+        if onl_cov:
+            head["onlineCover"] = str(onl_cov)
+        if not head.get("albumId"):
+            onl_alb = next((s.get("onlineAlbumId") for s in [*lib, *onl] if s.get("onlineAlbumId")), "")
+            if onl_alb:
+                head["onlineAlbumId"] = str(onl_alb)
     year = next((s.get("year") for s in lib if s.get("year")), None)
+    # 看这一组里的每一份（去重前）：曲库那首和顶替它的网上那份编号一样，去重会丢掉带演绎类型的那份
+    forms = list(dict.fromkeys(_form(s) for s in rows))
     sources = list(dict.fromkeys([*(["local"] if lib else []), *provs]))
     for k in ("_hot", "_hot_src", "_hot_score"):
         head.pop(k, None)
@@ -271,7 +289,9 @@ def _entry(group: list[music_match.Item]) -> dict[str, Any]:
         "releaseDate": dates[0] if dates else (str(year) if year else ""),
         "inLibrary": bool(lib),
         "sources": sources,
-        "_variants": [{k: v for k, v in s.items() if k not in ("_hot", "_hot_src", "_hot_score")} for s in [*lib, *onl]] if len(songs) > 1 else None,
+        "forms": forms,
+        "form": _form(head),
+        "_variants": [{k: v for k, v in s.items() if k not in ("_hot", "_hot_src", "_hot_score")} | {"form": _form(s)} for s in [*lib, *onl]] if len(songs) > 1 else None,
     })
     return head
 
@@ -292,7 +312,10 @@ def merge_songs(library: list[dict[str, Any]], online: dict[str, list[dict[str, 
                 rank = int(t["_hot"])
                 hot_extra = {"_hot": rank, "_hot_src": src, "_hot_score": (rank + 1) / hot_denom}
             if row:
-                s = music_match.public(row) | {"onlineId": t["id"], "onlineProvider": src, "releaseDate": str(t.get("releaseDate") or "")} | hot_extra
+                extra_cov = {"onlineCover": str(t["coverArt"])} if t.get("coverArt") else {}
+                extra_alb = {"onlineAlbumId": str(t["onlineAlbumId"])} if t.get("onlineAlbumId") else {}
+                extra_form = {"form": str(t["form"])} if t.get("form") not in (None, "", "song") else {}   # 曲库那份顶替翻唱/MV 视频时，演绎类型跟着过来
+                s = music_match.public(row) | {"onlineId": t["id"], "onlineProvider": src, "releaseDate": str(t.get("releaseDate") or "")} | extra_cov | extra_alb | hot_extra | extra_form
                 items.append(_item(s))
             else:
                 items.append(_item(t | hot_extra if hot_extra else t))
@@ -463,6 +486,38 @@ async def search_works(oc: music_online.OnlineClient, provider: str, name: str, 
     return works
 
 
+async def ytm_works(oc: music_online.OnlineClient, name: str, *, more_pages: int = 0) -> dict[str, Any]:
+    """YouTube Music 上同名歌手的频道：全部歌曲加上传的视频（翻唱 MV 只以视频发，搜歌搜不到）。
+    没登录、没有同名频道、网关出错时退回按名字搜。"""
+    key = ("youtube", "ch:" + name_key(name))
+    hit = _cached(key)
+    if hit:
+        return hit
+    page: dict[str, Any] = {}
+    try:
+        found = await _paced("catalog", lambda: oc.browse("ytm-artist-find", {"q": name}))
+        pick = pick_online_artist(name, [a for a in (found.get("artists") or []) if isinstance(a, dict)])
+        if pick:
+            page = await _paced("catalog", lambda: oc.browse("ytm-artist-works", {"id": str(pick["id"])}))
+    except music_online.OnlineMusicError:
+        page = {}
+    # YouTube Music 会把同名的别人（Kano、かの、Kanro）并进这位的「歌曲」里：只留歌手栏里有他的
+    tracks = [t for t in page.get("tracks") or []
+              if music_title_clean.is_music_video(t.get("title"), t.get("duration")) and music_match.same_singer(t.get("artist"), name)]
+    if not tracks:
+        return await search_works(oc, "youtube", name, more_pages=more_pages)
+    works = {"songs": tracks, "albums": [], "photo": "", "bio": "", "next_offset": None, "more": False, "partial": False}
+    _keep(key, works)
+    return works
+
+
+async def name_works(oc: music_online.OnlineClient, provider: str, name: str, *, more_pages: int = 0) -> dict[str, Any]:
+    """没有歌手作品接口、只认名字的两家：YouTube Music 走频道，酷我按名字搜。"""
+    if provider == "youtube":
+        return await ytm_works(oc, name, more_pages=more_pages)
+    return await search_works(oc, provider, name, more_pages=more_pages)
+
+
 class LookupFailed(Exception):
     """网关这会儿没答上来（限流、连不上）：不能当成「没有同名的」记下来。"""
 
@@ -487,7 +542,7 @@ async def lookup_online_artist_concurrent(oc: music_online.OnlineClient, name: s
                 return await find_online_artist(oc, prov, name)
             except LookupFailed:
                 return None
-        works = await search_works(oc, prov, name)
+        works = await name_works(oc, prov, name)
         return {"provider": prov, "ref": "", "name": name} if works.get("songs") else None
 
     tasks: dict[str, asyncio.Task[dict[str, Any] | None]] = {p: asyncio.create_task(_one(p)) for p in SOURCES}
@@ -538,26 +593,27 @@ def link_view(provider: str, ref: str, name: str, by: str) -> dict[str, Any]:
 
 # ---------- 接口 ----------
 
-def routes() -> list[Route]:
-    from . import server
-
-    api = server.api
+def routes(music_ctx: Any) -> list[Route]:
+    api = http_core.api
 
     async def artist_page(request: Request, who: Any) -> Response:
         """曲库里的一位歌手：专辑、他唱的歌（同一首几份并成一条）、听了多少次、简介、有没有照片、记下的关联。不打网关，先画出来。"""
         aid = music.check_id(request.path_params["item_id"])
-        conf = await server._music_conf()  # noqa: SLF001
+        conf = await music_ctx._music_conf()  # noqa: SLF001
         if not conf.ready:
-            return server._json(409, {"error": "music_off", "detail": "还没连上音乐库"})
-        idx = await music_online.library_index(server)
-        async with server._music_client(conf) as c:  # noqa: SLF001
+            return http_core._json(409, {"error": "music_off", "detail": "还没连上音乐库"})
+        idx = await music_online.library_index(music_ctx)
+        async with music_ctx._music_client(conf) as c:  # noqa: SLF001
             base = await c.artist(aid)
-            songs, side = await library_songs(c, base, getattr(server.state.settings, "navidrome_db", "") or "", idx)
-        async with server.state.pool.acquire() as conn:
+            songs, side = await library_songs(c, base, getattr(http_core.state.settings, "navidrome_db", "") or "", idx)
+        async with http_core.state.pool.acquire() as conn:
             links = await get_links(conn, aid)
+        if hasattr(music_ctx, "settle_playlist_waits_soon"):
+            owner = music_ctx.music_owner(who) if hasattr(music_ctx, "music_owner") else who.actor
+            music_ctx.settle_playlist_waits_soon(owner)
         entries = merge_songs(songs, {}, None)
         albums = merge_albums(base["albums"], [])
-        return server._json(200, base | {
+        return http_core._json(200, base | {
             "songs": entries,
             "albums": albums,
             "stats": {"songs": len(entries), "inLibrary": len(entries), "plays": sum(e["plays"] for e in entries), "albums": len(albums)},
@@ -577,10 +633,10 @@ def routes() -> list[Route]:
         want = [s for s in str(q.get("sources") or ",".join(SOURCES)).split(",") if s in SOURCES] or list(SOURCES)
         deep = q.get("deep") != "0"
         more_pages = MORE_STEP_PAGES if q.get("more") == "1" else 0
-        oc = await music_online._online_for_server(server)  # noqa: SLF001
+        oc = await music_online._online_for_server(music_ctx)  # noqa: SLF001
         if oc is None:
-            return server._json(200, {"available": False, "links": {}, "songs": [], "albums": []})
-        idx = await music_online.library_index(server)
+            return http_core._json(200, {"available": False, "links": {}, "songs": [], "albums": []})
+        idx = await music_online.library_index(music_ctx)
         lib_songs: list[dict[str, Any]] = []
         lib_albums: list[dict[str, Any]] = []
         refs: dict[str, tuple[str, str, str]] = {}           # provider → (ref, 网上的名字, 谁定的)
@@ -588,12 +644,12 @@ def routes() -> list[Route]:
             refs[given_p] = (given_ref, name, "page")
         if lib_id:
             lib_id = music.check_id(lib_id)
-            conf = await server._music_conf()  # noqa: SLF001
+            conf = await music_ctx._music_conf()  # noqa: SLF001
             if not conf.ready:
-                return server._json(409, {"error": "music_off", "detail": "还没连上音乐库"})
-            async with server._music_client(conf) as c:  # noqa: SLF001
+                return http_core._json(409, {"error": "music_off", "detail": "还没连上音乐库"})
+            async with music_ctx._music_client(conf) as c:  # noqa: SLF001
                 base = await c.artist(lib_id)
-                lib_songs, _ = await library_songs(c, base, getattr(server.state.settings, "navidrome_db", "") or "", idx)
+                lib_songs, _ = await library_songs(c, base, getattr(http_core.state.settings, "navidrome_db", "") or "", idx)
             lib_albums = base["albums"]
             name = str(base["artist"].get("name") or "") or name
         async with oc:
@@ -604,7 +660,7 @@ def routes() -> list[Route]:
                     return prov, None, False
 
             if lib_id:
-                async with server.state.pool.acquire() as conn:
+                async with http_core.state.pool.acquire() as conn:
                     saved = await get_links(conn, lib_id)
                 to_find: list[str] = []
                 for prov in CATALOG:
@@ -620,8 +676,8 @@ def routes() -> list[Route]:
                     # 先释放 PG 连接再并发发外网查关联，拿到结果后再短借连接落库
                     probed = await asyncio.gather(*(_probe_catalog(p) for p in to_find))
                     to_save = [(p, found) for p, found, ok in probed if ok]
-                    if to_save:
-                        async with server.state.pool.acquire() as conn:
+                    if to_save and viewer.writes_allowed():
+                        async with http_core.state.pool.acquire() as conn:
                             for prov, found in to_save:
                                 await save_link(conn, lib_id, name, prov, found["ref"] if found else "", found["name"] if found else "", "auto")
                     for prov, found in to_save:
@@ -634,7 +690,7 @@ def routes() -> list[Route]:
                         if found:
                             refs[prov] = (found["ref"], found["name"], "auto")
             jobs = {prov: catalog_works(oc, prov, refs[prov][0], deep, more_pages=more_pages) for prov in CATALOG if prov in want and prov in refs}
-            jobs |= {prov: search_works(oc, prov, name, more_pages=more_pages) for prov in SOURCES if prov not in CATALOG and prov in want and name}
+            jobs |= {prov: name_works(oc, prov, name, more_pages=more_pages) for prov in SOURCES if prov not in CATALOG and prov in want and name}
             got = dict(zip(jobs, await asyncio.gather(*jobs.values())))
         songs = merge_songs(lib_songs, {p: w["songs"] for p, w in got.items()}, idx)
         albums = merge_albums(lib_albums, [a for p in CATALOG for a in (got.get(p) or {}).get("albums", [])])
@@ -642,7 +698,7 @@ def routes() -> list[Route]:
         latest = max(dated, key=lambda a: str(a["releaseDate"]), default=None)
         photo = next((got[p]["photo"] for p in CATALOG if p in got and got[p]["photo"]), "")
         bio = next((got[p]["bio"] for p in CATALOG if p in got and got[p]["bio"]), "")
-        return server._json(200, {
+        return http_core._json(200, {
             "available": True,
             "name": name,
             "links": {p: link_view(p, *refs[p]) for p in refs},
@@ -661,23 +717,23 @@ def routes() -> list[Route]:
     async def artist_link(request: Request, who: Any) -> Response:
         """换网易云或 QQ 上对应的那位歌手：{library, provider, id, online_name} 指定一位；{library, provider, off: true} 这一家不关联；
         {library, provider, auto: true} 重新自动找。"""
-        b = await server._body(request)  # noqa: SLF001
+        b = await http_core._body(request)  # noqa: SLF001
         lib_id = music.check_id(str(b.get("library") or ""))
         provider = str(b.get("provider") or "").lower()
         if provider not in CATALOG:
             raise ValueError("只能关联网易云或 QQ 音乐上的歌手")
         name = str(b.get("name") or "")[:200]
-        async with server.state.pool.acquire() as conn:
+        async with http_core.state.pool.acquire() as conn:
             prev = await conn.fetchrow("SELECT ref FROM music_artist_links WHERE library_id=$1 AND provider=$2", lib_id, provider)
             old_ref = str(prev["ref"]) if prev and prev["ref"] else ""
             if b.get("auto"):
                 await conn.execute("DELETE FROM music_artist_links WHERE library_id=$1 AND provider=$2", lib_id, provider)
                 invalidate_online_cache(provider, old_ref)
-                return server._json(200, {"ok": True, "link": None})
+                return http_core._json(200, {"ok": True, "link": None})
             if b.get("off"):
                 await save_link(conn, lib_id, name, provider, "", "", "user")
                 invalidate_online_cache(provider, old_ref)
-                return server._json(200, {"ok": True, "link": None})
+                return http_core._json(200, {"ok": True, "link": None})
             ref = str(b.get("id") or "").strip().removeprefix("qq:")
             if not ref or len(ref) > 64:
                 raise ValueError("要选一位歌手")
@@ -685,7 +741,7 @@ def routes() -> list[Route]:
             await save_link(conn, lib_id, name, provider, ref, online_name, "user")
             invalidate_online_cache(provider, old_ref)
             invalidate_online_cache(provider, ref)
-            return server._json(200, {"ok": True, "link": link_view(provider, ref, online_name, "user")})
+            return http_core._json(200, {"ok": True, "link": link_view(provider, ref, online_name, "user")})
 
     async def artist_lookup(request: Request, who: Any) -> Response:
         """按名字找一位歌手：曲库里有就给曲库的编号，没有再找网易云、QQ 上同名的，还找不到就查酷我与 YouTube Music，不让纯 YT/酷我歌手成死胡同。"""
@@ -693,22 +749,22 @@ def routes() -> list[Route]:
         if not name:
             raise ValueError("要给歌手名字")
         want = name_key(name)
-        conf = await server._music_conf()  # noqa: SLF001
+        conf = await music_ctx._music_conf()  # noqa: SLF001
         if conf.ready:
-            async with server._music_client(conf) as c:  # noqa: SLF001
+            async with music_ctx._music_client(conf) as c:  # noqa: SLF001
                 try:
                     found = (await c.search(name)).get("artists") or []
                 except music.MusicError:
                     found = []
             hit = next((a for a in found if name_key(a.get("name")) == want), None)
             if hit:
-                return server._json(200, {"library": {"id": hit["id"], "name": hit.get("name") or name}, "online": None})
-        oc = await music_online._online_for_server(server)  # noqa: SLF001
+                return http_core._json(200, {"library": {"id": hit["id"], "name": hit.get("name") or name}, "online": None})
+        oc = await music_online._online_for_server(music_ctx)  # noqa: SLF001
         online = None
         if oc is not None:
             async with oc:
                 online = await lookup_online_artist_concurrent(oc, name)
-        return server._json(200, {"library": None,
+        return http_core._json(200, {"library": None,
                                   "online": {"provider": online["provider"], "id": online["ref"], "name": online["name"]} if online else None})
 
     return [

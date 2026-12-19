@@ -1,5 +1,5 @@
 """各领域的明细：一份声明（COLLECTIONS）生成增删改查、校验、加密、网页表单和 MCP 工具。
-现在有目标、人、经历、健康四个领域；钱 2026-11-06 需求说明数据不好拿，先不做，以后照这里的写法加一组声明就行。
+现在有目标、人、经历、健康四个领域；钱 2026-11-06 预期数据不好拿，先不做，以后照这里的写法加一组声明就行。
 
 - 共享领域（目标、经历的事件）带 read 作用域就能读；封存领域（人、健康、日记）要 sealed。
 - 封存的自由文字列落库前用 seal.py 加密，读出来解密；金额、日期、分类、名字不加密，好统计。
@@ -18,7 +18,7 @@ from typing import Any, Callable
 
 import asyncpg
 
-from . import clock
+from . import clock, search_index
 from .seal import Sealer
 from .views import norm
 
@@ -84,6 +84,7 @@ def normalize_currency(raw: Any, fallback: str = "JPY") -> str:
     fb = str(fallback or "JPY").strip().upper()
     return fb if _ISO_CURRENCY_RE.match(fb) else "JPY"
 SUB_PERIODS = ("week", "month", "quarter", "year")   # 和 manual_subscriptions.period 的约束一致
+SUB_KINDS = ("fixed", "variable", "installment")     # 固定扣款 / 浮动月账单 / 计期分期
 ENGINEERING_PROJECTS = {"hakoniwa", "system", "infrastructure", "ci", "test"}
 TECH_KEYWORDS = ["select ", "update ", "insert ", "alter table", "audit_log", "pytest", "sql", "git "]
 
@@ -139,7 +140,7 @@ COLLECTIONS: dict[str, C] = {c.name: c for c in [
         F("body", "依据与详情", "longtext", sealed=True),
     ), "on_date DESC, id DESC", "title"),
     C("accounts", "账户", "钱", True, (
-        F("name", "账户名", required=True, hint="比如：常用银行账户、电子钱包、公司公户"),
+        F("name", "账户名", required=True, hint="比如：三井住友普通、PayPay、緑華法人口座"),
         F("kind", "类型", "choice", choices=("银行", "信用卡", "电子钱包", "现金", "投资", "公户", "其他")),
         F("owner", "归属", "choice", choices=("个人", "公司")),
         F("currency", "币种", "choice", choices=CURRENCIES),
@@ -170,21 +171,29 @@ COLLECTIONS: dict[str, C] = {c.name: c for c in [
                "看不出是不是代购就问用户，不要猜；不写会按商家和买的东西自动分"),
         F("void_reason", "不计入的原因", hint="退货、取消、全额退了的写上原因，这笔就不算进任何汇总；空着照常算"),
         F("person_id", "相关的人", "ref", ref="people", hint="这笔和谁有关（请客、借还、代购的是谁）"),
-        F("note", "备注", "longtext", sealed=True),
+        F("note", "备注", "longtext", sealed=True,
+          hint="直接给人看的简明备注（如具体商品或支付方式），不写『他亲口说…』『没说哪张卡』等第三人称后台记录腔"),
         F("dup_of", "疑似重复于", "ref", ref="transactions", hint="邮箱收据和账单像是同一笔时自动标上，标了的不计入汇总和预算"),
         F("not_dup", "不是重复", "bool", hint="勾上就取消疑似重复，以后也不再标"),
     ), "on_date DESC, id DESC", "merchant"),
     # 固定订阅：经济页「个人固定订阅」和月度折算读的就是这张表（observatory）。2026-11-15 起进通用集合，
-    # 用户当面说的订阅助手可以直接记（SAID_ADD），能撤销；表名沿用 manual_subscriptions，说 subscriptions、订阅也认（ALIASES）。
+    # 用户当面说的订阅虹夏可以直接记（SAID_ADD），能撤销；表名沿用 manual_subscriptions，说 subscriptions、订阅也认（ALIASES）。
     C("manual_subscriptions", "固定订阅", "钱", True, (
-        F("service", "服务", required=True, hint="比如：Google One、谷歌 20X Ultra、ChatGPT Team"),
-        F("plan", "方案", hint="比如：30 TB（月付）"),
+        F("service", "服务", required=True, hint="比如：房租、So-net 网费、Paidy 分期、谷歌 20X Ultra"),
+        F("plan", "方案", hint="比如：30 TB（月付）、每月 27 日扣款"),
+        F("kind", "形态", "choice", choices=SUB_KINDS, hint="fixed=固定金额，variable=按当期账单浮动（如网费水电），installment=有期分期（如 12/36 期）"),
         F("amount", "每期金额", "number", required=True),
         F("currency", "币种", "choice", required=True, choices=SUB_CURRENCIES),   # 表的默认是 USD，不填就会被当成美元
         F("period", "周期", "choice", choices=SUB_PERIODS),
         F("next_renewal", "下次扣费", "date"),
+        F("anchor_day", "原始扣款日", "int", hint="月/季/年订阅的固定扣款日（1–31），如 31 表示每月月底，过 2 月自动回 31 日"),
+        F("category", "分类", "choice", choices=TX_CATEGORIES, hint="到期入账时的支出分类，如住房、通讯订阅、数码、公司经营"),
+        F("book", "账本", "choice", choices=TX_BOOKS, hint="个人收支 / 代购 / 合伙卡牌 / 自营生意"),
         F("owner", "归属", "choice", choices=("个人", "公司")),
-        F("replaces_key", "覆盖识别项", hint="转手记覆盖邮箱自动识别项时填写的 sub_key"),
+        F("installment_current", "当前第几期", "int", hint="分期专用，如 12 表示下次扣第 12 期"),
+        F("installment_total", "总期数", "int", hint="分期专用，如 36 表示共 36 期，扣满自动停用"),
+        F("mail_billed", "由邮件收据入账", "bool", hint="true 表示每月会来单笔收据邮件并据此入账推进；false 表示房租/银行代扣/分期等无单笔消费收据，到扣款日自动入账推进"),
+        F("replaces_key", "覆盖识别项", hint="覆盖邮箱自动识别项时填写的 sub_key 或前缀"),
         F("note", "备注"),
         F("active", "还在订", "bool"),
     ), "active DESC, next_renewal NULLS LAST, id DESC", "service"),
@@ -196,7 +205,7 @@ COLLECTIONS: dict[str, C] = {c.name: c for c in [
         F("note", "备注", sealed=True),
     ), "owner, currency, category", "category"),
     C("documents", "证件与合同", "经历", True, (
-        F("title", "名称", required=True, hint="比如：身份证件、住房租约、公司注册与税务文件"),
+        F("title", "名称", required=True, hint="比如：在留卡、住房租约、緑華定款与法人税申报"),
         F("kind", "类型", "choice", choices=("证件", "合同", "税务法人", "保险", "发票保修", "其他")),
         F("owner", "归属", "choice", choices=("个人", "公司")),
         F("issued_on", "签发/起始日", "date"),
@@ -206,7 +215,7 @@ COLLECTIONS: dict[str, C] = {c.name: c for c in [
         F("archived", "归档", "bool"),
     ), "archived, expires_on NULLS LAST, id DESC", "title"),
     C("devices", "实体设备", "资源", True, (
-        F("name", "设备名", required=True, hint="比如：MacBook Pro、workstation_3、cloud_server 实例"),
+        F("name", "设备名", required=True, hint="比如：MacBook Pro、Mac mini、OCI 实例"),
         F("kind", "类型", "choice", choices=("电脑", "手机平板", "服务器", "外设显示", "网络存储", "其他")),
         F("model", "型号/规格", hint="比如：M3 Max 64GB、ARM 4C 24GB"),
         F("bought_on", "购入日期", "date"),
@@ -313,9 +322,11 @@ def coerce(f: F, raw: Any) -> Any:
     raise Invalid(f"未知字段类型 {f.type}")
 
 
-def _row(c: C, r: asyncpg.Record, sealer: Sealer) -> dict[str, Any]:
+def _row(c: C, r: asyncpg.Record, sealer: Sealer, *, include_sealed: bool = True) -> dict[str, Any]:
     out: dict[str, Any] = {"id": r["id"]}
     for f in c.fields:
+        if f.sealed and not include_sealed:
+            continue
         v = r[f.name]
         if f.sealed and isinstance(v, str):
             v = sealer.open(v)
@@ -328,12 +339,15 @@ def _row(c: C, r: asyncpg.Record, sealer: Sealer) -> dict[str, Any]:
     out["created_at"], out["updated_at"] = r["created_at"].isoformat(), r["updated_at"].isoformat()
     if c.name == "goals":  # 同步年轮的状态：页面上提示没进年轮的
         out["sync_state"], out["sync_error"] = r["sync_state"], r["sync_error"]
+    if c.name == "promises":
+        # 这条约定是什么时候兑现的。没能填的字段，由 done 从否改成是的那一刻记下；以前就标成做到的旧约定这里是空的（当时没记）。
+        out["completed_at"] = r["completed_at"].isoformat() if r["completed_at"] else None
     return out
 
 
 _GENERIC_PERSON_NAMES = frozenset({
     "他", "她", "它", "我", "你", "您", "对方", "本人", "自己",
-    "女朋友", "男朋友", "前男友", "女友", "男友", "彼氏",
+    "女朋友", "男朋友", "前女友", "前男友", "女友", "男友", "彼女", "彼氏",
     "恋人", "对象", "伴侣", "朋友", "同学", "同事", "老师", "教授", "老板",
     "客户", "买家", "卖家", "陌生人", "未知", "群友", "路人",
 })
@@ -450,7 +464,7 @@ def join_aka(names: Any) -> str:
 
 def aka_has(aka: str | None, name: str) -> bool:
     """这个名字是不是「别名」一栏里的一个（比较时忽略大小写和全半角）。
-    名字里带空白（「示例联系人 太郎」）时，别名一栏里连着的那几段也算对上：空白也是分隔符，不这样就认不出带空格的别名。"""
+    名字里带空白（「佐藤 太郎」）时，别名一栏里连着的那几段也算对上：空白也是分隔符，不这样就认不出带空格的别名。"""
     want = [norm(t) for t in split_aka(name)]
     have = [norm(t) for t in split_aka(aka)]
     n = len(want)
@@ -509,7 +523,12 @@ async def create(conn: asyncpg.Connection, c: C, data: dict[str, Any], sealer: S
         fn(vals, work)
     cols = list(vals) + ["created_by", "source"]
     args = list(vals.values()) + [actor, source]
+    if c.name == "promises" and vals.get("done") is True:
+        cols.append("completed_at")     # 新建时就已经做到了：兑现时刻就是现在
+        args.append(clock.now())
     async with conn.transaction():   # 主表和联动（余额、重复标记、关联人）一起成或一起不成
+        if sealer.ready:
+            await search_index.mark_indexing_tx(conn, c.name)
         try:
             r = await conn.fetchrow(f"INSERT INTO {c.table}({', '.join(cols)}) VALUES ({', '.join(f'${i + 1}' for i in range(len(cols)))}) RETURNING *", *args)
         except asyncpg.ForeignKeyViolationError as exc:
@@ -518,12 +537,15 @@ async def create(conn: asyncpg.Connection, c: C, data: dict[str, Any], sealer: S
             raise Invalid("已经有一条一样的了") from exc
         except asyncpg.IntegrityConstraintViolationError as exc:
             raise Invalid(f"有字段不合规矩：{exc.constraint_name or type(exc).__name__}") from exc
+        if sealer.ready:
+            await search_index.clear_indexing_tx(conn)
         if c.name == "balance_snapshots":
             await _account_balance(conn, r["account_id"], None)
         if c.name == "life_events" and vals.get("people"):
             await link_event_people(conn, r["id"], vals["people"])
         for fn in list(_WRITE_HOOKS.get((c.name, "after_create"), {}).values()):
             await fn(conn, r, data, sealer)
+        await search_index.index_collection_row(conn, c, r, sealer)
     changed(c)
     return _row(c, r, sealer)
 
@@ -532,7 +554,7 @@ async def _account_balance(conn: asyncpg.Connection, account_id: int, old: async
     """账户的当前余额跟着最新一条余额快照走。快照新增、改、删以后都调：
     账户现在的数就是从被改（删）的那条快照来的，按剩下最新的一条重算；没有快照了就不动（可能是手填的）。
     账户手填的日期比所有快照都新的，也不动。"""
-    acc = await conn.fetchrow("SELECT balance, balance_date FROM accounts WHERE id=$1", account_id)
+    acc = await conn.fetchrow("SELECT balance, balance_date FROM accounts WHERE id=$1 FOR UPDATE", account_id)
     if acc is None:
         return
     latest = await conn.fetchrow("SELECT balance, on_date FROM balance_snapshots WHERE account_id=$1 ORDER BY on_date DESC, id DESC LIMIT 1", account_id)
@@ -547,26 +569,52 @@ async def update(conn: asyncpg.Connection, c: C, item_id: int, data: dict[str, A
     vals = _prepare(c, data, sealer, partial=True)
     if not vals:
         raise Invalid("没有要改的")
-    if c.name == "transactions" and vals.get("not_dup"):
-        vals["dup_of"] = None  # 「不是重复」：取消标记
-    if c.name == "transactions" and vals.get("book"):
-        vals["book_by"] = "manual"  # 有人明确定了账本：以后自动分账不再动它（owner 由触发器跟着账本改）
-    sets = ", ".join(f"{k} = ${i + 2}" for i, k in enumerate(vals))
     async with conn.transaction():
         before = await conn.fetchrow(f"SELECT * FROM {c.table} WHERE id=$1 FOR UPDATE", item_id)
         if before is None:
             return None
+        work = dict(data)
+        prep_hooks = list(_WRITE_HOOKS.get((c.name, "prepare_update"), {}).values())
+        if prep_hooks:
+            for fn in prep_hooks:
+                await fn(conn, work, before, sealer)
+            vals = _prepare(c, work, sealer, partial=True)
+        for fn in list(_WRITE_HOOKS.get((c.name, "before_update"), {}).values()):
+            fn(vals, work)
+        if c.name == "transactions" and vals.get("not_dup"):
+            vals["dup_of"] = None  # 「不是重复」：取消标记
+        if c.name == "transactions" and vals.get("book"):
+            vals["book_by"] = "manual"  # 有人明确定了账本：以后自动分账不再动它（owner 由触发器跟着账本改）
+        if c.name == "promises" and "done" in vals:
+            # 兑现时刻只跟着「做到了」从否变成是走：变成做到了就记下现在；改回没做到就清掉。
+            # 本来就是做到的（只改别的字段，或者又传了一遍做到了）原样留着 —— 包括以前没记下时刻的那些，不拿现在去补。
+            was_done, now_done = before["done"] is True, vals["done"] is True
+            if not was_done and now_done:
+                vals["completed_at"] = clock.now()
+            elif was_done and not now_done:
+                vals["completed_at"] = None
+        sets = ", ".join(f"{k} = ${i + 2}" for i, k in enumerate(vals))
         if (c.name == "goals" and before["status"] == "暂停" and before["pause_context"]
                 and vals.get("status") == "进行中" and not actor.startswith("owner:")):
             raise Invalid("目标按本人原话暂停，提起或到期不代表恢复")
         if if_updated_at and before["updated_at"].isoformat() != if_updated_at:
             raise Conflict(f"{c.label} #{item_id} 在你看过之后又被改过（{before['updated_at']:%m-%d %H:%M}），刷新再改")
         await _remember(conn, c, before, "update", actor)
+        if sealer.ready:
+            await search_index.mark_indexing_tx(conn, c.name)
         try:
             r = await conn.fetchrow(f"UPDATE {c.table} SET {sets}, updated_at = now() WHERE id = $1 RETURNING *", item_id, *vals.values())
         except asyncpg.IntegrityConstraintViolationError as exc:
             raise Invalid(f"改不了：{exc.constraint_name or type(exc).__name__}") from exc
+        if sealer.ready:
+            await search_index.clear_indexing_tx(conn)
         if c.name == "balance_snapshots":
+            if r["account_id"] != before["account_id"]:
+                # 跨账户迁移快照时按 account_id 升序统一加锁，消除 AB-BA 死锁
+                await conn.fetch(
+                    "SELECT id FROM accounts WHERE id = ANY($1::bigint[]) ORDER BY id FOR UPDATE",
+                    sorted({before["account_id"], r["account_id"]}),
+                )
             await _account_balance(conn, before["account_id"], before)
             if r["account_id"] != before["account_id"]:
                 await _account_balance(conn, r["account_id"], None)
@@ -578,6 +626,7 @@ async def update(conn: asyncpg.Connection, c: C, item_id: int, data: dict[str, A
                 need_reload = True
         if need_reload:
             r = await conn.fetchrow(f"SELECT * FROM {c.table} WHERE id = $1", item_id)
+        await search_index.index_collection_row(conn, c, r, sealer)
     changed(c)
     return _row(c, r, sealer)
 
@@ -589,7 +638,10 @@ async def delete(conn: asyncpg.Connection, c: C, item_id: int, *, actor: str) ->
         if before is None:
             return False
         await _remember(conn, c, before, "delete", actor)
+        await search_index.mark_indexing_tx(conn, c.name)
         await conn.execute(f"DELETE FROM {c.table} WHERE id = $1", item_id)
+        await search_index.clear_indexing_tx(conn)
+        await search_index.delete_entity(conn, c.name, item_id)
         if c.name == "balance_snapshots":
             await _account_balance(conn, before["account_id"], before)
     changed(c)
@@ -598,39 +650,61 @@ async def delete(conn: asyncpg.Connection, c: C, item_id: int, *, actor: str) ->
 
 async def restore(conn: asyncpg.Connection, c: C, item_id: int, sealer: Sealer) -> dict[str, Any]:
     """把删掉的那一行原样放回去（同一个编号）。挂在它下面的东西（往来、进展）如果当时级联没了，不会一起回来。"""
-    h = await conn.fetchrow("SELECT id, before FROM row_history WHERE tbl=$1 AND row_id=$2 AND op='delete' ORDER BY id DESC LIMIT 1", c.table, item_id)
-    if h is None:
-        raise Invalid(f"{c.label} #{item_id} 没有删除记录，恢复不了")
-    if await conn.fetchval(f"SELECT 1 FROM {c.table} WHERE id=$1", item_id):
-        raise Invalid(f"{c.label} #{item_id} 还在，不用恢复")
     async with conn.transaction():
+        h = await conn.fetchrow("SELECT id, before FROM row_history WHERE tbl=$1 AND row_id=$2 AND op='delete' ORDER BY id DESC LIMIT 1", c.table, item_id)
+        if h is None:
+            raise Invalid(f"{c.label} #{item_id} 没有删除记录，恢复不了")
+        if await conn.fetchval(f"SELECT 1 FROM {c.table} WHERE id=$1", item_id):
+            raise Invalid(f"{c.label} #{item_id} 还在，不用恢复")
+        if sealer.ready:
+            await search_index.mark_indexing_tx(conn, c.name)
         try:
             before = h["before"] if isinstance(h["before"], dict) else json.loads(h["before"])   # 连接装了 jsonb 编解码就是 dict
             r = await conn.fetchrow(f"INSERT INTO {c.table} SELECT * FROM jsonb_populate_record(NULL::{c.table}, $1::jsonb) RETURNING *", before)
         except asyncpg.ForeignKeyViolationError as exc:
             raise Invalid("它关联的那一条已经不在了，先把那条恢复") from exc
-        await conn.execute(f"SELECT setval(pg_get_serial_sequence('{c.table}', 'id'), (SELECT max(id) FROM {c.table}))")
+        except asyncpg.UniqueViolationError as exc:
+            raise Invalid(f"{c.label} #{item_id} 已经存在，不能重复恢复") from exc
+        if sealer.ready:
+            await search_index.clear_indexing_tx(conn)
+        seq_name = await conn.fetchval(f"SELECT pg_get_serial_sequence('{c.table}', 'id')")
+        if seq_name:
+            # 仅当恢复行的 ID 超过当前序列水位时才前推，正常恢复旧行绝不调 setval，避免并发 INSERT 时把序列拨回去
+            cur_val = await conn.fetchval(f"SELECT last_value FROM {seq_name}")
+            max_id = await conn.fetchval(f"SELECT coalesce(max(id), 1) FROM {c.table}")
+            if int(max_id or 1) > int(cur_val or 0):
+                await conn.execute("SELECT setval($1, $2, true)", seq_name, int(max_id))
+        if c.name == "balance_snapshots":
+            await _account_balance(conn, r["account_id"], None)
         if c.name == "life_events" and r["people"]:
             await link_event_people(conn, r["id"], r["people"])
         for fn in list(_WRITE_HOOKS.get((c.name, "after_restore"), {}).values()):
             await fn(conn, r, sealer)
+        await search_index.index_collection_row(conn, c, r, sealer)
     changed(c)
     return _row(c, r, sealer)
 
 
-async def history(conn: asyncpg.Connection, c: C, item_id: int, sealer: Sealer, limit: int = 50) -> list[dict[str, Any]]:
-    """一行的改动历史：每次改前、删前的样子（封存列解开）。"""
+async def history(
+    conn: asyncpg.Connection, c: C, item_id: int, sealer: Sealer, limit: int = 50, *, include_sealed: bool = True,
+) -> list[dict[str, Any]]:
+    """一行的改动历史：每次改前、删前的样子（有封存权限才解开封存列）。"""
     rows = await conn.fetch("SELECT id, op, actor, at, before FROM row_history WHERE tbl=$1 AND row_id=$2 ORDER BY id DESC LIMIT $3", c.table, item_id, limit)
     out = []
     for h in rows:
         before = h["before"]
-        shown = {f.name: (sealer.open(before.get(f.name)) if f.sealed and isinstance(before.get(f.name), str) else before.get(f.name)) for f in c.fields if f.name in before}
+        shown = {
+            f.name: (sealer.open(before.get(f.name)) if f.sealed and isinstance(before.get(f.name), str) else before.get(f.name))
+            for f in c.fields
+            if f.name in before and (include_sealed or not f.sealed)
+        }
         out.append({"id": h["id"], "op": h["op"], "actor": h["actor"], "at": h["at"].isoformat(), "before": shown, "updated_at": before.get("updated_at")})
     return out
 
 
 async def list_items(conn: asyncpg.Connection, c: C, sealer: Sealer, *, where: dict[str, Any] | None = None,
-                     since: date | None = None, until: date | None = None, limit: int = 200, offset: int = 0) -> list[dict[str, Any]]:
+                     since: date | None = None, until: date | None = None, limit: int = 200, offset: int = 0,
+                     include_sealed: bool = True) -> list[dict[str, Any]]:
     conds, args = [], []
     for k, v in (where or {}).items():
         f = c.field(k)
@@ -647,12 +721,12 @@ async def list_items(conn: asyncpg.Connection, c: C, sealer: Sealer, *, where: d
         conds.append(f"{date_col} <= ${len(args)}")
     args += [max(1, min(limit, 1000)), max(0, offset)]
     rows = await conn.fetch(f"SELECT * FROM {c.table} {'WHERE ' + ' AND '.join(conds) if conds else ''} ORDER BY {c.order} LIMIT ${len(args) - 1} OFFSET ${len(args)}", *args)
-    return [_row(c, r, sealer) for r in rows]
+    return [_row(c, r, sealer, include_sealed=include_sealed) for r in rows]
 
 
-async def get(conn: asyncpg.Connection, c: C, item_id: int, sealer: Sealer) -> dict[str, Any] | None:
+async def get(conn: asyncpg.Connection, c: C, item_id: int, sealer: Sealer, *, include_sealed: bool = True) -> dict[str, Any] | None:
     r = await conn.fetchrow(f"SELECT * FROM {c.table} WHERE id = $1", item_id)
-    return _row(c, r, sealer) if r else None
+    return _row(c, r, sealer, include_sealed=include_sealed) if r else None
 
 
 # ---------- 各领域的汇总 ----------
@@ -661,11 +735,13 @@ def _next_birthday(text: str, today_: date) -> date | None:
     m = re.match(r"^(?:\d{4}-)?(\d{1,2})-(\d{1,2})$", (text or "").strip())
     if not m:
         return None
-    for year in (today_.year, today_.year + 1):
+    month, day = int(m[1]), int(m[2])
+    horizon = 9 if (month == 2 and day == 29) else 2
+    for year in range(today_.year, today_.year + horizon):
         try:
-            d = date(year, int(m[1]), int(m[2]))
+            d = date(year, month, day)
         except ValueError:
-            return None
+            continue
         if d >= today_:
             return d
     return None
@@ -718,6 +794,80 @@ def _step_row(r: asyncpg.Record) -> dict[str, Any]:
     }
 
 
+MAX_GOAL_STEPS = 20
+
+
+_INT32_MIN = -2_147_483_648
+_INT32_MAX = 2_147_483_647
+
+
+def _parse_step_ord(raw: Any) -> int:
+    if isinstance(raw, bool):
+        raise Invalid("步骤排序 ord 必须是整数")
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s or not s.isascii():
+            raise Invalid("步骤排序 ord 必须是整数")
+        digits = s[1:] if s.startswith("-") else s
+        if not digits or not digits.isdigit():
+            raise Invalid("步骤排序 ord 必须是整数")
+        val = int(s)
+    else:
+        raise Invalid("步骤排序 ord 必须是整数")
+    if not (_INT32_MIN <= val <= _INT32_MAX):
+        raise Invalid("步骤排序 ord 超出有效整数范围")
+    return val
+
+
+def normalize_goal_steps(raw_steps: Any) -> list[dict[str, Any]]:
+    """目标子步骤批量新增的唯一校验与规范化口径（供 HTTP / MCP / 卡片 / 直接调用共用）。"""
+    if not isinstance(raw_steps, list) or not 1 <= len(raw_steps) <= MAX_GOAL_STEPS:
+        raise Invalid(f"每次添加 1 到 {MAX_GOAL_STEPS} 个子步骤")
+    cleaned: list[dict[str, Any]] = []
+    for it in raw_steps:
+        if not isinstance(it, dict):
+            raise Invalid("每一步必须是对象并包含 title")
+        title = str(it.get("title") or "").strip()
+        if not title or len(title) > MAX_TEXT:
+            raise Invalid("步骤标题不能为空且不超过 200 字")
+        due_val = coerce(F("due", "截止日", "date"), it.get("due")) if it.get("due") else None
+        note_val = str(it.get("note") or "").strip()[:MAX_TEXT]
+        one: dict[str, Any] = {"title": title}
+        if due_val is not None:
+            one["due"] = due_val.isoformat()
+        if note_val:
+            one["note"] = note_val
+        if it.get("ord") is not None:
+            one["ord"] = _parse_step_ord(it["ord"])
+        cleaned.append(one)
+    return cleaned
+
+
+def normalize_goal_step_patch(data: Any) -> dict[str, Any]:
+    """目标子步骤更新的唯一字段校验与规范化口径。"""
+    if not isinstance(data, dict):
+        raise Invalid("更新参数必须是对象")
+    patch: dict[str, Any] = {}
+    if "title" in data and data["title"] is not None:
+        title = str(data["title"]).strip()
+        if not title or len(title) > MAX_TEXT:
+            raise Invalid("步骤标题不能为空且不超过 200 字")
+        patch["title"] = title
+    if "done" in data:
+        patch["done"] = coerce(F("done", "完成", "bool"), data["done"])
+    if "due" in data:
+        patch["due"] = coerce(F("due", "截止日", "date"), data["due"])
+    if "note" in data and data["note"] is not None:
+        patch["note"] = str(data["note"]).strip()[:MAX_TEXT]
+    if "ord" in data and data["ord"] is not None:
+        patch["ord"] = _parse_step_ord(data["ord"])
+    if "log_progress" in data:
+        patch["log_progress"] = bool(data["log_progress"])
+    return patch
+
+
 async def list_goal_steps(conn: asyncpg.Connection, goal_id: int | None = None) -> list[dict[str, Any]]:
     if goal_id is not None:
         rows = await conn.fetch("SELECT * FROM goal_steps WHERE goal_id=$1 ORDER BY done, ord, id", goal_id)
@@ -727,70 +877,59 @@ async def list_goal_steps(conn: asyncpg.Connection, goal_id: int | None = None) 
 
 
 async def add_goal_steps(conn: asyncpg.Connection, goal_id: int, raw_steps: list[dict[str, Any]], actor: str, source: str = "web") -> list[dict[str, Any]]:
-    g = await conn.fetchrow("SELECT id FROM goals WHERE id=$1", goal_id)
-    if g is None:
-        raise Invalid(f"目标 #{goal_id} 不存在")
-    if not raw_steps or len(raw_steps) > 20:
-        raise Invalid("每次添加 1 到 20 个子步骤")
-    max_ord = int(await conn.fetchval("SELECT coalesce(max(ord), 0) FROM goal_steps WHERE goal_id=$1", goal_id) or 0)
-    created: list[dict[str, Any]] = []
-    for idx, it in enumerate(raw_steps, start=1):
-        title = str(it.get("title") or "").strip()
-        if not title or len(title) > MAX_TEXT:
-            raise Invalid("步骤标题不能为空且不超过 200 字")
-        due_val = coerce(F("due", "截止日", "date"), it.get("due")) if it.get("due") else None
-        note_val = str(it.get("note") or "").strip()[:MAX_TEXT]
-        ord_val = int(it["ord"]) if it.get("ord") is not None else (max_ord + idx)
-        r = await conn.fetchrow(
-            """INSERT INTO goal_steps(goal_id, title, due, ord, note, created_by, source)
-               VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *""",
-            goal_id, title, due_val, ord_val, note_val, actor, source,
-        )
-        created.append(_step_row(r))
+    steps = normalize_goal_steps(raw_steps)
+    async with conn.transaction():
+        g = await conn.fetchrow("SELECT id FROM goals WHERE id=$1 FOR UPDATE", goal_id)
+        if g is None:
+            raise Invalid(f"目标 #{goal_id} 不存在")
+        max_ord = int(await conn.fetchval("SELECT coalesce(max(ord), 0) FROM goal_steps WHERE goal_id=$1", goal_id) or 0)
+        created: list[dict[str, Any]] = []
+        for idx, it in enumerate(steps, start=1):
+            due_val = coerce(F("due", "截止日", "date"), it["due"]) if it.get("due") else None
+            ord_val = it["ord"] if "ord" in it else (max_ord + idx)
+            r = await conn.fetchrow(
+                """INSERT INTO goal_steps(goal_id, title, due, ord, note, created_by, source)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *""",
+                goal_id, it["title"], due_val, ord_val, it.get("note", ""), actor, source,
+            )
+            created.append(_step_row(r))
     return created
 
 
 async def update_goal_step(conn: asyncpg.Connection, step_id: int, data: dict[str, Any], today_: date, actor: str) -> dict[str, Any] | None:
+    patch = normalize_goal_step_patch(data)
     async with conn.transaction():
-        return await _update_goal_step(conn, step_id, data, today_, actor)
-
-
-async def _update_goal_step(conn: asyncpg.Connection, step_id: int, data: dict[str, Any], today_: date, actor: str) -> dict[str, Any] | None:
-    old = await conn.fetchrow("SELECT * FROM goal_steps WHERE id=$1 FOR UPDATE", step_id)
-    if old is None:
-        return None
-    title = str(data["title"]).strip() if "title" in data and data["title"] is not None else old["title"]
-    if not title or len(title) > MAX_TEXT:
-        raise Invalid("步骤标题不能为空且不超过 200 字")
-    done = coerce(F("done", "完成", "bool"), data["done"]) if "done" in data else old["done"]
-    due = coerce(F("due", "截止日", "date"), data["due"]) if "due" in data else old["due"]
-    note = str(data["note"]).strip()[:MAX_TEXT] if "note" in data and data["note"] is not None else old["note"]
-    ord_val = int(data["ord"]) if "ord" in data and data["ord"] is not None else old["ord"]
-
-    becoming_done = bool(done) and not bool(old["done"])
-    r = await conn.fetchrow(
-        """UPDATE goal_steps
-           SET title=$2, done=$3, due=$4, note=$5, ord=$6,
-               done_at = CASE WHEN $3 AND NOT done THEN now() WHEN NOT $3 THEN NULL ELSE done_at END,
-               updated_at = now()
-           WHERE id=$1 RETURNING *""",
-        step_id, title, bool(done), due, note, ord_val,
-    )
-    out = _step_row(r)
-    if becoming_done and data.get("log_progress", True):
-        goal_id = r["goal_id"]
-        await conn.execute(
-            """INSERT INTO goal_logs(goal_id, on_date, note, created_by, source)
-               VALUES ($1, $2, $3, $4, 'step')""",
-            goal_id, today_, f"完成步骤：{title}", actor,
+        old = await conn.fetchrow("SELECT * FROM goal_steps WHERE id=$1 FOR UPDATE", step_id)
+        if old is None:
+            return None
+        title = patch["title"] if "title" in patch else old["title"]
+        done = patch["done"] if "done" in patch else old["done"]
+        due = patch["due"] if "due" in patch else old["due"]
+        note = patch["note"] if "note" in patch else old["note"]
+        ord_val = patch["ord"] if "ord" in patch else old["ord"]
+        becoming_done = bool(done) and not bool(old["done"])
+        r = await conn.fetchrow(
+            """UPDATE goal_steps
+               SET title=$2, done=$3, due=$4, note=$5, ord=$6,
+                   done_at = CASE WHEN $3 AND NOT done THEN now() WHEN NOT $3 THEN NULL ELSE done_at END,
+                   updated_at = now()
+               WHERE id=$1 RETURNING *""",
+            step_id, title, bool(done), due, note, ord_val,
         )
-    elif old["done"] and not done:
-        await conn.execute(
-            "INSERT INTO goal_logs(goal_id, on_date, note, created_by, source) VALUES ($1, $2, $3, $4, 'step')",
-            r["goal_id"], today_, f"重新打开步骤：{title}（此前完成记录不代表当前已完成）", actor,
-        )
-    # Steps are a plan, not the goal's acceptance criteria. Never infer goal progress from their count.
-    return out
+        out = _step_row(r)
+        if becoming_done and patch.get("log_progress", True):
+            await conn.execute(
+                """INSERT INTO goal_logs(goal_id, on_date, note, created_by, source)
+                   VALUES ($1, $2, $3, $4, 'step')""",
+                r["goal_id"], today_, f"完成步骤：{title}", actor,
+            )
+        elif old["done"] and not done:
+            await conn.execute(
+                "INSERT INTO goal_logs(goal_id, on_date, note, created_by, source) VALUES ($1, $2, $3, $4, 'step')",
+                r["goal_id"], today_, f"重新打开步骤：{title}（此前完成记录不代表当前已完成）", actor,
+            )
+        # Steps are a plan, not the goal's acceptance criteria. Never infer goal progress from their count.
+        return out
 
 
 async def delete_goal_step(conn: asyncpg.Connection, step_id: int) -> bool:
@@ -831,16 +970,236 @@ async def goals_digest(conn: asyncpg.Connection, today_: date) -> list[dict[str,
     return out
 
 
+# 三环统一生理与专注目标常量（observatory 与 review_rhythm 唯一真源）
+DAILY_STEPS_TARGET = 8000
+DAILY_SLEEP_TARGET_HOURS = 7.5
+DAILY_DEEP_FOCUS_TARGET_HOURS = 4.0
+
 # 健康的每日汇总。累加量是一天里越积越多的（步数、运动、睡眠）；别的（体重、血压、心率……）都按一次次的测量值算。
 CUMULATIVE_KINDS = frozenset({
     "步数", "运动", "睡眠", "卧床时间",
     # 2026-11-11 起：这些也是一段段相加的量（距离、楼层、能量、晒太阳的分钟、每次训练的分钟、系统发过几次提醒）
-    "步行跑步距离", "骑行距离", "爬楼层数", "活动能量", "静息能量", "站立时间", "站立小时",
+    "步行跑步距离", "骑行距离", "爬楼层数", "活动能量", "静息能量", "膳食能量", "站立时间", "站立小时",
     "日光下时间", "体能训练", "正念时长", "洗手时长", "刷牙时长", "饮水量", "咖啡因",
     "心率过高提醒", "心率过低提醒", "心律不齐提醒", "睡眠呼吸暂停提醒", "心肺适能偏低提醒", "环境噪音过大提醒", "耳机音量过大提醒",
 })
 # health_metrics 里 source 是这个的行，是导入样本算出来的每日汇总（每天每项一条，见 012 迁移）；别的 source 都是手记的。
 IMPORT_SOURCE = "apple_health"
+
+# 全仓库唯一的健康指标标准中文名与默认单位表（入库归一 + 历史中英文别名读口合一）
+_HEALTH_KIND_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("体重", "kg", ("weight", "weight_body_mass", "body_mass", "体重")),
+    ("睡眠", "小时", ("sleep", "sleep_hours", "sleep_analysis", "睡眠", "睡眠时长")),
+    ("卧床时间", "小时", ("in_bed", "in_bed_hours", "卧床时间", "卧床时长")),
+    ("步数", "步", ("steps", "step_count", "步数")),
+    ("运动", "分钟", ("exercise", "exercise_minutes", "apple_exercise_time", "exercise_time", "运动", "运动时长")),
+    ("静息心率", "bpm", ("resting_hr", "resting_heart_rate", "静息心率")),
+    ("心率", "bpm", ("heart_rate", "心率", "实时心率")),
+    ("血压收缩", "mmHg", ("systolic", "blood_pressure_systolic", "血压收缩", "收缩压")),
+    ("血压舒张", "mmHg", ("diastolic", "blood_pressure_diastolic", "血压舒张", "舒张压")),
+    ("心率变异性", "ms", ("heart_rate_variability", "hrv", "heart_rate_variability_sdnn", "心率变异性")),
+    ("呼吸频率", "次/分", ("respiratory_rate", "呼吸频率")),
+    ("血氧", "%", ("oxygen_saturation", "spo2", "blood_oxygen", "血氧", "血氧饱和度")),
+    ("睡眠手腕温度", "°C", ("sleeping_wrist_temperature", "wrist_temperature", "睡眠手腕温度")),
+    ("呼吸紊乱", "次/时", ("breathing_disturbances", "呼吸紊乱", "夜间呼吸紊乱")),
+    ("步行平均心率", "bpm", ("walking_heart_rate_average", "步行平均心率")),
+    ("最大摄氧量", "ml/kg·min", ("vo2_max", "cardio_fitness", "最大摄氧量")),
+    ("血糖", "mmol/L", ("blood_glucose", "glucose", "血糖")),
+    ("体温", "°C", ("body_temperature", "体温")),
+    ("步行跑步距离", "km", ("walking_running_distance", "distance_walking_running", "distance", "步行跑步距离")),
+    ("爬楼层数", "层", ("flights_climbed", "flights", "爬楼层数")),
+    ("活动能量", "kcal", ("active_energy", "active_energy_burned", "活动能量")),
+    ("日光下时间", "分钟", ("time_in_daylight", "daylight", "日光下时间")),
+    ("环境音量", "dB", ("environmental_audio_exposure", "environmental_audio", "环境音量")),
+    ("耳机音量", "dB", ("headphone_audio_exposure", "headphone_audio", "耳机音量")),
+    ("体能训练", "分钟", ("workout", "workouts", "体能训练")),
+    ("心情", "愉悦度", ("state_of_mind", "mood", "心情", "当刻心情")),
+    ("心率过高提醒", "次", ("alert_high_heart_rate", "high_heart_rate_event", "心率过高提醒")),
+    ("心率过低提醒", "次", ("alert_low_heart_rate", "low_heart_rate_event", "心率过低提醒")),
+    ("心律不齐提醒", "次", ("alert_irregular_rhythm", "irregular_rhythm_event", "心律不齐提醒")),
+    ("睡眠呼吸暂停提醒", "次", ("alert_sleep_apnea", "sleep_apnea_event", "睡眠呼吸暂停提醒")),
+    ("心肺适能偏低提醒", "次", ("alert_low_cardio_fitness", "low_cardio_fitness_event", "心肺适能偏低提醒")),
+    ("环境噪音过大提醒", "次", ("alert_environmental_audio", "environmental_audio_event", "环境噪音提醒", "环境噪音过大提醒")),
+    ("耳机音量过大提醒", "次", ("alert_headphone_audio", "headphone_audio_event", "耳机音量提醒", "耳机音量过大提醒")),
+    ("站立时间", "分钟", ("apple_stand_time", "stand_time", "站立时间", "站立时长")),
+    ("站立小时", "小时", ("apple_stand_hour", "stand_hours", "站立小时")),
+    ("静息能量", "kcal", ("basal_energy", "basal_energy_burned", "resting_energy", "静息能量", "基础代谢")),
+    ("洗手时长", "秒", ("handwashing", "洗手时长")),
+    ("刷牙时长", "秒", ("toothbrushing", "刷牙时长")),
+    ("正念时长", "分钟", ("mindful_minutes", "mindfulness", "apple_mindful_session", "正念", "正念时长")),
+    ("骑行距离", "km", ("cycling_distance", "distance_cycling", "骑行距离")),
+    ("步行速度", "km/h", ("walking_speed", "步行速度")),
+    ("步行步长", "cm", ("walking_step_length", "步行步长")),
+    ("双脚支撑时间", "%", ("walking_double_support", "walking_double_support_percentage", "双脚支撑时间", "双脚支撑占比")),
+    ("步行不对称性", "%", ("walking_asymmetry", "walking_asymmetry_percentage", "步行不对称性", "步行不对称度")),
+    ("上楼速度", "m/s", ("stair_ascent_speed", "上楼速度")),
+    ("下楼速度", "m/s", ("stair_descent_speed", "下楼速度")),
+    ("六分钟步行距离", "m", ("six_minute_walk", "six_minute_walk_test_distance", "六分钟步行距离")),
+    ("跑步功率", "W", ("running_power", "跑步功率")),
+    ("跑步速度", "km/h", ("running_speed", "跑步速度")),
+    ("体脂率", "%", ("body_fat_percentage", "body_fat", "体脂率")),
+    ("去脂体重", "kg", ("lean_body_mass", "去脂体重")),
+    ("身体质量指数", "", ("bmi", "body_mass_index", "身体质量指数")),
+    ("腰围", "cm", ("waist_circumference", "腰围")),
+    ("饮水量", "mL", ("dietary_water", "water", "饮水量", "喝水")),
+    ("咖啡因", "mg", ("dietary_caffeine", "caffeine", "咖啡因")),
+    ("膳食能量", "kcal", ("dietary_energy", "dietary_energy_consumed", "膳食能量", "摄入热量")),
+)
+
+HEALTH_KIND_ALIASES: dict[str, tuple[str, str]] = {
+    alias.lower(): (canon_kind, canon_unit)
+    for canon_kind, canon_unit, aliases in _HEALTH_KIND_GROUPS
+    for alias in aliases
+}
+_CANONICAL_HEALTH_UNITS: dict[str, str] = {
+    canon_kind: canon_unit for canon_kind, canon_unit, _ in _HEALTH_KIND_GROUPS if canon_unit
+}
+_HEALTH_ALIASES_BY_CANONICAL: dict[str, tuple[str, ...]] = {
+    canon_kind: aliases for canon_kind, _, aliases in _HEALTH_KIND_GROUPS
+}
+_HK_PREFIX_RE = re.compile(r"^hk(?:quantity|category|correlation)typeidentifier", re.I)
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+
+_HEALTH_UNIT_SYNONYMS: dict[str, frozenset[str]] = {
+    "步": frozenset({"count", "counts", "step", "steps"}),
+    "层": frozenset({"count", "counts", "flight", "flights"}),
+    "次": frozenset({"count", "counts", "times"}),
+    "bpm": frozenset({"count/min", "beats/min", "次/分"}),
+    "次/分": frozenset({"count/min", "breaths/min", "bpm"}),
+    "次/时": frozenset({"count/hr", "count/h"}),
+    "%": frozenset({"percent", "pct"}),
+    "dB": frozenset({"dbaspl", "dba", "decibel", "decibels"}),
+    "ml/kg·min": frozenset({"ml/(kg·min)", "ml/min·kg", "ml/kg/min", "ml/min/kg"}),
+    "W": frozenset({"watt", "watts"}),
+    "°C": frozenset({"c", "degc", "celsius", "℃"}),
+    "km": frozenset({"kilometer", "kilometers", "公里", "千米"}),
+    "m": frozenset({"meter", "meters", "米"}),
+    "cm": frozenset({"centimeter", "centimeters", "厘米"}),
+    "kg": frozenset({"kilogram", "kilograms", "公斤", "千克"}),
+    "mL": frozenset({"milliliter", "milliliters", "毫升"}),
+    "kcal": frozenset({"kilocalorie", "kilocalories", "千卡", "大卡"}),
+    "ms": frozenset({"msec", "millisecond", "milliseconds", "毫秒"}),
+    "秒": frozenset({"s", "sec", "secs", "second", "seconds"}),
+    "分钟": frozenset({"min", "mins", "minute", "minutes", "分"}),
+    "小时": frozenset({"hr", "hrs", "h", "hour", "hours"}),
+    "km/h": frozenset({"km/hr", "kph"}),
+}
+
+
+def canonical_health_metric(raw_kind: Any, fallback_unit: str = "") -> tuple[str, str]:
+    """将中英文健康指标别名（含 HK* 标识符）归一为 `(标准中文指标名, 标准默认单位)`；未知项原样保留。"""
+    cleaned = str(raw_kind or "").strip()
+    if not cleaned:
+        return "", fallback_unit
+    hit = HEALTH_KIND_ALIASES.get(cleaned.lower())
+    if hit is not None:
+        return hit
+    stripped = _HK_PREFIX_RE.sub("", cleaned)
+    snake = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", stripped).lower().strip("_ ")
+    hit = HEALTH_KIND_ALIASES.get(snake)
+    if hit is not None:
+        return hit
+    return cleaned, fallback_unit
+
+
+def canonical_health_kind(raw_kind: Any) -> str:
+    return canonical_health_metric(raw_kind)[0]
+
+
+def health_kind_aliases_for(kinds: list[str] | tuple[str, ...] | set[str]) -> list[str]:
+    """展开标准指标名对应的全部已知中英文大小写别名，供查询历史遗留未归一列时一次取全。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in kinds:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        canon = canonical_health_kind(s)
+        cands = (s, canon, *(_HEALTH_ALIASES_BY_CANONICAL.get(canon) or ()))
+        for c in cands:
+            for variant in (c, c.lower()):
+                if variant and variant not in seen:
+                    seen.add(variant)
+                    out.append(variant)
+    return out
+
+
+def normalize_health_unit(kind: str, unit: str, val: Decimal) -> tuple[str, Decimal]:
+    """将常见同量纲单位换算为指标的规范单位，避免 m/km、min/hr、cal/kcal、lb/kg 混加。"""
+    canon_kind = canonical_health_kind(kind)
+    u_raw = (unit or "").strip()
+    u = u_raw.lower()
+    target = _CANONICAL_HEALTH_UNITS.get(canon_kind, "")
+    if not u or not target or u == target.lower() or u in _HEALTH_UNIT_SYNONYMS.get(target, ()):
+        return (target or u_raw), val
+    if target == "小时" and canon_kind == "站立小时" and u in ("count", "counts"):
+        return "小时", val
+    if target == "km":
+        if u in ("m", "meter", "meters", "米"):
+            return "km", (val / Decimal("1000")).quantize(Decimal("0.0001")).normalize()
+        if u in ("mi", "mile", "miles"):
+            return "km", (val * Decimal("1.60934")).quantize(Decimal("0.0001")).normalize()
+    elif target == "m":
+        if u in ("km", "kilometer", "kilometers", "公里", "千米"):
+            return "m", (val * Decimal("1000")).quantize(Decimal("0.01")).normalize()
+        if u in ("ft", "foot", "feet"):
+            return "m", (val * Decimal("0.3048")).quantize(Decimal("0.01")).normalize()
+    elif target == "cm":
+        if u in ("m", "meter", "meters", "米"):
+            return "cm", (val * Decimal("100")).quantize(Decimal("0.01")).normalize()
+        if u in ("in", "inch", "inches"):
+            return "cm", (val * Decimal("2.54")).quantize(Decimal("0.01")).normalize()
+    elif target == "小时":
+        if u in ("min", "mins", "minute", "minutes", "分钟", "分"):
+            return "小时", (val / Decimal("60")).quantize(Decimal("0.001")).normalize()
+        if u in ("s", "sec", "secs", "second", "seconds", "秒"):
+            return "小时", (val / Decimal("3600")).quantize(Decimal("0.001")).normalize()
+    elif target == "分钟":
+        if u in ("hr", "hrs", "h", "hour", "hours", "小时"):
+            return "分钟", (val * Decimal("60")).quantize(Decimal("0.01")).normalize()
+        if u in ("s", "sec", "secs", "second", "seconds", "秒"):
+            return "分钟", (val / Decimal("60")).quantize(Decimal("0.01")).normalize()
+    elif target == "秒":
+        if u in ("min", "mins", "minute", "minutes", "分钟", "分"):
+            return "秒", (val * Decimal("60")).quantize(Decimal("0.01")).normalize()
+    elif target == "ms":
+        if u in ("s", "sec", "secs", "second", "seconds", "秒"):
+            return "ms", (val * Decimal("1000")).quantize(Decimal("0.01")).normalize()
+    elif target == "kcal":
+        if u in ("cal", "calorie", "calories"):
+            return "kcal", (val / Decimal("1000")).quantize(Decimal("0.01")).normalize()
+        if u in ("kj", "kilojoule", "kilojoules"):
+            return "kcal", (val / Decimal("4.184")).quantize(Decimal("0.01")).normalize()
+    elif target == "kg":
+        if u in ("lb", "lbs", "pound", "pounds", "磅"):
+            return "kg", (val * Decimal("0.453592")).quantize(Decimal("0.01")).normalize()
+        if u in ("g", "gram", "grams", "克"):
+            return "kg", (val / Decimal("1000")).quantize(Decimal("0.001")).normalize()
+    elif target == "mL":
+        if u in ("l", "liter", "liters", "litre", "litres", "升"):
+            return "mL", (val * Decimal("1000")).quantize(Decimal("0.1")).normalize()
+        if u in ("fl_oz", "fl oz", "fl_oz_us", "floz", "oz"):
+            return "mL", (val * Decimal("29.5735")).quantize(Decimal("0.1")).normalize()
+    elif target == "mg":
+        if u in ("g", "gram", "grams", "克"):
+            return "mg", (val * Decimal("1000")).quantize(Decimal("0.1")).normalize()
+    elif target == "°C":
+        if u in ("°f", "f", "degf", "fahrenheit"):
+            return "°C", ((val - Decimal("32")) * Decimal("5") / Decimal("9")).quantize(Decimal("0.01")).normalize()
+    elif target == "km/h":
+        if u in ("m/s", "mps"):
+            return "km/h", (val * Decimal("3.6")).quantize(Decimal("0.01")).normalize()
+        if u in ("mph", "mi/hr", "mi/h"):
+            return "km/h", (val * Decimal("1.60934")).quantize(Decimal("0.01")).normalize()
+    elif target == "m/s":
+        if u in ("km/h", "km/hr", "kph"):
+            return "m/s", (val / Decimal("3.6")).quantize(Decimal("0.01")).normalize()
+        if u in ("ft/s", "fps"):
+            return "m/s", (val * Decimal("0.3048")).quantize(Decimal("0.01")).normalize()
+    elif target == "mmol/L":
+        if u == "mg/dl":
+            return "mmol/L", (val / Decimal("18.0182")).quantize(Decimal("0.01")).normalize()
+    return u_raw, val
 
 
 # 感知数据的五态（vision 目标 3「不拿残缺数据瞎操心」：没数据、过期、残缺、没接，必须能分清）。
@@ -881,25 +1240,104 @@ def combine_samples(kind: str, samples: list[Any]) -> Decimal:
     """导入样本（health_samples 的行，按时间排好）合成某天某项的一个数。
     累加量：每个来源先各算一天——每段增量相加，当日累计取最大，两种都有取大的；
     来源之间再取最大，因为手机和手表常记的是同一段路，加起来会重复算。
-    测量值：多次读数都留在样本里，汇总取当天平均（不分来源），单次读数的上下波动被抹平。"""
-    if kind not in CUMULATIVE_KINDS:
-        return _avg([s["value"] for s in samples])
+    测量值：多次读数都留在样本里，汇总取当天平均（不分来源），单次读数的上下波动被抹平。
+    若样本携带不同单位，统一先经 normalize_health_unit 折算至该指标标准单位再聚合。"""
+    canon_kind, default_unit = canonical_health_metric(kind)
+
+    def _norm_val(s: Any) -> Decimal:
+        raw_v = s["value"]
+        raw_u = str(s["unit"] or "").strip() if "unit" in s and s["unit"] is not None else ""
+        if not raw_u:
+            return raw_v
+        return normalize_health_unit(canon_kind, raw_u, raw_v)[1]
+
+    if canon_kind not in CUMULATIVE_KINDS:
+        return _avg([_norm_val(s) for s in samples])
     per_source: dict[str, list[Decimal]] = {}  # 来源 -> [增量之和, 累计最大]
     for s in samples:
+        v = _norm_val(s)
         acc = per_source.setdefault(s["source"], [Decimal(0), Decimal(0)])
         if s["mode"] == "delta":
-            acc[0] += s["value"]
+            acc[0] += v
         else:
-            acc[1] = max(acc[1], s["value"])
+            acc[1] = max(acc[1], v)
     return max(max(acc) for acc in per_source.values())
 
 
 def combine_day(kind: str, rows: list[Any]) -> tuple[Decimal, str]:
     """health_metrics 里某天某项的几行合成一个数：当天有手记就以手记为准（手记多半是补记或纠正导入的数），
-    手记几条时累加量相加、测量值取平均；没有手记才用导入的每日汇总。"""
-    use = [r for r in rows if r["source"] != IMPORT_SOURCE] or rows
-    vals = [r["value"] for r in use]
-    return (sum(vals) if kind in CUMULATIVE_KINDS else _avg(vals)), use[-1]["unit"]
+    手记几条时统一单位后累加量相加、测量值取平均；没有手记才用导入的每日汇总。
+    若历史遗留了中英文同名多行导入汇总（如 steps 与 步数），统一单位后累加量取最大、测量值取平均，杜绝重复相加翻倍。"""
+    canon_kind, default_unit = canonical_health_metric(kind)
+    manual = [r for r in rows if r["source"] != IMPORT_SOURCE]
+    target_rows = manual or rows
+    norm_pairs = [
+        normalize_health_unit(canon_kind, str(r["unit"] or "").strip() or default_unit, r["value"])
+        for r in target_rows
+    ]
+    vals = [v for _, v in norm_pairs]
+    out_u = norm_pairs[-1][0] if norm_pairs else default_unit
+    if manual:
+        return (sum(vals) if canon_kind in CUMULATIVE_KINDS else _avg(vals)), out_u
+    return (max(vals) if canon_kind in CUMULATIVE_KINDS else _avg(vals)), out_u
+
+
+async def health_day_metrics(
+    conn: asyncpg.Connection,
+    on_date: date,
+    *,
+    kinds: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """读取某一天的健康指标每日汇总，先将历史遗留中英文同名指标归一为标准中文名，再按 combine_day 合成（规范 4：一个出处）。
+
+    手记（source != IMPORT_SOURCE）优先于导入；同天多条手记时累加量（步数/运动/距离等）相加、
+    测量值（心率/体重等）取平均。返回
+    {kind: {"value": Decimal, "unit": str, "notes": list[str], "updated_at": datetime | None, "has_manual": bool}}。
+    """
+    if kinds is not None:
+        raw_list = [str(k) for k in kinds if k]
+        if not raw_list:
+            return {}
+        alias_list = health_kind_aliases_for(raw_list)
+        rows = await conn.fetch(
+            """SELECT kind, value, unit, source, note, updated_at
+               FROM health_metrics
+               WHERE on_date = $1 AND kind = ANY($2::text[])
+               ORDER BY id ASC""",
+            on_date,
+            alias_list,
+        )
+    else:
+        rows = await conn.fetch(
+            """SELECT kind, value, unit, source, note, updated_at
+               FROM health_metrics
+               WHERE on_date = $1
+               ORDER BY id ASC""",
+            on_date,
+        )
+    grouped: dict[str, list[Any]] = {}
+    for r in rows:
+        if r["value"] is None:
+            continue
+        canon = canonical_health_kind(r["kind"])
+        if canon:
+            grouped.setdefault(canon, []).append(r)
+    out: dict[str, dict[str, Any]] = {}
+    for kind in sorted(grouped):
+        rs = grouped[kind]
+        manual = [r for r in rs if r["source"] != IMPORT_SOURCE]
+        use = manual or rs
+        val, unit = combine_day(kind, rs)
+        notes = [str(r["note"]) for r in reversed(use) if r["note"]]
+        updated_vals = [r["updated_at"] for r in use if r["updated_at"] is not None]
+        out[kind] = {
+            "value": val,
+            "unit": unit or "",
+            "notes": notes,
+            "updated_at": max(updated_vals) if updated_vals else None,
+            "has_manual": bool(manual),
+        }
+    return out
 
 
 SLEEP_GAP_TOL_MINUTES = 60
@@ -1006,38 +1444,195 @@ async def load_sleep_sample_segments(
     *,
     kinds: tuple[str, ...] = ("睡眠", "卧床时间"),
 ) -> list[tuple[datetime, datetime, str]]:
-    """从 health_samples 读取 [scan_lo, scan_hi) 邻域内的真实睡眠/卧床分段（绝不读心率臆测）。"""
+    """从 health_samples 读取 [scan_lo, scan_hi) 邻域内的真实睡眠/卧床分段（兼容历史英文别名，绝不读心率臆测）。"""
+    alias_kinds = health_kind_aliases_for(list(kinds))
     seg_rows = await conn.fetch(
         """SELECT kind, measured_at, value, unit FROM health_samples
            WHERE kind = ANY($1::text[]) AND measured_at IS NOT NULL
              AND measured_at >= $2 AND measured_at < $3
            ORDER BY measured_at ASC""",
-        list(kinds),
+        alias_kinds,
         scan_lo - timedelta(hours=14),
         scan_hi + timedelta(hours=12),
     )
     sample_segs: list[tuple[datetime, datetime, str]] = []
     for r in seg_rows:
         st_dt = r["measured_at"].astimezone(tz)
-        val_f = max(0.0, float(r["value"] or 0.0))
-        u = str(r["unit"] or "小时").strip().lower()
-        hrs = val_f / 60.0 if u in ("分钟", "min", "mins", "m") else val_f
+        canon_k = canonical_health_kind(r["kind"])
+        raw_val = r["value"] if isinstance(r["value"], Decimal) else Decimal(str(r["value"] or 0))
+        _, norm_val = normalize_health_unit(canon_k, str(r["unit"] or "小时"), raw_val)
+        hrs = max(0.0, float(norm_val))
         if 0.01 <= hrs <= 18.0:
-            sample_segs.append((st_dt, st_dt + timedelta(hours=hrs), str(r["kind"])))
+            sample_segs.append((st_dt, st_dt + timedelta(hours=hrs), canon_k))
     return sample_segs
+
+
+def _episode_start_local(ep: dict[str, Any], tz: tzinfo | None) -> datetime:
+    st = ep["start"]
+    if tz is not None and getattr(st, "tzinfo", None) is not None:
+        return st.astimezone(tz)
+    return st
+
+
+def _is_nocturnal_start(st: datetime, local_day: date) -> bool:
+    """这一段属于醒来日的夜间，而不是当天下午或傍晚另起的一段。"""
+    return st.date() < local_day or st.hour < 12
+
+
+def account_sleep_episodes(
+    episodes: list[dict[str, Any]],
+    local_day: date,
+    tz: tzinfo | None = None,
+) -> dict[str, Any]:
+    """醒来日的睡眠分栏。夜间有效睡眠、午睡、未分期卧床分开，不揉成一个数。
+
+    同一夜拆开的多段分期（间隔可以超过 2 小时）合并进 night_effective_hours。
+    午睡不进夜间。没被分期盖住的卧床只进 unstaged_in_bed_hours，不拿来凑「睡够了」。
+    短于 3.5 小时的分期标成 fragment_or_unworn：数字留着，但不表示缺觉。
+    """
+    day_eps = [ep for ep in episodes if ep.get("wake_date") == local_day]
+    night: list[dict[str, Any]] = []
+    naps: list[dict[str, Any]] = []
+    extras: list[dict[str, Any]] = []
+    in_beds: list[dict[str, Any]] = []
+    later_in_beds: list[dict[str, Any]] = []
+    for ep in day_eps:
+        hrs = float(ep.get("asleep_hours") or 0.0)
+        st = _episode_start_local(ep, tz)
+        src = str(ep.get("source") or "")
+        if src == "in_bed":
+            (in_beds if _is_nocturnal_start(st, local_day) else later_in_beds).append(ep)
+            continue
+        if hrs < 2.5 and st.date() == local_day and 10 <= st.hour <= 19:
+            naps.append(ep)
+            continue
+        if _is_nocturnal_start(st, local_day):
+            night.append(ep)
+        else:
+            extras.append(ep)
+    if not night and extras:
+        # 这一天没有夜间分期，只剩傍晚的一段：它就是这天的睡眠，不要丢掉。
+        extras.sort(key=lambda e: (-float(e.get("asleep_hours") or 0.0), e["start"]))
+        primary = extras[0]
+        linked = [primary]
+        rest: list[dict[str, Any]] = []
+        for other in extras[1:]:
+            gap_s = max(
+                (other["start"] - primary["end"]).total_seconds(),
+                (primary["start"] - other["end"]).total_seconds(),
+            )
+            if gap_s <= 7200:
+                linked.append(other)
+            else:
+                rest.append(other)
+        night = linked
+        extras = rest
+
+    def _sum(group: list[dict[str, Any]]) -> float:
+        return round(sum(float(e.get("asleep_hours") or 0.0) for e in group), 2)
+
+    night_hrs = _sum(night) if night else None
+    unstaged = _sum(in_beds)
+    if night_hrs is None and unstaged <= 0 and later_in_beds:
+        unstaged = _sum(later_in_beds)
+        in_beds = later_in_beds
+        later_in_beds = []
+    nap_hrs = _sum(naps)
+    raw_total = round(sum(float(e.get("asleep_hours") or 0.0) for e in day_eps), 2)
+    if night_hrs is None and unstaged <= 0 and nap_hrs <= 0:
+        status = "missing"
+    elif night_hrs is None and unstaged > 0:
+        status = "in_bed_only"
+    elif night_hrs is None:
+        status = "missing"
+    elif night_hrs < SLEEP_COMPLETE_MIN_HOURS and unstaged < 0.75:
+        status = "fragment_or_unworn"
+    elif unstaged >= 0.75:
+        status = "mixed_with_in_bed"
+    elif len(night) >= 2:
+        status = "split_night"
+    else:
+        status = "complete"
+    start = min((e["start"] for e in night), default=None)
+    end = max((e["end"] for e in night), default=None)
+    if start is None and in_beds:
+        start = min(e["start"] for e in in_beds)
+        end = max(e["end"] for e in in_beds)
+    if status == "fragment_or_unworn":
+        honesty = "不到 3.5 小时，分不清是短睡还是没录全"
+    elif status == "in_bed_only":
+        honesty = "只有卧床，没有睡眠分期"
+    elif status == "mixed_with_in_bed":
+        honesty = "另有未分期卧床"
+    elif status == "split_night":
+        honesty = "夜间分了几段，时长已合并"
+    elif status == "missing" and nap_hrs > 0:
+        honesty = "没有夜间睡眠"
+    else:
+        honesty = ""
+    return {
+        "night_episodes": night,
+        "nap_episodes": naps,
+        "extra_episodes": extras,
+        "in_bed_episodes": in_beds,
+        "night_effective_hours": night_hrs,
+        "nap_hours": nap_hrs,
+        "unstaged_in_bed_hours": unstaged,
+        "raw_total_hours": raw_total,
+        "episode_count": len(night),
+        "completeness": status,
+        "status": status,
+        "start": start,
+        "end": end,
+        "honesty": honesty,
+        "read_as": (
+            "night_effective_hours 是夜间睡着的时长，nap_hours 是午睡，"
+            "unstaged_in_bed_hours 是没被分期覆盖的卧床。三者不要相加。"
+            "completeness 为 fragment_or_unworn 或 in_bed_only 时，不要说成缺觉或失眠。"
+        ),
+    }
 
 
 def daily_sleep_from_episodes(
     episodes: list[dict[str, Any]],
 ) -> tuple[dict[date, float], set[date]]:
-    """按醒来自然日汇总完整整觉小时数，同时返回所有已有分段样本覆盖到的自然日集合。"""
+    """按醒来日给出夜间有效睡眠。午睡和未分期卧床不进这个数。覆盖日仍包含卧床，避免日汇总再把卧床加回来。"""
     by_wake_day: dict[date, float] = {}
     covered_days: set[date] = set()
+    grouped: dict[date, list[dict[str, Any]]] = {}
     for ep in episodes:
         wd = ep["wake_date"]
-        by_wake_day[wd] = round(by_wake_day.get(wd, 0.0) + float(ep["asleep_hours"]), 3)
+        grouped.setdefault(wd, []).append(ep)
         covered_days.update(ep.get("covered_dates") or {wd})
+    for wd, eps in grouped.items():
+        night = account_sleep_episodes(eps, wd).get("night_effective_hours")
+        if night is not None:
+            by_wake_day[wd] = round(float(night), 3)
     return by_wake_day, covered_days
+
+
+def apply_sleep_episodes_to_daily(
+    days: dict[date, list[Any]],
+    ep_by_day: dict[date, float],
+    ep_covered_days: set[date],
+    *,
+    min_date: date | None = None,
+    max_date: date | None = None,
+) -> dict[date, tuple[Decimal, str]]:
+    """统一将跨午夜整觉小时数覆盖到每日睡眠汇总（手记优先；已并入次日整觉的前半夜不重复算单日失眠）。"""
+    merged_sleep: dict[date, tuple[Decimal, str]] = {}
+    for d, rs in sorted(days.items()):
+        has_manual = any(r["source"] != IMPORT_SOURCE for r in rs)
+        if has_manual:
+            merged_sleep[d] = combine_day("睡眠", rs)
+        elif d in ep_by_day:
+            merged_sleep[d] = (Decimal(str(ep_by_day[d])), "小时")
+        elif d not in ep_covered_days:
+            merged_sleep[d] = combine_day("睡眠", rs)
+    for d, hrs in sorted(ep_by_day.items()):
+        if (min_date is None or d >= min_date) and (max_date is None or d <= max_date) and d not in merged_sleep:
+            merged_sleep[d] = (Decimal(str(hrs)), "小时")
+    return merged_sleep
 
 
 async def _sleep_sense(conn: asyncpg.Connection, today_: date, daily: list[tuple[date, Decimal, str]]) -> dict[str, Any]:
@@ -1056,48 +1651,45 @@ async def _sleep_sense(conn: asyncpg.Connection, today_: date, daily: list[tuple
 
 
 async def health_digest(conn: asyncpg.Connection, today_: date, *, tz: tzinfo | None = None) -> dict[str, Any]:
-    # 最新值和 60 天趋势都读每日汇总：每天每项先用 combine_day 合成一个数
-    # 睡眠项若存在真实分段时间戳（health_samples），统一按跨午夜整觉归属醒来日，不把一觉拆成两晚失眠
+    # 最新值和 60 天趋势都读每日汇总：先对历史中英文指标做标准中文名归一，每天每项再用 combine_day 合成一个数
+    # 睡眠项若存在真实分段时间戳（health_samples），统一按跨午夜整觉（include_in_bed=True）归属醒来日，不把一觉拆成两晚失眠
     use_tz = tz or clock.zone()
     rows = await conn.fetch(
         """SELECT kind, on_date, value, unit, source FROM health_metrics m
            WHERE on_date > $1::date - 60 OR on_date = (SELECT max(on_date) FROM health_metrics x WHERE x.kind = m.kind)
-           ORDER BY kind, on_date, id""", today_)
+           ORDER BY on_date, id""", today_)
     due = await conn.fetch("SELECT id, title, kind, next_due FROM health_records WHERE next_due IS NOT NULL AND next_due <= $1::date + 30 ORDER BY next_due", today_)
     scan_lo = datetime.combine(today_ - timedelta(days=62), datetime.min.time(), tzinfo=use_tz)
     scan_hi = datetime.combine(today_ + timedelta(days=1), datetime.min.time(), tzinfo=use_tz)
-    sleep_segs = await load_sleep_sample_segments(conn, scan_lo, scan_hi, use_tz, kinds=("睡眠",))
+    sleep_segs = await load_sleep_sample_segments(conn, scan_lo, scan_hi, use_tz, kinds=("睡眠", "卧床时间"))
     ep_by_day, ep_covered_days = daily_sleep_from_episodes(
-        merge_sleep_episodes(sleep_segs, use_tz, include_in_bed=False)
+        merge_sleep_episodes(sleep_segs, use_tz, include_in_bed=True)
     )
 
     by_kind: dict[str, dict[date, list[asyncpg.Record]]] = {}
     for r in rows:
-        by_kind.setdefault(r["kind"], {}).setdefault(r["on_date"], []).append(r)
+        if r["value"] is None:
+            continue
+        canon = canonical_health_kind(r["kind"])
+        if canon:
+            by_kind.setdefault(canon, {}).setdefault(r["on_date"], []).append(r)
+    if ep_by_day and "睡眠" not in by_kind:
+        by_kind["睡眠"] = {}
     latest: list[dict[str, Any]] = []
     series: dict[str, list[list[Any]]] = {}
     states: dict[str, str] = {}   # 每一项最新读数的五态：fresh / stale / partial（睡眠残片）
     sleep_daily: list[tuple[date, Decimal, str]] = []
-    for kind, days in by_kind.items():
+    for kind in sorted(by_kind):
+        days = by_kind[kind]
         if kind == "睡眠" and ep_covered_days:
-            merged_sleep: dict[date, tuple[Decimal, str]] = {}
-            for d, rs in days.items():
-                has_manual = any(r["source"] != IMPORT_SOURCE for r in rs)
-                if has_manual:
-                    merged_sleep[d] = combine_day(kind, rs)
-                elif d in ep_by_day:
-                    merged_sleep[d] = (Decimal(str(ep_by_day[d])), "小时")
-                elif d not in ep_covered_days:
-                    merged_sleep[d] = combine_day(kind, rs)
-                # d in ep_covered_days 且不在 ep_by_day（如早睡前半截并入了次日整觉）：不重复计作单日失眠
-            for d, hrs in ep_by_day.items():
-                if d <= today_ and d not in merged_sleep:
-                    merged_sleep[d] = (Decimal(str(hrs)), "小时")
+            merged_sleep = apply_sleep_episodes_to_daily(days, ep_by_day, ep_covered_days, max_date=today_)
             daily = sorted((d, v, u) for d, (v, u) in merged_sleep.items())
-            if not daily:
-                daily = [(d, *combine_day(kind, rs)) for d, rs in days.items()]
+            if not daily and days:
+                daily = [(d, *combine_day(kind, rs)) for d, rs in sorted(days.items())]
         else:
-            daily = [(d, *combine_day(kind, rs)) for d, rs in days.items()]
+            daily = [(d, *combine_day(kind, rs)) for d, rs in sorted(days.items())]
+        if not daily:
+            continue
         d, v, unit = daily[-1]
         partial = kind == "睡眠" and not sleep_complete(v, unit)
         latest.append({"kind": kind, "value": float(v), "unit": unit, "on_date": d.isoformat()})
@@ -1112,6 +1704,40 @@ async def health_digest(conn: asyncpg.Connection, today_: date, *, tz: tzinfo | 
             "states": states,
             "sleep": await _sleep_sense(conn, today_, sleep_daily),
             "due": [{"id": r["id"], "title": r["title"], "kind": r["kind"], "next_due": r["next_due"].isoformat(), "in_days": (r["next_due"] - today_).days} for r in due]}
+
+
+# 日常消费视图单一收支方向（排除内部转账，如余额宝转入、花呗还款等）
+DAILY_CASHFLOW_DIRECTIONS: tuple[str, str] = ("支出", "收入")
+
+
+async def personal_day_cashflow(
+    conn: asyncpg.Connection,
+    on_date: date,
+    *,
+    include_note: bool = False,
+    order_desc: bool = False,
+    limit: int | None = None,
+) -> list[asyncpg.Record]:
+    """权威单日个人收支流水：统一排除作废、重复与内部转账，供日页/手帐/活态书桌/一日复盘共用同一口径。"""
+    cols = "id, direction, amount, currency, category, merchant, note" if include_note else "id, direction, amount, currency, category, merchant"
+    order = "id DESC" if order_desc else "id ASC"
+    if limit is not None:
+        return list(await conn.fetch(
+            f"""SELECT {cols} FROM transactions
+                WHERE on_date = $1 AND book = '个人收支'
+                  AND coalesce(void_reason, '') = '' AND dup_of IS NULL
+                  AND direction = ANY($2::text[])
+                ORDER BY {order} LIMIT $3""",
+            on_date, list(DAILY_CASHFLOW_DIRECTIONS), int(limit),
+        ))
+    return list(await conn.fetch(
+        f"""SELECT {cols} FROM transactions
+            WHERE on_date = $1 AND book = '个人收支'
+              AND coalesce(void_reason, '') = '' AND dup_of IS NULL
+              AND direction = ANY($2::text[])
+            ORDER BY {order}""",
+        on_date, list(DAILY_CASHFLOW_DIRECTIONS),
+    ))
 
 
 def finance_range(today_: date, period: str | None = None, start: str | None = None, end: str | None = None) -> tuple[date, date]:
@@ -1299,7 +1925,7 @@ async def finance_digest(conn: asyncpg.Connection, sealer: Sealer, today_: date,
 
     overview = await books_overview(conn)
     subs = await subscriptions_brief(conn, today_)
-    # 顺序有讲究：助手拿到的工具结果超长时只留头约 3000 字、尾约 1500 字（repeat_guard），
+    # 顺序有讲究：虹夏拿到的工具结果超长时只留头约 3000 字、尾约 1500 字（repeat_guard），
     # 所以先放各本账的合计、生意利润这些短的结论，长清单（流水、在途单、账本明细）放最后（2026-11-15）
     return {
         "subscriptions": subs,
@@ -1554,16 +2180,42 @@ async def person_dossier(conn: asyncpg.Connection, nenrin: Any, sealer: Sealer, 
 
 
 async def search(conn: asyncpg.Connection, c: C, sealer: Sealer, q: str, *, can_sealed: bool, limit: int = 30, sealed_scan: int = 2000) -> list[dict[str, Any]]:
-    """搜一个集合。明文的文字列用 ILIKE 在库里筛（明文标题列有 trigram 索引）；封存列只能解密后在 Python 里找，按新到旧最多扫 sealed_scan 行。
-    回归：原来每个集合只看最近 300 条，老记录搜不到。"""
+    """搜一个集合。若已建立统一零明文 GIN 盲索引则毫秒级查全历史候选并解密精校（无 2000 行截断）；
+    未回填前或单字母 ASCII 查词无缝回退原有扫描。权限隔离：无 sealed 权限绝不探测也不返回封存列。"""
     ql = q.lower()
+    if c.sealed and not can_sealed:
+        return []
     plain_cols = [f.name for f in c.fields if f.type in ("text", "longtext", "choice") and not f.sealed]
+    sealed_cols = [f.name for f in c.fields if f.sealed]
+    if sealer.ready and await search_index.is_kind_ready(conn, c.name, c.table):
+        fetch_limit = max(limit * 4, 120)
+        cand_ids, used_idx = await search_index.fetch_candidate_ids(
+            conn, sealer, c.name, q, can_sealed=can_sealed, limit=fetch_limit,
+        )
+        if used_idx:
+            if not cand_ids:
+                return []
+            rows = await conn.fetch(
+                f"SELECT * FROM {c.table} WHERE id = ANY($1::bigint[]) ORDER BY {c.order}",
+                cand_ids,
+            )
+            matched: list[dict[str, Any]] = []
+            check_cols = [*plain_cols, *(sealed_cols if can_sealed else [])]
+            for r in rows:
+                item = _row(c, r, sealer, include_sealed=can_sealed)
+                if any(ql in str(item.get(col) or "").lower() for col in check_cols):
+                    matched.append(item)
+                    if len(matched) >= limit:
+                        break
+            if len(cand_ids) < fetch_limit or len(matched) >= limit:
+                return matched
+
     hits: dict[int, dict[str, Any]] = {}
     if plain_cols:
         where = " OR ".join(f"{col} ILIKE '%' || $1 || '%'" for col in plain_cols)
         for r in await conn.fetch(f"SELECT * FROM {c.table} WHERE {where} ORDER BY {c.order} LIMIT $2", q, limit):
-            hits[r["id"]] = _row(c, r, sealer)
-    if can_sealed and any(f.sealed for f in c.fields) and len(hits) < limit:
+            hits[r["id"]] = _row(c, r, sealer, include_sealed=can_sealed)
+    if can_sealed and sealed_cols and len(hits) < limit:
         offset = 0
         while offset < sealed_scan and len(hits) < limit:
             rows = await conn.fetch(f"SELECT * FROM {c.table} ORDER BY {c.order} LIMIT 200 OFFSET $1", offset)
@@ -1572,10 +2224,66 @@ async def search(conn: asyncpg.Connection, c: C, sealer: Sealer, q: str, *, can_
             for r in rows:
                 if r["id"] in hits:
                     continue
-                item = _row(c, r, sealer)
-                if any(ql in str(item.get(f.name) or "").lower() for f in c.fields if f.sealed):
+                item = _row(c, r, sealer, include_sealed=True)
+                if any(ql in str(item.get(col) or "").lower() for col in sealed_cols):
                     hits[r["id"]] = item
                     if len(hits) >= limit:
                         break
             offset += 200
     return list(hits.values())
+
+
+_PERSON_EMAIL_RE = re.compile(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", re.I)
+
+
+async def sync_person_contacts(conn: asyncpg.Connection, person_id: int, contact_plain: str) -> None:
+    """把联系方式里的邮箱同步到 person_contacts，供注意力规则认出「已经认识的人」。"""
+    seen: set[str] = set()
+    emails: list[str] = []
+    for found in _PERSON_EMAIL_RE.findall(contact_plain or ""):
+        addr = found.strip().lower()
+        if addr not in seen:
+            seen.add(addr)
+            emails.append(addr)
+    async with conn.transaction():
+        await conn.execute("DELETE FROM person_contacts WHERE person_id=$1", person_id)
+        for addr in emails:
+            await conn.execute(
+                "INSERT INTO person_contacts(person_id, email) VALUES ($1, $2) ON CONFLICT (person_id, email) DO NOTHING",
+                person_id,
+                addr,
+            )
+
+
+async def known_person_emails(conn: asyncpg.Connection, sealer: Sealer) -> set[str]:
+    """取出所有认识的人的邮箱；若 people 里还有存量记录没同步过 person_contacts，顺手补齐。"""
+    unsynced = await conn.fetch(
+        """SELECT p.id, p.contact FROM people p
+           WHERE p.contact <> '' AND NOT EXISTS (SELECT 1 FROM person_contacts pc WHERE pc.person_id = p.id)"""
+    )
+    for r in unsynced:
+        plain = sealer.open(r["contact"]) or ""
+        if _PERSON_EMAIL_RE.search(plain):
+            await sync_person_contacts(conn, int(r["id"]), plain)
+    return {str(x["email"]).lower() for x in await conn.fetch("SELECT email FROM person_contacts")}
+
+
+async def list_people_contact_emails(
+    conn: asyncpg.Connection,
+    sealer: Sealer,
+    *,
+    limit: int = 300,
+) -> list[tuple[str, str]]:
+    """列出未归档人脉的 (email, name) 对（供发件箱联系人补全经 domain_registry 回调使用）。"""
+    cap = max(1, min(int(limit or 300), 1000))
+    rows = await conn.fetch(
+        "SELECT name, contact FROM people WHERE NOT archived AND contact <> '' LIMIT $1",
+        cap,
+    )
+    out: list[tuple[str, str]] = []
+    for r in rows:
+        plain_c = sealer.open(r["contact"]) if sealer.ready else ""
+        nm = str(r["name"] or "")
+        for addr in _PERSON_EMAIL_RE.findall(plain_c):
+            out.append((addr.strip().lower(), nm))
+    return out

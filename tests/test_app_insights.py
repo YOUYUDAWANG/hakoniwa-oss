@@ -87,7 +87,7 @@ async def test_app_insights_zero_ms_cache_and_fingerprint_gated_refresh(pool, cl
         assert [o["action"] for o in g_ins["options"]] == ["goal.log_progress"]
 
     # 5) 一句话洞察与点选提议走快速模型（max_tokens=1024），同时不抹空事实句
-    llm_factual = FakeLLM([json.dumps({"line": "请检查  与 goal_steps 表", "options": []}, ensure_ascii=False)])
+    llm_factual = FakeLLM([json.dumps({"line": "请检查 ref 与 goal_steps 表", "options": []}, ensure_ascii=False)])
     async with pool.acquire() as c:
         await domains.update(c, domains.COLLECTIONS["goals"], g_row["id"], {"progress": 40}, sealer, actor=OWNER)
     await app_insights.refresh_app_insights(
@@ -96,7 +96,7 @@ async def test_app_insights_zero_ms_cache_and_fingerprint_gated_refresh(pool, cl
     assert llm_factual.requests[0]["model"] == cfg.model_fast and llm_factual.requests[0]["max_tokens"] == 1024
     async with pool.acquire() as c:
         after_factual = await app_insights.read_insights_cache(c)
-        assert after_factual["items"]["goals"]["line"] == "请检查  与 goal_steps 表"
+        assert after_factual["items"]["goals"]["line"] == "请检查 ref 与 goal_steps 表"
 
     # 6) 目标归档清空后刷新：0 次模型调用直接清空陈旧洞察
     llm_empty = FakeLLM(["绝不应被调用"])
@@ -241,25 +241,25 @@ async def test_all_nine_app_snapshots_and_full_refresh_endpoint(pool, clean, set
         await c.execute(
             """INSERT INTO mail_messages(id, account, received_at, sender_domain, subject, sender, status)
                VALUES ($1, $2, $3, $4, $5, $6, 'done')""",
-            "msg-todo-1", "me@example.com", now_, "example.edu",
-            sealer.seal("金曜ゼミ発表資料提出"), sealer.seal("导师 <seminar@example.com>"),
+            "msg-todo-1", "me@example.com", now_, "example.com",
+            sealer.seal("金曜ゼミ発表資料提出"), sealer.seal("及川先生 <oikawa@example.com>"),
         )
         await c.execute(
             """INSERT INTO mail_info(message_id, account, received_at, sender, sender_domain, kind, summary, action, needs_action, due, important)
                VALUES ($1, $2, $3, $4, $5, 'school', $6, $7, true, $8, true)""",
             "msg-todo-1", "me@example.com", now_,
-            sealer.seal("导师 <seminar@example.com>"), "example.edu",
+            sealer.seal("及川先生 <oikawa@example.com>"), "example.com",
             sealer.seal("周五研讨会前提交发表幻灯片"), sealer.seal("周四晚前发出定稿"), today_,
         )
         await c.execute(
             """INSERT INTO mail_outbox(account, to_addrs, subject, body, why, status, created_by)
                VALUES ($1, $2, $3, $4, $5, 'pending', $6)""",
-            "me@example.com", ["seminar@example.com"],
+            "me@example.com", ["oikawa@example.com"],
             sealer.seal("Re: 金曜ゼミ発表資料"), sealer.seal("先生、添付いたします。"), "拟好的回信", "butler:organize",
         )
         p_row = await domains.create(
             c, domains.COLLECTIONS["people"],
-            {"name": "示例联系人", "relation": "朋友", "every_days": 7},
+            {"name": "华维", "relation": "朋友", "every_days": 7},
             sealer, OWNER, "test",
         )
         await domains.create(
@@ -291,11 +291,11 @@ async def test_all_nine_app_snapshots_and_full_refresh_endpoint(pool, clean, set
         mail_snap, mail_has = await app_insights._collect_single_app_snapshot(c, sealer, None, "mail", today_)
         assert mail_has is True
         assert mail_snap["open_todos"][0]["action"] == "周四晚前发出定稿"
-        assert mail_snap["pending_drafts"][0]["to"] == "seminar@example.com"
+        assert mail_snap["pending_drafts"][0]["to"] == "oikawa@example.com"
 
         people_snap, people_has = await app_insights._collect_single_app_snapshot(c, sealer, None, "people", today_)
         assert people_has is True
-        assert people_snap["quiet_people"] == [{"name": "示例联系人", "days_quiet": 20}]
+        assert people_snap["quiet_people"] == [{"name": "华维", "days_quiet": 20}]
 
         money_snap, money_has = await app_insights._collect_single_app_snapshot(c, sealer, None, "money", today_)
         assert money_has is True
@@ -355,7 +355,7 @@ async def test_is_human_only_mail_db_fallback_via_mail_info(pool, clean, setting
         )
         for mid, dom, kind in (
             ("imap:qq:ccb-bill-1", "vip.ccb.com", "bill"),
-            ("gmail-prof-1", "example.edu", "school"),
+            ("gmail-prof-1", "example.com", "school"),
         ):
             await c.execute(
                 """INSERT INTO mail_messages(id, account, received_at, sender_domain, subject, sender, status)

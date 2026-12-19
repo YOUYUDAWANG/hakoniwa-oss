@@ -1,4 +1,4 @@
-"""回归（2026-11-18）：给助手的材料包要整份到得了她手里。
+"""回归（2026-11-18）：给虹夏的材料包要整份到得了她手里。
 
 线上她的上下文包涨到约 8.8 万字、摆台面的材料包约 6 万字，她那边的 repeat_guard 上限是 16000 和 6000，只留头尾：
 她只看得到 13% 和 7%，对他的理解、思考层速写、他的反应、经验、挂念全在被截掉的中间。
@@ -70,7 +70,7 @@ def _fat_context() -> dict:
         "butler_notes": [{"key": f"pref:{i}", "body": "界面要通透" * 64, "by_user": False} for i in range(12)],
         "sense_sync": {"ok": True}, "freshness": {"stale": [], "no_data": []},
         "waiting_today": [{"id": i, "kind": "叩问", "title": "去不去讲座", "why": "他提过想去" * 20} for i in range(3)],
-        "nenrin_profile_mirrors": [{"key": f"nenrin:{i}", "body": "别的 agent 的观察" * 30} for i in range(4)],
+        "nenrin_identity": [{"id": 975, "text": "视觉偏好：干净日系动画风格、大色块、留白充足", "evidence_date": "2026-10-31"}],
         "learning": {"lessons": [{"key": f"lesson:exec:{i}", "body": "经验假设（不是用户决定）：" + "复查超时先等自动再试。" * 70, "by_user": False,
                                   "updated_at": "2026-11-17T10:00:00+00:00"} for i in range(30)], "workflow": "做同类事情前先看已有经验"},
         "heart_concerns": [{"id": i, "key": f"thought:{i}", "origin": "self", "origin_label": "她自己想到的", "title": f"在追的事{i}", "why": "因为他提过",

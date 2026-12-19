@@ -16,10 +16,10 @@ export function renderCleanNoteBar({ el, open, value, savedNote, onInput, onSubm
     type: 'text',
     class: 'sp-rev-note-input',
     value: value || savedNote || '',
-    placeholder: '补充背景，例如：这是我和示例联系人在西池袋吃烤串的对话',
+    placeholder: '补充背景，例如：这是我和唐延在西池袋吃烤串的对话',
     oninput: (ev) => onInput(ev.target.value),
     onkeydown: (ev) => {
-      if (ev.key === 'Enter' && !ev.isComposing) {
+      if (ev.key === 'Enter' && !ev.isComposing && ev.keyCode !== 229) {
         ev.preventDefault();
         onSubmit();
       }
@@ -136,7 +136,7 @@ export function renderInlineSpeakerPopover({
     });
   };
   newNameInput.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Enter' && !ev.isComposing) {
+    if (ev.key === 'Enter' && !ev.isComposing && ev.keyCode !== 229) {
       ev.preventDefault();
       submitNamed();
     }

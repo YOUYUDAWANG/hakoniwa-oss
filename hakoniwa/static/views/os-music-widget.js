@@ -26,6 +26,7 @@ export function buildMusicPopover({ openLibrary, onChat = null }) {
   let tab = 'lyrics';
   let disposed = false;
   let songId = '';
+  let lyricsDirty = false;
   let queueKey = '';
   let artRetryTimer = null;
   let windowBefore = 10;
@@ -36,6 +37,12 @@ export function buildMusicPopover({ openLibrary, onChat = null }) {
   const art = el('img', { class: 'omp-art', alt: '', width: 48, height: 48, fetchpriority: 'low' });
   art.addEventListener('error', () => {
     const cur = player.current();
+    const onlineFallback = cur?.onlineCover && cur.onlineCover !== cur.coverArt ? coverUrl(cur.onlineCover, 160) : '';
+    if (onlineFallback && !art.dataset.onlineFallback) {
+      art.dataset.onlineFallback = '1';
+      art.src = onlineFallback;
+      return;
+    }
     if (!disposed && !root.hidden && cur && cur.id === songId && !art.dataset.retried) {
       art.dataset.retried = '1';
       clearTimeout(artRetryTimer);
@@ -72,7 +79,7 @@ export function buildMusicPopover({ openLibrary, onChat = null }) {
     }
   }, 'omp-heart');
   const chatBtn = btn('聊这首', 'chat', () => { const cur = player.current(); if (openSongChat(cur)) close(); });
-  const unwantBtn = el('button', { type: 'button', class: 'omp-unwant', hidden: true, onclick: () => auto.unwant() }, '助手带来的 · 不要这首');
+  const unwantBtn = el('button', { type: 'button', class: 'omp-unwant', hidden: true, onclick: () => auto.unwant() }, '虹夏带来的 · 不要这首');
 
   const offer = buildOffer({
     can: auto.can,
@@ -95,7 +102,7 @@ export function buildMusicPopover({ openLibrary, onChat = null }) {
   const curTimeEl = el('span', {}, '0:00');
   const durTimeEl = el('span', {}, '0:00');
 
-  const shuffleBtn = btn('打乱后续', 'shuffle', () => player.command('shuffle'));
+  const shuffleBtn = btn('随机播放：关', 'shuffle', () => player.command('shuffle'));
   const prevBtn = btn('上一首', 'prev', () => player.prev());
   const playBtn = btn('播放', 'play', () => (player.has() ? player.toggle() : (close(), openLibrary())), 'is-play');
   const nextBtn = btn('下一首', 'next', () => player.next());
@@ -105,7 +112,7 @@ export function buildMusicPopover({ openLibrary, onChat = null }) {
   });
 
   const lyricsTabBtn = el('button', { type: 'button', 'aria-selected': 'true', onclick: () => switchTab('lyrics') }, '歌词');
-  const queueTabBtn = el('button', { type: 'button', 'aria-selected': 'false', onclick: () => switchTab('queue') }, '待播');
+  const queueTabBtn = el('button', { type: 'button', 'aria-selected': 'false', onclick: () => switchTab('queue') }, '播放列表');
   const tabsBar = el('div', { class: 'ui-segmented omp-tabs', role: 'tablist', 'aria-label': '迷你播放器视图' }, lyricsTabBtn, queueTabBtn);
 
   const lyricsView = createLyricsView({
@@ -153,7 +160,11 @@ export function buildMusicPopover({ openLibrary, onChat = null }) {
     lyricsView.root.hidden = tab !== 'lyrics';
     queueBox.hidden = tab !== 'queue';
     queueKey = '';
-    if (tab === 'lyrics') lyricsView.load(player.current()).then(() => lyricsView.reveal());
+    if (tab === 'lyrics') {
+      const force = lyricsDirty;
+      lyricsDirty = false;
+      lyricsView.load(player.current(), { force }).then(() => lyricsView.reveal());
+    }
     else renderQueue();
   }
 
@@ -170,7 +181,17 @@ export function buildMusicPopover({ openLibrary, onChat = null }) {
     const beforeCount = from;
     const afterCount = s.queue.length - to;
     queueBox.replaceChildren(
-      a.pending ? el('div', { class: 'omp-queue-tools' }, el('button', { type: 'button', class: 'omp-pill-btn', onclick: () => auto.act('music.undo_picks') }, `撤掉她排的 ${a.pending} 首`)) : '',
+      (a.pending || s.queue.length) ? el('div', { class: 'omp-queue-tools' },
+        a.pending ? el('button', { type: 'button', class: 'omp-pill-btn', onclick: () => auto.act('music.undo_picks') }, `撤推荐 ${a.pending} 首`) : null,
+        s.queue.length ? el('button', {
+          type: 'button',
+          class: 'omp-pill-btn',
+          onclick: () => {
+            player.command('clear');
+            toast('已清空播放列表', 'ok', { action: { label: '撤销', run: () => player.command('undo') } });
+          },
+        }, '清空') : null,
+      ) : '',
       beforeCount > 0
         ? el('button', {
             type: 'button',
@@ -189,7 +210,7 @@ export function buildMusicPopover({ openLibrary, onChat = null }) {
                 { type: 'button', class: 'omp-queue-jump', 'aria-current': i === s.index ? 'true' : null, onclick: () => player.jump(i) },
                 el('span', { class: 'num omp-queue-no' }, i === s.index ? '♪' : String(i + 1)),
                 el('span', { class: 'omp-queue-main' }, el('strong', {}, song.title || '未知歌曲'), el('small', {}, song.by === 'nijika' && song.why ? `${song.artist} · ${song.why}` : (song.artist || ''))),
-                song.by === 'nijika' && i > s.index ? el('i', { class: 'omw-pick', role: 'img', 'aria-label': '助手排的' }) : null,
+                song.by === 'nijika' && i > s.index ? el('i', { class: 'omw-pick', role: 'img', 'aria-label': '虹夏排的' }) : null,
               ),
               btn(`移除 ${song.title}`, 'close', () => player.command('remove', { index: i }), 'omp-queue-rm'),
             );
@@ -228,6 +249,7 @@ export function buildMusicPopover({ openLibrary, onChat = null }) {
       windowAfter = 60;
       clearTimeout(artRetryTimer);
       art.dataset.retried = '';
+      art.dataset.onlineFallback = '';
       art.dataset.fallback = '';
       art.src = coverUrl(song, 160);
       titleEl.textContent = song?.title || '还没有正在播放的歌';
@@ -259,6 +281,14 @@ export function buildMusicPopover({ openLibrary, onChat = null }) {
       repeatBtn.setAttribute('aria-pressed', String(s.repeat !== 'off'));
       repeatBtn.replaceChildren(svgIcon(s.repeat === 'one' ? 'repeatOne' : 'repeat'));
     }
+    const shuf = Boolean(s.shuffled);
+    const shufLabel = shuf ? '随机播放：开' : '随机播放：关';
+    if (shuffleBtn.title !== shufLabel) {
+      shuffleBtn.title = shufLabel;
+      shuffleBtn.setAttribute('aria-label', shufLabel);
+      shuffleBtn.setAttribute('aria-pressed', String(shuf));
+      shuffleBtn.classList.toggle('is-on', shuf);
+    }
     shuffleBtn.disabled = !song;
     prevBtn.disabled = !song;
     nextBtn.disabled = !song;
@@ -270,11 +300,24 @@ export function buildMusicPopover({ openLibrary, onChat = null }) {
     if (document.activeElement !== volInput) volInput.value = String(s.volume ?? 1);
     curTimeEl.textContent = mmss(s.position);
     durTimeEl.textContent = mmss(s.duration);
-    queueTabBtn.textContent = s.queueLength ? `待播 · ${s.queueLength}` : '待播';
+    queueTabBtn.textContent = s.queueLength ? `播放列表 · ${s.queueLength}` : '播放列表';
     unwantBtn.hidden = !auto.state().brought;
     offer.update(auto.state());
     if (tab === 'lyrics') lyricsView.sync(s.position);
     else renderQueue();
+  }
+
+  function onLyricsChange(e) {
+    if (disposed) return;
+    const changedId = String(e?.detail?.id || '');
+    const cur = player.current();
+    if (!cur || (changedId && cur.id !== changedId)) return;
+    if (!root.hidden && tab === 'lyrics') {
+      lyricsDirty = false;
+      lyricsView.load(cur, { force: true }).then(() => lyricsView.reveal());
+    } else {
+      lyricsDirty = true;
+    }
   }
 
   function open() {
@@ -284,7 +327,11 @@ export function buildMusicPopover({ openLibrary, onChat = null }) {
     windowBefore = 10;
     windowAfter = 60;
     sync();
-    if (tab === 'lyrics') lyricsView.load(player.current()).then(() => lyricsView.reveal());
+    if (tab === 'lyrics') {
+      const force = lyricsDirty;
+      lyricsDirty = false;
+      lyricsView.load(player.current(), { force }).then(() => lyricsView.reveal());
+    }
   }
 
   function close() {
@@ -299,6 +346,7 @@ export function buildMusicPopover({ openLibrary, onChat = null }) {
 
   window.addEventListener('nijika-music-change', sync);
   window.addEventListener('nijika-music-progress', syncProgress);
+  window.addEventListener('hk-lyrics-change', onLyricsChange);
   return {
     root,
     isOpen: () => !root.hidden,
@@ -311,6 +359,7 @@ export function buildMusicPopover({ openLibrary, onChat = null }) {
       lyricsView.dispose();
       window.removeEventListener('nijika-music-change', sync);
       window.removeEventListener('nijika-music-progress', syncProgress);
+      window.removeEventListener('hk-lyrics-change', onLyricsChange);
     },
   };
 }

@@ -70,14 +70,14 @@ async def test_event_people_links_and_dossier_uses_them(pool, clean, settings):
     fake = FakeNenrin()
     nen = NenrinClient(settings, transport=httpx.MockTransport(fake.handler))
     async with pool.acquire() as c:
-        hw = await domains.create(c, domains.COLLECTIONS["people"], {"name": "刘示例联系人", "aka": "示例联系人，老刘", "relation": "合伙人"}, sealer, "owner:test", "web")
-        xc = await domains.create(c, domains.COLLECTIONS["people"], {"name": "示例联系人", "relation": "朋友"}, sealer, "owner:test", "web")
-        e = await domains.create(c, domains.COLLECTIONS["life_events"], {"on_date": "2026-05-01", "title": "去露营", "people": "示例联系人、示例联系人、不认识的人", "detail": "没写名字"}, sealer, "owner:test", "web")
+        hw = await domains.create(c, domains.COLLECTIONS["people"], {"name": "刘华维", "aka": "华维，老刘", "relation": "合伙人"}, sealer, "owner:test", "web")
+        xc = await domains.create(c, domains.COLLECTIONS["people"], {"name": "小蔡", "relation": "朋友"}, sealer, "owner:test", "web")
+        e = await domains.create(c, domains.COLLECTIONS["life_events"], {"on_date": "2026-05-01", "title": "去露营", "people": "华维、小蔡、不认识的人", "detail": "没写名字"}, sealer, "owner:test", "web")
         assert sorted(r["person_id"] for r in await c.fetch("SELECT person_id FROM event_people WHERE event_id=$1", e["id"])) == sorted([hw["id"], xc["id"]])
         d = await domains.person_dossier(c, nen, sealer, hw["id"])
         titles = {x["title"] for v in d.values() if isinstance(v, list) for x in v if isinstance(x, dict) and "title" in x}
-        assert "去露营" in titles   # 细节和标题都没提「刘示例联系人」，靠关系表找到
-        await domains.update(c, domains.COLLECTIONS["life_events"], e["id"], {"people": "示例联系人"}, sealer, actor="test")
+        assert "去露营" in titles   # 细节和标题都没提「刘华维」，靠关系表找到
+        await domains.update(c, domains.COLLECTIONS["life_events"], e["id"], {"people": "小蔡"}, sealer, actor="test")
         assert [r["person_id"] for r in await c.fetch("SELECT person_id FROM event_people WHERE event_id=$1", e["id"])] == [xc["id"]]
         # 流水可以关联人
         t = await domains.create(c, domains.COLLECTIONS["transactions"], {"amount": 4500, "direction": "支出", "on_date": "2026-05-01", "person_id": hw["id"], "merchant": "居酒屋"}, sealer, "owner:test", "web")
@@ -106,17 +106,15 @@ async def test_search_finds_old_sealed_rows_and_uses_plain_columns(pool, clean, 
 
 
 @pytest.mark.asyncio(loop_scope="session")
-async def test_butler_notes_flow_into_insight_layer(pool, clean, settings):
-    """三层记忆收敛的第一步：管家自己的观察笔记也同步进思考层，和人生记录、年轮事实放在一起检索（不自动写年轮：写年轮只能走建议）。"""
+async def test_butler_notes_do_not_flow_into_insight_layer(pool, clean, settings):
+    """2026-11-26 记忆架构治本（阶段 1）：停止把 butler_notes 整表解密灌进思考层，断绝双份灌入、凭据抽乱码与未证实猜测回声链。"""
     from hakoniwa import insight
     sealer = Sealer(settings.seal_key.get_secret_value())
     fake = FakeNenrin()
     nen = NenrinClient(settings, transport=httpx.MockTransport(fake.handler))
     async with pool.acquire() as c:
-        await c.execute("INSERT INTO butler_notes(key, body, by_user) VALUES ('pref:早报长度', $1, false), ('user:1', $2, true)", sealer.seal("早报控制在 250 字以内"), sealer.seal("周末不排工作提醒"))
+        await c.execute("INSERT INTO butler_notes(key, body, by_user) VALUES ('pref:早报长度', $1, false), ('user:1', $2, true), ('t3:peers', $3, false)", sealer.seal("早报控制在 250 字以内"), sealer.seal("周末不排工作提醒"), sealer.seal('{"token":"dummy"}'))
     docs = await insight.collect(pool, nen, sealer)
     notes = {d["document_id"]: d for d in docs if d["document_id"].startswith("note:")}
-    assert set(notes) == {"note:pref:早报长度", "note:user:1"}
-    assert "250 字" in notes["note:pref:早报长度"]["content"] and "用户亲自写" in notes["note:user:1"]["content"]
-    assert all("enc:v1:" not in d["content"] for d in notes.values())
+    assert notes == {}
     await nen.aclose()

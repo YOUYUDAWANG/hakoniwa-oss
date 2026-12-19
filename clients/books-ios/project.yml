@@ -1,0 +1,162 @@
+name: Shuxi
+options:
+  bundleIdPrefix: org.hakoniwa
+  deploymentTarget:
+    iOS: "18.0"
+  developmentLanguage: zh-Hans
+# Optional local overrides: copy Config/Secrets.example.xcconfig to Config/Secrets.xcconfig
+settings:
+  base:
+    DEVELOPMENT_TEAM: ""CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.10"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "3"
+targets:
+  Shuxi:
+    type: application
+    platform: iOS
+    sources:
+      - path: ../mac-shared/HakoniwaSharedSession.swift
+      - Sources
+      - Shared
+      - Assets.xcassets
+      - path: ../../hakoniwa/static/vendor/foliate-js
+        type: folder
+        buildPhase: resources
+      - path: ../../hakoniwa/static/space/books-core.js
+        buildPhase: resources
+    dependencies:
+      - target: ShuxiWidget
+        embed: true
+    entitlements:
+      path: Shuxi.entitlements
+      properties:
+        com.apple.developer.associated-domains:
+          - webcredentials:hakoniwa.example.com
+          - webcredentials:hakoniwa.example.com?mode=developer
+        com.apple.security.application-groups:
+          - group.org.hakoniwa.shuxi
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)
+          - $(AppIdentifierPrefix)org.hakoniwa.shared-session
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.hakoniwa.shuxi
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: Sources/Info.plist
+    info:
+      path: Sources/Info.plist
+      properties:
+        CFBundleDisplayName: 书箱
+        CFBundleName: 书箱
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: org.hakoniwa.shuxi
+            CFBundleURLSchemes:
+              - shuxi
+        LSSupportsOpeningDocumentsInPlace: false
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: EPUB Electronic Publication
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Default
+            LSItemContentTypes:
+              - org.idpf.epub-container
+          - CFBundleTypeName: E-Book Document
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Default
+            LSItemContentTypes:
+              - public.plain-text
+              - com.adobe.pdf
+              - org.hakoniwa.ebook.mobi
+              - org.hakoniwa.ebook.azw3
+              - org.hakoniwa.ebook.fb2
+              - org.hakoniwa.ebook.cbz
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: org.hakoniwa.ebook.mobi
+            UTTypeDescription: Mobipocket E-Book
+            UTTypeConformsTo: [public.data]
+            UTTypeTagSpecification:
+              public.filename-extension: [mobi, azw]
+          - UTTypeIdentifier: org.hakoniwa.ebook.azw3
+            UTTypeDescription: Kindle AZW3 E-Book
+            UTTypeConformsTo: [public.data]
+            UTTypeTagSpecification:
+              public.filename-extension: [azw3]
+          - UTTypeIdentifier: org.hakoniwa.ebook.fb2
+            UTTypeDescription: FictionBook 2 E-Book
+            UTTypeConformsTo: [public.xml, public.data]
+            UTTypeTagSpecification:
+              public.filename-extension: [fb2, fbz]
+          - UTTypeIdentifier: org.hakoniwa.ebook.cbz
+            UTTypeDescription: Comic Book Archive
+            UTTypeConformsTo: [public.zip-archive, public.data]
+            UTTypeTagSpecification:
+              public.filename-extension: [cbz]
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+        NSSupportsLiveActivities: true
+        NSSupportsLiveActivitiesFrequentUpdates: true
+        UIBackgroundModes: [audio]
+        HibiServer: $(HIBI_SERVER)
+        HibiAPIKey: $(HIBI_API_KEY)
+  ShuxiWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - WidgetExtension
+      - Shared
+    entitlements:
+      path: WidgetExtension/ShuxiWidget.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.org.hakoniwa.shuxi
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.hakoniwa.shuxi.widget
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: WidgetExtension/Info.plist
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+    info:
+      path: WidgetExtension/Info.plist
+      properties:
+        CFBundleDisplayName: 书箱
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+  ShuxiTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Tests
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: org.hakoniwa.shuxi.tests
+        OTHER_SWIFT_FLAGS: ["-DSHUXI_UNIT_TESTS"]
+    dependencies:
+      - target: Shuxi
+schemes:
+  Shuxi:
+    build:
+      targets:
+        Shuxi: all
+        ShuxiTests: [test]
+    test:
+      targets: [ShuxiTests]

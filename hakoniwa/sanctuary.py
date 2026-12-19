@@ -1,7 +1,7 @@
-"""助手自留地零信任热挂载沙盒（Sanctuary Creations & Sealed KV）。
+"""虹夏自留地零信任热挂载沙盒（Sanctuary Creations & Sealed KV）。
 
 设计边界（造物主的惊喜花园）：
-1. 助手可随时为用户制作微应用、交互手记、品味板与小惊喜（sanctuary_creations），单文件自包含 HTML/CSS/JS。
+1. 虹夏可随时为用户制作微应用、交互手记、品味板与小惊喜（sanctuary_creations），单文件自包含 HTML/CSS/JS。
 2. 零信任浏览器沙盒：
    - 物理隔离：渲染时前端 iframe 严禁配置 `allow-same-origin`，确保浏览器底层为不透明 `null` 源；
    - 物理防越权：无法读取箱庭主站 Cookie、Passkey、WebAuthn、LocalStorage 或直调敏感 API；
@@ -16,8 +16,11 @@
 from __future__ import annotations
 
 import json
+import html as html_escape
+from pathlib import Path
 import logging
 import re
+import secrets
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import Any
@@ -27,13 +30,16 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
+from . import http_core
 from .auth import Principal
 from .creation_style import CREATION_STYLE_GUIDE
 from .desk_kit import (
     DeskKitError,
+    WIDGET_TYPES,
     enforce_desk_placement,
     is_kit_creation,
     kit_placeholder_html,
+    merge_widget_spec,
     normalize_widget_type,
     validate_widget_spec,
 )
@@ -42,24 +48,28 @@ from .seal import Sealer, SealError
 log = logging.getLogger("hakoniwa.sanctuary")
 
 VALID_KINDS = frozenset({"mini_tool", "interactive_note", "taste_board", "surprise"})
-# 迁移 059 放进去的两件种子（电影刮刮卡、汇率速算器）是搭自留地时的样品，不是助手做的。
-# 2026-11-12 审查：界面把它们写成「助手的手作」，用户要的是她自己做的东西。不删数据，只照实标出来。
+# 迁移 059 放进去的两件种子（电影刮刮卡、汇率速算器）是搭自留地时的样品，不是虹夏做的。
+# 2026-11-12 审查：界面把它们写成「虹夏的手作」，用户要的是她自己做的东西。不删数据，只照实标出来。
 SAMPLE_SLUGS = frozenset({"movie-scratch", "currency-calc"})
 MAX_KV_PER_CREATION = 100
 MAX_KEY_LEN = 64
 MAX_VAL_BYTES = 65536
+CONTROL_SCRIPT = (Path(__file__).parent / "static/space/sandbox-controls.js").read_text(encoding="utf-8")
 KEY_PAT = re.compile(r"^[a-zA-Z0-9_.-]+$")
 LIST_COLS = (
     "id, slug, kind, title, nijika_words, version, pinned, placement, "
-    "widget_type, widget_spec, seen_at, user_heart, created_at, updated_at"
+    "widget_type, widget_spec, seen_at, user_heart, shelf_area, created_at, updated_at"
 )
 
 SANCTUARY_CSP = (
     "default-src 'none'; "
+    "sandbox allow-scripts; "
     "style-src 'unsafe-inline'; "
     "script-src 'unsafe-inline'; "
     "img-src 'self' data: blob:; "
     "connect-src 'none'; "
+    "form-action 'none'; "
+    "base-uri 'none'; "
     "frame-ancestors 'self';"
 )
 
@@ -99,8 +109,9 @@ def _resolve_widget_fields(
     except DeskKitError as exc:
         raise SanctuaryError(str(exc)) from exc
     if require_kit and not wtype:
+        allowed = " / ".join(sorted(WIDGET_TYPES))
         raise SanctuaryError(
-            "主页只接受组件库类型（checklist / countdown）。请传 widget_type 与 widget_spec。"
+            f"主页只接受组件库类型（{allowed}）。请传 widget_type 与 widget_spec。"
         )
     if wtype:
         try:
@@ -113,6 +124,10 @@ def _resolve_widget_fields(
     if not html:
         raise SanctuaryError("code_html 不能为空（非组件库造物）")
     return None, None, html
+
+
+class SanctuaryVersionConflict(SanctuaryError):
+    """提交的基准版本已经过期。"""
 
 
 class SanctuaryNotFoundError(LookupError):
@@ -182,35 +197,20 @@ async def list_creations(
     kind: str | None = None,
     limit: int = 50,
     include_probe: bool = False,
+    saved_only: bool = False,
 ) -> list[dict[str, Any]]:
     """查询自留地造物列表（不含大段 code_html，轻量摘要）。
     默认不列 agent 验收作品（标题带【验收】或验收话术），避免混进「她做过的」。"""
     from . import daytalk
     lim = max(1, min(limit, 200))
     fetch = lim if include_probe else min(200, lim * 3)
-    if kind:
-        k = _validate_kind(kind)
-        rows = await conn.fetch(
-            f"""
-            SELECT {LIST_COLS}
-            FROM sanctuary_creations
-            WHERE kind = $1
-            ORDER BY pinned DESC, updated_at DESC
-            LIMIT $2
-            """,
-            k,
-            fetch,
-        )
-    else:
-        rows = await conn.fetch(
-            f"""
-            SELECT {LIST_COLS}
-            FROM sanctuary_creations
-            ORDER BY pinned DESC, updated_at DESC
-            LIMIT $1
-            """,
-            fetch,
-        )
+    rows = await conn.fetch(
+        f"""SELECT {LIST_COLS} FROM sanctuary_creations
+            WHERE ($1::text IS NULL OR kind=$1)
+              AND (NOT $2::boolean OR user_heart > 0)
+            ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT $3""",
+        _validate_kind(kind) if kind else None, saved_only, fetch,
+    )
     out = []
     for r in rows:
         item = _row_out(r)
@@ -337,6 +337,7 @@ async def create_creation(
     placement: str = "library",
     widget_type: str | None = None,
     widget_spec: Any = None,
+    insert_only: bool = False,
 ) -> dict[str, Any]:
     """创建新的自留地造物（主页 desk 必须走组件库）。"""
     placement = _validate_placement(placement)
@@ -355,7 +356,7 @@ async def create_creation(
     )
     # upsert：同 slug 已在主页时允许覆盖自己，不算第二块
     existing = await conn.fetchrow("SELECT * FROM sanctuary_creations WHERE slug = $1", s)
-    if existing is not None and _changed(existing, {"kind": k, "title": t, "nijika_words": nijika_words.strip(), "code_html": html,
+    if existing is not None and not insert_only and _changed(existing, {"kind": k, "title": t, "nijika_words": nijika_words.strip(), "code_html": html,
                                                      "placement": placement, "widget_type": wtype, "widget_spec": wspec}):
         await _keep_version(conn, existing)   # 计划阶段 6.3
     exclude_id = int(existing["id"]) if existing else None
@@ -383,6 +384,7 @@ async def create_creation(
             widget_type = EXCLUDED.widget_type,
             widget_spec = EXCLUDED.widget_spec,
             updated_at = now()
+        WHERE NOT $10::boolean
         RETURNING *
         """,
         s,
@@ -394,7 +396,10 @@ async def create_creation(
         placement,
         wtype,
         json.dumps(wspec, ensure_ascii=False) if wspec is not None else None,
+        insert_only,
     )
+    if row is None:
+        raise SanctuaryError("这个 slug 已被使用，请换一个新的。重放已有演示用 show。")
     out = _row_out(row)
     _notify_sanctuary_changed(out.get("slug") or s, action="create")
     return out
@@ -412,72 +417,86 @@ async def update_creation(
     placement: str | None = None,
     widget_type: Any = ...,
     widget_spec: Any = ...,
+    patch: bool = False,
+    base_version: int | None = None,
 ) -> dict[str, Any]:
-    """更新自留地造物内容或状态。"""
-    curr = await require_creation(conn, id_or_slug)
-    cid = curr["id"]
+    """更新自留地造物内容或状态。patch=True 时对 widget_spec 做局部合并（保留未改块与用户交互状态）。"""
+    async with conn.transaction():
+        column = "id" if str(id_or_slug).isdigit() else "slug"
+        target = int(id_or_slug) if column == "id" else str(id_or_slug).strip()
+        raw_curr = await conn.fetchrow(f"SELECT * FROM sanctuary_creations WHERE {column}=$1 FOR UPDATE", target)
+        if raw_curr is None:
+            raise SanctuaryNotFoundError(f"找不到自留地造物 '{id_or_slug}'")
+        curr = _row_out(raw_curr)
+        if base_version is not None and (type(base_version) is not int or curr["version"] != base_version):
+            raise SanctuaryVersionConflict(f"作品已更新至第 {curr['version']} 版，请读取后再改")
+        cid = curr["id"]
 
-    new_title = curr["title"] if title is None else title.strip()
-    new_words = curr["nijika_words"] if nijika_words is None else nijika_words.strip()
-    new_kind = curr["kind"] if kind is None else _validate_kind(kind)
-    new_pinned = curr["pinned"] if pinned is None else bool(pinned)
-    new_placement = curr["placement"] if placement is None else _validate_placement(placement)
+        new_title = curr["title"] if title is None else title.strip()
+        new_words = curr["nijika_words"] if nijika_words is None else nijika_words.strip()
+        new_kind = curr["kind"] if kind is None else _validate_kind(kind)
+        new_pinned = curr["pinned"] if pinned is None else bool(pinned)
+        new_placement = curr["placement"] if placement is None else _validate_placement(placement)
 
-    if widget_type is ...:
-        next_wtype = curr.get("widget_type")
-    else:
-        next_wtype = widget_type
-    if widget_spec is ...:
-        next_wspec = curr.get("widget_spec")
-    else:
-        next_wspec = widget_spec
-    html_in = curr["code_html"] if code_html is None else code_html
-    wtype, wspec, new_html = _resolve_widget_fields(
-        widget_type=next_wtype,
-        widget_spec=next_wspec,
-        code_html=html_in or "",
-        require_kit=(new_placement == "desk"),
-    )
-
-    if not new_title:
-        raise SanctuaryError("标题不能为空")
-    raw_curr = await conn.fetchrow("SELECT * FROM sanctuary_creations WHERE id = $1", cid)
-    if raw_curr is not None and _changed(raw_curr, {"kind": new_kind, "title": new_title, "nijika_words": new_words, "code_html": new_html,
-                                                    "placement": new_placement, "widget_type": wtype, "widget_spec": wspec}):
-        await _keep_version(conn, raw_curr)   # 计划阶段 6.3：内容要被盖掉之前存一份
-    try:
-        await enforce_desk_placement(
-            conn, placement=new_placement, widget_type=wtype, exclude_id=cid
+        if widget_type is ...:
+            next_wtype = curr.get("widget_type")
+        else:
+            next_wtype = widget_type
+        if widget_spec is ...:
+            next_wspec = curr.get("widget_spec")
+        elif patch and curr.get("widget_spec") is not None:
+            try:
+                next_wspec = merge_widget_spec(curr.get("widget_spec"), widget_spec)
+            except DeskKitError as exc:
+                raise SanctuaryError(str(exc)) from exc
+        else:
+            next_wspec = widget_spec
+        html_in = curr["code_html"] if code_html is None else code_html
+        wtype, wspec, new_html = _resolve_widget_fields(
+            widget_type=next_wtype,
+            widget_spec=next_wspec,
+            code_html=html_in or "",
+            require_kit=(new_placement == "desk"),
         )
-    except DeskKitError as exc:
-        raise SanctuaryError(str(exc)) from exc
 
-    row = await conn.fetchrow(
-        """
-        UPDATE sanctuary_creations
-        SET title = $1,
-            code_html = $2,
-            nijika_words = $3,
-            kind = $4,
-            pinned = $5,
-            placement = $7,
-            widget_type = $8,
-            widget_spec = $9::jsonb,
-            version = version + 1,
-            updated_at = now()
-        WHERE id = $6
-        RETURNING *
-        """,
-        new_title,
-        new_html,
-        new_words,
-        new_kind,
-        new_pinned,
-        cid,
-        new_placement,
-        wtype,
-        json.dumps(wspec, ensure_ascii=False) if wspec is not None else None,
-    )
+        if not new_title:
+            raise SanctuaryError("标题不能为空")
+        if _changed(raw_curr, {"kind": new_kind, "title": new_title, "nijika_words": new_words, "code_html": new_html,
+                                                        "placement": new_placement, "widget_type": wtype, "widget_spec": wspec}):
+            await _keep_version(conn, raw_curr)   # 计划阶段 6.3：内容要被盖掉之前存一份
+        try:
+            await enforce_desk_placement(
+                conn, placement=new_placement, widget_type=wtype, exclude_id=cid
+            )
+        except DeskKitError as exc:
+            raise SanctuaryError(str(exc)) from exc
+
+        row = await conn.fetchrow(
+            """
+            UPDATE sanctuary_creations
+            SET title = $1,
+                code_html = $2,
+                nijika_words = $3,
+                kind = $4,
+                pinned = $5,
+                placement = $7,
+                widget_type = $8,
+                widget_spec = $9::jsonb,
+                version = version + 1,
+                updated_at = now()
+            WHERE id = $6
+            RETURNING *
+            """,
+            new_title,
+            new_html,
+            new_words,
+            new_kind,
+            new_pinned,
+            cid,
+            new_placement,
+            wtype,
+            json.dumps(wspec, ensure_ascii=False) if wspec is not None else None,
+        )
     out = _row_out(row)
     _notify_sanctuary_changed(out.get("slug") or curr.get("slug") or "", action="update")
     return out
@@ -501,24 +520,38 @@ async def mark_seen(
     return dict(row)
 
 
+SHELF_AREAS = ("economy", "books", "music", "calendar")
+
+
 async def set_heart(
     conn: asyncpg.Connection,
     id_or_slug: int | str,
     heart: int,
+    *,
+    shelf_area: str | None = None,
 ) -> dict[str, Any]:
     """设置用户的喜欢或评分。"""
     curr = await require_creation(conn, id_or_slug)
     h = max(0, min(int(heart), 999))
+    if shelf_area not in (None, "", *SHELF_AREAS):
+        raise SanctuaryError("找不到这个作品入口")
     row = await conn.fetchrow(
         """
         UPDATE sanctuary_creations
-        SET user_heart = $1
+        SET user_heart = $1,
+            shelf_area = CASE WHEN $1 = 0 THEN NULL
+                              WHEN $3::text IS NULL THEN shelf_area
+                              ELSE NULLIF($3, '') END
         WHERE id = $2
         RETURNING *
         """,
         h,
         curr["id"],
+        shelf_area,
     )
+    if not row:
+        raise SanctuaryNotFoundError("作品已不存在")
+    _notify_sanctuary_changed(row["slug"], action="heart")
     return dict(row)
 
 
@@ -568,6 +601,8 @@ async def kv_set(
     creation_id: int,
     key: str,
     value: str,
+    *,
+    merge_kit_state: bool = False,
 ) -> None:
     """写入指定造物作用域内的持久化键值（原子事务行锁校验限额 + AES-256-GCM 加密）。"""
     k = _validate_key(key)
@@ -575,16 +610,35 @@ async def kv_set(
     if len(v_raw.encode("utf-8")) > MAX_VAL_BYTES:
         raise SanctuaryError(f"值容量超出单键上限 ({MAX_VAL_BYTES} 字节)")
 
-    sealed = sealer.seal(v_raw)
-
     async with conn.transaction():
         # 验证造物存在并加行级排他锁，防止并发写突破单造物键值容量配额
-        exists = await conn.fetchval(
-            "SELECT 1 FROM sanctuary_creations WHERE id = $1 FOR UPDATE",
+        exists = await conn.fetchrow(
+            "SELECT slug, version FROM sanctuary_creations WHERE id = $1 FOR UPDATE",
             creation_id,
         )
         if not exists:
             raise SanctuaryNotFoundError(f"找不到 ID 为 {creation_id} 的自留地造物")
+
+        if k == "chat_controls":
+            data = _parse_kit_state(v_raw) or {}
+            if type(data.get("version")) is not int or type(data.get("id")) is not int or (data.get("id"), data.get("slug"), data.get("version")) != (creation_id, exists["slug"], exists["version"]) or not valid_controls(data.get("controls")):
+                raise SanctuaryError("交互状态与当前作品或版本不符")
+            previous = _parse_kit_state(await kv_get(conn, sealer, creation_id, k)) or {}
+            values = {**previous.get("controls", {}), **data["controls"]}
+            if not valid_controls(values):
+                raise SanctuaryError("控件状态无效")
+            v_raw = json.dumps(dict(id=creation_id, slug=exists["slug"], version=exists["version"], controls=values))
+
+        if merge_kit_state:
+            incoming = _parse_kit_state(v_raw)
+            if incoming is None:
+                raise SanctuaryError("小组件状态须为 JSON 对象")
+            current = await _read_kit_reader_state(conn, sealer, creation_id)
+            merged = _merge_kit_state(current or {}, incoming)
+            merged["updated_at"] = datetime.now(timezone.utc).isoformat()
+            v_raw = json.dumps(merged, ensure_ascii=False, separators=(",", ":"))
+            if len(v_raw.encode("utf-8")) > MAX_VAL_BYTES:
+                raise SanctuaryError(f"值容量超出单键上限 ({MAX_VAL_BYTES} 字节)")
 
         # 限额门禁：单 creation 最多 MAX_KV_PER_CREATION 个键
         curr_exists = await conn.fetchval(
@@ -610,7 +664,7 @@ async def kv_set(
             """,
             creation_id,
             k,
-            sealed,
+            sealer.seal(v_raw),
         )
 
 
@@ -653,22 +707,136 @@ async def kv_delete(
 # ==============================================================================
 
 
+def _parse_kit_state(raw: str | None) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    try:
+        val = json.loads(raw)
+        return val if isinstance(val, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def _merge_kit_state(current: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(current)
+    for key, value in incoming.items():
+        previous = current.get(key)
+        if isinstance(value, dict):
+            merged[key] = _merge_kit_state(previous if isinstance(previous, dict) else {}, value)
+        elif key == "added" and isinstance(value, list):
+            items = previous if isinstance(previous, list) else []
+            by_id = {item["id"]: item for item in [*items, *value]
+                     if isinstance(item, dict) and isinstance(item.get("id"), str)}
+            merged[key] = list(by_id.values())
+        else:
+            merged[key] = value
+    return merged
+
+
+async def _read_kit_reader_state(conn: asyncpg.Connection, sealer: Sealer, creation_id: int) -> dict[str, Any] | None:
+    return _parse_kit_state(await kv_get(conn, sealer, creation_id, "kit_state"))
+
+
+def valid_controls(value):
+    return isinstance(value, dict) and len(value) <= 64 and all(
+        re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,39}", k) and k not in ("constructor", "prototype")
+        and type(v) in (int, float, bool) and -1e15 <= v <= 1e15 for k, v in value.items())
+
+
+async def kit_focus(conn: asyncpg.Connection, sealer: Sealer, scope, snapshot, who: Principal):
+    """绑定发送者当时看到的对象。旧客户端从同一事务内的持久状态取值。"""
+    if who.kind != "owner":
+        return None
+    obj = (scope or {}).get("object") or ""
+    app = (scope or {}).get("area") == "sanctuary" and obj.startswith("slug:")
+    if not app and not (scope and scope["area"] == "desk" and obj.startswith("kit:")):
+        if snapshot is not None:
+            raise ValueError("组件状态需要对应的台面对象")
+        return None
+    slug = obj.split(":", 1)[1]
+    row = await conn.fetchrow(
+        """SELECT id, slug, title, version FROM sanctuary_creations
+           WHERE slug=$1 AND (widget_type IS NULL)=$2 FOR SHARE""", slug, app,
+    )
+    if not row:
+        if snapshot is not None:
+            raise ValueError("找不到对应的组件")
+        return None
+    if snapshot is None:
+        if app:
+            data = _parse_kit_state(await kv_get(conn, sealer, row["id"], "chat_controls")) or {}
+            # 刚展开、尚未碰过控件的作品也有明确身份。不能让“给它加一项”变成另起一件。
+            state = data["controls"] if valid_controls(data.get("controls")) else {}
+        else:
+            state = await _read_kit_reader_state(conn, sealer, row["id"]) or {}
+        version = row["version"]
+    else:
+        if not isinstance(snapshot, dict):
+            raise ValueError("组件状态格式无效")
+        version, state = snapshot.get("version"), snapshot.get("state")
+        if (
+            snapshot.get("id") != row["id"] or snapshot.get("slug") != slug
+            or type(version) is not int or not 1 <= version <= row["version"]
+            or (app and not valid_controls(state))
+            or not isinstance(state, dict) or len(json.dumps(state, ensure_ascii=False).encode()) > MAX_VAL_BYTES
+        ):
+            raise ValueError("组件状态与当前对象或版本不符")
+    return {
+        "kind": "desk_kit", "app_label": "作品" if app else "台面", "id": slug, "creation_id": row["id"],
+        "title": row["title"], "version": version, "reader_state": state,
+    }
+
+
+def _inline_link(item: dict[str, Any]) -> str:
+    # 单段、纯文字标题。不能让标题里的 Markdown 改掉目标或插入另一个链接。
+    label = re.sub(r"[^\w\u3400-\u9fff ·，、。！？—-]", " ", item["title"]).strip()[:48] or "打开演示"
+    return f'[{label}](hakoniwa://creation/{item["slug"]})'
+
+
 async def handle_mcp_sanctuary_op(
     conn: asyncpg.Connection,
     sealer: Sealer,
     op: str,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """统一处理助手主脑受控 MCP 工具 `hakoniwa_nijika_sanctuary`。"""
+    """统一处理虹夏主脑受控 MCP 工具 `hakoniwa_nijika_sanctuary`。"""
     action = (op or "list").strip().lower()
 
     if action == "design":
         return {"ok": True, "design_guide": CREATION_STYLE_GUIDE}
 
+    if action in ("inline", "show"):
+        slug = (kwargs.get("slug") or "").strip()
+        if action == "inline" and not slug:
+            slug = "ui-" + secrets.token_hex(8)
+        if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,99}", slug):
+            raise SanctuaryError("请传小写字母开头的 slug，限 100 字符")
+        if action == "inline":
+            if kwargs.get("placement") not in (None, "library") or kwargs.get("pinned") or kwargs.get("widget_type"):
+                raise SanctuaryError("聊天演示只用 code_html，主页小组件用 create")
+            item = await create_creation(conn, slug=slug, kind="mini_tool", title=kwargs.get("title") or "",
+                                         code_html=kwargs.get("code_html") or "", insert_only=True)
+        else:
+            item = await require_creation(conn, slug)
+        receipt = {k: item[k] for k in ("id", "slug", "title", "version")}
+        if action == "show":
+            if is_kit_creation(item):
+                receipt["reader_state"] = await _read_kit_reader_state(conn, sealer, item["id"])
+            else:
+                data = _parse_kit_state(await kv_get(conn, sealer, item["id"], "chat_controls")) or {}
+                if valid_controls(data.get("controls")):
+                    receipt["reader_state"] = data["controls"]
+        return {"ok": True, "inline_markdown": _inline_link(item), **receipt}
+
     if action == "list":
         kind = kwargs.get("kind")
         limit = int(kwargs.get("limit") or 20)
         items = await list_creations(conn, kind=kind, limit=limit)
+        for it in items:
+            if it.get("placement") == "desk" and is_kit_creation(it) and it.get("id"):
+                rs = await _read_kit_reader_state(conn, sealer, int(it["id"]))
+                if rs is not None:
+                    it["reader_state"] = rs
         return {"ok": True, "count": len(items), "creations": items}
 
     elif action == "get":
@@ -676,6 +844,14 @@ async def handle_mcp_sanctuary_op(
         if not target:
             raise SanctuaryError("请传 slug 或 creation_id")
         c = await require_creation(conn, target)
+        if is_kit_creation(c) and c.get("id"):
+            rs = await _read_kit_reader_state(conn, sealer, int(c["id"]))
+            if rs is not None:
+                c["reader_state"] = rs
+        elif "data-chat-state" in (c.get("code_html") or ""):
+            data = _parse_kit_state(await kv_get(conn, sealer, c["id"], "chat_controls")) or {}
+            if valid_controls(data.get("controls")):
+                c["reader_state"] = data["controls"]
         return {"ok": True, "creation": c}
 
     elif action == "create":
@@ -705,6 +881,7 @@ async def handle_mcp_sanctuary_op(
             raise SanctuaryError("请传 slug 或 creation_id")
         upd_kwargs: dict[str, Any] = {
             "title": kwargs.get("title"),
+            "base_version": kwargs.get("base_version"),
             "code_html": kwargs.get("code_html"),
             "nijika_words": kwargs.get("nijika_words"),
             "kind": kwargs.get("kind"),
@@ -715,8 +892,13 @@ async def handle_mcp_sanctuary_op(
             upd_kwargs["widget_type"] = kwargs.get("widget_type")
         if "widget_spec" in kwargs:
             upd_kwargs["widget_spec"] = kwargs.get("widget_spec")
+        if kwargs.get("patch"):
+            upd_kwargs["patch"] = True
         updated = await update_creation(conn, target, **upd_kwargs)
-        return {"ok": True, "updated": updated}
+        result = {"ok": True, "updated": updated}
+        if kwargs.get("slug") and updated.get("placement") == "library":
+            return {"inline_markdown": _inline_link(updated), **result}
+        return result
 
     elif action == "revert":   # 计划阶段 6.3：他说「退回上一版」
         target = kwargs.get("slug") or kwargs.get("creation_id") or kwargs.get("id")
@@ -776,23 +958,13 @@ async def handle_mcp_sanctuary_op(
 
     else:
         raise SanctuaryError(
-            f"未知的 sanctuary 操作 '{action}'，合法操作为: design, list, get, create, update, revert, versions, delete, kv_get, kv_set, kv_list, kv_delete"
+            f"未知的 sanctuary 操作 '{action}'，合法操作为: design, inline, show, list, get, create, update, revert, versions, delete, kv_get, kv_set, kv_list, kv_delete"
         )
 
 
 # ==============================================================================
 # Starlette HTTP 路由与安全门禁
 # ==============================================================================
-
-
-async def _read_json(request: Request) -> dict[str, Any]:
-    try:
-        body = await request.json()
-    except ValueError as exc:
-        raise SanctuaryError("请求体不是合法的 JSON") from exc
-    if not isinstance(body, dict):
-        raise SanctuaryError("请求体必须是 JSON 对象")
-    return body
 
 
 # 路由登记：(方法, 路径, 作用域, 处理函数)。认证、作用域、跨站检查、异常翻译和审计都交给 server.api（规范 7），
@@ -809,8 +981,8 @@ def _route(method: str, path: str, scope: str) -> Callable[[Any], Any]:
 
 def routes() -> list[Route]:
     """自留地的 HTTP 路由，挂到 http_core.api 上；模块自己的异常在这里注册映射。"""
-    from . import http_core
     http_core.register_error(SanctuaryNotFoundError, 404, "not_found")
+    http_core.register_error(SanctuaryVersionConflict, 409, "version_conflict")
     http_core.register_error(SanctuaryQuotaError, 409, "quota_exceeded")
 
     def with_state(fn: Any) -> Any:
@@ -829,13 +1001,13 @@ async def api_list_creations(request: Request, who: Principal, st: Any) -> Respo
     kind = q.get("kind")
     limit = int(q.get("limit") or 50)
     async with st.pool.acquire() as conn:
-        items = await list_creations(conn, kind=kind, limit=limit)
+        items = await list_creations(conn, kind=kind, limit=limit, saved_only=q.get("saved") == "1")
     return _json_resp(200, items)
 
 
 @_route("POST", "/api/sanctuary/creations", "write")
 async def api_create_creation(request: Request, who: Principal, st: Any) -> Response:
-    body = await _read_json(request)
+    body = await http_core._body(request)
     slug = str(body.get("slug") or "")
     kind = str(body.get("kind") or "mini_tool")
     title = str(body.get("title") or "")
@@ -864,15 +1036,29 @@ async def api_get_creation(request: Request, who: Principal, st: Any) -> Respons
     target = request.path_params["id_or_slug"]
     async with st.pool.acquire() as conn:
         c = await require_creation(conn, target)
+        if request.query_params.get("preview") == "previous":
+            # 旧版仅供查看，不注入读写控件脚本。版本按实体 id 取，重名新建时不能串件。
+            prev = await conn.fetchrow(
+                """SELECT creation_id AS id, version, title, kind, code_html
+                   FROM sanctuary_versions WHERE creation_id=$1 AND version < $2
+                   ORDER BY version DESC LIMIT 1""", c["id"], c["version"])
+            if not prev or not prev["code_html"]:
+                raise SanctuaryNotFoundError("没有可预览的上一版")
+            return _json_resp(200, {**dict(prev), "slug": c["slug"], "preview": True})
+    if not c["is_kit"] and "data-chat-state" in (c.get("code_html") or ""):
+        tag = html_escape.escape(json.dumps({k: c[k] for k in ("id", "slug", "version")}), quote=True)
+        c["reader_script"] = f'<script data-object="{tag}">{CONTROL_SCRIPT}</script>'
     return _json_resp(200, c)
 
 
 @_route("PATCH", "/api/sanctuary/creations/{id_or_slug}", "write")
 async def api_update_creation(request: Request, who: Principal, st: Any) -> Response:
     target = request.path_params["id_or_slug"]
-    body = await _read_json(request)
+    body = await http_core._body(request)
     upd_kwargs: dict[str, Any] = {
         "title": body.get("title"),
+        "patch": bool(body.get("patch")),
+        "base_version": body.get("base_version"),
         "code_html": body.get("code_html"),
         "nijika_words": body.get("nijika_words"),
         "kind": body.get("kind"),
@@ -884,6 +1070,10 @@ async def api_update_creation(request: Request, who: Principal, st: Any) -> Resp
     if "widget_spec" in body:
         upd_kwargs["widget_spec"] = body.get("widget_spec")
     async with st.pool.acquire() as conn:
+        curr = await require_creation(conn, target)
+        lc = _parse_kit_state(await kv_get(conn, st.sealer, curr["id"], "_ephemeral_lifecycle"))
+        if lc and str(lc.get("status") or "").lower() == "archived":
+            return _json_resp(409, {"error": "archived_readonly", "detail": "这件情境器物已折档封存为只读历史，若要继续用请开启新的一章"})
         updated = await update_creation(conn, target, **upd_kwargs)
     return _json_resp(200, updated)
 
@@ -896,8 +1086,13 @@ async def api_versions(request: Request, who: Principal, st: Any) -> Response:
 
 @_route("POST", "/api/sanctuary/creations/{id_or_slug}/revert", "write")
 async def api_revert(request: Request, who: Principal, st: Any) -> Response:
+    target = request.path_params["id_or_slug"]
     async with st.pool.acquire() as conn:
-        out = await revert_creation(conn, request.path_params["id_or_slug"])
+        curr = await require_creation(conn, target)
+        lc = _parse_kit_state(await kv_get(conn, st.sealer, curr["id"], "_ephemeral_lifecycle"))
+        if lc and str(lc.get("status") or "").lower() == "archived":
+            return _json_resp(409, {"error": "archived_readonly", "detail": "已折档封存的历史章节不可退回改写"})
+        out = await revert_creation(conn, target)
     return _json_resp(200, out)
 
 
@@ -912,10 +1107,12 @@ async def api_mark_seen(request: Request, who: Principal, st: Any) -> Response:
 @_route("POST", "/api/sanctuary/creations/{id_or_slug}/heart", "write")
 async def api_set_heart(request: Request, who: Principal, st: Any) -> Response:
     target = request.path_params["id_or_slug"]
-    body = await _read_json(request)
+    body = await http_core._body(request)
     heart = int(body.get("heart", 1))
+    if "shelf_area" in body and who.kind != "owner":
+        return _json_resp(403, {"error": "forbidden", "detail": "仅本人可调整作品入口"})
     async with st.pool.acquire() as conn:
-        c = await set_heart(conn, target, heart)
+        c = await set_heart(conn, target, heart, shelf_area=body.get("shelf_area"))
     return _json_resp(200, c)
 
 
@@ -955,11 +1152,17 @@ async def api_kv_get(request: Request, who: Principal, st: Any) -> Response:
 async def api_kv_set(request: Request, who: Principal, st: Any) -> Response:
     target = request.path_params["id_or_slug"]
     key = request.path_params["key"]
-    body = await _read_json(request)
+    if key == "_ephemeral_lifecycle":
+        return _json_resp(403, {"error": "reserved_lifecycle_key", "detail": "生命周期状态须通过折档/再开接口变更"})
+    body = await http_core._body(request)
     val = str(body.get("value", ""))
     async with st.pool.acquire() as conn:
         c = await require_creation(conn, target)
-        await kv_set(conn, st.sealer, c["id"], key, val)
+        lc = _parse_kit_state(await kv_get(conn, st.sealer, c["id"], "_ephemeral_lifecycle"))
+        if lc and str(lc.get("status") or "").lower() == "archived":
+            return _json_resp(409, {"error": "archived_readonly", "detail": "这件情境器物已折档封存为只读历史，若要继续用请开启新的一章"})
+        # 新版只发改动字段。旧版 iOS 的完整快照走同一条合并路径。
+        await kv_set(conn, st.sealer, c["id"], key, val, merge_kit_state=key == "kit_state" and c["is_kit"])
     return _json_resp(200, {"ok": True, "key": key})
 
 
@@ -976,7 +1179,12 @@ async def api_kv_list(request: Request, who: Principal, st: Any) -> Response:
 async def api_kv_delete(request: Request, who: Principal, st: Any) -> Response:
     target = request.path_params["id_or_slug"]
     key = request.path_params["key"]
+    if key == "_ephemeral_lifecycle":
+        return _json_resp(403, {"error": "reserved_lifecycle_key", "detail": "生命周期状态不可直接删除"})
     async with st.pool.acquire() as conn:
         c = await require_creation(conn, target)
+        lc = _parse_kit_state(await kv_get(conn, st.sealer, c["id"], "_ephemeral_lifecycle"))
+        if lc and str(lc.get("status") or "").lower() == "archived":
+            return _json_resp(409, {"error": "archived_readonly", "detail": "已折档封存的历史数据不可删除"})
         ok = await kv_delete(conn, c["id"], key)
     return _json_resp(200, {"ok": ok, "key": key})

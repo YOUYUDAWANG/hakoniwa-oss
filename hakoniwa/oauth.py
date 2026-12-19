@@ -1,6 +1,6 @@
 """MCP 的 OAuth 2.1（授权码 + PKCE）：给只认标准 OAuth、不能配 Bearer 头的客户端用。
 
-2026-11-14 为 Gemini 网页和手机的自定义连接器加的（设计说明「我想要在云端上 我的手机里面也可以用」）。
+2026-11-14 为 Gemini 网页和手机的自定义连接器加的（设计约定「我想要在云端上 我的手机里面也可以用」）。
 
 - 发现：/.well-known/oauth-protected-resource、/.well-known/oauth-authorization-server；/mcp 的 401 带 WWW-Authenticate 指过来。
 - 注册：动态注册（RFC 7591）。回调只放行 settings.oauth_redirect_hosts 里的 https 域名。默认是公开客户端（只靠 PKCE），
@@ -16,6 +16,7 @@ import base64
 import hashlib
 import html
 import json
+import re
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
@@ -28,6 +29,8 @@ from starlette.routing import Route
 
 from .auth import OAUTH_ACCESS_PREFIX, Principal, hash_key
 
+MUSE_CALLBACK = "https://agent.meta.ai/api/hatch/oauth/callback"
+CHATGPT_CALLBACK = re.compile(r"https://chatgpt\.com/(?:connector_platform_oauth_redirect|connector/oauth/[A-Za-z0-9_-]+)")
 REFRESH_PREFIX = "hkr_"
 SCOPES_SUPPORTED = ["hakoniwa", "offline_access"]
 AUTH_METHODS = ("none", "client_secret_basic", "client_secret_post")
@@ -37,7 +40,7 @@ CODE_TTL = timedelta(minutes=5)
 ROTATE_GRACE = timedelta(seconds=60)   # 客户端重试刷新时不算令牌被盗用
 SESSION_COOKIE = "hk_session"
 NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
-SCOPE_LABELS = {"read": "读", "write": "写", "sealed": "封存（人、健康、日记、钱）", "mail": "邮件", "nijika": "助手"}
+SCOPE_LABELS = {"private_ai": "私人助手（含日记、财务、聊天、邮件、精确位置只读及 AI 互相留言）", "read": "读", "write": "写", "sealed": "封存（人、健康、日记、钱）", "mail": "邮件", "nijika": "虹夏"}
 
 
 def _now() -> datetime:
@@ -160,9 +163,24 @@ class OAuthServer:
 
     # ---- 动态注册 ----
 
+    @staticmethod
+    def _key_allowed(key: Any, uri: str) -> bool:
+        # 不能靠客户端自报的名字选择身份。未知产品的回调在核实前不接入。
+        if urlparse(uri).hostname == "agent.meta.ai":
+            return uri == MUSE_CALLBACK and key["name"] == "muse" and key["scopes"] == ["private_ai"]
+        if urlparse(uri).hostname == "example.com":
+            return key["name"] == "chatgpt" and key["scopes"] == ["private_ai"] and bool(
+                CHATGPT_CALLBACK.fullmatch(uri)
+            )
+        return "private_ai" not in key["scopes"]
+
     def _redirect_allowed(self, uri: str) -> bool:
         hosts = {h.strip().lower() for h in self.s.oauth_redirect_hosts.split(",") if h.strip()}
         p = urlparse(uri)
+        if p.hostname == "agent.meta.ai" and uri != MUSE_CALLBACK:
+            return False
+        if p.hostname == "example.com" and not CHATGPT_CALLBACK.fullmatch(uri):
+            return False
         return p.scheme == "https" and (p.hostname or "").lower() in hosts and not p.fragment
 
     async def register(self, request: Request) -> Response:
@@ -217,7 +235,7 @@ class OAuthServer:
         row = await self.pool.fetchrow("SELECT * FROM oauth_clients WHERE client_id=$1", p.get("client_id", ""))
         if row is None:
             return None, "未知的 client_id"
-        if p.get("redirect_uri") not in row["redirect_uris"]:
+        if p.get("redirect_uri") not in row["redirect_uris"] or not self._redirect_allowed(p["redirect_uri"]):
             return None, "回调地址和注册时不一致"
         if p.get("response_type") != "code":
             return None, "只支持 response_type=code"
@@ -243,7 +261,8 @@ class OAuthServer:
         hidden = "".join(f'<input type="hidden" name="{k}" value="{html.escape(p[k], quote=True)}">' for k in keep if k in p)
         keys = await self.pool.fetch("SELECT id, name, scopes FROM api_keys WHERE revoked_at IS NULL ORDER BY name")
         client_name = row["client_name"] or "未命名应用"
-        hits = [k for k in keys if k["name"] in client_name.lower()]
+        keys = [k for k in keys if self._key_allowed(k, p["redirect_uri"])]
+        hits = [k for k in keys if "private_ai" not in k["scopes"] and k["name"] in client_name.lower()]
         pick = hits[0]["id"] if len(hits) == 1 else None
         rows = "".join(
             f'<label class="row"><input type="radio" name="key_id" value="{k["id"]}" required{" checked" if k["id"] == pick else ""}>'
@@ -253,13 +272,17 @@ class OAuthServer:
         ) or '<p class="err">还没有可用的 key，先在箱庭里建一把。</p>'
         host = html.escape(urlparse(p["redirect_uri"]).hostname or "")
         err = f'<p class="err">{html.escape(error)}</p>' if error else ""
-        return _page("连接箱庭", f"""<h1>连接箱庭</h1>
+        page = _page("连接箱庭", f"""<h1>连接箱庭</h1>
 <p class="sub"><b>{html.escape(client_name)}</b> 想通过 MCP 使用你的箱庭，允许后回到 <code>{host}</code>。不是你发起的就点拒绝。</p>
 {err}<form method="post" action="/oauth/authorize">{hidden}
 <p class="label">用哪把 key 的权限</p><div>{rows}</div>
 <p class="sub" style="margin-top:10px;font-size:13px">这次连接能做什么、留下的记录、怎么断开，都跟着这把 key。在箱庭里吊销它，连接立刻失效。</p>
 <div class="actions"><button class="primary" name="decision" value="allow">允许</button>
 <button name="decision" value="deny" formnovalidate>拒绝</button></div></form>""", 400 if error else 200)
+        # no-referrer 会让浏览器用 Origin: null 提交同源 POST。
+        # 只传站点来源，不传包含 state 和 PKCE 参数的授权页路径、查询串。
+        page.headers["Referrer-Policy"] = "strict-origin"
+        return page
 
     async def authorize(self, request: Request) -> Response:
         if request.method == "GET":
@@ -289,8 +312,8 @@ class OAuthServer:
             key_id = int(p.get("key_id", ""))
         except ValueError:
             return await self._form(row, p, "选一把 key")
-        key = await self.pool.fetchrow("SELECT id, name FROM api_keys WHERE id=$1 AND revoked_at IS NULL", key_id)
-        if key is None:
+        key = await self.pool.fetchrow("SELECT id, name, scopes FROM api_keys WHERE id=$1 AND revoked_at IS NULL", key_id)
+        if key is None or not self._key_allowed(key, p["redirect_uri"]):
             return await self._form(row, p, "这把 key 不存在或已吊销")
         code = secrets.token_urlsafe(32)
         await self.pool.execute(

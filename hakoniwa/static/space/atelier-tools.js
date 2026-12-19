@@ -1,5 +1,5 @@
 // 画桌阶段 2 的三件工具（2026-11-16，计划 docs/archive/atelier-20261116.md）：涂抹局部重绘的蒙版、两版对比、素材。
-// 需求说明「接着做阶段 2」；下面的做法是 agent 定的，可以改。
+// 预期「接着做阶段 2」；下面的做法是 agent 定的，可以改。
 import { api, el, post, toast } from '../lib.js';
 
 /**
@@ -21,11 +21,12 @@ export function createMaskPainter() {
     const k = scale();
     return { x: (e.clientX - r.left) * k, y: (e.clientY - r.top) * k };
   };
+  canvas.style.opacity = '0.55';
   function stroke(a, b) {
     ctx.save();
     ctx.globalCompositeOperation = erase ? 'destination-out' : 'source-over';
-    ctx.strokeStyle = 'rgba(255, 196, 120, 0.55)';
-    ctx.fillStyle = 'rgba(255, 196, 120, 0.55)';
+    ctx.strokeStyle = '#ffc478';
+    ctx.fillStyle = '#ffc478';
     ctx.lineWidth = size * scale();
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
@@ -90,27 +91,50 @@ export function createMaskPainter() {
   };
 }
 
-/** 两版对比：默认叠在一起拖分界线看，也能并排。a 是左边 / 分界线左侧那一版。 */
+/** 两版对比：可拖分界线、并排或原位切整张。a 是当前版本。 */
 export function createCompare({ onClose }) {
   const imgA = el('img', { class: 'atl-cmp-a', alt: '' });
   const imgB = el('img', { class: 'atl-cmp-b', alt: '' });
   const handle = el('span', { class: 'atl-cmp-handle', 'aria-hidden': 'true' });
-  const slider = el('div', { class: 'atl-cmp-slide' }, imgB, imgA, handle);
+  const range = el('input', {
+    type: 'range', min: '0', max: '100', step: '1', value: '50',
+    class: 'atl-cmp-range', 'aria-label': '两版图片的分界线',
+  });
+  const slider = el('div', { class: 'atl-cmp-slide' }, imgB, imgA, handle, range);
   const sideA = el('img', { alt: '' });
   const sideB = el('img', { alt: '' });
-  const side = el('div', { class: 'atl-cmp-side' }, el('figure', {}, sideA), el('figure', {}, sideB));
+  const figureA = el('figure', {}, sideA);
+  const figureB = el('figure', {}, sideB);
+  const side = el('div', { class: 'atl-cmp-side' }, figureA, figureB);
   const labelA = el('span', { class: 'atl-cmp-label' });
   const labelB = el('span', { class: 'atl-cmp-label' });
   const modeSlide = el('button', { type: 'button', class: 'atl-segbtn', 'aria-pressed': 'true', onclick: () => setMode('slide') }, '叠着拖');
   const modeSide = el('button', { type: 'button', class: 'atl-segbtn', 'aria-pressed': 'false', onclick: () => setMode('side') }, '并排');
+  const modeFlip = el('button', { type: 'button', class: 'atl-segbtn', 'aria-pressed': 'false', onclick: () => setMode('flip') }, '切整张');
   const close = el('button', { type: 'button', class: 'atl-chip', onclick: () => onClose?.() }, '不比了');
-  const bar = el('div', { class: 'atl-cmp-bar' }, labelA, el('span', { class: 'atl-segmented' }, modeSlide, modeSide), labelB, close);
+  const bar = el('div', { class: 'atl-cmp-bar' }, labelA, el('span', { class: 'atl-segmented' }, modeSlide, modeSide, modeFlip), labelB, close);
+  const flipButton = el('button', { type: 'button', class: 'atl-chip atl-cmp-flip', hidden: true, onclick: () => {
+    second = !second;
+    syncFlip();
+  } });
   const hint = el('p', { class: 'atl-cmp-hint' }, '点左边版本栏换另一版');
-  const root = el('div', { class: 'atl-compare', hidden: true }, bar, slider, side, hint);
+  const root = el('div', { class: 'atl-compare', hidden: true }, bar, flipButton, slider, side, hint);
   let pos = 50;
+  let second = false;
+  let pair = null;
+
+  function syncFlip() {
+    const flipping = root.dataset.mode === 'flip';
+    figureA.setAttribute('aria-hidden', String(flipping && second));
+    figureB.setAttribute('aria-hidden', String(flipping && !second));
+    flipButton.hidden = !flipping;
+    flipButton.textContent = second ? '切回这一版' : '看另一版';
+  }
 
   function setPos(pct) {
-    pos = Math.max(0, Math.min(100, pct));
+    pos = Math.round(Math.max(0, Math.min(100, pct)));
+    range.value = String(pos);
+    range.setAttribute('aria-valuetext', `这一版占画面 ${pos}%`);
     imgA.style.clipPath = `inset(0 ${100 - pos}% 0 0)`;
     handle.style.left = `${pos}%`;
   }
@@ -118,30 +142,49 @@ export function createCompare({ onClose }) {
     root.dataset.mode = mode;
     modeSlide.setAttribute('aria-pressed', String(mode === 'slide'));
     modeSide.setAttribute('aria-pressed', String(mode === 'side'));
+    modeFlip.setAttribute('aria-pressed', String(mode === 'flip'));
+    syncFlip();
+    hint.textContent = mode === 'slide' ? '拖分界线，或用方向键调整。点左边版本栏换另一版。' : '点左边版本栏换另一版';
   }
-  let dragging = false;
+  range.addEventListener('input', () => setPos(range.valueAsNumber));
+  let activePointer = null;
   const move = (e) => {
     const r = slider.getBoundingClientRect();
     if (r.width) setPos(((e.clientX - r.left) / r.width) * 100);
   };
-  slider.addEventListener('pointerdown', (e) => { dragging = true; slider.setPointerCapture?.(e.pointerId); move(e); });
-  slider.addEventListener('pointermove', (e) => { if (dragging) move(e); });
-  slider.addEventListener('pointerup', () => { dragging = false; });
-  slider.addEventListener('pointercancel', () => { dragging = false; });
+  slider.addEventListener('pointerdown', (e) => {
+    if (!e.isPrimary || e.button !== 0) return;
+    activePointer = e.pointerId;
+    slider.setPointerCapture?.(e.pointerId);
+    range.focus({ preventScroll: true });
+    move(e);
+  });
+  slider.addEventListener('pointermove', (e) => { if (e.pointerId === activePointer) move(e); });
+  for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    slider.addEventListener(event, (e) => { if (e.pointerId === activePointer) activePointer = null; });
+  }
   setMode('slide');
   setPos(50);
 
   return {
     root,
+    focus() { (root.dataset.mode === 'slide' ? range : root.dataset.mode === 'flip' ? flipButton : modeSide).focus({ preventScroll: true }); },
     show(a, b) {
       // a / b：{ url, label }
-      imgA.src = a.url; sideA.src = a.url;
-      imgB.src = b.url; sideB.src = b.url;
+      if (!pair || pair[0] !== a.url || pair[1] !== b.url) {
+        pair = [a.url, b.url];
+        second = false;
+        imgA.src = a.url; sideA.src = a.url;
+        imgB.src = b.url; sideB.src = b.url;
+        syncFlip();
+      }
+      sideA.alt = a.label;
+      sideB.alt = b.label;
       labelA.textContent = a.label;
       labelB.textContent = b.label;
       root.hidden = false;
     },
-    hide() { root.hidden = true; },
+    hide() { root.hidden = true; second = false; syncFlip(); },
     get open() { return !root.hidden; },
   };
 }
@@ -162,8 +205,9 @@ export function createMaterialPicker({ onInsert }) {
     try {
       materials = (await api('/api/atelier/materials')).materials || [];
     } catch (err) {
-      materials = [];
+      materials = null;
       toast(err?.message || '素材读不到', 'error');
+      return [];
     }
     return materials;
   }
@@ -212,7 +256,7 @@ export function createMaterialPicker({ onInsert }) {
   document.addEventListener('pointerdown', (e) => {
     if (pop.hidden) return;
     if (pop.contains(e.target) || e.target.closest?.('.atl-mat-btn')) return;
-    // 点说话钮时别先关弹层，交给外壳护稿（）
+    // 点说话钮时别先关弹层，交给外壳护稿（ref）
     if (e.target.closest?.('.sp-chat-toggle')) return;
     close();
   });
@@ -228,7 +272,7 @@ export function createMaterialPicker({ onInsert }) {
       anchor.after(pop);
       pop.hidden = false;
     },
-    /** 夹具：打开素材弹层并填名（） */
+    /** 夹具：打开素材弹层并填名（ref） */
     forceNameForTest(name = '夹具素材名') {
       nameInput.value = String(name || '夹具素材名');
       if (!pop.isConnected) document.body.append(pop);

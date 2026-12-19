@@ -26,7 +26,7 @@ from urllib.parse import urlencode
 import asyncpg
 import httpx
 
-from . import auth, clock, gdrive, mail
+from . import auth, clock, gdrive, google_oauth
 
 log = logging.getLogger(__name__)
 
@@ -70,6 +70,30 @@ GOOGLE_EXPORT_MAP: dict[str, tuple[str, str]] = {
 }
 
 _TRANSFER_TASKS: dict[str, asyncio.Task[Any]] = {}
+_SHARE_ROLES = frozenset({"reader", "commenter", "writer"})
+_DRIVE_URL_RE = re.compile(r"(?:/folders/|/file/d/|[?&]id=)([A-Za-z0-9_-]{8,})")
+_DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def _extract_drive_id(raw: str, *, default: str = "") -> str:
+    """接受裸 file/folder ID 或 Google Drive 网页链接，统一抽出合法 ID。"""
+    s = str(raw or "").strip()
+    if not s:
+        return default
+    m = _DRIVE_URL_RE.search(s)
+    if m:
+        return m.group(1)
+    if not _DRIVE_ID_RE.fullmatch(s):
+        raise ValueError(f"网盘文件/文件夹 ID 格式不对：{s[:80]}")
+    return s
+
+
+def _auth_url_for(st: Any, email: str = "") -> str:
+    qs: dict[str, str] = {"mode": "account"}
+    if email:
+        qs["login_hint"] = email
+    origin = str(st.settings.origin or "").rstrip("/")
+    return f"{origin}/api/connect/gdrive/start?{urlencode(qs)}"
 
 
 def _google_http(st: Any) -> httpx.AsyncClient:
@@ -526,65 +550,93 @@ def _is_job_alive(job_id: str) -> bool:
     return bool(task is not None and not task.done())
 
 
-async def _format_public_job(conn: asyncpg.Connection, row: asyncpg.Record) -> dict[str, Any]:
+_ZERO_JOB_COUNTS: dict[str, int] = {
+    "total_folders": 0,
+    "total_files": 0,
+    "total_bytes": 0,
+    "processed": 0,
+    "copied": 0,
+    "copied_bytes": 0,
+    "already_exists": 0,
+    "folders_created": 0,
+    "folders_reused": 0,
+    "verified": 0,
+    "exported_native_count": 0,
+    "skipped_count": 0,
+    "failed_count": 0,
+}
+
+
+async def _format_public_job(conn: asyncpg.Connection, row: asyncpg.Record, *, detailed: bool = True) -> dict[str, Any]:
     job_id = str(row["job_id"])
-    agg = await conn.fetchrow(
-        """SELECT
-               COUNT(*) FILTER (WHERE item_type = 'folder')::int AS total_folders,
-               COUNT(*) FILTER (WHERE item_type <> 'folder')::int AS total_files,
-               COALESCE(SUM(src_size) FILTER (WHERE item_type <> 'folder'), 0)::bigint AS total_bytes,
-               COUNT(*) FILTER (WHERE item_type <> 'folder' AND status IN ('done','already_exists','skipped','failed'))::int AS processed,
-               COUNT(*) FILTER (WHERE item_type <> 'folder' AND status = 'done')::int AS copied,
-               COALESCE(SUM(dst_size) FILTER (WHERE item_type <> 'folder' AND status = 'done'), 0)::bigint AS copied_bytes,
-               COUNT(*) FILTER (WHERE item_type <> 'folder' AND status = 'already_exists')::int AS already_exists,
-               COUNT(*) FILTER (WHERE item_type = 'folder' AND status = 'done')::int AS folders_created,
-               COUNT(*) FILTER (WHERE item_type = 'folder' AND status = 'already_exists')::int AS folders_reused,
-               COUNT(*) FILTER (WHERE item_type <> 'folder' AND verified)::int AS verified,
-               COUNT(*) FILTER (WHERE item_type = 'google_native' AND status = 'done')::int AS exported_native_count,
-               COUNT(*) FILTER (WHERE item_type <> 'folder' AND status = 'skipped')::int AS skipped_count,
-               COUNT(*) FILTER (WHERE item_type <> 'folder' AND status = 'failed')::int AS failed_count
-           FROM gdrive_transfer_items WHERE job_id = $1""",
-        job_id,
-    )
-    counts = {k: int(agg[k] or 0) for k in agg.keys()} if agg else {}
-    exported_rows = await conn.fetch(
-        "SELECT rel_path, target_name FROM gdrive_transfer_items WHERE job_id=$1 AND item_type='google_native' AND status='done' ORDER BY seq ASC LIMIT 20",
-        job_id,
-    ) if counts.get("exported_native_count", 0) else []
-    skipped_rows = await conn.fetch(
-        "SELECT rel_path, note FROM gdrive_transfer_items WHERE job_id=$1 AND item_type<>'folder' AND status='skipped' ORDER BY seq ASC LIMIT 30",
-        job_id,
-    ) if counts.get("skipped_count", 0) else []
-    failed_rows = await conn.fetch(
-        "SELECT rel_path, note FROM gdrive_transfer_items WHERE job_id=$1 AND status='failed' ORDER BY seq ASC LIMIT 20",
-        job_id,
-    ) if counts.get("failed_count", 0) else []
-    top_rows = await conn.fetch(
-        """SELECT CASE WHEN position('/' IN rel_path) > 0 THEN split_part(rel_path, '/', 1)
-                       WHEN item_type = 'folder' THEN rel_path
-                       ELSE '(root)' END AS name,
-                  COUNT(*) FILTER (WHERE item_type = 'folder')::int AS folders,
-                  COUNT(*) FILTER (WHERE item_type <> 'folder')::int AS files,
-                  COALESCE(SUM(src_size) FILTER (WHERE item_type <> 'folder'), 0)::bigint AS bytes,
-                  COUNT(*) FILTER (WHERE item_type <> 'folder' AND status IN ('done','already_exists'))::int AS files_done
-           FROM gdrive_transfer_items WHERE job_id=$1
-           GROUP BY 1 ORDER BY bytes DESC, files DESC LIMIT 10""",
-        job_id,
-    )
-    cache_noise_files = int(await conn.fetchval(
-        """SELECT COUNT(*)::int FROM gdrive_transfer_items
-           WHERE job_id=$1 AND item_type <> 'folder'
-             AND (rel_path ILIKE '%/uv-cache/%' OR rel_path ILIKE 'uv-cache/%'
-                  OR rel_path ILIKE '%/venv/%' OR rel_path ILIKE 'venv/%'
-                  OR rel_path ILIKE '%/.venv/%' OR rel_path ILIKE '.venv/%'
-                  OR rel_path ILIKE '%/__pycache__/%' OR rel_path ILIKE '__pycache__/%'
-                  OR rel_path ILIKE '%/node_modules/%' OR rel_path ILIKE 'node_modules/%')""",
-        job_id,
-    ) or 0)
-    top_summary = [
-        {"name": str(r["name"]), "folders": int(r["folders"]), "files": int(r["files"]), "bytes": int(r["bytes"]), "files_done": int(r["files_done"])}
-        for r in top_rows
-    ]
+    status = str(row["status"] or "")
+    # 列表摘要场景（如对话侧栏）对已取消历史任务直接跳过全表扫描，避免重复扫数万行明细拖慢首屏
+    if not detailed and status == "cancelled":
+        counts = dict(_ZERO_JOB_COUNTS)
+    else:
+        agg = await conn.fetchrow(
+            """SELECT
+                   COUNT(*) FILTER (WHERE item_type = 'folder')::int AS total_folders,
+                   COUNT(*) FILTER (WHERE item_type <> 'folder')::int AS total_files,
+                   COALESCE(SUM(src_size) FILTER (WHERE item_type <> 'folder'), 0)::bigint AS total_bytes,
+                   COUNT(*) FILTER (WHERE item_type <> 'folder' AND status IN ('done','already_exists','skipped','failed'))::int AS processed,
+                   COUNT(*) FILTER (WHERE item_type <> 'folder' AND status = 'done')::int AS copied,
+                   COALESCE(SUM(dst_size) FILTER (WHERE item_type <> 'folder' AND status = 'done'), 0)::bigint AS copied_bytes,
+                   COUNT(*) FILTER (WHERE item_type <> 'folder' AND status = 'already_exists')::int AS already_exists,
+                   COUNT(*) FILTER (WHERE item_type = 'folder' AND status = 'done')::int AS folders_created,
+                   COUNT(*) FILTER (WHERE item_type = 'folder' AND status = 'already_exists')::int AS folders_reused,
+                   COUNT(*) FILTER (WHERE item_type <> 'folder' AND verified)::int AS verified,
+                   COUNT(*) FILTER (WHERE item_type = 'google_native' AND status = 'done')::int AS exported_native_count,
+                   COUNT(*) FILTER (WHERE item_type <> 'folder' AND status = 'skipped')::int AS skipped_count,
+                   COUNT(*) FILTER (WHERE item_type <> 'folder' AND status = 'failed')::int AS failed_count
+               FROM gdrive_transfer_items WHERE job_id = $1""",
+            job_id,
+        )
+        counts = {k: int(agg[k] or 0) for k in agg.keys()} if agg else dict(_ZERO_JOB_COUNTS)
+    exported_rows: list[Any] = []
+    skipped_rows: list[Any] = []
+    failed_rows: list[Any] = []
+    top_summary: list[dict[str, Any]] = []
+    cache_noise_files = 0
+    if detailed:
+        exported_rows = await conn.fetch(
+            "SELECT rel_path, target_name FROM gdrive_transfer_items WHERE job_id=$1 AND item_type='google_native' AND status='done' ORDER BY seq ASC LIMIT 20",
+            job_id,
+        ) if counts.get("exported_native_count", 0) else []
+        skipped_rows = await conn.fetch(
+            "SELECT rel_path, note FROM gdrive_transfer_items WHERE job_id=$1 AND item_type<>'folder' AND status='skipped' ORDER BY seq ASC LIMIT 30",
+            job_id,
+        ) if counts.get("skipped_count", 0) else []
+        failed_rows = await conn.fetch(
+            "SELECT rel_path, note FROM gdrive_transfer_items WHERE job_id=$1 AND status='failed' ORDER BY seq ASC LIMIT 20",
+            job_id,
+        ) if counts.get("failed_count", 0) else []
+        top_rows = await conn.fetch(
+            """SELECT CASE WHEN position('/' IN rel_path) > 0 THEN split_part(rel_path, '/', 1)
+                           WHEN item_type = 'folder' THEN rel_path
+                           ELSE '(root)' END AS name,
+                      COUNT(*) FILTER (WHERE item_type = 'folder')::int AS folders,
+                      COUNT(*) FILTER (WHERE item_type <> 'folder')::int AS files,
+                      COALESCE(SUM(src_size) FILTER (WHERE item_type <> 'folder'), 0)::bigint AS bytes,
+                      COUNT(*) FILTER (WHERE item_type <> 'folder' AND status IN ('done','already_exists'))::int AS files_done
+               FROM gdrive_transfer_items WHERE job_id=$1
+               GROUP BY 1 ORDER BY bytes DESC, files DESC LIMIT 10""",
+            job_id,
+        )
+        cache_noise_files = int(await conn.fetchval(
+            """SELECT COUNT(*)::int FROM gdrive_transfer_items
+               WHERE job_id=$1 AND item_type <> 'folder'
+                 AND (rel_path ILIKE '%/uv-cache/%' OR rel_path ILIKE 'uv-cache/%'
+                      OR rel_path ILIKE '%/venv/%' OR rel_path ILIKE 'venv/%'
+                      OR rel_path ILIKE '%/.venv/%' OR rel_path ILIKE '.venv/%'
+                      OR rel_path ILIKE '%/__pycache__/%' OR rel_path ILIKE '__pycache__/%'
+                      OR rel_path ILIKE '%/node_modules/%' OR rel_path ILIKE 'node_modules/%')""",
+            job_id,
+        ) or 0)
+        top_summary = [
+            {"name": str(r["name"]), "folders": int(r["folders"]), "files": int(r["files"]), "bytes": int(r["bytes"]), "files_done": int(r["files_done"])}
+            for r in top_rows
+        ]
     out: dict[str, Any] = {
         "ok": row["status"] != "error",
         "job_id": job_id,
@@ -615,16 +667,16 @@ async def _format_public_job(conn: asyncpg.Connection, row: asyncpg.Record) -> d
 
 async def _load_public_job(conn: asyncpg.Connection, job_id: str) -> dict[str, Any] | None:
     row = await conn.fetchrow("SELECT * FROM gdrive_transfer_jobs WHERE job_id = $1", job_id)
-    return await _format_public_job(conn, row) if row is not None else None
+    return await _format_public_job(conn, row, detailed=True) if row is not None else None
 
 
 async def list_transfer_jobs(conn: asyncpg.Connection, limit: int = 10) -> list[dict[str, Any]]:
-    """从 Postgres 实时汇总最近的谷歌云盘转存任务（带实时协程存活标记 alive）。"""
+    """从 Postgres 实时汇总最近的谷歌云盘转存任务（带实时协程存活标记 alive；列表仅算轻量计数，详细样例走 transfer_status）。"""
     rows = await conn.fetch(
         "SELECT * FROM gdrive_transfer_jobs ORDER BY updated_at DESC, started_at DESC LIMIT $1",
         max(1, int(limit)),
     )
-    return [await _format_public_job(conn, r) for r in rows]
+    return [await _format_public_job(conn, r, detailed=False) for r in rows]
 
 
 # ---------- 内容匹配、流式 Resumable Upload 与严格三方校验 ----------
@@ -1540,6 +1592,12 @@ async def nijika_drive_op(
     src_email: str = "",
     dst_email: str = "",
     folder_id: str = "root",
+    file_id: str = "",
+    target_id: str = "",
+    target_email: str = "",
+    role: str = "reader",
+    name: str = "",
+    send_notification: bool = False,
     recursive: bool = True,
     limit: int = 50,
     dest_folder: str = "",
@@ -1549,7 +1607,7 @@ async def nijika_drive_op(
     job_id: str = "",
     exclude_names: list[str] | None = None,
 ) -> dict[str, Any]:
-    """助手受控谷歌云盘工具统一入口（规范 5 走 auth.require(who, 'gdrive')）。"""
+    """虹夏受控谷歌云盘工具统一入口（规范 5 走 auth.require(who, 'gdrive')）。"""
     auth.require(who, "gdrive")
     act = str(op or "").strip().lower()
     excludes = _norm_exclude_names(exclude_names)
@@ -1557,20 +1615,20 @@ async def nijika_drive_op(
     if act == "accounts":
         async with st.pool.acquire() as conn:
             accs = await gdrive.list_accounts(conn)
-            has_client = (await mail.load_client(conn, st.sealer)) is not None
-            mail_rows = await conn.fetch("SELECT email FROM mail_accounts WHERE kind = 'gmail' ORDER BY email ASC")
+            has_client = (await google_oauth.load_client(conn, st.sealer)) is not None
+            known_emails = await google_oauth.list_google_account_emails(conn)
         return {
             "ok": True,
             "oauth_client_ready": has_client,
             "accounts": accs,
-            "known_google_emails": [str(r["email"]) for r in mail_rows],
+            "known_google_emails": known_emails,
             "note": "未连接的账号请用 op='auth_url' 生成远程 OAuth 链接发给用户在自己的 Chrome 点击授权，不要用 VNC 桌面登录 Google。",
         }
 
     if act == "auth_url":
         target = _norm_email(email)
         async with st.pool.acquire() as conn:
-            client = await mail.load_client(conn, st.sealer)
+            client = await google_oauth.load_client(conn, st.sealer)
             accs = await gdrive.list_accounts(conn)
         if client is None:
             return {"ok": False, "error": "箱庭设置页还没填 Google OAuth 客户端，请先在设置页配置"}
@@ -1592,17 +1650,18 @@ async def nijika_drive_op(
         target = _norm_email(email)
         if not target:
             return {"ok": False, "error": "list 需要指定 email（先调 op='accounts' 查看已连账号）"}
+        root_fid = _extract_drive_id(folder_id, default="root")
         lim = max(1, min(int(limit or 50), 200))
         async with _google_http(st) as http:
             tok = _TokenBox(st, http, target)
             tree = await _walk_tree(
-                http, tok, root_id=folder_id or "root", recursive=bool(recursive),
+                http, tok, root_id=root_fid, recursive=bool(recursive),
                 max_nodes=None, exclude_names=excludes,
             )
         out_list: dict[str, Any] = {
             "ok": True,
             "email": target,
-            "folder_id": folder_id or "root",
+            "folder_id": root_fid,
             "recursive": bool(recursive),
             "folder_count": tree["folder_count"],
             "file_count": tree["file_count"],
@@ -1824,4 +1883,186 @@ async def nijika_drive_op(
             pub = await _load_public_job(conn, jid)
         return pub or {"ok": False, "error": f"转存任务 {jid} 结果读取失败"}
 
-    return {"ok": False, "error": "op 只能是 accounts、auth_url、list、transfer、transfer_status 或 cancel"}
+    if act == "share":
+        src = _norm_email(email or src_email)
+        dst = _norm_email(target_email or dst_email)
+        raw_fid = file_id or (folder_id if folder_id and folder_id != "root" else "")
+        clean_role = str(role or "reader").strip().lower()
+        if not src or not dst:
+            return {"ok": False, "error": "share 需要指定源账号 email（或 src_email）和接收方 target_email（或 dst_email）"}
+        if "@" not in dst or "." not in dst.split("@", 1)[1]:
+            return {"ok": False, "error": f"接收方邮箱格式不对：{dst}"}
+        if src == dst:
+            return {"ok": False, "error": "源账号和接收方不能是同一个邮箱"}
+        if clean_role not in _SHARE_ROLES:
+            return {"ok": False, "error": f"role 只能是 reader、commenter 或 writer（不支持 {clean_role}）"}
+        if not raw_fid:
+            return {"ok": False, "error": "share 需要指定要共享的 file_id（或 folder_id / Google Drive 链接）"}
+        fid = _extract_drive_id(raw_fid)
+        if fid == "root":
+            return {"ok": False, "error": "不能直接共享整个网盘根目录 root，请指定具体文件或文件夹 ID"}
+        async with st.pool.acquire() as conn:
+            accs = {a["email"]: a for a in await gdrive.list_accounts(conn)}
+        if src not in accs:
+            return {
+                "ok": False,
+                "error": f"账号 {src} 尚未完成 Google Drive 授权",
+                "needs_reauth": True,
+                "auth_url": _auth_url_for(st, src),
+            }
+        if not accs[src].get("can_share"):
+            return {
+                "ok": False,
+                "error": f"账号 {src} 当前仍是旧授权（无权修改已有文件夹共享），请先打开链接重新授权升权一次",
+                "needs_reauth": True,
+                "auth_url": _auth_url_for(st, src),
+            }
+        async with _google_http(st) as http:
+            tok = _TokenBox(st, http, src)
+            meta_r = await _drive_request(
+                http, tok, "GET", f"{gdrive.API}/files/{fid}",
+                params={"fields": "id,name,mimeType,trashed,webViewLink"}, allow_404_410=True,
+            )
+            if meta_r.status_code in (404, 410):
+                return {"ok": False, "error": f"账号 {src} 找不到目标 {fid}"}
+            meta = meta_r.json()
+            if meta.get("trashed") is True:
+                return {"ok": False, "error": f"目标 {fid}（{meta.get('name') or ''}）已在回收站中，未执行共享"}
+            perms_r = await _drive_request(
+                http, tok, "GET", f"{gdrive.API}/files/{fid}/permissions",
+                params={"fields": "permissions(id,type,role,emailAddress)"},
+            )
+            existing = None
+            for p in (perms_r.json().get("permissions") or []):
+                if str(p.get("type") or "").lower() == "user" and _norm_email(p.get("emailAddress") or "") == dst:
+                    existing = p
+                    break
+            already_shared = False
+            if existing is not None and str(existing.get("role") or "").lower() == clean_role:
+                perm = existing
+                already_shared = True
+            elif existing is not None and existing.get("id"):
+                perm = (await _drive_request(
+                    http, tok, "PATCH", f"{gdrive.API}/files/{fid}/permissions/{existing['id']}",
+                    params={"fields": "id,type,role,emailAddress"},
+                    json_body={"role": clean_role},
+                )).json()
+            else:
+                perm = (await _drive_request(
+                    http, tok, "POST", f"{gdrive.API}/files/{fid}/permissions",
+                    params={
+                        "sendNotificationEmail": "true" if send_notification else "false",
+                        "fields": "id,type,role,emailAddress",
+                    },
+                    json_body={"type": "user", "role": clean_role, "emailAddress": dst},
+                )).json()
+        return {
+            "ok": True,
+            "op": "share",
+            "email": src,
+            "file_id": str(meta.get("id") or fid),
+            "file_name": str(meta.get("name") or ""),
+            "mime_type": str(meta.get("mimeType") or ""),
+            "target_email": dst,
+            "role": str(perm.get("role") or clean_role),
+            "permission_id": str(perm.get("id") or ""),
+            "already_shared": already_shared,
+            "web_url": str(meta.get("webViewLink") or ""),
+        }
+
+    if act == "shortcut":
+        acc = _norm_email(email or dst_email)
+        raw_tid = target_id or file_id or (folder_id if folder_id and folder_id != "root" else "")
+        parent_id = _extract_drive_id(dest_folder_id, default="root")
+        if not acc:
+            return {"ok": False, "error": "shortcut 需要指定目标网盘账号 email（如 user@example.com）"}
+        if not raw_tid:
+            return {"ok": False, "error": "shortcut 需要指定 target_id（被指向的文件/文件夹 ID 或 Google Drive 链接）"}
+        tid = _extract_drive_id(raw_tid)
+        if tid == "root":
+            return {"ok": False, "error": "target_id 不能是 root，请指定具体文件或文件夹 ID"}
+        async with st.pool.acquire() as conn:
+            accs = {a["email"]: a for a in await gdrive.list_accounts(conn)}
+        if acc not in accs:
+            return {
+                "ok": False,
+                "error": f"账号 {acc} 尚未完成 Google Drive 授权",
+                "needs_reauth": True,
+                "auth_url": _auth_url_for(st, acc),
+            }
+        if not accs[acc].get("writable"):
+            return {
+                "ok": False,
+                "error": f"账号 {acc} 目前只有只读权限，无法添加快捷方式，请重新授权一次",
+                "needs_reauth": True,
+                "auth_url": _auth_url_for(st, acc),
+            }
+        async with _google_http(st) as http:
+            tok = _TokenBox(st, http, acc)
+            meta_r = await _drive_request(
+                http, tok, "GET", f"{gdrive.API}/files/{tid}",
+                params={"fields": "id,name,mimeType,trashed"}, allow_404_410=True,
+            )
+            if meta_r.status_code in (404, 410):
+                return {"ok": False, "error": f"账号 {acc} 找不到目标 {tid}（请先确认源账号已共享给 {acc}）"}
+            meta = meta_r.json()
+            if meta.get("trashed") is True:
+                return {"ok": False, "error": f"目标 {tid} 已在回收站中，未创建快捷方式"}
+            target_name = str(meta.get("name") or tid)
+            shortcut_name = str(name or "").strip() or target_name
+            q = f"'{parent_id}' in parents and trashed = false and mimeType = '{gdrive.SHORTCUT}'"
+            page = ""
+            existing_sc: dict[str, Any] | None = None
+            while existing_sc is None:
+                params: dict[str, Any] = {
+                    "q": q,
+                    "fields": "nextPageToken,files(id,name,mimeType,shortcutDetails)",
+                    "pageSize": "1000",
+                    "spaces": "drive",
+                }
+                if page:
+                    params["pageToken"] = page
+                j = (await _drive_request(http, tok, "GET", f"{gdrive.API}/files", params=params)).json()
+                for item in (j.get("files") or []):
+                    sd = item.get("shortcutDetails") or {}
+                    if str(sd.get("targetId") or "") == tid:
+                        existing_sc = item
+                        break
+                page = str(j.get("nextPageToken") or "")
+                if not page:
+                    break
+            if existing_sc is not None:
+                return {
+                    "ok": True,
+                    "op": "shortcut",
+                    "email": acc,
+                    "shortcut_id": str(existing_sc.get("id") or ""),
+                    "name": str(existing_sc.get("name") or shortcut_name),
+                    "parent_id": parent_id,
+                    "target_id": tid,
+                    "target_name": target_name,
+                    "already_exists": True,
+                }
+            created = (await _drive_request(
+                http, tok, "POST", f"{gdrive.API}/files",
+                params={"fields": "id,name,mimeType,parents,shortcutDetails"},
+                json_body={
+                    "name": shortcut_name,
+                    "mimeType": gdrive.SHORTCUT,
+                    "parents": [parent_id],
+                    "shortcutDetails": {"targetId": tid},
+                },
+            )).json()
+        return {
+            "ok": True,
+            "op": "shortcut",
+            "email": acc,
+            "shortcut_id": str(created.get("id") or ""),
+            "name": str(created.get("name") or shortcut_name),
+            "parent_id": parent_id,
+            "target_id": tid,
+            "target_name": target_name,
+            "already_exists": False,
+        }
+
+    return {"ok": False, "error": "op 只能是 accounts、auth_url、list、share、shortcut、transfer、transfer_status 或 cancel"}

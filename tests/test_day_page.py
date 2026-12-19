@@ -52,9 +52,19 @@ async def seed_day(pool, sealer) -> None:
                                   ('o', 'p2', 's1', 'Nevermore', '理芽', '', 'ended', 'finished', $2),
                                   ('o', 'p3', 's2', '第二天的歌', 'x', '', 'ended', 'finished', $3)""",
                         at(22), at(23), at(9, 0, DAY + timedelta(days=1)))
+        from hakoniwa import media_shadow_events
+        for pid, sid, title, artist, ts in (
+            ("p1", "s1", "Nevermore", "理芽", at(22)),
+            ("p2", "s1", "Nevermore", "理芽", at(23)),
+            ("p3", "s2", "第二天的歌", "x", at(9, 0, DAY + timedelta(days=1))),
+        ):
+            await media_shadow_events.emit_music_play(
+                c, play_id=pid, song_id=sid, title=title, artist=artist,
+                reason="ended", outcome="finished", started_at=ts, owner="o", sealer=sealer, actor="fixture",
+            )
         await domains.create(c, domains.COLLECTIONS["health_metrics"], {"on_date": DAY.isoformat(), "kind": "步数", "value": 6200, "unit": "步"}, sealer, "test", "fixture")
         await c.execute("""INSERT INTO place_visits(client_id, arrived_at, departed_at, on_date, name, area, created_by)
-                           VALUES ('v1', $1, $2, $3, $4, $5, 'test')""", at(13), at(15), DAY, sealer.seal("示例街区"), sealer.seal("世田谷区"))
+                           VALUES ('v1', $1, $2, $3, $4, $5, 'test')""", at(13), at(15), DAY, sealer.seal("下北泽"), sealer.seal("世田谷区"))
 
 
 def test_a_day_is_swept_after_it_ends_and_again_at_noon():
@@ -88,7 +98,7 @@ async def test_frozen_day_keeps_his_words_and_outlives_the_tables(pool, clean, s
         assert [w["text"] for w in page["words"]] == ["我想要很多年后也能够回想起今天这一天", "睡前还在听歌，算今天"]   # 验收那句不是他说的
         assert page["words"][0]["at"] == "21:40"
         assert page["events"] == [{"title": "给箱庭加了一条愿景", "kind": "里程碑", "detail": "想让每一天都留得住"}]
-        assert page["places"] == [{"name": "示例街区", "area": "世田谷区", "arrived": "13:00", "departed": "15:00"}]
+        assert page["places"] == [{"name": "下北泽", "area": "世田谷区", "arrived": "13:00", "departed": "15:00"}]
         assert page["music"] == {"plays": 2, "top": [{"title": "Nevermore", "artist": "理芽", "times": 2}]}   # 第二天上午的不算
         assert page["money"]["totals"] == {"支出": {"JPY": 680}} and [i["merchant"] for i in page["money"]["items"]] == ["松屋"]   # 公司的账不混进来
         assert page["unavailable"] == {"decided": "没接年轮"}                              # 没取到的照实写，不写成没有
@@ -101,6 +111,7 @@ async def test_frozen_day_keeps_his_words_and_outlives_the_tables(pool, clean, s
         await c.execute("DELETE FROM music_plays")
         await c.execute("DELETE FROM life_events")
         await c.execute("DELETE FROM butler_runs")
+        await day_page.freeze(c, sealer, settings, DAY, now=NEXT_MORNING + timedelta(hours=10))
         kept = await day_page.view(c, sealer, settings, DAY, now=datetime(2046, 11, 17, 12, tzinfo=TZ))
         assert kept["frozen"] is True and kept["page"] == page                             # 很多年后源表没了，读到的还是当时那一份
 
@@ -142,6 +153,40 @@ async def test_late_material_adds_a_version_and_a_bad_read_never_erases_one(pool
         assert (await day_page.latest(c, sealer, DAY))["page"]["retained_versions"] == {"decided": 2}
 
 
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize("ambiguous", [False, True])
+async def test_refreeze_links_an_old_journal_snapshot_only_to_a_proven_record(pool, clean, settings, ambiguous):
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    journal = domains.COLLECTIONS["journal"]
+    async with pool.acquire() as conn:
+        original = {"on_date": DAY.isoformat(), "body": "修订前的正文", "tags": "聊天"}
+        revised = await domains.create(conn, journal, original, sealer, "test", "fixture")
+        other = await domains.create(conn, journal, original if ambiguous else (original | {"body": "另一篇日记"}),
+                                     sealer, "test", "fixture")
+        # 模拟曾经把同一天的日记封存进去、但还没记录来源 ID 的旧版本。
+        legacy = await day_page.collect(conn, sealer, settings, DAY, now=NEXT_MORNING)
+        for entry in legacy["journal"]:
+            entry.pop("id")
+        await conn.execute("INSERT INTO day_pages (on_date, version, payload, digest, counts) VALUES ($1, 1, $2, '', $3)",
+                           DAY, sealer.seal(json.dumps(legacy)), day_page.counts(legacy))
+        await domains.update(conn, journal, revised["id"], {"body": "修订后的正文"}, sealer, actor="test")
+        await domains.delete(conn, journal, other["id"], actor="test")
+
+        saved = await day_page.freeze(conn, sealer, settings, DAY, now=NEXT_MORNING)
+        assert saved["changed"] and saved["version"] == 2
+        got = await day_page.latest(conn, sealer, DAY)
+        entries = got["page"]["journal"]
+        if ambiguous:
+            assert len(entries) == 3
+            assert [entry["body"] for entry in entries if "id" not in entry] == [original["body"], original["body"]]
+        else:
+            assert got["counts"]["journal"] == 2
+            assert {(entry["id"], entry["body"]) for entry in entries} == {
+                (revised["id"], "修订后的正文"), (other["id"], "另一篇日记"),
+            }
+        assert (await day_page.freeze(conn, sealer, settings, DAY, now=NEXT_MORNING))["changed"] is False
+
+
 def test_phone_only_and_measured_zero_are_not_missing_computer_time():
     assert day_page.counts({"screens": {"phone_minutes": 23}}) == {"phone_minutes": 23}
     assert day_page.counts({"screens": {"computer_minutes": 0, "phone_minutes": 0}}) == {
@@ -159,6 +204,35 @@ async def test_schema_one_page_is_read_without_rewriting_its_payload(pool, clean
         assert got["counts"] == {"phone_minutes": 23, "known_schedule": 0}
         assert got["page"]["google_calendar_coverage"] == "unknown"
         assert await c.fetchval("SELECT payload FROM day_pages WHERE on_date=$1", DAY) == payload
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_review_shows_handmade_work_and_omits_song_art_from_live_and_legacy_days(pool, clean, settings):
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    async with pool.acquire() as c:
+        works = []
+        # 手作故意叫「曲绘」，自动作品故意用普通标题，避免测试能被按标题筛选蒙混通过。
+        for title, author in [("曲绘·手绘明信片", "owner"), ("练习作品", "song_art")]:
+            work_id = await c.fetchval(
+                "INSERT INTO atelier_works(title, author) VALUES ($1, $2) RETURNING id", sealer.seal(title), author,
+            )
+            version_id = await c.fetchval(
+                "INSERT INTO atelier_versions(work_id, segments, created_at) VALUES ($1, '', $2) RETURNING id", work_id, at(10),
+            )
+            image_id = await c.fetchval(
+                "INSERT INTO atelier_images(version_id, content_type, image) VALUES ($1, 'image/png', ''::bytea) RETURNING id", version_id,
+            )
+            works.append({"work_id": work_id, "version_id": version_id, "title": title, "images": 1, "image_id": image_id})
+
+        live = await day_page.view(c, sealer, settings, DAY, now=at(16))
+        assert [d["title"] for d in live["page"]["drawn"]] == [works[0]["title"]]
+
+        legacy = sealer.seal(json.dumps({"date": DAY.isoformat(), "drawn": works}))
+        await c.execute("INSERT INTO day_pages(on_date,version,payload,digest) VALUES ($1,1,$2,'legacy')", DAY, legacy)
+        frozen = await day_page.view(c, sealer, settings, DAY, now=NEXT_MORNING)
+        assert frozen["page"]["drawn"] == [works[0]]
+        assert frozen["counts"]["drawn"] == 1
+        assert await c.fetchval("SELECT payload FROM day_pages WHERE on_date=$1", DAY) == legacy
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -219,7 +293,7 @@ async def test_closing_the_day_goes_to_her_with_the_material(pool, clean, settin
     assert ran == [("day_close", "2026-11-17")]
     async with pool.acquire() as c:
         text = brain.sealer.open(await c.fetchval("SELECT content FROM nijika_inbox WHERE task_kind = 'scheduled_job' AND job = 'day_close' ORDER BY id DESC LIMIT 1"))
-        assert "聊天日记" in text and "我想要很多年后也能够回想起今天这一天" in text and "示例街区" in text
+        assert "write_techo" in text and "day_film" in text and "我想要很多年后也能够回想起今天这一天" in text and "下北泽" in text
         assert "这句是 agent 借对话框发的" not in text
     schedule._day_close_next = None
     assert not [j for j, _, _ in await schedule.tick(brain, now + timedelta(minutes=2), retire_legacy=True) if j == "day_close"]   # 已经在她那儿排着了
@@ -311,3 +385,76 @@ async def test_utc_midnight_window_converts_to_user_timezone(pool, clean, settin
         assert r_yday.status_code == 200
         body = r_yday.json()
         assert body["frozen"] is True and body["counts"]["journal"] == 1 and body["counts"]["events"] == 3
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_day_page_money_totals_not_truncated_past_80_items(pool, clean, settings):
+    """日页定稿：当天个人流水超过 80 笔时，totals 与 counts.money 必须计全天全量，items 仍保留前 80 笔。"""
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    async with pool.acquire() as c:
+        for i in range(85):
+            await c.execute(
+                """INSERT INTO transactions(on_date, direction, amount, currency, category, merchant, owner, book, note, created_by, source)
+                   VALUES ($1, '支出', 100, 'JPY', '餐饮', $2, '个人', '个人收支', '', 'test', 'fixture')""",
+                DAY, f"店{i}",
+            )
+        # 再插 1 笔非 JPY 支出作为第 86 笔，确保 80 笔以后的币种与金额都不会漏算
+        await c.execute(
+            """INSERT INTO transactions(on_date, direction, amount, currency, category, merchant, owner, book, note, created_by, source)
+               VALUES ($1, '支出', 25, 'USD', '其他', '第86笔', '个人', '个人收支', '', 'test', 'fixture')""",
+            DAY,
+        )
+        frozen = await day_page.freeze(c, sealer, settings, DAY, now=NEXT_MORNING)
+        assert frozen["changed"] is True
+        got = await day_page.view(c, sealer, settings, DAY, now=NEXT_MORNING)
+
+    money = got["page"]["money"]
+    assert money["totals"] == {"支出": {"JPY": 8500, "USD": 25}}
+    assert len(money["items"]) == 80
+    assert money["count"] == 86
+    assert got["counts"]["money"] == 86
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_day_page_excludes_skipped_and_2s_transient_plays(pool, clean, settings):
+    """回归（#13-5 前半 / #15-S5）：网页 2 秒秒切（skipped）与 2 秒关页/续播瞬时残片（partial, listened=2）
+    不得计入人生日页与复盘手账「在听 ×N」；同时验证 plays_since 携带 listened 列。"""
+    import uuid as _uuid
+
+    from hakoniwa import media_shadow_events, music_history
+
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    p1, p2, p3, p4 = str(_uuid.uuid4()), str(_uuid.uuid4()), str(_uuid.uuid4()), str(_uuid.uuid4())
+    async with pool.acquire() as c:
+        await c.execute(
+            """INSERT INTO music_plays(owner, play_id, song_id, title, artist, album, duration, listened, position, reason, resumed, outcome, started_at, ended_at)
+               VALUES ('owner', $1, 's-kessoku', '青春コンプレックス', '結束バンド', '結束バンド', 204, 202, 204, 'ended', false, 'finished', $5, $6),
+                      ('owner', $2, 's-kessoku', '青春コンプレックス', '結束バンド', '結束バンド', 204, 2, 2, 'changed', false, 'skipped', $7, $8),
+                      ('owner', $3, 's-kessoku', '青春コンプレックス', '結束バンド', '結束バンド', 204, 2, 2, 'closed', false, 'partial', $9, $10),
+                      ('owner', $4, 's-other', '秒切路过曲', '某歌手', '', 180, 3, 95, 'changed', true, 'partial', $11, $12)""",
+            p1, p2, p3, p4,
+            at(19, 0), at(19, 3),
+            at(19, 10), at(19, 10) + timedelta(seconds=2),
+            at(19, 20), at(19, 20) + timedelta(seconds=2),
+            at(19, 30), at(19, 30) + timedelta(seconds=3),
+        )
+        for pid, sid, title, artist, album, dur, lis, pos, reason, resumed, out, st_t, ed_t in (
+            (p1, "s-kessoku", "青春コンプレックス", "結束バンド", "結束バンド", 204, 202, 204, "ended", False, "finished", at(19, 0), at(19, 3)),
+            (p2, "s-kessoku", "青春コンプレックス", "結束バンド", "結束バンド", 204, 2, 2, "changed", False, "skipped", at(19, 10), at(19, 10) + timedelta(seconds=2)),
+            (p3, "s-kessoku", "青春コンプレックス", "結束バンド", "結束バンド", 204, 2, 2, "closed", False, "partial", at(19, 20), at(19, 20) + timedelta(seconds=2)),
+            (p4, "s-other", "秒切路过曲", "某歌手", "", 180, 3, 95, "changed", True, "partial", at(19, 30), at(19, 30) + timedelta(seconds=3)),
+        ):
+            await media_shadow_events.emit_music_play(
+                c, play_id=pid, song_id=sid, title=title, artist=artist, album=album,
+                duration=dur, listened=lis, position=pos, reason=reason, resumed=resumed,
+                outcome=out, started_at=st_t, ended_at=ed_t, owner="owner", sealer=sealer, actor="fixture",
+            )
+        since_rows = await music_history.plays_since(c, "owner", at(0, 0))
+        assert all("listened" in r for r in since_rows)
+
+        live = await day_page.view(c, sealer, settings, DAY, now=at(21, 0))
+        assert live["page"]["music"] == {
+            "plays": 1,
+            "top": [{"title": "青春コンプレックス", "artist": "結束バンド", "times": 1}],
+        }
+        assert live["counts"]["music"] == 1

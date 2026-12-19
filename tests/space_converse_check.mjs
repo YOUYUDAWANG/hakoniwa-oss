@@ -149,7 +149,7 @@ const libWithPlayer = block('stage', rect(0, 800, 0, 1280), [
         block('recent-shelf', rect(615, 760, 248, 940)),
       ]),
     ]),
-    block('spm-bar', rect(722, 782, 20, 1260)),
+    block('sp-vinyl-pod', rect(722, 782, 20, 1260)),
   ]),
 ]);
 const libBarOnly = blocksUnder(libWithPlayer, { top: 600, bottom: 706, left: 18, right: 658 }, {
@@ -157,6 +157,46 @@ const libBarOnly = blocksUnder(libWithPlayer, { top: 600, bottom: 706, left: 18,
   scrolls: (n) => n.name === 'spm-side' || n.name === 'spm-page',
 }).map((n) => n.name);
 assert.deepEqual(libBarOnly, ['nav-liked', 'recent-shelf'], libBarOnly.join(','));
+
+// 2026-12-01 回归：横向多列分栏（如经济页 sp-obs-split）、超深层纵向大容器（如复盘时间线）、
+// 边缘轻擦的大图表卡、大部分露在气泡外的 MV 画面与多行部分重叠列表，绝不可被整块标成 is-under-bubble 不让渲染
+const econStage = block('stage', rect(0, 900, 0, 1440), [
+  block('sp-obs-split', rect(298, 666, 56, 1384), [
+    block('econ-left-chart', rect(298, 666, 56, 700)),      // 仅底沿擦过气泡 14px，高 368px
+    block('econ-right-panel', rect(298, 666, 720, 1384)),   // 在气泡右侧，完全不重叠
+  ]),
+]);
+assert.deepEqual(blocksUnder(econStage, { top: 652, bottom: 888, left: 30, right: 670 }, { stageHeight: 900 }).map((n) => n.name), []);
+
+const mvStage = block('stage', rect(0, 900, 0, 1440), [
+  block('spm-mv-frame', rect(253, 699, 323, 1117)),         // 794×446 MV 画幅，大部分在气泡上方与右侧
+]);
+assert.deepEqual(blocksUnder(mvStage, { top: 652, bottom: 888, left: 30, right: 670 }, { stageHeight: 900 }).map((n) => n.name), []);
+
+const mailAcctStage = block('stage', rect(0, 900, 0, 1440), [
+  block('sp-mail-acct-list', rect(503, 813, 58, 247), [
+    block('acct-1', rect(503, 560, 58, 247)),
+    block('acct-2', rect(560, 617, 58, 247)),
+    block('acct-3', rect(617, 674, 58, 247)),
+    block('acct-4', rect(674, 731, 58, 247)),
+    block('acct-5', rect(731, 813, 58, 247)),
+  ]),
+]);
+assert.deepEqual(
+  blocksUnder(mailAcctStage, { top: 652, bottom: 888, left: 30, right: 670 }, { stageHeight: 900 }).map((n) => n.name),
+  ['acct-3', 'acct-4', 'acct-5'],
+);
+
+// 深度 > 6 的高容器（如 994px 高复盘时间线）也要往下钻，只退底部真被压住的条目
+let deepTimeline = block('timeline', rect(822, 1816, 56, 856), [
+  block('entry-top', rect(822, 860, 56, 856)),
+  block('entry-below', rect(920, 1020, 56, 856)),
+]);
+for (let d = 0; d < 7; d += 1) deepTimeline = block(`wrap-${d}`, rect(66, 1816, 0, 1440), [deepTimeline]);
+assert.deepEqual(
+  blocksUnder(block('stage', rect(0, 900, 0, 1440), [deepTimeline]), { top: 652, bottom: 888, left: 30, right: 670 }, { stageHeight: 900 }).map((n) => n.name),
+  ['entry-top'],
+);
 
 // ---- 分支（2026-11-14）：改某一句另开的分支 ----
 const { visiblePath } = await import('../hakoniwa/static/space/converse-core.js');

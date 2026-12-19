@@ -1,4 +1,4 @@
-"""助手常驻进程压缩主会话：写不出摘要就不压，换替补模型再写（2026-11-16 问题 #101）。
+"""虹夏常驻进程压缩主会话：写不出摘要就不压，换替补模型再写（2026-11-16 问题 #101）。
 
 当天 08:50 重启时，压缩用的 carbon-low 额度冷却，Hermes 退成 deterministic_fallback，丢掉 49 条旧消息没留摘要。
 这里用假的 Hermes 压缩接口：开着 abort_on_summary_failure 时写不出摘要就整次作废；没开时照旧退成直接丢消息。"""
@@ -82,7 +82,7 @@ class _Hermes:
 
 
 def _daemon():
-    spec = importlib.util.spec_from_file_location("nijika_hermes_daemon_compaction", ROOT / "deploy" / "agent_host_15" / "nijika_hermes_daemon.py")
+    spec = importlib.util.spec_from_file_location("nijika_hermes_daemon_compaction", ROOT / "deploy" / "runtime" / "nijika_hermes_daemon.py")
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -146,3 +146,82 @@ def test_summary_model_order_puts_cooling_models_last():
     health.cool_until["a"] = 200.0
     assert d.summary_models_for(health, "a") == ["b", "c", "a"]
     assert d.summary_models_for(None, "a") == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_core_mcp_recovers_parked_servers_and_a_missing_talker_tool(monkeypatch):
+    import asyncio
+
+    blocks = _daemon()._tb
+    clock = [100.0]
+    monkeypatch.setattr(blocks, "monotonic", lambda: clock[0])
+    mcp_tool = SimpleNamespace(_PARKED_RETRY_INTERVAL=300)
+    blocks.shorten_core_mcp_retry(mcp_tool)
+    assert mcp_tool._PARKED_RETRY_INTERVAL == 20
+    blocks.shorten_core_mcp_retry(SimpleNamespace())
+
+    tool = {"function": {"name": "mcp__alife__hakoniwa_subconscious"}}
+    terminal = {"function": {"name": "terminal"}}
+    main, bg, sub = (SimpleNamespace(tools=[]) for _ in range(3))
+    side = blocks.ChatConversation("side")
+    side.agent = SimpleNamespace(tools=[])
+    connected = False
+    calls = []
+
+    def status():
+        return [{"name": name, "connected": connected} for name in ("alife", "nenrin")]
+
+    def reload_agents(talker, *others):
+        nonlocal connected
+        calls.append((talker, *others))
+        talker.tools = [tool]
+        for worker in others:
+            worker.tools = [tool] if worker is side.agent else [tool, terminal]
+        connected = True
+        return {"servers": status()}
+
+    daemon = SimpleNamespace(
+        agent=main, bg_agent=bg, subconscious_agent=sub, reload_mcp_fn=reload_agents,
+        _chat_lock=asyncio.Lock(), _bg_lock=asyncio.Lock(), _subconscious_lock=asyncio.Lock(),
+        conversations={"side": side},
+    )
+    recovery = blocks.CoreMCPRecovery(status)
+    await asyncio.gather(recovery.ensure_core_mcp_ready(daemon), recovery.ensure_core_mcp_ready(daemon))
+    assert calls == [(main, bg, sub, side.agent)]
+    assert connected and main.tools == side.agent.tools == [tool]
+    assert bg.tools == sub.tools == [tool, terminal]
+
+    main.tools.clear()
+    clock[0] += 10
+    await recovery.ensure_core_mcp_ready(daemon)
+    assert len(calls) == 1
+    clock[0] += 6
+    await recovery.ensure_core_mcp_ready(daemon)
+    assert len(calls) == 2 and main.tools == [tool]
+    # Phase B (P0-01): 仅 hakoniwa_task 在主聊工具表（旧 hakoniwa_subconscious 处于 deferred）时，绝不触发误 reload
+    main.tools = [{"function": {"name": "mcp__alife__hakoniwa_task"}}]
+    clock[0] += 30
+    await recovery.ensure_core_mcp_ready(daemon)
+    assert len(calls) == 2
+    await blocks.CoreMCPRecovery().ensure_core_mcp_ready(daemon)
+    assert len(calls) == 2
+
+
+def test_chat_preparation_keeps_existing_work_and_is_per_engine(monkeypatch):
+    import sys
+    class Engine:
+        prepared_compaction = None
+
+    monkeypatch.setitem(sys.modules, "agent.context_compressor", SimpleNamespace(ContextCompressor=Engine))
+    released = []
+    monkeypatch.setitem(sys.modules, "agent.prepared_compaction", SimpleNamespace(PreparedCompaction=object, release_for_agent=released.append))
+    prepare = _daemon()._tb.prepare_chat_compaction
+    first, second = [SimpleNamespace(context_compressor=Engine()) for _ in range(2)]
+    prepare(first)
+    held = first.context_compressor.prepared_compaction
+    prepare(first)
+    prepare(second, previous=first)
+    assert released == [first]
+    assert first.context_compressor.prepared_compaction is held
+    assert second.context_compressor.prepared_compaction is not held
+    prepare(SimpleNamespace(context_compressor=object()))

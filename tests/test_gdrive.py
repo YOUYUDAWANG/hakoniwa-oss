@@ -131,7 +131,8 @@ async def test_connect_asks_only_for_readonly_and_stores_sealed_token(pool, clea
         assert await gdrive.is_ours(conn, state) and not await gdrive.is_ours(conn, "forged") and not await gdrive.is_ours(conn, "")
         assert await gdrive.finish(conn, sealer, settings, http, "code", state, "owner") == "me@example.com"
         st = await gdrive.status(conn)
-        assert st["connected"] is True and st["email"] == "me@example.com" and st["writable"] is True and st["scope"] == "读写（自建归档）"
+        assert st["connected"] is True and st["email"] == "me@example.com" and st["writable"] is True and st["can_share"] is True
+        assert "完整读写与共享" in st["scope"]
         stored = await conn.fetchval("SELECT value FROM settings WHERE key = $1", gdrive.KEY_TOKEN)
         assert "rt-drive-secret" not in stored and sealer.open(stored) == "rt-drive-secret"          # 库里是密文
         with pytest.raises(gdrive.DriveError, match="过期"):
@@ -187,7 +188,7 @@ async def test_connect_asks_only_for_readonly_and_stores_sealed_token(pool, clea
 
 @pytest.mark.asyncio(loop_scope="session")
 @pytest.mark.parametrize("scope,api_enabled,msg", [
-    (gdrive.SCOPE + " https://www.googleapis.com/auth/drive", True, "比要的多"),          # 多给了能改能删的权限：不收
+    (gdrive.SCOPE + " https://www.googleapis.com/auth/gmail.readonly", True, "比要的多"),   # 多给了 Gmail 等非网盘权限：不收
     ("https://www.googleapis.com/auth/userinfo.email", True, "没给查看网盘"),
     (gdrive.SCOPE, False, "启用 Google Drive API"),
 ])
@@ -229,7 +230,7 @@ async def test_http_start_shared_callback_and_owner_only(pool, clean, settings, 
         assert r.status_code == 200 and "谷歌网盘连上了" in r.text and "me@example.com" in r.text and "再连一次" not in r.text
         gd_json = tc.get("/api/connect/gdrive").json()
         assert gd_json["connected"] is True and gd_json["email"] == "me@example.com"
-        assert gd_json["scope"] == "读写（自建归档）" and gd_json["writable"] is True
+        assert "完整读写与共享" in gd_json["scope"] and gd_json["writable"] is True and gd_json["can_share"] is True
         assert [a["email"] for a in gd_json["accounts"]] == ["me@example.com"]
         r = tc.get("/api/connect/gmail/callback?code=x&state=forged", follow_redirects=False)
         assert "mail_error=" in r.headers["location"]                                                              # 不认识的 state 仍走 Gmail 那条，被拒
@@ -745,8 +746,30 @@ async def test_multi_account_oauth_and_cross_account_readonly_transfer(pool, cle
 
 
 @pytest.mark.asyncio(loop_scope="session")
-async def test_mcp_hakoniwa_call_tool_routes_hakoniwa_nijika_drive(pool, clean, settings, monkeypatch) -> None:
-    """端到端回归（2026-11-23）：助手通过 /mcp 的 hakoniwa_call_tool 调用 hakoniwa_nijika_drive(accounts/auth_url) 必须成功。"""
+async def test_reconnect_primary_via_account_flow_refreshes_primary_copy(pool, clean, settings) -> None:
+    """2026-12-04 回归：主账号授权失效后经「附加账号」入口重连，后台默认读的主副本也必须换成新授权。"""
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    fake = _MultiAccountFakeDrive()
+    transport = httpx.MockTransport(fake.handler)
+    async with pool.acquire() as conn, httpx.AsyncClient(transport=transport) as http:
+        await _client(conn, sealer)
+        fake.active_auth_email = "primary@example.com"
+        s0 = parse_qs(urlparse(await gdrive.start(conn, sealer, settings, "owner", mode="primary")).query)["state"][0]
+        await gdrive.finish(conn, sealer, settings, http, "c0", s0, "owner")
+        # 模拟主副本里的授权已被 Google 收回（线上现场：账号列表是新的，主副本还是旧的）
+        await conn.execute("UPDATE settings SET value = $2 WHERE key = $1", gdrive.KEY_TOKEN, sealer.seal("rt-revoked"))
+
+        u = await gdrive.start(conn, sealer, settings, "owner", mode="account", login_hint="primary@example.com")
+        assert await gdrive.finish(conn, sealer, settings, http, "c1", parse_qs(urlparse(u).query)["state"][0], "owner") == "primary@example.com"
+
+        main_copy = sealer.open(await conn.fetchval("SELECT value FROM settings WHERE key = $1", gdrive.KEY_TOKEN))
+        listed = sealer.open(await conn.fetchval("SELECT refresh_token FROM gdrive_accounts WHERE email = $1", "primary@example.com"))
+        assert main_copy == listed == "rt-primary@example.com"
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_mcp_direct_call_routes_hakoniwa_nijika_drive(pool, clean, settings, monkeypatch) -> None:
+    """端到端回归：虹夏通过 /mcp 直接调用 hakoniwa_nijika_drive(accounts/auth_url) 必须成功，只读 key 应被拦。"""
     import json as _json
     from starlette.testclient import TestClient
     from fakes import FakeNenrin
@@ -766,7 +789,7 @@ async def test_mcp_hakoniwa_call_tool_routes_hakoniwa_nijika_drive(pool, clean, 
         r = tc.post(
             "/mcp",
             headers={"Accept": "application/json, text/event-stream", "Content-Type": "application/json", "Authorization": f"Bearer {key}"},
-            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "hakoniwa_call_tool", "arguments": {"name": "hakoniwa_nijika_drive", "arguments": args}}},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "hakoniwa_nijika_drive", "arguments": args}},
         )
         assert r.status_code == 200
         return r.json()
@@ -777,7 +800,7 @@ async def test_mcp_hakoniwa_call_tool_routes_hakoniwa_nijika_drive(pool, clean, 
         data_acc = _json.loads(res_acc["result"]["content"][0]["text"])
         assert data_acc["ok"] is True and data_acc["oauth_client_ready"] is True
 
-        res_url = _call(tc, her, {"op": "auth_url", "email": "snzw.hiro@example.com"})
+        res_url = _call(tc, her, {"op": "auth_url", "email": "user@example.com"})
         assert res_url["result"].get("isError") is not True, res_url
         data_url = _json.loads(res_url["result"]["content"][0]["text"])
         assert data_url["ok"] is True and "mode=account" in data_url["auth_url"] and "snzw.hiro%40gmail.com" in data_url["auth_url"]
@@ -1579,3 +1602,202 @@ async def test_transfer_cancel_zero_rescan_and_exclude_names(pool, clean, settin
     monkeypatch.setattr(gdrive_ops, "_list_children_all", orig_list)
     resumed = await gdrive_ops.startup(st)
     assert bg["job_id"] not in resumed
+
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_drive_share_and_shortcut_ops_and_exit_gate(pool, clean, settings) -> None:
+    """2026-12-07 方案 A 回归：完整 Drive OAuth 升权、op='share'（幂等/升角/URL 提取/旧权限阻断）与 op='shortcut'（自动沿用原名/幂等/未共享报错），且 exit_gate 不可信回合必拦。"""
+    import json as _json
+    from types import SimpleNamespace
+    from hakoniwa import auth, gdrive_ops
+    from test_exit_gate import _load_exit_gate
+
+    eg = _load_exit_gate()
+    with eg.wake_guard_context({"source": "inbound", "trusted_input": False}):
+        for blocked_op in ("share", "shortcut", "transfer", "cancel"):
+            v = eg.check_tool_call("hakoniwa_nijika_drive", {"op": blocked_op})
+            assert v and v["action"] == "block" and "防注入" in v["message"], (blocked_op, v)
+
+    class _ShareShortcutFakeDrive:
+        def __init__(self) -> None:
+            self.active_auth_email = ""
+            self.active_scope = gdrive.SCOPE_FULL
+            self.refresh_to_email: dict[str, str] = {}
+            self.token_to_email: dict[str, str] = {}
+            self.files: dict[str, dict[str, dict]] = {
+                "user@example.com": {
+                    "1KMX2D8jz6-XbZpJfYUw8hrf4Dl0ptW8U": {
+                        "id": "1KMX2D8jz6-XbZpJfYUw8hrf4Dl0ptW8U",
+                        "name": "ComfyUI-H3",
+                        "mimeType": gdrive.FOLDER,
+                        "trashed": False,
+                        "webViewLink": "https://drive.google.com/drive/folders/1KMX2D8jz6-XbZpJfYUw8hrf4Dl0ptW8U",
+                    },
+                    "trashed-folder-id": {
+                        "id": "trashed-folder-id",
+                        "name": "已删目录",
+                        "mimeType": gdrive.FOLDER,
+                        "trashed": True,
+                    },
+                },
+                "user@example.com": {},
+            }
+            self.perms: dict[str, list[dict]] = {}
+            self.shortcuts: dict[str, list[dict]] = {"user@example.com": []}
+            self.perm_posts = 0
+            self.perm_patches = 0
+            self.shortcut_posts = 0
+
+        def handler(self, req: httpx.Request) -> httpx.Response:
+            path = req.url.path
+            if path == "/token":
+                form = parse_qs(req.content.decode())
+                if form["grant_type"] == ["authorization_code"]:
+                    em = self.active_auth_email
+                    rt, at = f"rt-{em}", f"at-{em}"
+                    self.refresh_to_email[rt] = em
+                    self.token_to_email[at] = em
+                    return httpx.Response(200, json={"access_token": at, "refresh_token": rt, "scope": self.active_scope, "expires_in": 3600})
+                rt = form["refresh_token"][0]
+                em = self.refresh_to_email[rt]
+                at = f"at-{em}"
+                self.token_to_email[at] = em
+                return httpx.Response(200, json={"access_token": at, "expires_in": 3600})
+            tok = req.headers.get("authorization", "").split(" ", 1)[-1]
+            em = self.token_to_email.get(tok, "")
+            if not em:
+                return httpx.Response(401, json={"error": {"message": "unauthorized"}})
+            if path == "/drive/v3/about":
+                return httpx.Response(200, json={"user": {"emailAddress": em}})
+            if path == "/drive/v3/files" and req.method == "GET":
+                return httpx.Response(200, json={"files": list(self.shortcuts.get(em, []))})
+            if path == "/drive/v3/files" and req.method == "POST":
+                body = _json.loads(req.content.decode("utf-8"))
+                assert body["mimeType"] == gdrive.SHORTCUT
+                self.shortcut_posts += 1
+                entry = {
+                    "id": f"sc-{self.shortcut_posts}",
+                    "name": body["name"],
+                    "mimeType": gdrive.SHORTCUT,
+                    "parents": body["parents"],
+                    "shortcutDetails": body["shortcutDetails"],
+                }
+                self.shortcuts.setdefault(em, []).append(entry)
+                return httpx.Response(200, json=entry)
+            m_perm_item = re.match(r"^/drive/v3/files/([^/]+)/permissions/([^/]+)$", path)
+            if m_perm_item and req.method == "PATCH":
+                fid, pid = m_perm_item.group(1), m_perm_item.group(2)
+                body = _json.loads(req.content.decode("utf-8"))
+                self.perm_patches += 1
+                for p in self.perms.get(fid, []):
+                    if p["id"] == pid:
+                        p["role"] = body["role"]
+                        return httpx.Response(200, json=p)
+                return httpx.Response(404, json={"error": {"message": "perm not found"}})
+            m_perms = re.match(r"^/drive/v3/files/([^/]+)/permissions$", path)
+            if m_perms:
+                fid = m_perms.group(1)
+                if req.method == "GET":
+                    return httpx.Response(200, json={"permissions": list(self.perms.get(fid, []))})
+                if req.method == "POST":
+                    body = _json.loads(req.content.decode("utf-8"))
+                    assert body["type"] == "user"
+                    self.perm_posts += 1
+                    perm = {"id": f"perm-{self.perm_posts}", "type": "user", "role": body["role"], "emailAddress": body["emailAddress"]}
+                    self.perms.setdefault(fid, []).append(perm)
+                    # 模拟共享生效：接收方可见该文件夹元数据
+                    src_meta = self.files.get(em, {}).get(fid)
+                    if src_meta:
+                        self.files.setdefault(body["emailAddress"].lower(), {})[fid] = dict(src_meta)
+                    return httpx.Response(200, json=perm)
+            m_file = re.match(r"^/drive/v3/files/([^/]+)$", path)
+            if m_file and req.method == "GET":
+                fid = m_file.group(1)
+                meta = self.files.get(em, {}).get(fid)
+                if meta is None:
+                    return httpx.Response(404, json={"error": {"message": "File not found"}})
+                return httpx.Response(200, json=meta)
+            return httpx.Response(404, json={"error": {"message": f"unhandled {req.method} {path}"}})
+
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    fake = _ShareShortcutFakeDrive()
+    transport = httpx.MockTransport(fake.handler)
+    st = SimpleNamespace(pool=pool, sealer=sealer, settings=settings, google_transport=transport)
+    who = auth.Principal(kind="key", name="nijika", scopes=frozenset({"read", "sealed", "mail", "nijika"}))
+
+    async with pool.acquire() as conn, httpx.AsyncClient(transport=transport) as http:
+        await _client(conn, sealer)
+        # 1) 旧授权（仅 drive.readonly + drive.file）连上 snzw：share 必须提示升权并给 auth_url
+        fake.active_auth_email = "user@example.com"
+        fake.active_scope = f"{gdrive.SCOPE_READ} {gdrive.SCOPE_FILE}"
+        u0 = await gdrive.start(conn, sealer, settings, "owner", mode="account", login_hint="user@example.com")
+        await gdrive.finish(conn, sealer, settings, http, "c0", parse_qs(urlparse(u0).query)["state"][0], "owner")
+
+        r_old = await gdrive_ops.nijika_drive_op(
+            st, who, op="share", email="user@example.com",
+            file_id="https://drive.google.com/drive/folders/1KMX2D8jz6-XbZpJfYUw8hrf4Dl0ptW8U",
+            target_email="user@example.com",
+        )
+        assert r_old["ok"] is False and r_old["needs_reauth"] is True and "snzw.hiro" in r_old["auth_url"]
+
+        # 2) 升权为完整 SCOPE_FULL 重连 snzw，并连上 hajimi.cat
+        fake.active_scope = gdrive.SCOPE_FULL
+        for em in ("user@example.com", "user@example.com"):
+            fake.active_auth_email = em
+            u = await gdrive.start(conn, sealer, settings, "owner", mode="account", login_hint=em)
+            await gdrive.finish(conn, sealer, settings, http, "c", parse_qs(urlparse(u).query)["state"][0], "owner")
+
+    # 3) 未共享前 hajimi 创建快捷方式必须清晰报错
+    sc_before = await gdrive_ops.nijika_drive_op(
+        st, who, op="shortcut", email="user@example.com",
+        target_id="https://drive.google.com/drive/folders/1KMX2D8jz6-XbZpJfYUw8hrf4Dl0ptW8U",
+    )
+    assert sc_before["ok"] is False and "先确认源账号已共享" in sc_before["error"]
+
+    # 4) 拒绝非法 role（owner）、拒绝 root、拒绝回收站目录
+    r_owner = await gdrive_ops.nijika_drive_op(
+        st, who, op="share", email="user@example.com",
+        file_id="1KMX2D8jz6-XbZpJfYUw8hrf4Dl0ptW8U", target_email="user@example.com", role="owner",
+    )
+    assert r_owner["ok"] is False and "role" in r_owner["error"]
+    r_trash = await gdrive_ops.nijika_drive_op(
+        st, who, op="share", email="user@example.com",
+        file_id="trashed-folder-id", target_email="user@example.com",
+    )
+    assert r_trash["ok"] is False and "回收站" in r_trash["error"]
+
+    # 5) 正常共享（支持完整 URL）→ 二次同角色幂等 → 升角 writer 走 PATCH
+    r1 = await gdrive_ops.nijika_drive_op(
+        st, who, op="share", email="user@example.com",
+        file_id="https://drive.google.com/drive/folders/1KMX2D8jz6-XbZpJfYUw8hrf4Dl0ptW8U?usp=sharing",
+        target_email="user@example.com", role="reader",
+    )
+    assert r1["ok"] is True and r1["already_shared"] is False and r1["file_name"] == "ComfyUI-H3" and fake.perm_posts == 1
+
+    r2 = await gdrive_ops.nijika_drive_op(
+        st, who, op="share", email="user@example.com",
+        file_id="1KMX2D8jz6-XbZpJfYUw8hrf4Dl0ptW8U", target_email="user@example.com", role="reader",
+    )
+    assert r2["ok"] is True and r2["already_shared"] is True and fake.perm_posts == 1
+
+    r3 = await gdrive_ops.nijika_drive_op(
+        st, who, op="share", email="user@example.com",
+        file_id="1KMX2D8jz6-XbZpJfYUw8hrf4Dl0ptW8U", target_email="user@example.com", role="writer",
+    )
+    assert r3["ok"] is True and r3["role"] == "writer" and fake.perm_patches == 1
+
+    # 6) hajimi 添加快捷方式到我的云端硬盘（自动沿用原名）→ 二次幂等不重复创建
+    sc1 = await gdrive_ops.nijika_drive_op(
+        st, who, op="shortcut", email="user@example.com",
+        target_id="https://drive.google.com/drive/folders/1KMX2D8jz6-XbZpJfYUw8hrf4Dl0ptW8U",
+    )
+    assert sc1["ok"] is True and sc1["already_exists"] is False and sc1["name"] == "ComfyUI-H3" and sc1["parent_id"] == "root"
+    assert fake.shortcut_posts == 1
+
+    sc2 = await gdrive_ops.nijika_drive_op(
+        st, who, op="shortcut", email="user@example.com",
+        target_id="1KMX2D8jz6-XbZpJfYUw8hrf4Dl0ptW8U",
+    )
+    assert sc2["ok"] is True and sc2["already_exists"] is True and sc2["shortcut_id"] == sc1["shortcut_id"]
+    assert fake.shortcut_posts == 1

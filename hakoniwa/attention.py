@@ -13,6 +13,8 @@ from typing import Any
 
 import asyncpg
 
+from . import domain_registry, mail_projection
+from .mail_text_utils import extract_order_ref
 from .seal import Sealer
 
 NOTICE_KEY = "attention.first_muted_notice"
@@ -194,10 +196,531 @@ def _pick(matches: list[dict[str, Any]]) -> tuple[str, dict | None]:
 
 _EVENT_FLOOR_RE = re.compile(r"(?:^|[\s:._-])(bill|charge|deadline|payment|deliverable|butler)(?:$|[\s:._-])", re.I)
 
+MERCARI_SHOPS_HIFI_RULE_KEY = "mercari-shops-hifi"
+_MERCARI_SHOPS_HIFI_MATCH: dict[str, Any] = {
+    "rule_key": MERCARI_SHOPS_HIFI_RULE_KEY,
+    "kind": "mute",
+    "shadow": False,
+    "note": "煤炉 Shops HiFi 卖家侧来信与同单跟进静音",
+}
+
+SELLER_SHIPPING_MUTE_RULE_KEY = "seller-shipping-ebay-offer-mute"
+_SELLER_SHIPPING_MUTE_MATCH: dict[str, Any] = {
+    "rule_key": SELLER_SHIPPING_MUTE_RULE_KEY,
+    "kind": "mute",
+    "shadow": False,
+    "note": "煤炉/Yahoo!フリマ 卖家常规发货期限与 eBay 成交/发货/买家出价静音",
+}
+
+_MERCARI_YAHOO_DISPUTE_RE = re.compile(
+    r"未着|届いていない|届いていません|届きません|返品|返金|キャンセル|事務局|トラブル|紛失|調査|補償|クレーム|破損|不良品|"
+    r"dispute|refund|cancel|missing|lost|claim|chargeback|退款|纠纷|未收到|查件",
+    re.I,
+)
+_SELLER_SHIPPING_REMIND_RE = re.compile(
+    r"の発送をお願いします|商品の発送をお願いします|発送期限が|発送期限まで|商品の発送期限|発送期限を|発送してください|"
+    r"発送手続きをお願い|発送をお待ち|出荷期限|出荷をお願いします|発送通知をお願い|"
+    r"待发货|催发货|发货期限|发货通知|前发出|要发出",
+    re.I,
+)
+_YAHOO_FLEA_CONTEXT_RE = re.compile(
+    r"yahoo!?\s*フリマ|paypay\s*フリマ|ヤフーフリマ|おてがる配送|mail\.yahoo\.co\.jp",
+    re.I,
+)
+_EBAY_DISPUTE_RE = re.compile(
+    r"cancel(?:lation|led|ed)?|wants?\s+to\s+cancel|refund|return\s+request|dispute|open(?:ed)?\s+a\s+case|"
+    r"claim|chargeback|suspended|restricted|policy\s+violation|account\s+alert|"
+    r"取消订单|要求取消|退款|纠纷|退货",
+    re.I,
+)
+_EBAY_SHIP_OR_OFFER_RE = re.compile(
+    r"offer\s+pending|new\s+offer|best\s+offer|counter\s*-?\s*offer|make\s+an?\s+offer|"
+    r"respond\s+to\s+(?:the\s+)?offer|buyer\s+(?:made|sent)\s+an?\s+offer|offer\s+expires?|"
+    r"you\s+sold|item\s+sold|your\s+item\s+sold|sold\s+your\s+item|"
+    r"ship\s+by|shipping\s+deadline|time\s+to\s+ship|add\s+tracking|print\s+shipping\s+label|ready\s+to\s+ship|"
+    r"出价|议价|还价|待发货|发货期限|寄送提醒|成交通知|带追踪",
+    re.I,
+)
+
+_MERCARI_SHOPS_ORDER_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(order_(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9][A-Za-z0-9_-]{5,39})(?![A-Za-z0-9_-])",
+    re.I,
+)
+_SHOPS_CONTEXT_RE = re.compile(
+    r"mercari-shops\.com|メルカリ\s*shops|mercari\s*shops|煤炉\s*shops",
+    re.I,
+)
+_SHOPS_SECURITY_RE = re.compile(
+    r"2\s*段階認証|二段階認証|認証コード|確認コード|ワンタイム|メールアドレスの確認|本人確認|身分証|"
+    r"不審なログイン|新しい(?:端末|デバイス)|ログイン通知|セキュリティ|パスワード(?:変更|リセット)?|パスキー|"
+    r"アカウント(?:制限|停止|凍結|ロック|復旧|確認)|スタッフ登録|"
+    r"验证码|身份验证|异常登录|安全(?:警报|提醒|验证)|两步验证|二步验证|"
+    r"(?<![A-Za-z0-9_])(?:2fa|two[- ]factor|otp|verification\s+code|verify\s+your|security\s+alert|suspicious|"
+    r"unauthorized|account\s+(?:suspended|restricted|locked)|identity\s+verification|kyc|passkey|password|sign-in\s+attempt)(?![A-Za-z0-9_])",
+    re.I,
+)
+_SHOPS_BUYER_SIDE_RE = re.compile(
+    r"ご購入ありがとうございます|ご注文ありがとうございます|ご注文を受け付けました|注文が確定しました|"
+    r"商品が発送されました|が発送されました|配達が完了しました|お届けが完了しました|受取評価をお願いします|"
+    r"出品者から|ショップから(?:の返信|メッセージ|回答)|お支払いのお願い|"
+    r"个人购买|你(?:在.{0,24})?(?:购买|购入|买了)|已发货.*受取|收到.*评价卖家",
+    re.I,
+)
+_SHOPS_SELLER_SIDE_RE = re.compile(
+    r"の購入者から(?:新規|追加)?の問い合わせ|購入者から.{0,20}問い合わせ|お客さまからの問い合わせ|"
+    r"への(?:新規|追加)?の問い合わせ|の発送をお願いします|商品の発送をお願いします|発送期限が|発送期限まで|商品の発送期限|発送してください|"
+    r"購入者の配送先情報|ショップ管理画面|店舗管理|さんが購入しました|"
+    r"催发货|何时发货|什么时候发货|いつ頃発送|いつ発送|まだ発送|"
+    r"买家(?:询问|催|追问|已付款|购入|购买|下单)|店铺(?:管理|询价|询问)|按订单(?:把商品)?发给买家|回复买家",
+    re.I,
+)
+_HIFI_AUDIO_PRODUCT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])hi-?fi(?![A-Za-z0-9_])|ハイファイ|发烧音频|音频发烧|"
+    r"fosi\s*audio|"
+    r"(?<![A-Za-z0-9_])(?:smsl|s\.m\.s\.l|topping|fiio|moondrop|ifi\s*audio|shanling|hiby|aune|xduoo|aiyima|douk\s*audio|"
+    r"nobsound|sabaj|loxjie|gustard|singxer|cayin|hidizs|tempotec|tanchjim|truthear|thieaudio|hifiman|"
+    r"sennheiser|beyerdynamic|audio-technica|schiit|chord\s*mojo)(?![A-Za-z0-9_])|水月雨|"
+    r"(?<![A-Za-z0-9_])(?:dac-?q\d+|mc331|bt20a)(?![A-Za-z0-9_])|"
+    r"(?<![A-Za-z0-9_])(?:usb[\s-]*dac|(?:desktop|portable|balanced|hi-?res)\s+dac)(?![A-Za-z0-9_])|"
+    r"ポータブル\s*dac|据え置き\s*dac|オーディオ\s*dac|"
+    r"ヘッドホンアンプ|ヘッドフォンアンプ|ポータブル(?:ヘッドホン)?アンプ|ポタアン|真空管アンプ|プリメインアンプ|"
+    r"パワーアンプ|デジタルアンプ|ステレオアンプ|フォノイコライザー|プリアンプ|イヤホンアンプ|オーディオアンプ|"
+    r"(?<![A-Za-z0-9_])(?:(?:headphone|tube|integrated|power|stereo)\s*amp(?:lifier)?|phono\s*preamp|dac\s*/\s*amp|amp\s*/\s*dac)(?![A-Za-z0-9_])|"
+    r"耳机放大器|耳放|胆机|真空管功放|桌面功放|数字功放|蓝牙功放|前级放大器|后级功放|合并功放|音频功放|"
+    r"解码耳放|音频解码器|便携解码|台式解码|デジタルオーディオプレーヤー|平面駆動|バランス接続|4\.4mm\s*(?:バランス|balanced)",
+    re.I | re.S,
+)
+_DS2_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])ds2(?![A-Za-z0-9_])", re.I)
+_FOSI_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])fosi(?![A-Za-z0-9_])", re.I)
+_AUDIO_CONTEXT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:fosi|dac|audio|amp|usb|v3|za3|p3|k5|k7|q4|q5|q6|sk01|sk02|zh3|zd3|zp3)(?![A-Za-z0-9_])|"
+    r"アンプ|ヘッドホン|ヘッドフォン|イヤホン|オーディオ|ポータブル|耳机|耳放|功放|音频|解码",
+    re.I,
+)
+
+
+def extract_mercari_shops_order_refs(*texts: str) -> list[str]:
+    """从文本中提取 Mercari Shops 的 order_... 订单编号（保持原大小写、按小写去重）。"""
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in texts:
+        if not raw:
+            continue
+        for m in _MERCARI_SHOPS_ORDER_RE.finditer(str(raw)):
+            tok = m.group(1)
+            low = tok.lower()
+            if low not in seen:
+                seen.add(low)
+                out.append(tok)
+    return out
+
+
+def is_mercari_shops_domain(domain: str, sender: str = "") -> bool:
+    d = (domain or "").strip().lower()
+    s = (sender or "").strip().lower()
+    return (
+        d == "mercari-shops.com"
+        or d.endswith(".mercari-shops.com")
+        or "@mercari-shops.com" in s
+        or ".mercari-shops.com" in s
+    )
+
+
+def _is_domain_match(domain: str, sender: str, suffixes: tuple[str, ...]) -> bool:
+    d = (domain or "").strip().lower()
+    s = (sender or "").strip().lower()
+    for suf in suffixes:
+        if d == suf or d.endswith("." + suf) or ("@" + suf) in s or ("." + suf) in s:
+            return True
+    return False
+
+
+def is_seller_shipping_or_ebay_offer_mail(
+    *,
+    sender: str = "",
+    domain: str = "",
+    subject: str = "",
+    summary: str = "",
+    action: str = "",
+    body: str = "",
+    kind: str = "",
+) -> bool:
+    """硬静音规则（2026-12-12/17/19 用户拍板）：
+    - 煤炉（Mercari / Mercari Shops）与 Yahoo!フリマ 卖家侧常规发货通知与发货期限静音（保留买家侧个人购物、安全验证、未着/退款/取消/纠纷/查件）；
+    - eBay 卖家成交、待发货、发货期限、寄送提醒，以及买家出价/议价（Offer）全归合伙人处理静音（保留安全验证、买家取消/退款/退货/纠纷）。"""
+    blob = "\n".join(str(t) for t in (subject, summary, action, body) if t)
+    if not blob:
+        return False
+    if is_mercari_shops_security(subject, summary, action, kind=kind):
+        return False
+    if _is_domain_match(domain, sender, ("ebay.com", "ebay.co.jp", "ebay.jp")):
+        if _EBAY_DISPUTE_RE.search(blob):
+            return False
+        if (kind or "").strip().lower() == "shipping" and not is_mercari_shops_buyer_side(subject, summary, action):
+            return True
+        return bool(_EBAY_SHIP_OR_OFFER_RE.search(blob))
+    is_mercari = _is_domain_match(domain, sender, ("mercari.jp", "mercari-shops.com", "mercari.com"))
+    is_yahoo_flea = _is_domain_match(domain, sender, ("yahoo.co.jp",)) and bool(_YAHOO_FLEA_CONTEXT_RE.search(f"{domain}\n{sender}\n{blob}"))
+    if is_mercari or is_yahoo_flea:
+        if _MERCARI_YAHOO_DISPUTE_RE.search(blob):
+            return False
+        if is_mercari_shops_buyer_side(subject, summary, action) and not _SELLER_SHIPPING_REMIND_RE.search(blob):
+            return False
+        return bool(_SELLER_SHIPPING_REMIND_RE.search(blob))
+    return False
+
+
+def is_seller_shipping_or_ebay_offer_event(
+    *,
+    source: str = "",
+    kind: str = "",
+    title: str = "",
+    summary: str = "",
+    payload_text: str = "",
+) -> bool:
+    """事件流同步静音：拦住直接进事件流的煤炉/Yahoo!フリマ 卖家常规发货期限与 eBay 发货/出价提醒。"""
+    blob = "\n".join(str(t) for t in (source, title, summary, payload_text) if t)
+    if not blob:
+        return False
+    if is_mercari_shops_security(title, summary, payload_text, kind=kind):
+        return False
+    low_blob = blob.lower()
+    if "ebay" in low_blob:
+        if _EBAY_DISPUTE_RE.search(blob):
+            return False
+        return bool(_EBAY_SHIP_OR_OFFER_RE.search(blob))
+    if any(tok in low_blob for tok in ("mercari", "メルカリ", "煤炉", "yahoo!フリマ", "yahooフリマ", "paypayフリマ")):
+        if _MERCARI_YAHOO_DISPUTE_RE.search(blob):
+            return False
+        if is_mercari_shops_buyer_side(title, summary, payload_text) and not _SELLER_SHIPPING_REMIND_RE.search(blob):
+            return False
+        return bool(_SELLER_SHIPPING_REMIND_RE.search(blob))
+    return False
+
+
+def is_mercari_shops_security(*texts: str, kind: str = "") -> bool:
+    if (kind or "").strip().lower() == "security":
+        return True
+    blob = "\n".join(str(t) for t in texts if t)
+    return bool(blob and _SHOPS_SECURITY_RE.search(blob))
+
+
+def is_mercari_shops_buyer_side(*texts: str) -> bool:
+    blob = "\n".join(str(t) for t in texts if t)
+    return bool(blob and _SHOPS_BUYER_SIDE_RE.search(blob))
+
+
+def is_mercari_shops_seller_side(*texts: str) -> bool:
+    blob = "\n".join(str(t) for t in texts if t)
+    return bool(blob and _SHOPS_SELLER_SIDE_RE.search(blob))
+
+
+_SHOPS_BUYER_INQUIRY_RE = re.compile(r"購入者から.{0,20}問い合わせ|への(?:新規|追加)?の問い合わせ", re.I)
+
+
+def is_mercari_shops_buyer_inquiry(subject: str) -> bool:
+    return bool(_SHOPS_BUYER_INQUIRY_RE.search(subject or ""))
+
+
+def is_hifi_audio_product(*texts: str) -> bool:
+    blob = "\n".join(str(t) for t in texts if t)
+    if not blob:
+        return False
+    if _HIFI_AUDIO_PRODUCT_RE.search(blob):
+        return True
+    if (_DS2_TOKEN_RE.search(blob) or _FOSI_TOKEN_RE.search(blob)) and _AUDIO_CONTEXT_RE.search(blob):
+        return True
+    return False
+
+
+def explicit_mail_allow_rule(
+    rules: list[dict[str, Any]],
+    *,
+    sender: str = "",
+    domain: str = "",
+    list_id: str = "",
+    subject: str = "",
+    summary: str = "",
+) -> dict[str, Any] | None:
+    """检查用户显式配置的 attention_rules allow 规则是否命中该邮件（显式放行优先于 HiFi 窄抑制）。"""
+    if not rules:
+        return None
+    matches = _collect(
+        rules, {"mail"}, sender=sender, domain=domain, list_id=list_id, source="", event_kind="",
+        blob=f"{subject}\n{summary}",
+    )
+    return next((r for r in matches if r.get("kind") == "allow"), None)
+
+
+def _norm_order_set(values: set[str] | frozenset[str] | None) -> set[str]:
+    if not values:
+        return set()
+    return {str(v).strip().lower() for v in values if str(v).strip()}
+
+
+def is_mercari_shops_hifi_seller_mail(
+    *,
+    sender: str = "",
+    domain: str = "",
+    subject: str = "",
+    summary: str = "",
+    action: str = "",
+    body: str = "",
+    kind: str = "",
+    order_ref: str = "",
+    known_hifi_orders: set[str] | frozenset[str] | None = None,
+) -> bool:
+    """窄规则判定：仅抑制煤炉 Shops（mercari-shops.com）卖家侧 HiFi 音频商品及同订单无品名后续跟进。
+    绝不整域静音：同域平台安全、个人买入（买家侧）、非 HiFi Shops 商品一律放行。"""
+    if not is_mercari_shops_domain(domain, sender):
+        return False
+    if is_mercari_shops_security(subject, summary, action, kind=kind):
+        return False
+    seller_side = is_mercari_shops_seller_side(subject, summary, action, body)
+    buyer_side = is_mercari_shops_buyer_side(subject, summary, action, body)
+    if buyer_side and not seller_side:
+        return False
+    if seller_side and is_hifi_audio_product(subject, summary, action, body):
+        return True
+    known = _norm_order_set(known_hifi_orders)
+    if known:
+        refs = {r.lower() for r in extract_mercari_shops_order_refs(order_ref, subject, summary, action, body)}
+        if order_ref and order_ref.strip().lower().startswith("order_"):
+            refs.add(order_ref.strip().lower())
+        if refs & known:
+            return True
+    return False
+
+
+def is_mercari_shops_hifi_seller_event(
+    *,
+    source: str = "",
+    kind: str = "",
+    title: str = "",
+    summary: str = "",
+    payload_text: str = "",
+    order_ref: str = "",
+    known_hifi_orders: set[str] | frozenset[str] | None = None,
+) -> bool:
+    """事件路径窄规则判定：覆盖直接入事件流/防抖合并流的煤炉 Shops HiFi 卖家侧催发货与同单号跟进。"""
+    if is_mercari_shops_security(title, summary, payload_text, kind=kind):
+        return False
+    seller_side = is_mercari_shops_seller_side(title, summary, payload_text)
+    buyer_side = is_mercari_shops_buyer_side(title, summary, payload_text)
+    if buyer_side and not seller_side:
+        return False
+    known = _norm_order_set(known_hifi_orders)
+    if known:
+        refs = {r.lower() for r in extract_mercari_shops_order_refs(order_ref, title, summary, payload_text)}
+        if order_ref and order_ref.strip().lower().startswith("order_"):
+            refs.add(order_ref.strip().lower())
+        if refs & known:
+            return True
+    blob = f"{source}\n{title}\n{summary}\n{payload_text}"
+    if not _SHOPS_CONTEXT_RE.search(blob):
+        return False
+    return seller_side and is_hifi_audio_product(title, summary, payload_text)
+
+
+def payload_search_text(payload: Any) -> str:
+    """把事件 payload 压成扁平短文本，供窄规则提取商品名与 order_ 编号。"""
+    if not payload:
+        return ""
+    if isinstance(payload, str):
+        return payload[:8000]
+    try:
+        return json.dumps(payload, ensure_ascii=False, default=str)[:8000]
+    except Exception:  # noqa: BLE001
+        return str(payload)[:8000]
+
+
+def maybe_needs_hifi_order_lookup(*texts: str, domain: str = "", sender: str = "") -> bool:
+    """快速前置判断：只有涉及 mercari-shops 或含 order_ 编号时才查库关联，零开销影响无关邮件/事件。"""
+    if is_mercari_shops_domain(domain, sender):
+        return True
+    for raw in texts:
+        if raw and (_SHOPS_CONTEXT_RE.search(str(raw)) or _MERCARI_SHOPS_ORDER_RE.search(str(raw))):
+            return True
+    return False
+
+
+async def load_mercari_shops_hifi_orders(
+    conn: asyncpg.Connection,
+    sealer: Sealer,
+    *,
+    days: int = 180,
+) -> set[str]:
+    """只读扫描近期 mercari-shops.com 卖家侧 HiFi 订单的 order_... 编号集合（兼容旧行 order_ref 为空，不改原件）。"""
+    rows = await mail_projection.fetch_shops_hifi_candidates(conn, days=days)
+    orders: set[str] = set()
+    for r in rows:
+        dom = str(r["info_domain"] or r["msg_domain"] or "")
+        sender = _open_text(sealer, r["info_sender"] or r["msg_sender"] or "")
+        subj = _open_text(sealer, r["msg_subject"] or "")
+        summ = _open_text(sealer, r["summary"] or "")
+        act = _open_text(sealer, r["action"] or "")
+        kind = str(r["kind"] or "")
+        if is_mercari_shops_security(subj, summ, act, kind=kind):
+            continue
+        # 先用短字段判断，避免无关 Shops 信件解密大正文；若短字段已命中 HiFi 卖家侧再取 order_ref（空则补解正文）
+        is_hit = is_mercari_shops_hifi_seller_mail(
+            sender=sender, domain=dom, subject=subj, summary=summ, action=act, kind=kind,
+        )
+        body_txt = ""
+        if not is_hit and (r["sealed_body"] or r["body"]):
+            body_txt = _open_text(sealer, r["sealed_body"] or r["body"] or "")
+            is_hit = is_mercari_shops_hifi_seller_mail(
+                sender=sender, domain=dom, subject=subj, summary=summ, action=act, body=body_txt, kind=kind,
+            )
+        if not is_hit:
+            continue
+        refs = extract_mercari_shops_order_refs(str(r["order_ref"] or ""), subj, summ, act, body_txt)
+        if not refs and not body_txt and (r["sealed_body"] or r["body"]):
+            body_txt = _open_text(sealer, r["sealed_body"] or r["body"] or "")
+            refs = extract_mercari_shops_order_refs(body_txt)
+        for tok in refs:
+            orders.add(tok.lower())
+    return orders
+
+
+async def collect_batch_mercari_shops_hifi_orders(
+    conn: asyncpg.Connection,
+    sealer: Sealer,
+    rows: list[Any],
+    infos: dict[int, dict[str, Any]],
+) -> set[str]:
+    """抽取事务内一次性收集历史与本批 mercari-shops.com 卖家侧 HiFi 订单编号集合。"""
+    if not any(is_mercari_shops_domain(r["sender_domain"] or "") for r in rows):
+        return set()
+    orders = await load_mercari_shops_hifi_orders(conn, sealer)
+    for bi, br in enumerate(rows):
+        b_info = infos.get(bi)
+        if not b_info or not is_mercari_shops_domain(br["sender_domain"] or ""):
+            continue
+        b_sender = _open_text(sealer, br["sender"] or "")
+        b_subj = _open_text(sealer, br["subject"] or "")
+        b_body = _open_text(sealer, br["body"] or "") if br["body"] else ""
+        if is_mercari_shops_hifi_seller_mail(
+            sender=b_sender, domain=br["sender_domain"] or "", subject=b_subj,
+            summary=b_info["summary"], action=b_info["action"], body=b_body, kind=b_info["kind"],
+        ):
+            for tok in extract_mercari_shops_order_refs(b_subj, b_info["summary"], b_info["action"], b_body):
+                orders.add(tok.lower())
+    return orders
+
+
+async def filter_mercari_shops_hifi_mail_items(
+    conn: asyncpg.Connection,
+    sealer: Sealer,
+    items: list[dict[str, Any]],
+    limit: int,
+) -> list[dict[str, Any]]:
+    """对 mail.info() 候选列表过滤煤炉 Shops HiFi 卖家侧来信与同单无品名跟进（尊重显式 allow 规则，只读不改原件）。"""
+    shops_ids = [
+        x["id"] for x in items
+        if is_mercari_shops_domain(x.get("domain") or "", x.get("from") or "")
+    ]
+    if not shops_ids:
+        return items[:limit]
+    rules = await list_rules(conn)
+    hifi_orders = await load_mercari_shops_hifi_orders(conn, sealer)
+    need_body = [
+        x["id"] for x in items
+        if is_mercari_shops_domain(x.get("domain") or "", x.get("from") or "")
+        and (not x.get("order_ref") or str(x.get("order_ref") or "").strip().lower() not in hifi_orders)
+    ]
+    bodies: dict[str, str] = {}
+    if need_body:
+        for br in await mail_projection.fetch_message_bodies_by_ids(conn, need_body):
+            raw_b = br["sealed_body"] or br["body"] or ""
+            if raw_b:
+                bodies[br["id"]] = _open_text(sealer, raw_b)
+    for x in items:
+        if not is_mercari_shops_domain(x.get("domain") or "", x.get("from") or ""):
+            continue
+        b_txt = bodies.get(x["id"], "")
+        if is_mercari_shops_hifi_seller_mail(
+            sender=x.get("from") or "", domain=x.get("domain") or "", subject=x.get("subject") or "",
+            summary=x.get("summary") or "", action=x.get("action") or "", body=b_txt, kind=x.get("kind") or "",
+        ):
+            for tok in extract_mercari_shops_order_refs(
+                x.get("order_ref") or "", x.get("subject") or "", x.get("summary") or "", x.get("action") or "", b_txt,
+            ):
+                hifi_orders.add(tok.lower())
+    out: list[dict[str, Any]] = []
+    for x in items:
+        if is_mercari_shops_domain(x.get("domain") or "", x.get("from") or ""):
+            if explicit_mail_allow_rule(
+                rules,
+                sender=x.get("from") or "",
+                domain=x.get("domain") or "",
+                list_id=x.get("list_id") or "",
+                subject=x.get("subject") or "",
+                summary=x.get("summary") or "",
+            ) is not None:
+                out.append(x)
+                if len(out) >= limit:
+                    break
+                continue
+            b_txt = bodies.get(x["id"], "")
+            if is_mercari_shops_hifi_seller_mail(
+                sender=x.get("from") or "", domain=x.get("domain") or "", subject=x.get("subject") or "",
+                summary=x.get("summary") or "", action=x.get("action") or "", body=b_txt, kind=x.get("kind") or "",
+                order_ref=x.get("order_ref") or "", known_hifi_orders=hifi_orders,
+            ):
+                continue
+        out.append(x)
+        if len(out) >= limit:
+            break
+    return out
+
+
+async def suppress_backfill_mercari_shops_hifi(
+    conn: asyncpg.Connection,
+    sealer: Sealer,
+    rows: list[Any],
+) -> set[str]:
+    """补判存量待办时，对煤炉 Shops HiFi 卖家侧来信仅清用户侧待办标记（尊重显式 allow 规则），绝不写 done_at。返回已处理的 message_id 集合。"""
+    if not any(is_mercari_shops_domain(r["sender_domain"] or "") for r in rows):
+        return set()
+    rules = await list_rules(conn)
+    hifi_orders = await load_mercari_shops_hifi_orders(conn, sealer)
+    handled: set[str] = set()
+    for r in rows:
+        sender = _open_text(sealer, r["info_sender"] or r["msg_sender"] or "")
+        if not is_mercari_shops_domain(r["sender_domain"] or "", sender):
+            continue
+        summary = _open_text(sealer, r["summary"] or "")
+        action = _open_text(sealer, r["action"] or "")
+        subject = _open_text(sealer, r["subject"] or "")
+        if explicit_mail_allow_rule(
+            rules,
+            sender=sender,
+            domain=r["sender_domain"] or "",
+            list_id=str(r.get("list_id") or "") if hasattr(r, "get") else "",
+            subject=subject,
+            summary=summary,
+        ) is not None:
+            continue
+        oref = str(r["order_ref"] or "")
+        body_txt = _open_text(sealer, r["sealed_body"] or "") if (r["sealed_body"] and (not oref or oref.lower() not in hifi_orders)) else ""
+        if is_mercari_shops_hifi_seller_mail(
+            sender=sender, domain=r["sender_domain"] or "", subject=subject,
+            summary=summary, action=action, body=body_txt, kind=r["kind"] or "",
+            order_ref=oref, known_hifi_orders=hifi_orders,
+        ):
+            mail_writer = domain_registry.get_mail_info_writer()
+            if mail_writer is not None:
+                await mail_writer.suppress_action_fn(conn, r["message_id"])
+                handled.add(r["message_id"])
+    return handled
+
 
 def evaluate_mail(
     rules: list[dict[str, Any]], *, sender: str, domain: str, list_id: str, subject: str, summary: str,
     kind: str, due: date | None, known_person: bool = False,
+    action: str = "", body: str = "", order_ref: str = "",
+    known_hifi_orders: set[str] | frozenset[str] | None = None,
 ) -> tuple[str, dict | None]:
     del due
     blob = f"{subject}\n{summary}"
@@ -208,13 +731,28 @@ def evaluate_mail(
     real_mute = next((r for r in matches if r.get("kind") == "mute" and not r.get("shadow")), None)
     if real_mute is not None:
         return "mute", real_mute
+    if is_mercari_shops_hifi_seller_mail(
+        sender=sender, domain=domain, subject=subject, summary=summary,
+        action=action, body=body, kind=kind, order_ref=order_ref,
+        known_hifi_orders=known_hifi_orders,
+    ):
+        return "mute", dict(_MERCARI_SHOPS_HIFI_MATCH)
+    if is_seller_shipping_or_ebay_offer_mail(
+        sender=sender, domain=domain, subject=subject, summary=summary,
+        action=action, body=body, kind=kind,
+    ):
+        return "mute", dict(_SELLER_SHIPPING_MUTE_MATCH)
     floor = known_person or kind in ("bill", "deadline", "school")
     if floor:
         return "allow", None
     return _pick(matches)
 
 
-def evaluate_event(rules: list[dict[str, Any]], *, source: str, kind: str, title: str, urgency: str) -> tuple[str, dict | None]:
+def evaluate_event(
+    rules: list[dict[str, Any]], *, source: str, kind: str, title: str, urgency: str,
+    summary: str = "", payload_text: str = "", order_ref: str = "",
+    known_hifi_orders: set[str] | frozenset[str] | None = None,
+) -> tuple[str, dict | None]:
     matches = _collect(
         rules, {"event", "push"}, sender="", domain="", list_id="", source=source, event_kind=kind,
         blob=f"{title}\n{urgency}",
@@ -225,6 +763,17 @@ def evaluate_event(rules: list[dict[str, Any]], *, source: str, kind: str, title
     real_mute = next((r for r in matches if r.get("kind") == "mute" and not r.get("shadow")), None)
     if real_mute is not None:
         return "mute", real_mute
+    if is_mercari_shops_hifi_seller_event(
+        source=source, kind=kind, title=title, summary=summary,
+        payload_text=payload_text, order_ref=order_ref,
+        known_hifi_orders=known_hifi_orders,
+    ):
+        return "mute", dict(_MERCARI_SHOPS_HIFI_MATCH)
+    if is_seller_shipping_or_ebay_offer_event(
+        source=source, kind=kind, title=title, summary=summary,
+        payload_text=payload_text,
+    ):
+        return "mute", dict(_SELLER_SHIPPING_MUTE_MATCH)
     if source == "hakoniwa" or _EVENT_FLOOR_RE.search(f"{source} {kind}"):
         return "allow", None
     return _pick(matches)
@@ -323,7 +872,6 @@ async def build_attention_top3(
     conn: asyncpg.Connection, sealer: Sealer, today_data: dict[str, Any], today: date,
 ) -> list[dict[str, Any]]:
     """服务器算好的三件最该看的事。开发交付单最多占一格；同一订单号或同一邮件线程只留优先级最高的那条。"""
-    from .mail import extract_order_ref
     cands: list[dict[str, Any]] = []
     conflict = _agenda_conflict(list(today_data.get("agenda") or []))
     if conflict:
@@ -364,15 +912,7 @@ async def build_attention_top3(
 
     todos = list((today_data.get("mail") or {}).get("todo") or [])
     ids = [str(t.get("id")) for t in todos if t.get("id")]
-    refs: dict[str, asyncpg.Record] = {}
-    if ids:
-        for row in await conn.fetch(
-            """SELECT i.message_id, i.order_ref, coalesce(m.thread_id, '') AS thread_id
-               FROM mail_info i LEFT JOIN mail_messages m ON m.id = i.message_id
-               WHERE i.message_id = ANY($1::text[])""",
-            ids,
-        ):
-            refs[row["message_id"]] = row
+    refs = await mail_projection.fetch_todo_thread_refs(conn, ids) if ids else {}
     for todo in todos:
         if (todo.get("action_kind") or "") == "none":
             continue
@@ -392,7 +932,7 @@ async def build_attention_top3(
             "order_ref": order_ref, "thread_id": thread_id,
         })
 
-    for draft in await conn.fetch("SELECT id, subject, thread_id FROM mail_outbox WHERE status='pending' ORDER BY id LIMIT 20"):
+    for draft in await mail_projection.fetch_pending_outbox_briefs(conn, limit=20):
         cands.append({
             "kind": "draft", "tier": 2, "in_days": None, "badge": "要回",
             "title": _open_text(sealer, draft["subject"]) or "有一封信等你点发送",

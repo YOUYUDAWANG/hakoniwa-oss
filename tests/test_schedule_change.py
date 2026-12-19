@@ -115,13 +115,31 @@ async def test_google_synced_ones_stay_readonly(pool, clean, settings):
     start = datetime(2026, 11, 23, 9, 0, tzinfo=TOKYO)
     async with pool.acquire() as c:
         await c.execute(
-            """INSERT INTO calendar_events(id, account, calendar_id, event_id, status, summary, start_at, end_at, all_day, sync_state)
-               VALUES ('me@example.com/work/x', 'me@example.com', 'work', 'x', 'confirmed', $1, $2, $3, false, 'synced')""",
+            """INSERT INTO calendar_events(id, account, calendar_id, event_id, status, summary, start_at, end_at, all_day, sync_state, organizer_self)
+               VALUES ('me@example.com/work/x', 'me@example.com', 'work', 'x', 'confirmed', $1, $2, $3, false, 'synced', false)""",
             env.sealer.seal("部门会议"), start, start + timedelta(hours=1))
         before = dict(await _row(c, "me@example.com/work/x"))
         for raw in ({"type": "schedule_update", "id": "x", "time": "11:00"}, {"type": "schedule_delete", "id": "me@example.com/work/x"}):
-            with pytest.raises(actions.ActionError, match="Google 日历同步来的"):
+            with pytest.raises(actions.ActionError, match="他人组织的谷歌日历邀请"):
                 await _do(c, env, raw)
         assert dict(await _row(c, "me@example.com/work/x")) == before
         with pytest.raises(actions.ActionError, match="找不到"):
             await _do(c, env, {"type": "schedule_delete", "id": "nope"})
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_cancel_after_reminder_queued(pool, clean, settings, monkeypatch):
+    from unittest.mock import AsyncMock
+    from hakoniwa import events
+
+    env = _env(settings)
+    send = AsyncMock(return_value={"push": {"sent": True}})
+    monkeypatch.setattr(events.notify, "notify", send)
+    async with pool.acquire() as c:
+        _, _, created = await _do(c, env, {"type": "schedule_add", "title": "提醒验收", "date": "2026-11-18", "time": "15:00"})
+        now = datetime(2026, 11, 18, 14, 50, tzinfo=TOKYO)
+        assert await gcal.remind(c, env.sealer, now) == 1
+        await _do(c, env, {"type": "schedule_delete", "id": created["id"]})
+        await events.route_pending(events.Env(pool, env.sealer, settings))
+        assert await c.fetchval("SELECT status FROM events WHERE kind='starting'") == "ignored"
+        send.assert_not_awaited()

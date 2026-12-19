@@ -21,7 +21,7 @@ from hakoniwa.seal import Sealer
 
 from test_server import wired  # noqa: F401  年轮和中枢换成假的
 
-PUSH = {"type": "transcript", "chunk": "c-1", "sentences": [{"start": 1.5, "speaker": "示例联系人", "text": "下周把合同发你"}]}
+PUSH = {"type": "transcript", "chunk": "c-1", "sentences": [{"start": 1.5, "speaker": "华哥", "text": "下周把合同发你"}]}
 
 
 def test_verify_and_shape():
@@ -59,16 +59,16 @@ async def test_webhook_stores_sealed_and_dedupes(pool, clean, settings, wired): 
         assert tc.get("/api/connectors/fanear/deliveries?id=999999", headers={"Authorization": f"Bearer {reader}"}).status_code == 404
     async with pool.acquire() as c:
         stored = await c.fetchval("SELECT payload FROM fanear_deliveries")
-    assert "合同" not in stored and "示例联系人" not in stored   # 库里是密文
+    assert "合同" not in stored and "华哥" not in stored   # 库里是密文
 
 
 CHUNK = {"event": "transcript", "action": "created", "id": "c-9", "revision": "r1", "day": "2026-11-10", "timeZone": "Asia/Tokyo", "schema_version": 1,
          "data": {"chunkID": "C9", "start": "2026-11-10T10:49:35+09:00", "end": "2026-11-10T11:04:35+09:00", "sentences": [
-             {"id": "C9@0", "start": "2026-11-10T10:49:36+09:00", "end": "2026-11-10T10:49:40+09:00", "isMe": False, "speakerName": "示例联系人", "text": "下周把合同发你，"},
-             {"id": "C9@1", "start": "2026-11-10T10:49:40+09:00", "end": "2026-11-10T10:49:44+09:00", "isMe": False, "speakerName": "示例联系人", "text": "你看一下。"},
+             {"id": "C9@0", "start": "2026-11-10T10:49:36+09:00", "end": "2026-11-10T10:49:40+09:00", "isMe": False, "speakerName": "华哥", "text": "下周把合同发你，"},
+             {"id": "C9@1", "start": "2026-11-10T10:49:40+09:00", "end": "2026-11-10T10:49:44+09:00", "isMe": False, "speakerName": "华哥", "text": "你看一下。"},
              {"id": "C9@2", "start": "2026-11-10T10:49:45+09:00", "end": "2026-11-10T10:49:47+09:00", "isMe": True, "speakerName": "aki", "text": "好的。"},
              {"id": "C9@3", "start": "2026-11-10T10:49:48+09:00", "end": "2026-11-10T10:49:50+09:00", "isMe": False, "speakerName": None, "text": "嗯。"},
-             {"id": "C9@4", "start": "2026-11-10T10:49:51+09:00", "end": "2026-11-10T10:49:52+09:00", "isMe": False, "speakerName": "示例联系人", "text": "  "}]}}
+             {"id": "C9@4", "start": "2026-11-10T10:49:51+09:00", "end": "2026-11-10T10:49:52+09:00", "isMe": False, "speakerName": "华哥", "text": "  "}]}}
 # 2026-11-11 饭耳「测试」按钮真发来的那一条（原话照抄，只留用得到的字段）
 TEST_EVENT = {"event": "test", "action": "created", "id": "test", "day": "2026-11-11", "trigger": "test", "schema_version": 1,
               "data": {"message": "饭耳 Webhook 测试", "example": {"chunkID": "00000000-0000-0000-0000-000000000000", "start": "2026-11-11T12:35:39.967+09:00",
@@ -108,7 +108,7 @@ async def test_apply_rolls_back_formal_write_and_mapping(pool, clean, settings, 
 def test_transcript_push_becomes_one_recording():
     rec = fanear.as_recording(CHUNK)
     assert rec == {"id": "fanear:C9", "device": "饭耳", "started_at": "2026-11-10T10:49:35+09:00", "ended_at": "2026-11-10T11:04:35+09:00",
-                   "on_date": "2026-11-10", "transcript": "示例联系人：下周把合同发你，你看一下。\n我：好的。\n说话人：嗯。",
+                   "on_date": "2026-11-10", "transcript": "华哥：下周把合同发你，你看一下。\n我：好的。\n说话人：嗯。",
                    "sentences": CHUNK["data"]["sentences"]}
     assert fanear.as_recording(TEST_EVENT) is None                                   # 测试推送不进一天的记录
     assert fanear.as_recording({"event": "todo", "data": {"title": "发合同"}}) is None   # 不认得的种类只存原文
@@ -132,7 +132,7 @@ async def test_webhook_maps_transcripts_into_day_log_and_replays(pool, clean, se
         assert r.status_code == 200 and r.json()["mapped"] is False                                         # 转不了也收下，不让饭耳一直重试
         day = tc.get("/api/connectors/day-log?date=2026-11-10", headers={"Authorization": f"Bearer {reader}"}).json()
         assert [(x["id"], x["device"]) for x in day["recordings"]] == [("fanear:C9", "饭耳")]
-        assert day["recordings"][0]["transcript"] == "示例联系人：下周把合同发你，你看一下。\n我：好的，周三前回你。\n说话人：嗯。"
+        assert day["recordings"][0]["transcript"] == "华哥：下周把合同发你，你看一下。\n我：好的，周三前回你。\n说话人：嗯。"
         mapped = {d["shape"]: d["mapped"] for d in tc.get("/api/connectors/fanear/deliveries", headers={"Authorization": f"Bearer {reader}"}).json()["deliveries"]}
         assert sum(mapped.values()) >= 1
     async with pool.acquire() as c:
@@ -162,7 +162,7 @@ async def test_webhook_maps_transcripts_into_day_log_and_replays(pool, clean, se
 def test_sentence_rows_keep_time_speaker_and_drop_empty():
     rows = fanear.sentence_rows(CHUNK["data"]["sentences"] + ["x", {"text": "时间坏了", "start": "not-a-time", "isMe": False}])
     assert [r["seq"] for r in rows] == [0, 1, 2, 3, 4]                       # 空句（C9@4）和不是对象的不要，序号连着排
-    assert rows[0]["key"] == "C9@0" and rows[0]["speaker"] == "示例联系人" and rows[0]["started_at"].isoformat() == "2026-11-10T10:49:36+09:00"
+    assert rows[0]["key"] == "C9@0" and rows[0]["speaker"] == "华哥" and rows[0]["started_at"].isoformat() == "2026-11-10T10:49:36+09:00"
     assert rows[2]["is_me"] is True and rows[2]["speaker"] == ""              # 本人不记饭耳给的名字
     assert rows[3]["speaker"] == "" and rows[3]["is_me"] is False              # 没标说话人
     assert rows[4]["text"] == "时间坏了" and rows[4]["started_at"] is None     # 时间认不出：这一句照样留
@@ -177,8 +177,8 @@ async def test_transcript_push_stores_sentences_and_backfill_replays_them(pool, 
         assert (await fanear.store(c, sealer, raw))["mapped"] is True
         rows = await c.fetch("SELECT seq, sentence_key, started_at, is_me, speaker, body FROM recording_sentences WHERE chunk_id = 'fanear:C9' ORDER BY seq")
         assert [r["seq"] for r in rows] == [0, 1, 2, 3] and [r["is_me"] for r in rows] == [False, False, True, False]
-        assert sealer.open(rows[0]["body"]) == "下周把合同发你，" and sealer.open(rows[0]["speaker"]) == "示例联系人"
-        assert "合同" not in rows[0]["body"] and "示例联系人" not in rows[0]["speaker"]            # 库里是密文
+        assert sealer.open(rows[0]["body"]) == "下周把合同发你，" and sealer.open(rows[0]["speaker"]) == "华哥"
+        assert "合同" not in rows[0]["body"] and "华哥" not in rows[0]["speaker"]            # 库里是密文
         assert rows[1]["started_at"].isoformat() == "2026-11-10T01:49:40+00:00"
 
         # 饭耳改了字再推（少了一句）：这一块的句子整块换成新的

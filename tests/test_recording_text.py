@@ -1,7 +1,7 @@
-"""录音文字一个出处（后端规范 4，2026-11-15 需求说明：「显示的和实际的不一样」「内部的管线也非常的混乱」）。
+"""录音文字一个出处（后端规范 4，2026-11-15 需求：「显示的和实际的不一样」「内部的管线也非常的混乱」）。
 
-回归：复盘读的是带声纹和清洗结果的逐句，助手的上下文和回忆检索读的是入库时压扁的原文。
-复盘判成「不是人声」的句子（打呼、环境声）、判成别人的句子，在助手那里还是「我：……」。
+回归：复盘读的是带声纹和清洗结果的逐句，虹夏的上下文和回忆检索读的是入库时压扁的原文。
+复盘判成「不是人声」的句子（打呼、环境声）、判成别人的句子，在虹夏那里还是「我：……」。
 现在都从 recording_text 读：说话人按声纹，声纹没处理到的才用饭耳的 isMe；不是人声的去掉；复盘清洗收起的去掉。
 """
 
@@ -30,22 +30,22 @@ def _payload(chunk: str, start: datetime, sentences: list[tuple[bool, str, str]]
 
 
 async def _seed(conn, sealer):
-    """A 块过了声纹：打呼（不是人声）、饭耳标成本人其实是电视里的人、示例联系人（声纹认过）、饭耳没认出其实是本人。
+    """A 块过了声纹：打呼（不是人声）、饭耳标成本人其实是电视里的人、华哥（声纹认过）、饭耳没认出其实是本人。
     B 块声纹还没处理：饭耳标成本人。C 块是只有整段文字的老录音。"""
     day = await conn.fetchval("SELECT current_date")
     t0 = datetime.combine(day, time(10, 0), JST)
     await fanear.store(conn, sealer, _payload("A", t0, [
         (True, "", "呼噜呼噜呼噜"),
         (True, "", "欢迎收看今天的节目"),
-        (False, "示例联系人", "合同下周发你"),
+        (False, "华哥", "合同下周发你"),
         (False, "说话人 2", "好我周三前看完"),
     ]))
     await fanear.store(conn, sealer, _payload("B", t0 + timedelta(hours=1), [(True, "", "记得买牛奶")]))
     await conn.execute(
         """INSERT INTO day_recordings(client_id, device, started_at, ended_at, on_date, lang, transcript, flagged, created_by)
            VALUES ('rec-old', '手机', $1, $2, $3, 'zh', $4, false, 'test')""",
-        t0 + timedelta(hours=2), t0 + timedelta(hours=2, minutes=5), day, sealer.seal("示例联系人：实验章周五交\n没有说话人的一行"))
-    pid = await conn.fetchval("INSERT INTO people(name, created_by) VALUES ('示例联系人', 'owner') RETURNING id")
+        t0 + timedelta(hours=2), t0 + timedelta(hours=2, minutes=5), day, sealer.seal("陈老师：实验章周五交\n没有说话人的一行"))
+    pid = await conn.fetchval("INSERT INTO people(name, created_by) VALUES ('华哥', 'owner') RETURNING id")
     vid = await conn.fetchval(
         "INSERT INTO voiceprints(kind, person_id, model, vec) VALUES ('person', $1, 'test', $2) RETURNING id", pid, sealer.seal("x"))
     for seq, kind, print_id in ((0, "nonspeech", None), (1, "other", None), (2, "other", vid), (3, "self", None)):
@@ -58,39 +58,39 @@ async def test_nijika_reads_voice_judged_lines_not_the_flattened_transcript(pool
     sealer = Sealer(settings.seal_key.get_secret_value())
     async with pool.acquire() as conn:
         day, t0, vid = await _seed(conn, sealer)
-        # 改之前助手读的就是这份：入库时按饭耳的 isMe 压扁的原文
+        # 改之前虹夏读的就是这份：入库时按饭耳的 isMe 压扁的原文
         flat = sealer.open(await conn.fetchval("SELECT transcript FROM day_recordings WHERE client_id = 'fanear:A'"))
-        assert flat == "我：呼噜呼噜呼噜欢迎收看今天的节目\n示例联系人：合同下周发你\n说话人 2：好我周三前看完"
+        assert flat == "我：呼噜呼噜呼噜欢迎收看今天的节目\n华哥：合同下周发你\n说话人 2：好我周三前看完"
 
         recs = {r["id"]: r for r in await recording_text.recordings_between(conn, sealer, on=day)}
         a = recs["fanear:A"]
-        assert recording_text.as_text(a["lines"]) == "说话人：欢迎收看今天的节目\n示例联系人：合同下周发你\n我：好我周三前看完"
+        assert recording_text.as_text(a["lines"]) == "说话人：欢迎收看今天的节目\n华哥：合同下周发你\n我：好我周三前看完"
         assert a["dropped"] == {"nonspeech": 1, "cleaned": 0} and a["speaker_basis"] == "voice" and a["source"] == "sentences"
         assert [ln["code"] for ln in a["lines"]] == ["说话人", f"声纹 {vid}", "我"]
         b = recs["fanear:B"]
         assert recording_text.as_text(b["lines"]) == "我：记得买牛奶" and b["speaker_basis"] == "fanear"   # 声纹没处理到：用饭耳的 isMe，并标明
         old = recs["rec-old"]
-        assert recording_text.as_text(old["lines"]) == "示例联系人：实验章周五交\n没有说话人的一行" and old["speaker_basis"] == "transcript"
+        assert recording_text.as_text(old["lines"]) == "陈老师：实验章周五交\n没有说话人的一行" and old["speaker_basis"] == "transcript"
 
         # 复盘拼的剧本行和这里是同一套代号
         chunks = await recording_text.load_chunks(conn, sealer, ["fanear:A"])
         turns, _ = review_hub.parse_transcript_turns(chunks, JST)
         assert [t["raw_speaker"] for t in turns if t["voice_kind"] != "nonspeech"] == [ln["code"] for ln in a["lines"]]
 
-        # 助手的上下文（48 小时摘录、某天全文）、回忆检索都是这一份
+        # 虹夏的上下文（48 小时摘录、某天全文）、回忆检索都是这一份
         now = datetime.combine(day, time(18, 20), JST).astimezone(UTC)
         recent = {x["id"]: x for x in (await life_sense.recordings_recent(conn, sealer, now))["items"]}
         assert "呼噜" not in recent["fanear:A"]["excerpt"] and "我：欢迎收看" not in recent["fanear:A"]["excerpt"]
-        assert recent["fanear:A"]["speakers"] == ["说话人", "示例联系人", "我"] and recent["fanear:A"]["speaker_basis"] == "voice"
+        assert recent["fanear:A"]["speakers"] == ["说话人", "华哥", "我"] and recent["fanear:A"]["speaker_basis"] == "voice"
         full = {x["id"]: x for x in (await life_sense.day_detail(conn, sealer, day, JST))["recordings"]}
-        assert full["fanear:A"]["transcript"] == "说话人：欢迎收看今天的节目\n示例联系人：合同下周发你\n我：好我周三前看完"
-        assert full["rec-old"]["transcript"] == "示例联系人：实验章周五交\n没有说话人的一行"
+        assert full["fanear:A"]["transcript"] == "说话人：欢迎收看今天的节目\n华哥：合同下周发你\n我：好我周三前看完"
+        assert full["rec-old"]["transcript"] == "陈老师：实验章周五交\n没有说话人的一行"
 
         assert not [h for h in (await life_recall.search_recordings(conn, sealer, "呼噜呼噜"))["hits"] if h["ref"].startswith("recording:fanear:A")]
         hit = next(h for h in (await life_recall.search_recordings(conn, sealer, "合同下周"))["hits"] if h["ref"].startswith("recording:fanear:A"))
         v = hit["verify"]
         seg = await life_recall.get_recording_segment(conn, sealer, client_id="fanear:A", start=v["start"], end=v["end"])
-        assert "示例联系人：合同下周发你" in seg["excerpt"] and seg["transcript_chars"] == v["transcript_chars"]   # 偏移对的是同一份文字
+        assert "华哥：合同下周发你" in seg["excerpt"] and seg["transcript_chars"] == v["transcript_chars"]   # 偏移对的是同一份文字
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -109,7 +109,7 @@ async def test_lines_the_review_cleaning_put_away_are_left_out_while_it_still_ma
             f"{day}:fanear:A", day, t0, t0 + timedelta(minutes=15), sealer.seal(json.dumps(clean_obj, ensure_ascii=False)))
 
         a = (await recording_text.recordings_by_id(conn, sealer, ["fanear:A"]))[0]
-        assert recording_text.as_text(a["lines"]) == "示例联系人：合同下周发你\n我：好我周三前看完"      # 电视里的那句被清洗收起
+        assert recording_text.as_text(a["lines"]) == "华哥：合同下周发你\n我：好我周三前看完"      # 电视里的那句被清洗收起
         assert a["dropped"] == {"nonspeech": 1, "cleaned": 1}
 
         # 本场认过的说话人照样用上

@@ -48,7 +48,7 @@ def test_review_hub_classify_and_dedupe_and_cut_digest():
     ch = {
         "client_id": "c1",
         "sentences": [
-            {"seq": 0, "speaker": "S01", "voice_label": "nonspeech", "text": "今天和导师讨论了论文第三章的实验设计方案"},
+            {"seq": 0, "speaker": "S01", "voice_label": "nonspeech", "text": "今天和及川老师讨论了论文第三章的实验设计方案"},
             {"seq": 1, "speaker": "S01", "voice_label": "nonspeech", "text": "嗯"},
         ],
     }
@@ -82,7 +82,7 @@ def test_review_hub_anchor_preserves_verbatim_and_ja_without_self_or_25pct_gate(
 
 
 def test_transcript_clean_batch_size_no_fake_filler_no_fake_idx0():
-    assert transcript_clean.DIALOGUE_BATCH_CHARS == 14000
+    assert transcript_clean.DIALOGUE_BATCH_CHARS == 5000 and transcript_clean.DIALOGUE_BATCH_TURNS == 160
     assert not hasattr(transcript_clean, "_PURE_FILLER_RE")
     turns = [
         {"idx": 0, "text": "第一句讨论了方案细节", "time_label": "10:00", "speaker_label": "我"},
@@ -207,6 +207,9 @@ def test_recall_wechat_backfill_mail_finance_quotas_ops_collector():
 @pytest.mark.anyio
 async def test_cellar_decision_surfaces_nenrin_error_instead_of_404():
     class FailingNenrin:
+        async def call_tool(self, *_a, **_kw):
+            raise RuntimeError("connection refused")
+
         async def facts(self, **_kw):
             raise RuntimeError("connection refused")
 

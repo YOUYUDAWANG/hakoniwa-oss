@@ -18,7 +18,7 @@ JST = ZoneInfo("Asia/Tokyo")
 
 def test_review_quiet_chunk_and_auto_analyze_window():
     # 18-39 字无说话人的短语音不再触发 _SUBSTANTIVE_HINT_RE NameError
-    ch = {"plain_transcript": "明天下午三点记得去研究室把实验数据发给导师。", "speakers": [], "flagged": False}
+    ch = {"plain_transcript": "明天下午三点记得去研究室把实验数据发给及川老师。", "speakers": [], "flagged": False}
     assert review_hub._is_quiet_chunk(ch) is False
     assert review_hub._is_quiet_chunk({"plain_transcript": "嗯嗯", "speakers": [], "flagged": False}) is True
 
@@ -38,20 +38,20 @@ async def test_recall_default_domains_with_mail_and_qq_json_never_crashes(pool, 
         await c.execute("INSERT INTO mail_accounts(email, refresh_token, scope, connected_by) VALUES ('u@example.com', 'tok', 's', 'owner') ON CONFLICT DO NOTHING")
         await c.execute(
             """INSERT INTO mail_messages(id, account, received_at, sender_domain, subject, body, status)
-               VALUES ('m-rec-1', 'u@example.com', now(), 'example.edu', $1, '', 'done')""",
+               VALUES ('m-rec-1', 'u@example.com', now(), 'example.com', $1, '', 'done')""",
             sealer.seal("毕业论文进度通知"),
         )
         await c.execute(
             """INSERT INTO mail_info(message_id, account, received_at, sender_domain, sender, kind, summary, action, needs_action)
-               VALUES ('m-rec-1', 'u@example.com', now(), 'example.edu', $1, 'school', $2, $3, true)""",
-            sealer.seal("seminar@example.com"),
+               VALUES ('m-rec-1', 'u@example.com', now(), 'example.com', $1, 'school', $2, $3, true)""",
+            sealer.seal("oikawa@example.com"),
             sealer.seal("毕业论文第三章草稿提交时间确认"),
             sealer.seal("周五前提交"),
         )
         await c.execute(
             """INSERT INTO events(source, kind, external_id, hash, occurred_at, actor, title, payload, urgency, status)
                VALUES ('qq', 'said', 'qq-said-1', 'h-qq-1', now(), 'qq', 'qq', $1, 'quiet', 'done')""",
-            sealer.seal(json.dumps({"text": "明天在示例大学图书馆讨论毕业论文"}, ensure_ascii=False)),
+            sealer.seal(json.dumps({"text": "明天在早稻田图书馆讨论毕业论文"}, ensure_ascii=False)),
         )
         out = await sense_distill.recall(
             c, sealer, query="毕业论文", domains=None, day="", from_day="", to_day="", settings=settings, use_semantic=False,

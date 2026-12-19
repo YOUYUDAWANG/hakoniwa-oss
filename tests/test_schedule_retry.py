@@ -1,4 +1,4 @@
-"""定时任务交给助手跑（桥接）时：同一期失败或被取消后隔半小时再试、最多三次、试满了今天页看得到；设置页的时刻清单由后端给。"""
+"""定时任务交给虹夏跑（桥接）时：同一期失败或被取消后隔半小时再试、最多三次、试满了今天页看得到；设置页的时刻清单由后端给。"""
 
 from __future__ import annotations
 
@@ -21,15 +21,15 @@ ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_bridge_slot_backs_off_after_cancel_or_error_and_stops_after_three_tries(pool, clean, settings):
-    """回归（2026-11-15 线上）：助手调度 2026-11-14-am 这一期 75 分钟里被入队 43 次（42 次被取消、1 次出错），每次新开一轮。
+    """回归（2026-11-15 线上）：虹夏调度 2026-11-14-am 这一期 75 分钟里被入队 43 次（42 次被取消、1 次出错），每次新开一轮。
     入队前只认 pending / claimed / done，上一条是 error 或 cancelled 时下一拍（60 秒后）就重排；attempts 不累加，
     所以永远到不了上限，今天页的「没跑成」也看不到它。"""
     brain, _ = await make_brain(pool, settings, FakeLLM(["ok"]), clock=time(18, 5))
-    t0 = datetime.combine(TODAY, time(18, 5), TZ)   # 周日 18:05：这个钟点只有助手调度的下午这一期到点
+    t0 = datetime.combine(TODAY, time(18, 5), TZ)   # 周日 18:05：这个钟点只有虹夏调度的下午这一期到点
     slot = f"{TODAY.isoformat()}-pm"
     async with pool.acquire() as c:
         await nijika_bridge.ensure_state_row(c)
-        await c.execute("UPDATE nijika_bridge_state SET host='agent_host_15-nijika', last_seen_at=now() WHERE id=1")
+        await c.execute("UPDATE nijika_bridge_state SET host='wsl-nijika', last_seen_at=now() WHERE id=1")
 
     async def tick(minutes: int):
         return [(j, s) for j, s, _ in await schedule.tick(brain, t0 + timedelta(minutes=minutes), retire_legacy=True)]
@@ -42,7 +42,7 @@ async def test_bridge_slot_backs_off_after_cancel_or_error_and_stops_after_three
             return row["attempts"], queued, runs
 
     async def claim_and_finish(status: str, error: str = ""):
-        task = (await nijika_bridge.poll_and_claim(pool, brain.sealer, host="agent_host_15-nijika", wait_sec=0, lane="bg"))["task"]
+        task = (await nijika_bridge.poll_and_claim(pool, brain.sealer, host="wsl-nijika", wait_sec=0, lane="bg"))["task"]
         assert task is not None and task["job"] == "hands" and task["context"]["slot"] == slot
         await nijika_bridge.complete_task(pool, brain.sealer, brain, {"task_id": task["task_id"], "status": status, "error": error})
 
@@ -76,13 +76,13 @@ async def test_bridge_slot_backs_off_after_cancel_or_error_and_stops_after_three
         assert row["try_slot"] == slot and row["last_slot"] != slot
         got = await schedule.missed(c, datetime.now(TZ))
     assert [(x["job"], x["slot"], x["when"]) for x in got] == [("hands", slot, f"{TODAY.month}月{TODAY.day}日下午")]
-    assert got[0]["label"] == "助手调度" and got[0]["error"] == "用户停下了这一轮"
+    assert got[0]["label"] == "小夏调度" and got[0]["error"] == "用户停下了这一轮"
 
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_settings_page_shows_the_schedule_the_backend_really_runs(pool, clean, settings, monkeypatch):
     """设置页原来写死「早报 08:00、晚间 22:30、周日 20:00、月报 1 日 09:00」，可晚间整理和「找你聊」已经不定时跑了，
-    项目巡检、摆台面、助手调度又没写上。清单改由后端给，页面照着显示。"""
+    项目巡检、摆台面、虹夏调度又没写上。清单改由后端给，页面照着显示。"""
     plan = schedule.plan()
     jobs = [p["job"] for p in plan]
     assert set(jobs) == set(SCHEDULED) - set(schedule.RETIRED_SCHEDULE_JOBS) and len(jobs) == len(set(jobs))

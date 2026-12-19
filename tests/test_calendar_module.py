@@ -113,7 +113,7 @@ async def test_panoramic_calendar_aggregation_and_personal_finance_isolation(poo
         assert "mail" in presence.VALID_POSTURES
         assert presence.POSTURE_LABELS["mail"] == "邮箱"
 
-        # 1. 助手本地写入一条日程
+        # 1. 虹夏本地写入一条日程
         await gcal.write_local(
             conn,
             sealer,
@@ -166,7 +166,7 @@ async def test_panoramic_calendar_aggregation_and_personal_finance_isolation(poo
         p_ryo = await domains.create(
             conn,
             domains.COLLECTIONS["people"],
-            {"name": "示例成员B", "relation": "伙伴", "birthday": "1999-11-28"},
+            {"name": "山田凉", "relation": "伙伴", "birthday": "1999-11-28"},
             sealer,
             "owner",
             "test",
@@ -216,7 +216,7 @@ async def test_panoramic_calendar_aggregation_and_personal_finance_isolation(poo
         await domains.create(
             conn,
             domains.COLLECTIONS["life_events"],
-            {"on_date": "2026-11-12", "kind": "生活", "title": "示例街区旧唱片淘碟", "place": "Disk Union"},
+            {"on_date": "2026-11-12", "kind": "生活", "title": "下北泽旧唱片淘碟", "place": "Disk Union"},
             sealer,
             "owner",
             "test",
@@ -267,7 +267,7 @@ async def test_panoramic_calendar_aggregation_and_personal_finance_isolation(poo
         assert any(m["kind"] == "expiry" and "在留卡" in m["title"] for m in cells_by_date["2026-11-22"]["markers"])
         assert any(m["kind"] == "expiry" and "MacBook" in m["title"] for m in cells_by_date["2026-11-25"]["markers"])
         assert any(m["kind"] == "health" and "视力复查" in m["title"] for m in cells_by_date["2026-11-26"]["markers"])
-        assert any(m["kind"] == "birthday" and "示例成员B" in m["title"] and "27 岁" in m["subtitle"] for m in cells_by_date["2026-11-28"]["markers"])
+        assert any(m["kind"] == "birthday" and "山田凉" in m["title"] and "27 岁" in m["subtitle"] for m in cells_by_date["2026-11-28"]["markers"])
         assert any(m["kind"] == "birthday" and "后藤一里" in m["title"] for m in cells_by_date["2026-11-29"]["markers"])
 
         # 验证下个月（2026-12）自动推算月度订阅续费
@@ -283,7 +283,7 @@ async def test_panoramic_calendar_aggregation_and_personal_finance_isolation(poo
         assert det["finance"]["expense_jpy"] == 1580
         assert len(det["finance"]["items"]) == 1
         assert det["finance"]["items"][0]["merchant"] == "松屋"
-        assert det["traces"]["life_events"][0]["title"] == "示例街区旧唱片淘碟"
+        assert det["traces"]["life_events"][0]["title"] == "下北泽旧唱片淘碟"
         assert "绝版黑胶" in det["traces"]["journal"][0]["body"]
         assert det["traces"]["recordings_count"] == 1
         assert len(snap["agenda_7d"]) == 7
@@ -381,7 +381,7 @@ async def test_same_day_quota_reset_is_absent_while_real_schedule_stays(pool, cl
             conn,
             sealer,
             {
-                "title": "和助手对谱",
+                "title": "和虹夏对谱",
                 "date": same_day.isoformat(),
                 "time": "19:00",
                 "end": "21:00",
@@ -437,11 +437,11 @@ async def test_same_day_quota_reset_is_absent_while_real_schedule_stays(pool, cl
         for where, on, events, markers in _calendar_surfaces(snap):
             titles = [e["title"] for e in events]
             if on == same_day.isoformat():
-                assert "和助手对谱" in titles, (where, titles)
+                assert "和虹夏对谱" in titles, (where, titles)
                 assert markers == [] or all(m["kind"] != "quota" for m in markers)
                 seen_real[where] = True
             else:
-                assert "和助手对谱" not in titles
+                assert "和虹夏对谱" not in titles
         assert seen_real == {"cell": True, "agenda": True, "detail": True}
 
         cells_by_date = {c["date"]: c for c in snap["cells"]}
@@ -516,7 +516,7 @@ async def test_web_calendar_crud_sealer_encryption_and_viewer_readonly(pool, cle
                 "all_day": False,
                 "start_time": "13:30",
                 "end_time": "15:00",
-                "location": "A号楼 502",
+                "location": "63号馆 502",
                 "description": "带上麦克风阵列标定数据",
             },
         )
@@ -537,7 +537,7 @@ async def test_web_calendar_crud_sealer_encryption_and_viewer_readonly(pool, cle
                 "all_day": False,
                 "start_time": "14:00",
                 "end_time": "16:00",
-                "location": "A号楼 504",
+                "location": "63号馆 504",
                 "description": "改到 504 会议室",
             },
         )
@@ -567,13 +567,13 @@ async def test_caldav_rfc_protocol_lifecycle_for_apple_calendar(pool, clean, set
     _setup_external_mocks(monkeypatch)
     sealer = Sealer(settings.seal_key.get_secret_value())
 
-    # 先让助手在本地记一条日程，稍后验证 iPhone/Mac CalDAV 能直接拉走它
+    # 先让虹夏在本地记一条日程，稍后验证 iPhone/Mac CalDAV 能直接拉走它
     async with pool.acquire() as conn:
         await gcal.write_local(
             conn,
             sealer,
             {
-                "title": "助手提醒：带雨伞出门",
+                "title": "虹夏提醒：带雨伞出门",
                 "date": "2026-11-17",
                 "time": "09:00",
                 "end": "09:30",
@@ -635,7 +635,7 @@ async def test_caldav_rfc_protocol_lifecycle_for_apple_calendar(pool, clean, set
         )
         assert r_pf_cal.status_code == 207
         assert ":write" in r_pf_cal.text
-        assert ".ics" in r_pf_cal.text  # 助手记的日程已被枚举为 .ics 资源
+        assert ".ics" in r_pf_cal.text  # 虹夏记的日程已被枚举为 .ics 资源
 
         # 4. Apple 日历 PUT 新建一条 .ics 日程 + If-None-Match 并发保护
         ics_create = "\r\n".join([
@@ -647,7 +647,7 @@ async def test_caldav_rfc_protocol_lifecycle_for_apple_calendar(pool, clean, set
             "DTSTAMP:20261114T010000Z",
             "DTSTART;TZID=Asia/Tokyo:20261118T190000",
             "DTEND;TZID=Asia/Tokyo:20261118T210000",
-            "SUMMARY:示例街区排练房合奏",
+            "SUMMARY:下北泽排练房合奏",
             "LOCATION:Studio Noah",
             "DESCRIPTION:练新曲副歌切分音",
             "END:VEVENT",
@@ -675,9 +675,9 @@ async def test_caldav_rfc_protocol_lifecycle_for_apple_calendar(pool, clean, set
         r_web = tc.get("/api/space/calendar?month=2026-11&selected=2026-11-18", headers=OWNER_HEADERS)
         assert r_web.status_code == 200
         day_evs = r_web.json()["selected_detail"]["events"]
-        assert any(e["title"] == "示例街区排练房合奏" and e["source_label"] == "Apple 日历" for e in day_evs)
+        assert any(e["title"] == "下北泽排练房合奏" and e["source_label"] == "Apple 日历" for e in day_evs)
 
-        # 6. REPORT calendar-multiget & sync-collection 增量拉取（含助手记的日程）
+        # 6. REPORT calendar-multiget & sync-collection 增量拉取（含虹夏记的日程）
         r_sync0 = tc.request(
             "REPORT",
             "/dav/calendar/calendars/default/",
@@ -690,11 +690,11 @@ async def test_caldav_rfc_protocol_lifecycle_for_apple_calendar(pool, clean, set
 
         r_get_ics = tc.get("/dav/calendar/calendars/default/apple-mac-ev-001.ics", headers=dav_hdrs)
         assert r_get_ics.status_code == 200
-        assert "SUMMARY:示例街区排练房合奏" in r_get_ics.text
+        assert "SUMMARY:下北泽排练房合奏" in r_get_ics.text
         assert "BEGIN:VTIMEZONE" in r_get_ics.text
 
         # 7. If-Match 更新与错误 ETag 拦截
-        ics_update = ics_create.replace("示例街区排练房合奏", "示例街区 Studio Noah 晚间合奏")
+        ics_update = ics_create.replace("下北泽排练房合奏", "下北泽 Studio Noah 晚间合奏")
         r_bad_etag = tc.put(
             "/dav/calendar/calendars/default/apple-mac-ev-001.ics",
             headers={**dav_hdrs, "Content-Type": "text/calendar; charset=utf-8", "If-Match": '"wrong-etag"'},
@@ -763,7 +763,7 @@ async def test_google_calendar_bidirectional_sync_and_offline_queue(pool, clean,
                 "end": body_json["end"],
                 "htmlLink": "https://calendar.google.com/event?eid=99",
                 "etag": '"g-etag-1"',
-                "iCalUID": "gcal_remote_99@example.com",
+                "iCalUID": "user@example.com",
             })
         if req.method == "PATCH" and url_path == "/calendar/v3/calendars/primary/events/gcal_remote_99":
             return httpx.Response(200, json={
@@ -806,7 +806,7 @@ async def test_google_calendar_bidirectional_sync_and_offline_queue(pool, clean,
                 "all_day": False,
                 "start_time": "10:00",
                 "end_time": "11:30",
-                "location": "示例大学校区",
+                "location": "早稻田校区",
             },
         )
         assert r_c.status_code == 201
@@ -828,7 +828,7 @@ async def test_google_calendar_bidirectional_sync_and_offline_queue(pool, clean,
                 "all_day": False,
                 "start_time": "10:30",
                 "end_time": "12:00",
-                "location": "示例大学校区",
+                "location": "早稻田校区",
             },
         )
         assert r_u.status_code == 200
@@ -916,7 +916,7 @@ async def test_repeating_event_is_one_series_editable_and_removable_as_a_whole_i
     with TestClient(server.build_app(s), client=("127.0.0.1", 5000)) as tc:
         h = {**OWNER_HEADERS, "Origin": s.origin}
         made = tc.post("/api/space/calendar/events", headers=h, json={
-            "title": "研究室组会", "date": "2026-11-18", "start_time": "13:00", "end_time": "14:30", "location": "A 号楼",
+            "title": "研究室组会", "date": "2026-11-18", "start_time": "13:00", "end_time": "14:30", "location": "63 号馆",
             "repeat": {"rule": "weekly", "until": "2026-12-09"}})
         assert made.status_code == 201, made.text
         first = made.json()["event"]
@@ -939,9 +939,9 @@ async def test_repeating_event_is_one_series_editable_and_removable_as_a_whole_i
         async with pool.acquire() as conn:
             got = await conn.fetch("SELECT start_at, location FROM calendar_events WHERE status <> 'cancelled' ORDER BY start_at")
         assert [r["start_at"].astimezone(ZoneInfo("Asia/Tokyo")).strftime("%m-%d %H:%M") for r in got] == ["11-18 13:00", "11-25 13:00", "12-02 14:00", "12-09 14:00"]
-        assert [sealer.open(r["location"]) for r in got] == ["A 号楼", "A 号楼", "51 号馆", "51 号馆"]
+        assert [sealer.open(r["location"]) for r in got] == ["63 号馆", "63 号馆", "51 号馆", "51 号馆"]
         assert tc.post("/api/space/calendar/sync", headers=h, json={}).status_code == 200
-        assert sorted(e.get("location") for e in remote.values()) == ["51 号馆", "51 号馆", "A 号楼", "A 号楼"]   # Google 那边也改了
+        assert sorted(e.get("location") for e in remote.values()) == ["51 号馆", "51 号馆", "63 号馆", "63 号馆"]   # Google 那边也改了
 
         # 只删这一次：其余还在
         one = tc.delete(f"/api/space/calendar/events?id={rows[1]['id']}&scope=one", headers=h)
@@ -993,9 +993,13 @@ def test_blank_clock_is_all_day_and_google_source_stays_locked():
         "Asia/Tokyo",
     )
     assert timed[3] is False and timed[1].strftime("%H:%M") == "16:00"
-    assert calendar_hub._google_synced("gcal") is True
-    assert calendar_hub._google_synced("local") is False
-    assert calendar_hub._google_synced("caldav") is False
+    assert gcal.readonly_reason({"source_kind": "gcal", "organizer_self": False})
+    assert gcal.readonly_reason({"source_kind": "local", "organizer_self": True}) == ""
+    assert gcal.readonly_reason({"source_kind": "caldav", "organizer_self": True}) == ""
+    assert gcal.readonly_reason({
+        "source_kind": "gcal", "organizer_self": True, "event_id": "solo_20261206",
+        "gcal_recurring_event_id": "", "gcal_has_recurrence": False, "raw_ics": "",
+    }) == ""
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -1013,7 +1017,7 @@ async def test_google_synced_event_cannot_be_changed_here_and_blank_time_shows_o
                        false, $5, $6, false, 'gcal', 'synced', 'g-seminar-locked', 'etag-locked')""",
             gid,
             sealer.seal("导师组会"),
-            sealer.seal("A号楼"),
+            sealer.seal("63号馆"),
             sealer.seal("带上笔记本"),
             datetime(2026, 11, 17, 15, 0, tzinfo=JST),
             datetime(2026, 11, 17, 16, 30, tzinfo=JST),
@@ -1032,7 +1036,7 @@ async def test_google_synced_event_cannot_be_changed_here_and_blank_time_shows_o
         assert shown["editable"] is False
         assert shown["source_kind"] == "gcal"
         assert shown["start_time"] == "15:00" and shown["end_time"] == "16:30"
-        assert shown["location"] == "A号楼" and shown["description"] == "带上笔记本"
+        assert shown["location"] == "63号馆" and shown["description"] == "带上笔记本"
         detail = body["selected_detail"]
         assert any(e["id"] == gid and e["description"] == "带上笔记本" for e in detail["events"])
 
@@ -1078,6 +1082,106 @@ async def test_google_synced_event_cannot_be_changed_here_and_blank_time_shows_o
             local["id"],
         )
         assert left == 0
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_owned_single_gcal_stays_editable_and_a_mixed_series_is_rejected_whole(pool, clean, settings, monkeypatch):
+    """本人的普通单次 Google 日程能改能删；重复实例只读。同一串里夹一条重复 Google 日程时，整批不动。"""
+    _setup_external_mocks(monkeypatch)
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    start = datetime(2026, 12, 20, 10, 0, tzinfo=JST)
+    end = start + timedelta(hours=1)
+    single = "me@example.com/primary/solo_20261220"
+    weekly = "me@example.com/primary/weekly_20261220"
+    local_a = "local/hakoniwa/mix-a"
+    local_b = "local/hakoniwa/mix-b"
+    mixed = "me@example.com/primary/mix-weekly"
+    recurring_reason = "从 Google 日历同步来的重复日程目前设为只读（暂不支持安全写回重复规则），请在 Google 日历中修改或删除"
+
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO calendar_events(
+                 id, account, calendar_id, event_id, status, summary, organizer_self,
+                 start_at, end_at, all_day, source_kind, sync_state, uid, etag)
+               VALUES ($1, 'me@example.com', 'primary', 'solo_20261220', 'confirmed', $2, true,
+                       $3, $4, false, 'gcal', 'synced', 'solo_20261220', 'etag-solo')""",
+            single, sealer.seal("自己的单次"), start, end,
+        )
+        await conn.execute(
+            """INSERT INTO calendar_events(
+                 id, account, calendar_id, event_id, status, summary, organizer_self,
+                 start_at, end_at, all_day, source_kind, sync_state, uid, etag,
+                 gcal_recurring_event_id, gcal_original_start, gcal_has_recurrence)
+               VALUES ($1, 'me@example.com', 'primary', 'weekly_20261220', 'confirmed', $2, true,
+                       $3, $4, false, 'gcal', 'synced', 'weekly_20261220', 'etag-weekly',
+                       'master-weekly', '2026-12-20T10:00:00+09:00', false)""",
+            weekly, sealer.seal("每周例会"), start, end,
+        )
+        for rid, eid, title, kind, account, cal in (
+            (local_a, "mix-a", "串里的第一次", "local", "local", "hakoniwa"),
+            (local_b, "mix-b", "串里的第二次", "local", "local", "hakoniwa"),
+        ):
+            await conn.execute(
+                """INSERT INTO calendar_events(
+                     id, account, calendar_id, event_id, status, summary, organizer_self,
+                     start_at, end_at, all_day, source_kind, sync_state, uid, series_id, series_rule)
+                   VALUES ($1, $2, $3, $4, 'confirmed', $5, true, $6, $7, false, $8, 'synced', $4, 'mix-1', 'weekly')""",
+                rid, account, cal, eid, sealer.seal(title), start, end, kind,
+            )
+        await conn.execute(
+            """INSERT INTO calendar_events(
+                 id, account, calendar_id, event_id, status, summary, organizer_self,
+                 start_at, end_at, all_day, source_kind, sync_state, uid, series_id,
+                 gcal_recurring_event_id, gcal_has_recurrence)
+               VALUES ($1, 'me@example.com', 'primary', 'mix-weekly', 'confirmed', $2, true,
+                       $3, $4, false, 'gcal', 'synced', 'mix-weekly', 'mix-1', 'master-mix', true)""",
+            mixed, sealer.seal("串里的谷歌重复"), start + timedelta(days=7), end + timedelta(days=7),
+        )
+
+    s = settings.model_copy(update={"dev_owner": True})
+    with TestClient(server.build_app(s), client=("127.0.0.1", 5000)) as tc:
+        origin = {**OWNER_HEADERS, "Origin": s.origin}
+        body = tc.get("/api/space/calendar?month=2026-12&selected=2026-12-20", headers=origin)
+        assert body.status_code == 200
+        events = body.json()["selected_detail"]["events"]
+        shown_single = next(e for e in events if e["id"] == single)
+        shown_weekly = next(e for e in events if e["id"] == weekly)
+        assert shown_single["editable"] is True and shown_single["gcal_recurring"] is False
+        assert "readonly_reason" not in shown_single
+        assert shown_weekly["editable"] is False and shown_weekly["gcal_recurring"] is True
+        assert shown_weekly["readonly_reason"] == recurring_reason
+
+        blocked = tc.patch("/api/space/calendar/events", headers=origin, json={
+            "id": weekly, "title": "改掉每周", "date": "2026-12-20", "start_time": "10:00", "end_time": "11:00",
+        })
+        assert blocked.status_code == 403
+        assert blocked.json()["error"] == "readonly_source" and blocked.json()["detail"] == recurring_reason
+        blocked_del = tc.delete(f"/api/space/calendar/events?id={weekly}", headers=origin)
+        assert blocked_del.status_code == 403 and blocked_del.json()["detail"] == recurring_reason
+
+        mixed_edit = tc.patch("/api/space/calendar/events", headers=origin, json={
+            "id": local_a, "title": "整串改掉", "date": "2026-12-20", "start_time": "10:00", "end_time": "11:00", "scope": "all",
+        })
+        assert mixed_edit.status_code == 403 and mixed_edit.json()["detail"] == recurring_reason
+        mixed_del = tc.delete(f"/api/space/calendar/events?id={local_a}&scope=all", headers=origin)
+        assert mixed_del.status_code == 403
+
+        changed = tc.patch("/api/space/calendar/events", headers=origin, json={
+            "id": single, "title": "改过的单次", "date": "2026-12-20", "start_time": "10:00", "end_time": "11:00",
+        })
+        assert changed.status_code == 200 and changed.json()["event"]["title"] == "改过的单次"
+        one = tc.patch("/api/space/calendar/events", headers=origin, json={
+            "id": local_a, "title": "只改这一次", "date": "2026-12-20", "start_time": "10:00", "end_time": "11:00", "scope": "one",
+        })
+        assert one.status_code == 200
+
+    async with pool.acquire() as conn:
+        assert sealer.open((await conn.fetchrow("SELECT summary FROM calendar_events WHERE id=$1", weekly))["summary"]) == "每周例会"
+        assert (await conn.fetchrow("SELECT status FROM calendar_events WHERE id=$1", weekly))["status"] == "confirmed"
+        assert sealer.open((await conn.fetchrow("SELECT summary FROM calendar_events WHERE id=$1", local_b))["summary"]) == "串里的第二次"
+        assert sealer.open((await conn.fetchrow("SELECT summary FROM calendar_events WHERE id=$1", mixed))["summary"]) == "串里的谷歌重复"
+        assert sealer.open((await conn.fetchrow("SELECT summary FROM calendar_events WHERE id=$1", local_a))["summary"]) == "只改这一次"
+        assert sealer.open((await conn.fetchrow("SELECT summary FROM calendar_events WHERE id=$1", single))["summary"]) == "改过的单次"
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -1284,7 +1388,160 @@ async def test_undated_subscription_is_listed_not_placed_on_a_day(pool, clean, s
     assert "Google One" not in undated
 
 
+@pytest.mark.asyncio(loop_scope="session")
+async def test_daigou_and_voided_subscription_charges_do_not_appear_on_personal_calendar(pool, clean, settings):
+    """回归 2026-11-26：替别人代购（book='代购'）或已退货作废的订阅类扣款不再挂在个人日历『已扣费』里；个人收支扣款带出 tx_id 可点击核对。"""
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    today_d = date(2026, 11, 26)
+    async with pool.acquire() as conn:
+        await conn.execute("INSERT INTO mail_accounts(email, refresh_token, scope, connected_by) VALUES ('m@example.com', $1, '', 't')", sealer.seal("x"))
+        for mid in ("m-dg", "m-mine"):
+            await conn.execute(
+                "INSERT INTO mail_messages(id, account, received_at, sender_domain, subject, sender, sealed_body, status) VALUES ($1, 'm@example.com', now(), 'openai.com', $2, $2, $2, 'done')",
+                mid, sealer.seal("sub"),
+            )
+        c_dg = await conn.fetchval(
+            "INSERT INTO charges(message_id, account, merchant, product, kind, amount, currency, period, charged_on, book, note) VALUES ('m-dg', 'm@example.com', 'OPENAI', 'ChatGPT 订阅', 'subscription', 21490, 'JPY', 'month', '2026-10-30', '代购', '') RETURNING id"
+        )
+        c_mine = await conn.fetchval(
+            "INSERT INTO charges(message_id, account, merchant, product, kind, amount, currency, period, charged_on, book, note) VALUES ('m-mine', 'm@example.com', 'OpenAI', 'ChatGPT Plus', 'subscription', 2717, 'JPY', 'month', '2026-11-23', '个人收支', '') RETURNING id"
+        )
+        await conn.execute(
+            "INSERT INTO transactions(on_date, direction, amount, currency, category, merchant, owner, book, book_by, source, ext_id, created_by) VALUES ('2026-10-30', '转账', 21490, 'JPY', '转账', 'OPENAI', '个人', '代购', 'manual', 'mail', $1, 'owner')",
+            f"charge:{c_dg}",
+        )
+        tx_mine = await conn.fetchval(
+            "INSERT INTO transactions(on_date, direction, amount, currency, category, merchant, owner, book, book_by, source, ext_id, created_by) VALUES ('2026-11-23', '支出', 2717, 'JPY', '通讯订阅', 'OpenAI', '个人', '个人收支', 'rule', 'mail', $1, 'mail') RETURNING id",
+            f"charge:{c_mine}",
+        )
+        snap_oct = await calendar_hub.build_panoramic_calendar(conn, sealer, settings, today_d=today_d, month_param="2026-10", selected_param="2026-10-30")
+        assert not any("OPENAI" in m["title"] for m in snap_oct["selected_detail"]["markers"])
+        snap_nov = await calendar_hub.build_panoramic_calendar(conn, sealer, settings, today_d=today_d, month_param="2026-11", selected_param="2026-11-23")
+        paid_markers = [m for m in snap_nov["selected_detail"]["markers"] if m["kind"] == "subscription_paid"]
+        assert len(paid_markers) == 1 and paid_markers[0]["tx_id"] == tx_mine
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_month_end_subscription_renewals_keep_anchor_day_across_february(pool, clean, settings):
+    """回归年轮 ref ⑤：月底/闰日续费跨 2 月和小月后保持原锚定日（1/31→2/28→3/31→4/30→5/31），不永久提前到 28 日。"""
+    assert calendar_hub._project_renewals_in_window(
+        date(2026, 1, 31), "month", date(2026, 1, 1), date(2026, 6, 1),
+    ) == [
+        date(2026, 1, 31),
+        date(2026, 2, 28),
+        date(2026, 3, 31),
+        date(2026, 4, 30),
+        date(2026, 5, 31),
+    ]
+    assert calendar_hub._project_renewals_in_window(
+        date(2025, 11, 30), "quarter", date(2025, 11, 1), date(2026, 10, 1),
+    ) == [
+        date(2025, 11, 30),
+        date(2026, 2, 28),
+        date(2026, 5, 30),
+        date(2026, 8, 30),
+    ]
+    assert calendar_hub._project_renewals_in_window(
+        date(2024, 2, 29), "year", date(2024, 1, 1), date(2029, 1, 1),
+    ) == [
+        date(2024, 2, 29),
+        date(2025, 2, 28),
+        date(2026, 2, 28),
+        date(2027, 2, 28),
+        date(2028, 2, 29),
+    ]
+    assert calendar_hub._project_renewals_in_window(
+        date(2026, 1, 31), "none", date(2026, 1, 1), date(2026, 4, 1),
+    ) == [date(2026, 1, 31)]
+
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    async with pool.acquire() as conn:
+        await mail.save_manual_subscription(conn, {
+            "service": "月底云盘",
+            "plan": "31日扣款",
+            "amount": 1500,
+            "currency": "JPY",
+            "period": "month",
+            "next_renewal": "2026-01-31",
+            "owner": "个人",
+            "active": True,
+        })
+        snap_mar = await calendar_hub.build_panoramic_calendar(
+            conn, sealer, settings, today_d=date(2026, 1, 20), month_param="2026-03", selected_param="2026-03-31",
+        )
+        mar_cells = {c["date"]: c for c in snap_mar["cells"]}
+        assert any(m["kind"] == "subscription" and "月底云盘" in m["title"] for m in mar_cells["2026-03-31"]["markers"])
+        assert not any(m["kind"] == "subscription" and "月底云盘" in m["title"] for m in mar_cells["2026-03-28"]["markers"])
+
+        snap_apr = await calendar_hub.build_panoramic_calendar(
+            conn, sealer, settings, today_d=date(2026, 1, 20), month_param="2026-04", selected_param="2026-04-30",
+        )
+        apr_cells = {c["date"]: c for c in snap_apr["cells"]}
+        assert any(m["kind"] == "subscription" and "月底云盘" in m["title"] for m in apr_cells["2026-04-30"]["markers"])
+        assert not any(m["kind"] == "subscription" and "月底云盘" in m["title"] for m in apr_cells["2026-04-28"]["markers"])
+
+
 def test_space_calendar_browser_behavior_and_layout():
     script = Path(__file__).parent / "space_calendar_behavior.mjs"
     r = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=90)
     assert r.returncode == 0, (r.stdout + r.stderr)[-4000:]
+
+
+def test_space_calendar_chat_handoff_regression(tmp_path, monkeypatch):
+    monkeypatch.setenv("SPACE_CAL_SHOTS", str(tmp_path))
+    script = Path(__file__).parent / "space_calendar_feedback.mjs"
+    r = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=90)
+    assert r.returncode == 0, (r.stdout + r.stderr)[-4000:]
+
+
+def test_space_calendar_crowded_layout_and_dedup_regression():
+    script = Path(__file__).parent / "space_calendar_layout_regression.mjs"
+    r = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=90)
+    assert r.returncode == 0, (r.stdout + r.stderr)[-4000:]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_calendar_subscription_markers_do_not_repeat_amount_in_subtitle(pool, clean, settings):
+    """回归 2026-12-11：订阅续费与已扣订阅的 subtitle 不再重复拼金额（金额只放在 amount_text）。"""
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    async with pool.acquire() as conn:
+        await mail.save_manual_subscription(conn, {
+            "service": "示例订阅", "plan": "标准月付", "amount": 2500, "currency": "JPY",
+            "period": "month", "next_renewal": "2026-12-20", "owner": "个人", "active": True,
+        })
+        await conn.execute(
+            "INSERT INTO mail_accounts(email, refresh_token, scope, connected_by) VALUES ('demo@example.com', 'rt', 'ro', 'test')"
+        )
+        await conn.execute(
+            "INSERT INTO mail_messages(id, account, received_at, sender_domain, subject, body, status) VALUES ('m-sub-1', 'demo@example.com', now(), 'example.com', 's', 'b', 'done')"
+        )
+        await conn.execute(
+            """INSERT INTO charges(message_id, account, merchant, product, kind, amount, currency, period, charged_on, book)
+               VALUES ('m-sub-1', 'demo@example.com', '示例订阅', '标准月付', 'subscription', 2500, 'JPY', 'month', '2026-12-10', '个人收支')"""
+        )
+        snap = await calendar_hub.build_panoramic_calendar(
+            conn, sealer, settings, today_d=date(2026, 12, 11), month_param="2026-12", selected_param="2026-12-10",
+        )
+    cells = {c["date"]: c for c in snap["cells"]}
+    paid = [m for m in cells["2026-12-10"]["markers"] if m["kind"] == "subscription_paid"]
+    renew = [m for m in cells["2026-12-20"]["markers"] if m["kind"] == "subscription"]
+    assert paid and paid[0]["amount_text"] == "¥2,500" and "¥2,500" not in paid[0]["subtitle"]
+    assert renew and renew[0]["amount_text"] == "¥2,500" and "¥2,500" not in renew[0]["subtitle"]
+
+
+def test_calendar_sync_now_surfaces_account_errors(pool, clean, settings, monkeypatch):
+    """回归：Google 日历账号同步失败时 sync-now 返回 ok=False 与 errors，不再静默报 ok=True。"""
+    _setup_external_mocks(monkeypatch)
+
+    async def _fake_sync(_pool, _sealer, _http):
+        return {"good@example.com": {"events": 3}, "bad@example.com": "失败：token expired", "reminders": "ok"}
+
+    monkeypatch.setattr(gcal, "sync", _fake_sync)
+    s = settings.model_copy(update={"dev_owner": True})
+    with TestClient(server.build_app(s), client=("127.0.0.1", 5000)) as tc:
+        r = tc.post("/api/space/calendar/sync", headers={**OWNER_HEADERS, "Origin": s.origin})
+        assert r.status_code == 200
+        data = r.json()
+        assert data["ok"] is False
+        assert data["synced_accounts"] == 1
+        assert any("bad@example.com" in e for e in data["errors"])

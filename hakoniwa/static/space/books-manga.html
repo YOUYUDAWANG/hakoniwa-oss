@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>漫画</title>
+<link rel="stylesheet" href="/static/space/manga/swiper-bundle.min.css">
+<link rel="stylesheet" href="/static/space/manga/reader.css">
+<script defer src="/static/space/manga/swiper-bundle.min.js"></script>
+<script defer src="/static/space/manga/offline.js"></script>
+<script defer src="/static/space/manga/reader.js"></script>
+<script defer src="/static/space/manga/shelf.js"></script>
+<body>
+<header class="libraryBar" hidden>
+  <button id="exit" aria-label="返回阅读">阅读</button>
+  <nav id="tabs" aria-label="漫画"><button id="library">我的书架</button><button id="discover">发现</button></nav>
+  <form role="search"><input type="search" aria-label="搜索漫画" placeholder="搜索漫画" maxlength="120" enterkeyhint="search"></form>
+</header>
+<main></main>
+<dialog id="detail"></dialog>
+<dialog id="reader" aria-label="漫画阅读"></dialog>
+<div id="notice" role="status" popover="manual"></div>
+</body>
+</html>

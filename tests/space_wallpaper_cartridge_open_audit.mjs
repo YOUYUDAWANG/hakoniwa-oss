@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 夹具（）：①wallpaper_patch 粘住「她换了背景」；②cartridge_patch 固定时提示 / 未固定时粘住；
+ * 夹具（ref）：①wallpaper_patch 粘住「她换了背景」；②cartridge_patch 固定时提示 / 未固定时粘住；
  * ③nijika-open-music 切到听歌并粘住。不碰通行密钥。
  */
 import assert from 'node:assert/strict';
@@ -164,7 +164,7 @@ try {
   let text = await page.evaluate(() => document.querySelector('.sp-omni-presence')?.textContent || '');
   if (!text.includes('她换了背景')) fails.push(`wallpaper sticky: got "${text}"`);
 
-  // ①b 本地壁纸挡住时也要粘住（）
+  // ①b 本地壁纸挡住时也要粘住（ref）
   await page.evaluate(() => {
     try { localStorage.setItem('hk.space.wallpaper', '/static/fixture/local.png'); } catch {}
     window.EventSource.inst.emit('wallpaper_patch', { present: true, url: '/static/fixture/red.png', actor: 'nijika' });
@@ -177,7 +177,7 @@ try {
   if (!text.includes('本地图挡着')) fails.push(`wallpaper blocked sticky: got "${text}"`);
   await page.evaluate(() => { try { localStorage.removeItem('hk.space.wallpaper'); } catch {} });
 
-  // ② cartridge_patch while pinned → toast + sticky「已固定」（ 不再静默）
+  // ② cartridge_patch while pinned → toast + sticky「已固定」（ref 不再静默）
   await page.evaluate(() => {
     window.__hkToasts = [];
     const host = document.getElementById('toast-host');
@@ -201,7 +201,7 @@ try {
   const toastPinned = await page.evaluate(() => (window.__hkToasts || []).join(' | '));
   if (!/固定|布景/.test(toastPinned)) {
     const body = await page.evaluate(() => document.body.innerText);
-    if (!/助手想换布景|布景已固定/.test(body) && !toastPinned) {
+    if (!/虹夏想换布景|布景已固定/.test(body) && !toastPinned) {
       fails.push(`cartridge pinned silent toast: "${toastPinned}"`);
     }
   }

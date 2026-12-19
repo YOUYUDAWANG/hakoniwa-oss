@@ -112,3 +112,23 @@ def test_channel_names_are_cleaned_as_artists():
     assert tc.clean_artist("ヨルシカ - Topic") == "ヨルシカ" and tc.clean_artist("【公式】") == "【公式】" and tc.clean_artist("花譜") == "花譜"
     t = music_online.normalize_track({"id": "online:youtube:ddddddddddd", "provider": "youtube", "title": "乙女解剖", "artist": "城瀬いすみ【にじさんじ】、ヨルシカ - Topic"})
     assert t["artist"] == "城瀬いすみ、ヨルシカ"
+
+
+def test_live_event_names_are_never_treated_as_song_title_or_origin():
+    """回归（2026-11-28）：明透《Surges - サンライトLIVE (Cover)》等曲目曾把演唱会名当歌名或原唱。"""
+    for raw, want_title in [
+        ("First Love - サンライトLIVE 2 (Cover)", "First Love"),
+        ("Surges - サンライトLIVE (Cover)", "Surges"),
+        ("真夜中のメリーゴーランド - サンライトLIVE (Cover)", "真夜中のメリーゴーランド"),
+        ("銀河 at I SCREAM LIVE (Cover)", "銀河"),
+    ]:
+        got = tc.rule_clean(raw, "明透")
+        assert got and got["title"] == want_title and got["origin"] == "" and got["cover"] is True
+
+    # 模型若幻觉把演唱会名当歌名、把歌名当原唱：直接拒绝；若把演唱会名写进原唱：清空原唱
+    assert tc.parse_reply('{"title": "サンライトLIVE", "performer": "明透", "original_artist": "Surges", "cover": true}',
+                          "Surges - サンライトLIVE (Cover)", "明透") is None
+    cleaned = tc.parse_reply('{"title": "真夜中のメリーゴーランド", "performer": "明透", "original_artist": "サンライトLIVE", "cover": true}',
+                             "真夜中のメリーゴーランド - サンライトLIVE (Cover)", "明透")
+    assert cleaned == {"title": "真夜中のメリーゴーランド", "performer": "明透", "origin": "", "cover": True, "by": "model"}
+

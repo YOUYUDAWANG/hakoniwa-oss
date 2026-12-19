@@ -66,4 +66,9 @@ const freshCopy = decideChromeText(fresh, { now, sampledAt: received });
 assert.match(freshCopy.tip, /刚刚/);
 assert.match(freshCopy.kicker, /刚刚/);
 
+// 单条待定时标题为空不拼出多余冒号
+const untitled = decideChromeText([{ data: { created_at: freshAt } }], { now });
+assert.equal(untitled.tip.includes('：'), false, untitled.tip);
+assert.match(untitled.tip, /^有 1 件等你定 · /);
+
 console.log('decide arrival ok', tip, '|', kicker);

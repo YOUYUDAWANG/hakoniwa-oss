@@ -45,7 +45,7 @@ async def test_old_conversations_are_merged_into_the_one_list_and_can_be_continu
         # 甲：有分支（改写过第二句）、有失败的一轮、有被停下的一轮；有他自己起的标题
         r1 = await legacy(c, seal, "东京塔多高", "333 米。", minute=0)
         r2 = await legacy(c, seal, "晴空塔呢", "634 米。", parent=r1, minute=1)
-        r3 = await legacy(c, seal, "改问：大阪城呢", "", parent=r1, status="failed", error="等待助手书房响应超时：她那边 4 分钟没有任何进展", minute=2)
+        r3 = await legacy(c, seal, "改问：大阪城呢", "", parent=r1, status="failed", error="等待虹夏书房响应超时：她那边 4 分钟没有任何进展", minute=2)
         r4 = await legacy(c, seal, "哪个更高", "写到一半", parent=r2, status="cancelled", minute=3)
         await c.execute("INSERT INTO settings(key, value, updated_by) VALUES ($1, $2, 'owner:test')", f"chat_title:{r1}", seal.seal("塔的高度"))
         # 乙：她做过事（做了作品、写了日历）、他当时带了旧附件；归档了
@@ -67,7 +67,7 @@ async def test_old_conversations_are_merged_into_the_one_list_and_can_be_continu
         # 接在一轮「不算对话」后面的：自己成一段
         r8 = await legacy(c, seal, "刚才整理了什么", "整理了三件事。", parent=r7, minute=14)
         # 按钮触发、带着专注上下文的那种输入
-        r10 = await legacy(c, seal, "【意图】帮我看看这首歌\n【当前专注上下文】桌面应用「听歌」。\n设计说明：帮我看看这首歌", "这首是城市流行。", minute=21)
+        r10 = await legacy(c, seal, "【意图】帮我看看这首歌\n【当前专注上下文】桌面应用「听歌」。\n设计约定：帮我看看这首歌", "这首是城市流行。", minute=21)
 
     gw = Gateway()
     async with running(settings, monkeypatch, gw) as ac:
@@ -101,7 +101,7 @@ async def test_old_conversations_are_merged_into_the_one_list_and_can_be_continu
         assert u[r1]["parent_id"] is None and u[r2]["parent_id"] == by_run[r1]["id"] == u[r3]["parent_id"] and u[r4]["parent_id"] == by_run[r2]["id"]
         assert by_run[r1]["status"] == "done" and by_run[r1]["parts"] == [{"type": "text", "text": "333 米。"}] and by_run[r1]["speaker"] == "nijika"
         assert by_run[r3]["status"] == "failed" and by_run[r3]["parts"] == []
-        assert by_run[r3]["error"] == "这一轮没跑通：等待助手书房响应超时：她那边 4 分钟没有任何进展。你的话已经收到，可以再说一遍。"
+        assert by_run[r3]["error"] == "这一轮没跑通：等待虹夏书房响应超时：她那边 4 分钟没有任何进展。你的话已经收到，可以再说一遍。"
         assert by_run[r4]["status"] == "stopped" and by_run[r4]["parts"] == [{"type": "text", "text": "写到一半"}]
         assert by_run[r1]["created_at"].startswith("2026-11-10T09:00:00")       # 时间是那一轮自己的时间
 

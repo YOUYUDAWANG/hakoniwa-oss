@@ -19,7 +19,7 @@ from test_butler import OWNER, TODAY, FakeLLM, make_brain
 
 def test_said_opens_business_fields_and_nenrin_background_stays_closed():
     # 2026-11-23 Wave B：本地可逆修改与非 user_decision 年轮事实均自带撤销快照，不再按白名单截留；
-    # 不可逆底线（invite / login_help）和批量参数校验仍保留。
+    # 不可逆底线（invite）和批量参数校验仍保留。
     owner = actions.parse({"type": "update", "collection": "transactions", "id": 1, "data": {"owner": "公司"}})
     assert actions.direct_allowed(owner, said=False) is None
     assert actions.direct_allowed(owner, said=True) is None
@@ -36,7 +36,6 @@ def test_said_opens_business_fields_and_nenrin_background_stays_closed():
     facts = actions.parse({"type": "write_facts", "facts": [{"project": "年轮", "category": "background", "text": "卡牌进货算公司经营"}]})
     assert actions.direct_allowed(facts, said=False) is None
     assert actions.direct_allowed(actions.parse({"type": "invite"}), said=True) is not None
-    assert actions.direct_allowed(actions.parse({"type": "login_help", "site": "x", "resume": "继续"}), said=True) is not None
     assert actions.parse({"type": "batch_update", "collection": "transactions", "ids": [1, "2"], "data": {"owner": "公司"}})["ids"] == [1, 2]
     for bad_ids in ([], [True], [1.9], [0], ["1.5"], [-3]):
         with pytest.raises(actions.ActionError):
@@ -210,7 +209,7 @@ async def test_said_nenrin_and_write_facts(pool, clean, settings):
     rec = await nijika_mcp._mcp_record(st, key="facts:tool", kind="记录", title="记年轮背景", action={"type": "write_facts", "facts": [{"project": "年轮", "category": "verified", "text": "已核实"}]}, said=True)
     assert rec["ok"] is True and "已记下" in rec["note"] or "记下了" in rec["note"]
     assert [w["category"] for w in fake.writes] == ["next", "background", "verified"]
-    # 无真实设计说明（answered_quote=""）时不得采信模型自编 source_quote，自动降级为 agent_report
+    # 无真实设计约定（answered_quote=""）时不得采信模型自编 source_quote，自动降级为 agent_report
     async with pool.acquire() as c:
         await actions.execute(c, env, actions.parse(
             {"type": "nenrin_fact", "project": "年轮", "category": "decision", "text": "拍板",

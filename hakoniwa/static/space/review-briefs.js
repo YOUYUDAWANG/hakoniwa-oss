@@ -1,6 +1,8 @@
 // 箱庭新空间 · 复盘第 5 子页「阶段回顾」（合并自旧 #/reviews：早报/晚间整理/周/月/年回顾 + 自由时间手记）
 import { el, toast } from '../lib.js';
-import { renderMakingMarkdown } from '../views/reviews.js';
+import { createScopedFeed } from './async-state.js';
+import { marked } from '../vendor/marked.esm.js';
+import DOMPurify from '../vendor/purify.es.js';
 import {
   fetchReviewBriefs,
   markReviewBriefSeen,
@@ -8,6 +10,32 @@ import {
   cancelReviewButlerRun,
   getReviewButlerRun,
 } from './space-api.js';
+
+const PURIFY_OPTS = {
+  USE_PROFILES: { html: true },
+  FORBID_TAGS: ['style', 'script', 'iframe', 'form', 'input'],
+  FORBID_ATTR: ['style', 'onerror', 'onload'],
+};
+
+export function renderMakingMarkdown(rawMd) {
+  const box = el('div', { class: 'os-making-md chat-md' });
+  const text = String(rawMd || '').trim();
+  if (!text) return box;
+  try {
+    box.innerHTML = DOMPurify.sanitize(marked.parse(text), PURIFY_OPTS);
+  } catch {
+    for (const line of text.split('\n')) {
+      if (line.trim()) box.append(el('p', { class: 'chat-p' }, line));
+    }
+  }
+  for (const a of box.querySelectorAll('a')) {
+    const href = a.getAttribute('href') || '';
+    if (!/^(https?:|mailto:|#|\/)/i.test(href)) { a.removeAttribute('href'); continue; }
+    a.target = '_blank';
+    a.rel = 'noopener';
+  }
+  return box;
+}
 
 const BRIEF_KINDS = ['全部', '自由时间', '早报', '晚间整理', '周回顾', '月报', '年度回顾'];
 const GEN_JOBS = [
@@ -24,9 +52,8 @@ export function createReviewBriefsView({ onAskNijika = null, onJumpDate = null }
   let briefs = [];
   let loaded = false;
   let disposed = false;
-  let fetchSeq = 0;
-  let activeCtrl = null;
   let runningJob = null;
+  const briefsFeed = createScopedFeed();
 
   const root = el('div', { class: 'sp-rev-briefs-root' });
   const runStatusHost = el('div', { class: 'sp-rev-briefs-run', hidden: true });
@@ -194,7 +221,21 @@ export function createReviewBriefsView({ onAskNijika = null, onJumpDate = null }
       class: 'sp-rev-link-btn',
       onclick: () => {
         markSeenOnce();
-        if (typeof onAskNijika === 'function') onAskNijika(askPrompt);
+        if (typeof onAskNijika === 'function') {
+          const title = b.title || b.kind || '简报';
+          onAskNijika({
+            area: '复盘',
+            title,
+            prompt: askPrompt,
+            scope: { area: 'review', object: b.id ? `brief:${b.id}` : '' },
+            focus: {
+              app_label: '复盘',
+              ...(b.id ? { collection: 'briefs', id: String(b.id) } : {}),
+              title,
+            },
+            focusInput: true,
+          });
+        }
         else location.hash = `#/chat?ask=${encodeURIComponent(askPrompt)}`;
       },
     }, '围绕这篇聊聊 →');
@@ -242,20 +283,16 @@ export function createReviewBriefsView({ onAskNijika = null, onJumpDate = null }
 
   async function load() {
     if (disposed) return;
-    if (activeCtrl) activeCtrl.abort();
-    activeCtrl = new AbortController();
-    const seq = ++fetchSeq;
     listHost.replaceChildren(el('p', { class: 'sp-rev-empty-hint' }, '正在读取阶段回顾…'));
-    try {
-      const res = await fetchReviewBriefs({ kind, q: query, limit: 60, signal: activeCtrl.signal });
-      if (disposed || seq !== fetchSeq) return;
-      briefs = Array.isArray(res?.briefs) ? res.briefs : [];
-      loaded = true;
-      renderList();
-    } catch (err) {
-      if (disposed || err?.name === 'AbortError' || seq !== fetchSeq) return;
-      listHost.replaceChildren(el('p', { class: 'sp-rev-briefs-err' }, err?.message || '读取阶段回顾失败'));
+    const res = await briefsFeed.run(`${kind}:${query}`, ({ signal }) => fetchReviewBriefs({ kind, q: query, limit: 60, signal }));
+    if (disposed || res.stale) return;
+    if (!res.ok) {
+      listHost.replaceChildren(el('p', { class: 'sp-rev-briefs-err' }, res.error?.message || '读取阶段回顾失败'));
+      return;
     }
+    briefs = Array.isArray(res.data?.briefs) ? res.data.briefs : [];
+    loaded = true;
+    renderList();
   }
 
   renderFilters();
@@ -280,7 +317,7 @@ export function createReviewBriefsView({ onAskNijika = null, onJumpDate = null }
     },
     dispose() {
       disposed = true;
-      if (activeCtrl) activeCtrl.abort();
+      briefsFeed.dispose();
     },
   };
 }

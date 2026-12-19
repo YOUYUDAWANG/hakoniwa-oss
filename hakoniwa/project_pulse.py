@@ -1,6 +1,6 @@
 """全活跃项目脉络（年轮 /v1/project-pulse 单一出处，2026-11-23）。
 
-统一为观测台（observatory）、项目底册抽屉（cellar）与助手上下文（nijika_mcp）提供
+统一为观测台（observatory）、项目底册抽屉（cellar）与虹夏上下文（nijika_mcp）提供
 外部 AI 对话与年轮事实聚合出的各项目推进脉络、暴露欠缺、待办下一步与交互闭环：
 - 60 秒内存热缓存，避免同屏多次请求；
 - 年轮连不上或未配置时诚实返回 ok=False + unavailable，绝不假装空结果；
@@ -55,7 +55,7 @@ async def fetch(
         log.warning("fetch nenrin project-pulse failed: %s", exc)
         return {
             "ok": False,
-            "unavailable": f"年轮项目脉络暂不可读（{type(exc).__name__}）",
+            "unavailable": "年轮项目脉络暂不可读",
             "sampled_at": None,
             "projects": [],
         }
@@ -144,28 +144,18 @@ def compact_for_nijika(
         "window_days": pulse_data.get("window_days", 14),
         "projects": items,
         "note": (
-            "来自年轮的近两周全部活跃项目真实脉络（含 T3/外部 AI 对话闭环与暴露欠缺）。"
+            "来自年轮的近两周全部活跃项目真实脉络（含 T3/外部 AI 对话闭环、待办下一步与近期避坑经验；"
+            "open_failures 仅为近期踩坑教训参考，不等同于未修故障）。"
             "既可用于梳理 Vibe Coding 主线与『想要 vs 表达的出入』，也可对授权项目直接派活推进。"
         ),
     }
 
 
 def format_sheet_items(entry: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """转为 cellar 项目抽屉可展示的人话条目列表（欠缺 → 下一步 → 近期对话闭环 → 最近推进）。"""
+    """转为 cellar 项目抽屉可展示的人话条目列表（下一步 → 近期对话闭环 → 最近推进 → 近期避坑经验）。"""
     if not isinstance(entry, dict):
         return []
     out: list[dict[str, Any]] = []
-    for f in (entry.get("open_failures") or [])[:6]:
-        if not isinstance(f, dict):
-            continue
-        out.append({
-            "id": f"pulse-fail-{f.get('id', '')}",
-            "kind": "note",
-            "title": _clip(f.get("text"), 160),
-            "subtitle": "暴露出的欠缺 · " + ("待审发现" if f.get("source") == "candidate" else "已记入年轮"),
-            "amount": None,
-            "at": str(f.get("evidence_date") or f.get("created_at") or "")[:16],
-        })
     for n in (entry.get("open_next") or [])[:6]:
         if not isinstance(n, dict):
             continue
@@ -200,5 +190,16 @@ def format_sheet_items(entry: dict[str, Any] | None) -> list[dict[str, Any]]:
             "subtitle": "近期已验证推进",
             "amount": None,
             "at": str(v.get("evidence_date") or v.get("created_at") or "")[:16],
+        })
+    for f in (entry.get("open_failures") or [])[:6]:
+        if not isinstance(f, dict):
+            continue
+        out.append({
+            "id": f"pulse-fail-{f.get('id', '')}",
+            "kind": "note",
+            "title": _clip(f.get("text"), 160),
+            "subtitle": "近期避坑经验 · " + ("待审发现" if f.get("source") == "candidate" else "已记入年轮"),
+            "amount": None,
+            "at": str(f.get("evidence_date") or f.get("created_at") or "")[:16],
         })
     return out

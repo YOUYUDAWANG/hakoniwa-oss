@@ -19,7 +19,7 @@ class FakeNenrin:
         if self.fail:
             raise RuntimeError("年轮连不上")
         assert tool == "search_facts"
-        return {"facts": [{"id": 9, "project": "煤炉", "category": "decision", "text": f"关于{args['query']}的一条记录", "evidence_date": "2026-11-10"}]}
+        return {"facts": [{"id": 9, "version": 3, "source_kind": "agent_report", "project": "煤炉", "category": "decision", "text": f"关于{args['query']}的一条记录", "evidence_date": "2026-11-10"}]}
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -43,8 +43,34 @@ async def test_recall_reaches_every_domain(pool, clean, settings):
         out = await sense_distill.recall(c, sealer, query="京都", use_semantic=False, nenrin=FakeNenrin())
         broken = await sense_distill.recall(c, sealer, query="京都", domains=["ledger", "nenrin"], use_semantic=False, nenrin=FakeNenrin(fail=True))
     got = {h["domain"] for h in out["hits"]}
+    fact = next(h for h in out["hits"] if h["domain"] == "nenrin")
+    assert fact["ref"] == "nenrin:9" and fact["version"] == 3
+    assert fact["source_kind"] == "agent_report"
     assert {"ledger", "calendar", "people", "music", "projects", "files", "nenrin"} <= got, got
     assert all(sum(1 for h in out["hits"] if h["domain"] == d) <= 3 for d in got)          # 每个域最多 3 条
     assert all(h["ref"] and h["excerpt"] for h in out["hits"])                              # 每条带来源
     assert any("京都居酒屋" in h["excerpt"] for h in out["hits"] if h["domain"] == "ledger")
     assert [h["domain"] for h in broken["hits"]] == ["ledger"] and "nenrin" in broken["unavailable"]
+
+
+@pytest.mark.asyncio
+async def test_public_identity_preserves_version_and_never_replays_expired_facts(settings):
+    import httpx
+    from hakoniwa.nenrin import NenrinClient
+
+    responses = iter((
+        httpx.Response(200, json={"result": {"structuredContent": {"identity": [
+            {"id": 42, "version": 2, "text": "练习时少给提示", "evidence_date": "2026-12-01"}
+        ]}}}),
+        httpx.Response(503),
+        httpx.Response(200, json={"result": {"structuredContent": {"identity": []}}}),
+    ))
+    client = NenrinClient(settings, httpx.MockTransport(lambda _: next(responses)))
+    try:
+        first = await client.identity()
+        assert await client.identity() == first
+        assert await client.identity(ttl_seconds=0) == []
+        assert await client.identity() == []
+        assert first[0]["version"] == 2
+    finally:
+        await client.aclose()

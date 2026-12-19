@@ -193,8 +193,8 @@ export async function ingestWorkbenchPage({ controller, navigate, isActiveView }
   let filter = 'all';
   let shownJobs = 100;
   let data = null;
-  let ytPlan = null;
-  let ytDup = false;
+  let ytPreview = null;
+  let ytPreviewSeq = 0;
   let ytBusy = false;
 
   const head = (summary = {}) => {
@@ -217,23 +217,37 @@ export async function ingestWorkbenchPage({ controller, navigate, isActiveView }
     e?.preventDefault?.();
     const url = ytInput.value.trim();
     if (!url || ytBusy) return;
+    const seq = ++ytPreviewSeq;
+    const current = () => seq === ytPreviewSeq && ytInput.value.trim() === url;
+    ytPreview = null;
     ytBusy = true;
+    renderYtPlan();
     renderYtBar();
     try {
       const r = await api(`/api/music/ingest/youtube-plan?url=${encodeURIComponent(url)}`);
-      ytPlan = r.plan;
-      ytDup = Boolean(r.alreadyInLibrary);
+      if (!current()) return;
+      if (r.plan) ytPreview = { url, plan: r.plan, duplicate: Boolean(r.alreadyInLibrary) };
       renderYtPlan();
     } catch (err) {
-      toast(err?.message || '解析链接失败', 'error');
+      if (current()) toast(err?.message || '解析链接失败', 'error');
     } finally {
-      ytBusy = false;
-      renderYtBar();
+      if (seq === ytPreviewSeq) {
+        ytBusy = false;
+        renderYtBar();
+      }
     }
   }
 
   const parseBtn = el('button', { type: 'submit', class: 'sp-chip-btn spm-chip-primary' }, spIcon('link'), el('span', {}, '解析链接'));
   const ytForm = el('form', { class: 'spm-ingest-bar', onsubmit: parseYoutube }, ytInput, parseBtn);
+
+  ytInput.addEventListener('input', () => {
+    ++ytPreviewSeq;
+    ytPreview = null;
+    ytBusy = false;
+    renderYtPlan();
+    renderYtBar();
+  });
 
   function renderYtBar() {
     parseBtn.disabled = ytBusy;
@@ -241,7 +255,10 @@ export async function ingestWorkbenchPage({ controller, navigate, isActiveView }
   }
 
   function renderYtPlan() {
-    if (!ytPlan) { ytPlanHost.hidden = true; ytPlanHost.replaceChildren(); return; }
+    const preview = ytPreview;
+    if (!preview) { ytPlanHost.hidden = true; ytPlanHost.replaceChildren(); return; }
+    const { url, plan: ytPlan, duplicate: ytDup } = preview;
+    const current = () => ytPreview === preview && ytInput.value.trim() === url;
     ytPlanHost.hidden = false;
     const fTitle = el('input', { type: 'text', class: 'sp-search-input is-compact', value: ytPlan.name || '', 'aria-label': '歌名' });
     const fArtist = el('input', { type: 'text', class: 'sp-search-input is-compact', value: ytPlan.artist || '', 'aria-label': '歌手' });
@@ -252,14 +269,18 @@ export async function ingestWorkbenchPage({ controller, navigate, isActiveView }
       class: 'spm-job-edit',
       onsubmit: async (ev) => {
         ev.preventDefault();
+        if (!current() || subBtn.disabled) return;
         subBtn.disabled = true;
         try {
           const ok = await submitIngestPayload({
             kind: 'youtube',
-            youtube_url: ytInput.value.trim(),
+            youtube_url: url,
             force: ytDup,
             labels: { title: fTitle.value.trim(), artist: fArtist.value.trim(), album: fAlbum.value.trim(), version: fVer.value.trim() },
-          }, { onSubmitted: async () => { ytPlan = null; ytInput.value = ''; renderYtPlan(); await reload(); } });
+          }, { onSubmitted: async () => {
+            if (current()) { ytPreview = null; ytInput.value = ''; renderYtPlan(); }
+            await reload();
+          } });
           if (!ok) subBtn.disabled = false;
         } catch (err) {
           toast(err?.message || '提交入库失败', 'error');
@@ -270,7 +291,7 @@ export async function ingestWorkbenchPage({ controller, navigate, isActiveView }
       el('div', { class: 'spm-edit-grid' }, fieldRow('歌名', fTitle), fieldRow('歌手', fArtist), fieldRow('专辑', fAlbum), fieldRow('版本', fVer)),
       el('div', { class: 'spm-row' },
         subBtn,
-        chip('收起', null, () => { ytPlan = null; renderYtPlan(); }),
+        chip('收起', null, () => { ytPreview = null; renderYtPlan(); }),
         ytDup ? el('span', { class: 'spm-src-pill is-warn' }, '曲库已有同名曲目') : null));
     ytPlanHost.replaceChildren(planForm);
   }

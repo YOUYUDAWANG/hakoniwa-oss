@@ -140,9 +140,9 @@ def _birth(p: Path) -> datetime:
 
 # ---------- Obsidian ----------
 
-OBSIDIAN_SKIP_DIRS = {".obsidian", ".trash", "attachments", "copilot"}
-OBSIDIAN_DIARY_PREFIXES = ("diary/", "journal/", "日记/")
-OBSIDIAN_ESSAY_PREFIXES = ("essays/", "随笔/")
+OBSIDIAN_SKIP_DIRS = {".obsidian", ".trash", "attachments", "0-长期记忆", "copilot", "YOLO", "Copilot提示词"}   # 0-长期记忆 是年轮渲染过去的；copilot、YOLO、Copilot提示词 是插件自带的文件，不是用户写的
+OBSIDIAN_DIARY_PREFIXES = ("diary/", "5-日记与规划/")
+OBSIDIAN_ESSAY_PREFIXES = ("2-人文社科与随笔/随笔与短论/",)
 
 
 def obsidian_kind(rel: str) -> str:
@@ -216,7 +216,7 @@ def scan_obsidian(root: Path, source: str = "obsidian") -> list[Doc]:
 ONENOTE_DIARY_PARTS = {"diary", "日记", "日記"}    # 路径里有这一级的整组都是日记
 ONENOTE_EXCERPT_PARTS = {"摘抄"}
 ONENOTE_TZ = timezone(timedelta(hours=9))          # created 是 UTC，按东九区落到哪一天
-ONENOTE_MIN_DIARY = 4                              # 日记分区里一两句话的短日记也保留，仅跳过空页
+ONENOTE_MIN_DIARY = 4                              # 日记分区里一两句话的短日记也是日记（2020 年的 niki 分区大半不足 20 字），只有空页不要
 _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _DATE_ONLY_RE = re.compile(r"[\d\-._/年月日 :：星期周一二三四五六日天()（）]+")
 
@@ -816,7 +816,7 @@ async def extract(conn: asyncpg.Connection, sealer: Sealer, ask: Ask, source: st
 
 # ---------- 从旧日记理解用户 ----------
 # 2026-11-10 用户决定：「我想要他也能从旧日记里面可以理解我」。模型通读回填来的日记，提几条反复出现的东西；
-# 每条的依据（哪天的日记 + 原话或意思）由 portrait.propose_from_history 核对日期，并且要来自相隔一个月以上的两篇。写进去的只是提议，用户确认前助手不当事实用。
+# 每条的依据（哪天的日记 + 原话或意思）由 portrait.propose_from_history 核对日期，并且要来自相隔一个月以上的两篇。写进去的只是提议，用户确认前虹夏不当事实用。
 
 UNDERSTAND_SYSTEM = """你在读一个人过去几年写的日记。他的陪伴者想理解他，请你从这些日记里找出反复出现、很可能是他这个人身上比较稳定的东西。输出 JSON，不输出别的。
 {"items": [{"facet": "类别", "text": "一句话，不超过 80 字，一条只说一件事", "quotes": [{"date": "那篇日记的日期 YYYY-MM-DD", "text": "那篇里的原话，或者那篇写的意思"}, {"date": "另一篇的日期", "text": "…"}]}]}

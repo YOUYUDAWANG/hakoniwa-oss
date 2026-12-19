@@ -3,7 +3,7 @@
 设计铁律：
 1. 平时沉入地下，仅在用户点击书桌证据角标、观测台图表节点或底栏静音低语时按需唤醒；
 2. 全程使用 `Sealer` 按需解密邮件原信、个人账本、煤炉在途单、人脉档案与静音护盾拦截日志；
-3. 严守 `` 物理分轨：`personal_finance` 钻取硬编码 `owner = '个人'`，绝不泄漏或混入任何公司/煤炉流水；
+3. 严守 `ref` 物理分轨：`personal_finance` 钻取硬编码 `owner = '个人'`，绝不泄漏或混入任何公司/煤炉流水；
    `mercari` 钻取硬编码只读 `escrow_orders` 与 `owner = '公司'` 流水。
 """
 
@@ -21,26 +21,14 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import clock, event_coalescer, finance, inventory, living_desk, mail, observatory, project_pulse, screen_time, t3_dispatch
+from . import clock, domain_registry, event_coalescer, finance, fx, growth, inventory, living_desk, mail_projection, observatory, project_pulse, screen_time, shop, subscriptions, t3_dispatch
 from .auth import Principal
-from .seal import Sealer
+from .seal import Sealer, open_if_sealed as _open_if_sealed
 
 log = logging.getLogger("hakoniwa.cellar")
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _HOUR_RANGE_TAIL_RE = re.compile(r"\d{2}:\d{2}\s*[-–]\s*\d{2}:\d{2}\s*$")
-
-
-def _open_if_sealed(sealer: Sealer, val: Any) -> str:
-    if not val:
-        return ""
-    s = str(val)
-    if s.startswith("enc:v1:"):
-        try:
-            return sealer.open(s)
-        except Exception:  # noqa: BLE001
-            return ""
-    return s
 
 
 def _iso(val: Any) -> str:
@@ -56,9 +44,7 @@ def _iso(val: Any) -> str:
 
 async def _sheet_mail(conn: asyncpg.Connection, sealer: Sealer, ident: str) -> dict[str, Any] | None:
     if not ident:
-        rows = await conn.fetch(
-            "SELECT id, subject, sender, received_at FROM mail_messages ORDER BY received_at DESC NULLS LAST LIMIT 20"
-        )
+        rows = await mail_projection.fetch_recent_messages(conn, limit=20)
         return {
             "kind": "mail",
             "id": "recent",
@@ -82,16 +68,9 @@ async def _sheet_mail(conn: asyncpg.Connection, sealer: Sealer, ident: str) -> d
             ],
         }
 
-    r = await conn.fetchrow(
-        "SELECT id, subject, sender, received_at, body, sealed_body FROM mail_messages WHERE id = $1",
-        ident,
-    )
+    r, info = await mail_projection.fetch_message_detail(conn, ident)
     if r is None:
         return None
-    info = await conn.fetchrow(
-        "SELECT kind, summary, action, due FROM mail_info WHERE message_id = $1",
-        ident,
-    )
     subject = _open_if_sealed(sealer, r["subject"]) or "（无主题）"
     sender = _open_if_sealed(sealer, r["sender"]) or "未知发件人"
     body_txt = (
@@ -130,7 +109,7 @@ async def _sheet_mail(conn: asyncpg.Connection, sealer: Sealer, ident: str) -> d
 async def _sheet_mail_outbox(conn: asyncpg.Connection, sealer: Sealer, ident: str) -> dict[str, Any] | None:
     if not ident.isdigit():
         return None
-    r = await conn.fetchrow("SELECT * FROM mail_outbox WHERE id = $1", int(ident))
+    r = await mail_projection.fetch_outbox_item(conn, int(ident))
     if r is None:
         return None
     subj = _open_if_sealed(sealer, r["subject"]) or "（未命名回信草稿）"
@@ -165,9 +144,10 @@ _SHEET_BOOKS: dict[str, tuple[tuple[str, ...], str, str, str]] = {
 _BOOK_BY_TEXT = {"manual": "明确定的", "rule": "按规则分的", "guess": "拿不准，等你确认", "pending": "还没细分"}
 
 
-def _tx_record(r: Any, sealer: Sealer) -> dict[str, Any]:
+def _tx_record(r: Any, sealer: Sealer, charge_meta: dict[str, Any] | None = None) -> dict[str, Any]:
     d = r if isinstance(r, dict) else dict(r)
     amt = d.get("amount")
+    cm = charge_meta or {}
     return {
         "collection": "transactions",
         "id": int(d["id"]),
@@ -180,11 +160,42 @@ def _tx_record(r: Any, sealer: Sealer) -> dict[str, Any]:
         "owner": str(d.get("owner") or "个人"),
         "book": str(d.get("book") or "个人收支"),
         "book_by": str(d.get("book_by") or ""),
+        "source": str(d.get("source") or ""),
+        "ext_id": str(d.get("ext_id") or ""),
+        "mail_message_id": str(cm.get("message_id") or ""),
+        "mail_account": str(cm.get("account") or ""),
+        "auth_stage": str(cm.get("auth_stage") or "final"),
         "void_reason": str(d.get("void_reason") or ""),
         "dup_of": d.get("dup_of"),
         "note": _open_if_sealed(sealer, d.get("note")),
         "updated_at": _iso(d.get("updated_at")),
     }
+
+
+async def _charge_meta_for_tx_rows(conn: asyncpg.Connection, rows: list[Any]) -> dict[int, dict[str, Any]]:
+    charge_ids: list[int] = []
+    tx_to_cid: dict[int, int] = {}
+    for r in rows:
+        ext = str(r["ext_id"] or "")
+        if r["source"] == "mail" and ext.startswith("charge:") and ext[7:].isdigit():
+            cid = int(ext[7:])
+            charge_ids.append(cid)
+            tx_to_cid[int(r["id"])] = cid
+    if not charge_ids:
+        return {}
+    c_rows = await conn.fetch(
+        "SELECT id, message_id, account, auth_stage FROM charges WHERE id = ANY($1::bigint[])",
+        charge_ids,
+    )
+    by_cid = {
+        int(cr["id"]): {
+            "message_id": str(cr["message_id"] or ""),
+            "account": str(cr["account"] or ""),
+            "auth_stage": str(cr["auth_stage"] or "final"),
+        }
+        for cr in c_rows
+    }
+    return {tx_id: by_cid[cid] for tx_id, cid in tx_to_cid.items() if cid in by_cid}
 
 
 def _budget_record(r: Any, sealer: Sealer) -> dict[str, Any]:
@@ -201,23 +212,200 @@ def _budget_record(r: Any, sealer: Sealer) -> dict[str, Any]:
     }
 
 
-def _sub_record(r: Any, sealer: Sealer) -> dict[str, Any]:
+def _sub_record(r: Any, sealer: Sealer, *, latest_mail_id: str = "", bank_notice: dict[str, Any] | None = None) -> dict[str, Any]:
     del sealer  # manual_subscriptions.note 不是封存列
     d = r if isinstance(r, dict) else dict(r)
+    ow = str(d.get("owner") or "个人")
     return {
         "collection": "manual_subscriptions",
         "id": int(d["id"]),
         "service": str(d.get("service") or ""),
         "plan": str(d.get("plan") or ""),
+        "kind": str(d.get("kind") or "fixed"),
+        "category": str(d.get("category") or ("公司经营" if ow == "公司" else "通讯订阅")),
+        "book": str(d.get("book") or ("合伙卡牌" if ow == "公司" else "个人收支")),
+        "installment_current": d.get("installment_current"),
+        "installment_total": d.get("installment_total"),
+        "mail_billed": bool(d.get("mail_billed", False)),
+        "latest_mail_id": latest_mail_id,
+        "bank_notice": bank_notice,
         "amount": float(d.get("amount") or 0.0),
         "currency": observatory.currency_code(d.get("currency")),
         "period": str(d.get("period") or "month"),
         "next_renewal": _iso(d.get("next_renewal"))[:10],
-        "owner": str(d.get("owner") or "个人"),
+        "owner": ow,
         "replaces_key": str(d.get("replaces_key") or ""),
         "note": str(d.get("note") or ""),
         "active": bool(d.get("active", True)),
         "updated_at": _iso(d.get("updated_at")),
+    }
+
+
+def _shop_order_item(r: Any, kind: str) -> dict[str, Any]:
+    mkt = str(r["marketplace"] or "").strip()
+    raw_title = str(r["title"] or r["ext_id"] or "成交订单").strip()
+    title = f"{mkt}：{raw_title}" if mkt and not raw_title.startswith(mkt) else raw_title
+    net_val = r["net_jpy"]
+    gross_val = float(r["gross_jpy"] or 0.0)
+    amt = float(net_val) if net_val is not None else gross_val
+    sub_parts: list[str] = []
+    if net_val is not None:
+        net_f = float(net_val)
+        sub_parts.append(
+            f"实收 ¥{net_f:,.0f}" + (f"（售价 ¥{gross_val:,.0f}）" if gross_val and round(gross_val, 2) != round(net_f, 2) else "")
+        )
+    else:
+        sub_parts.append(f"暂按售价 ¥{gross_val:,.0f}（待刷新结算明细）")
+    if r["cost_fen"] is not None:
+        sub_parts.append(f"成本 CN¥{float(r['cost_fen']) / 100:,.2f}")
+    else:
+        sub_parts.append("成本未登记")
+    if r["item_id"]:
+        sub_parts.append(f"单号 {r['item_id']}")
+    return {
+        "id": f"order:{r['id']}",
+        "kind": kind,
+        "title": title,
+        "subtitle": " · ".join(sub_parts),
+        "amount": amt,
+        "signed": True,
+        "currency": "JPY",
+        "at": _iso(r["sold_on"]),
+    }
+
+
+def _tx_list_item(
+    r: Any,
+    sealer: Sealer,
+    kind: str,
+    books: tuple[str, ...],
+    who: str,
+    cm: dict[str, Any] | None,
+) -> dict[str, Any]:
+    meta = cm or {}
+    return {
+        "id": str(r["id"]),
+        "kind": kind,
+        "mail_message_id": str(meta.get("message_id") or ""),
+        "auth_stage": str(meta.get("auth_stage") or "final"),
+        "title": r["merchant"] or r["category"] or f"{who}流水",
+        "subtitle": " · ".join(
+            x for x in (
+                r["book"] if len(books) > 1 else "",
+                r["category"] or "其他",
+                "预授权" if meta.get("auth_stage") == "preauth" else "",
+                f"不计入：{r['void_reason']}" if r["void_reason"] else "",
+                "拿不准，等你确认" if r["book_by"] == "guess" else "",
+                _open_if_sealed(sealer, r["note"])[:48],
+            ) if x
+        ),
+        "amount": float(r["amount"] or 0.0) * (-1 if r["direction"] == "支出" else 1),
+        "signed": True,
+        "currency": observatory.currency_code(r["currency"]),
+        "at": _iso(r["on_date"]),
+        "record": _tx_record(r, sealer, meta),
+    }
+
+
+async def _sheet_business_orders(
+    conn: asyncpg.Connection,
+    sealer: Sealer,
+    *,
+    kind: str,
+    key: str,
+    books: tuple[str, ...],
+    track_label: str,
+    who: str,
+    owner_scope: str,
+    today_d: date,
+) -> dict[str, Any]:
+    """合伙卡牌 / 自营生意实收钻取：与 observatory._build_business_book 共用 shop_orders 单一口径，
+    按日钻取时一并附上当日该账本支出流水，避免图表与明细打架。"""
+    membership = "shared" if kind == "book_partner" else "own"
+    books_l = list(books)
+    end_d = today_d if key == "orders-30d" else date.fromisoformat(key)
+    start_d = end_d - timedelta(days=29) if key == "orders-30d" else end_d
+    receipts = await shop.receipts_by_day(conn, membership, start_d, end_d)
+    order_count = sum(r["cnt"] for r in receipts)
+    rev_total = sum(r["rev"] for r in receipts)
+    order_rows = await conn.fetch(
+        """SELECT * FROM shop_orders
+           WHERE membership = $1 AND sold_on BETWEEN $2 AND $3
+           ORDER BY sold_on DESC, id DESC LIMIT 100""",
+        membership, start_d, end_d,
+    )
+    order_label = f"展示最近 {len(order_rows)} 单，共 {order_count} 单" if order_count > len(order_rows) else f"共 {order_count} 单"
+    if key == "orders-30d":
+        items = [_shop_order_item(r, kind) for r in order_rows]
+        return {
+            "kind": kind,
+            "id": key,
+            "kind_label": f"{track_label}实收订单",
+            "sheet_mode": "",
+            "default_book": books[0],
+            "owner": owner_scope,
+            "title": f"{track_label}近 30 日实收",
+            "subtitle": f"{start_d.isoformat()} 至 {end_d.isoformat()} （{order_label}）",
+            "verified_at": datetime.now(timezone.utc).isoformat(),
+            "summary": f"近 30 日实收合计 ¥{rev_total:,.0f}（{order_count} 单，与经济页同口径）。",
+            "fields": [
+                {"label": "账本", "value": "、".join(books)},
+                {"label": "成交单数", "value": f"{order_count} 单"},
+                {"label": "实收合计", "value": f"¥{rev_total:,.0f}"},
+            ],
+            "body_text": "",
+            "items": items,
+        }
+
+    expense_filter = "book = ANY($1::text[]) AND dup_of IS NULL AND direction = '支出' AND on_date = $2"
+    expenses = await conn.fetch(
+        f"""SELECT currency, count(*) AS cnt, SUM(amount) FILTER (WHERE void_reason = '') AS total
+            FROM transactions WHERE {expense_filter} GROUP BY currency""", books_l, end_d,
+    )
+    exp_rows = await conn.fetch(
+        f"SELECT * FROM transactions WHERE {expense_filter} ORDER BY id DESC LIMIT 50", books_l, end_d,
+    )
+    spent_bag: dict[str, float] = {}
+    for r in expenses:
+        if r["total"] is not None:
+            observatory.add_money(spent_bag, r["currency"], float(r["total"]))
+    cm_map = await _charge_meta_for_tx_rows(conn, list(exp_rows))
+    items = [_shop_order_item(r, kind) for r in order_rows] + [
+        _tx_list_item(r, sealer, kind, books, who, cm_map.get(int(r["id"])))
+        for r in exp_rows
+    ]
+    fields = [
+        {"label": "账本", "value": "、".join(books)},
+        {"label": "成交单数", "value": f"{order_count} 单"},
+        {"label": "实收合计", "value": f"¥{rev_total:,.0f}"},
+    ]
+    subtitle = f"{key} 当日{who}实收（{order_label}）"
+    summary = f"当日实收合计 ¥{rev_total:,.0f}（{order_count} 单，与每日实收图同口径）。"
+    exp_count = sum(r["cnt"] for r in expenses)
+    if exp_count:
+        subtitle += f" · 支出 {exp_count} 笔"
+        if exp_count > len(exp_rows):
+            subtitle += f"（展示最近 {len(exp_rows)} 笔）"
+    if spent_bag:
+        exp_phrase = observatory.format_money_phrase(spent_bag)
+        fields.append({"label": "当日支出", "value": exp_phrase})
+        summary = f"当日实收合计 ¥{rev_total:,.0f}（{order_count} 单）；当日另记支出 {exp_phrase}。"
+    elif exp_count:
+        subtitle += "（已标不计入）"
+    return {
+        "kind": kind,
+        "id": key,
+        "kind_label": f"{track_label}明细",
+        "sheet_mode": "tx_list",
+        "default_book": books[0],
+        "owner": owner_scope,
+        "title": f"{track_label}核验单",
+        "subtitle": subtitle,
+        "verified_at": datetime.now(timezone.utc).isoformat(),
+        "summary": summary,
+        "fields": fields,
+        "body_text": "",
+        "items": items,
     }
 
 
@@ -241,6 +429,8 @@ async def _sheet_owner_finance(
         )
         if r is None:
             return None
+        cm_map = await _charge_meta_for_tx_rows(conn, [r])
+        cm = cm_map.get(int(r["id"])) or {}
         note = _open_if_sealed(sealer, r["note"])
         fields = [
             {"label": "账本", "value": f"{r['book']}（{_BOOK_BY_TEXT.get(r['book_by'], r['book_by'])}）"},
@@ -249,6 +439,10 @@ async def _sheet_owner_finance(
             {"label": "金额", "value": f"{float(r['amount']):,.2f} {r['currency']}"},
             {"label": "商家/对方", "value": r["merchant"] or "—"},
         ]
+        if cm.get("auth_stage") == "preauth":
+            fields.append({"label": "结算状态", "value": "信用卡预授权（待最终清算）"})
+        if cm.get("account"):
+            fields.append({"label": "来源邮箱", "value": str(cm["account"])})
         if r["void_reason"]:
             fields.append({"label": "不计入", "value": r["void_reason"]})
         return {
@@ -258,7 +452,8 @@ async def _sheet_owner_finance(
             "sheet_mode": "tx_edit",
             "default_book": r["book"] or books[0],
             "owner": owner_scope,
-            "record": _tx_record(r, sealer),
+            "record": _tx_record(r, sealer, cm),
+            "mail_message_id": str(cm.get("message_id") or ""),
             "title": r["merchant"] or r["category"] or f"{who}收支记录",
             "subtitle": f"{_iso(r['on_date'])} · {r['direction']} · {r['book']}",
             "verified_at": _iso(r["updated_at"]),
@@ -272,9 +467,9 @@ async def _sheet_owner_finance(
     month_start = today_d.replace(day=1)
 
     if key == "subscriptions":
-        # 统一走全站单一真源 mail.subscriptions()（手记 + 邮箱识别，已处理覆盖/静音/停订），
+        # 统一走全站单一真源 subscriptions.subscriptions()（手记 + 邮箱识别，已处理覆盖/静音/停订），
         # 并补齐同归属手记表中的已停订记录，供用户核对与恢复。
-        sub_pack = await mail.subscriptions(conn, today_d)
+        sub_pack = await subscriptions.subscriptions(conn, today_d)
         manual_rows = await conn.fetch(
             """SELECT * FROM manual_subscriptions
                WHERE owner = $1
@@ -300,6 +495,8 @@ async def _sheet_owner_finance(
                 if sr is None:
                     continue
                 active_manual_n += 1
+                l_mid = str(s.get("latest_mail_id") or "")
+                b_notice = s.get("bank_notice")
                 items.append({
                     "id": str(sr["id"]),
                     "kind": "subscription",
@@ -307,12 +504,14 @@ async def _sheet_owner_finance(
                     "source_label": "手记",
                     "sub_key": f"manual:{sr['id']}",
                     "active": True,
+                    "mail_message_id": l_mid,
+                    "bank_notice": b_notice,
                     "title": sr["service"] or "未命名订阅",
-                    "subtitle": _sub_subtitle(sr, source_label="手记"),
+                    "subtitle": _sub_subtitle(sr, source_label="手记", bank_notice=b_notice),
                     "amount": float(sr["amount"] or 0.0),
                     "currency": observatory.currency_code(sr["currency"]),
                     "at": _iso(sr["next_renewal"]),
-                    "record": _sub_record(sr, sealer),
+                    "record": _sub_record(sr, sealer, latest_mail_id=l_mid, bank_notice=b_notice),
                 })
             else:
                 active_mail_n += 1
@@ -321,6 +520,7 @@ async def _sheet_owner_finance(
                 amt = float(s.get("amount") or 0.0)
                 period_val = str(s.get("period") or "")
                 nxt_iso = str(s.get("next_renewal") or "")
+                l_mid = str(s.get("latest_mail_id") or "")
                 items.append({
                     "id": sub_key,
                     "kind": "subscription",
@@ -329,6 +529,7 @@ async def _sheet_owner_finance(
                     "sub_key": sub_key,
                     "active": True,
                     "estimated": bool(s.get("estimated")),
+                    "mail_message_id": l_mid,
                     "title": str(s.get("merchant") or "未命名订阅"),
                     "subtitle": _mail_sub_subtitle(s),
                     "amount": amt,
@@ -339,6 +540,10 @@ async def _sheet_owner_finance(
                         "collection": "manual_subscriptions",
                         "service": str(s.get("merchant") or ""),
                         "plan": str(s.get("product") or ""),
+                        "kind": "fixed",
+                        "category": str(s.get("category") or ("公司经营" if owner_scope == "公司" else "通讯订阅")),
+                        "book": str(s.get("book") or books[0]),
+                        "mail_billed": True,
                         "amount": amt,
                         "currency": cur,
                         "period": period_val if period_val in _SUB_PERIOD_WORDS else "month",
@@ -447,76 +652,120 @@ async def _sheet_owner_finance(
             ],
         }
 
-    # 按日期、本月、分类、待确认或近期列表钻取
+    # 合伙卡牌 / 自营生意的按日实收与近 30 日实收统一走 shop_orders，与经济页图表及大数字保持同一口径
+    if kind in ("book_partner", "book_own") and (_DATE_RE.match(key) or key == "orders-30d"):
+        return await _sheet_business_orders(
+            conn,
+            sealer,
+            kind=kind,
+            key=key,
+            books=books,
+            track_label=track_label,
+            who=who,
+            owner_scope=owner_scope,
+            today_d=today_d,
+        )
+
+    # 按日期、本月、近30天支出、分类、待确认或近期列表钻取（先全量统计笔数与合计，明细列表再做 LIMIT，避免截断假合计）
+    where_sql = ""
+    where_params: list[Any] = [books_l]
+    row_limit = 50
+    label_prefix = ""
     if _DATE_RE.match(key):
         d_val = date.fromisoformat(key)
-        rows = await conn.fetch(
-            """SELECT * FROM transactions
-               WHERE book = ANY($1::text[]) AND dup_of IS NULL AND on_date = $2
-               ORDER BY id DESC LIMIT 50""",
-            books_l,
-            d_val,
-        )
-        subtitle = f"{key} 当日{who}流水（共 {len(rows)} 笔）"
+        where_sql = "book = ANY($1::text[]) AND dup_of IS NULL AND on_date = $2"
+        where_params.append(d_val)
+        label_prefix = f"{key} 当日{who}流水"
     elif key == "month":
-        rows = await conn.fetch(
-            """SELECT * FROM transactions
-               WHERE book = ANY($1::text[]) AND dup_of IS NULL AND void_reason = '' AND direction = '支出'
-                 AND on_date >= $2 AND on_date <= $3
-               ORDER BY on_date DESC, id DESC LIMIT 100""",
-            books_l,
-            month_start,
-            today_d,
+        where_sql = (
+            "book = ANY($1::text[]) AND dup_of IS NULL AND void_reason = '' AND direction = '支出'"
+            " AND on_date >= $2 AND on_date <= $3"
         )
-        subtitle = f"本月{who}支出流水（{month_start.isoformat()} 起，共 {len(rows)} 笔）"
+        where_params.extend([month_start, today_d])
+        row_limit = 100
+        label_prefix = f"本月{who}支出流水（{month_start.isoformat()} 起）"
+    elif key == "expense30d":
+        start_30d = today_d - timedelta(days=29)
+        where_sql = (
+            "book = ANY($1::text[]) AND dup_of IS NULL AND void_reason = '' AND direction = '支出'"
+            " AND on_date >= $2 AND on_date <= $3"
+        )
+        where_params.extend([start_30d, today_d])
+        row_limit = 100
+        label_prefix = f"近 30 天{who}支出流水（{start_30d.isoformat()} 起）"
     elif key.startswith(("category:", "cat:")):
         cat_name = key.split(":", 1)[1].strip()
         period_start = month_start if kind == "personal_finance" else (today_d - timedelta(days=29))
         period_label = "本月" if kind == "personal_finance" else "近 30 天"
-        rows = await conn.fetch(
-            """SELECT * FROM transactions
-               WHERE book = ANY($1::text[]) AND dup_of IS NULL AND void_reason = '' AND direction = '支出'
-                 AND COALESCE(NULLIF(category, ''), '其他') = $2
-                 AND on_date >= $3 AND on_date <= $4
-               ORDER BY on_date DESC, id DESC LIMIT 50""",
-            books_l,
-            cat_name,
-            period_start,
-            today_d,
+        p_where = (
+            "book = ANY($1::text[]) AND dup_of IS NULL AND void_reason = '' AND direction = '支出'"
+            " AND COALESCE(NULLIF(category, ''), '其他') = $2"
+            " AND on_date >= $3 AND on_date <= $4"
         )
-        if rows:
-            subtitle = f"分类「{cat_name}」{period_label}{who}支出（共 {len(rows)} 笔）"
+        p_params = [books_l, cat_name, period_start, today_d]
+        hit_cnt = int(await conn.fetchval(f"SELECT count(*) FROM transactions WHERE {p_where}", *p_params) or 0)
+        if hit_cnt > 0:
+            where_sql, where_params = p_where, p_params
+            label_prefix = f"分类「{cat_name}」{period_label}{who}支出"
         else:
-            rows = await conn.fetch(
-                """SELECT * FROM transactions
-                   WHERE book = ANY($1::text[]) AND dup_of IS NULL AND COALESCE(NULLIF(category, ''), '其他') = $2
-                   ORDER BY on_date DESC, id DESC LIMIT 50""",
-                books_l,
-                cat_name,
+            where_sql = (
+                "book = ANY($1::text[]) AND dup_of IS NULL"
+                " AND COALESCE(NULLIF(category, ''), '其他') = $2"
             )
-            subtitle = f"分类「{cat_name}」{who}流水（{period_label}暂无支出，共 {len(rows)} 笔）"
+            where_params = [books_l, cat_name]
+            label_prefix = f"分类「{cat_name}」{who}流水（{period_label}暂无支出）"
     elif key == "guess":
-        rows = await conn.fetch(
-            """SELECT * FROM transactions
-               WHERE book = ANY($1::text[]) AND dup_of IS NULL AND void_reason = '' AND book_by = 'guess'
-               ORDER BY on_date DESC, id DESC LIMIT 50""",
-            books_l,
-        )
-        subtitle = f"拿不准归哪本账、先放在这里的（共 {len(rows)} 笔）"
+        where_sql = "book = ANY($1::text[]) AND dup_of IS NULL AND void_reason = '' AND book_by = 'guess'"
+        label_prefix = "拿不准归哪本账、先放在这里的"
     else:
-        rows = await conn.fetch(
-            """SELECT * FROM transactions
-               WHERE book = ANY($1::text[]) AND dup_of IS NULL
-               ORDER BY on_date DESC, id DESC LIMIT 40""",
-            books_l,
-        )
-        subtitle = f"近期{track_label}流水（共 {len(rows)} 笔）"
+        where_sql = "book = ANY($1::text[]) AND dup_of IS NULL"
+        row_limit = 40
+        label_prefix = f"近期{track_label}流水"
+
+    total_cnt = int(await conn.fetchval(f"SELECT count(*) FROM transactions WHERE {where_sql}", *where_params) or 0)
+    agg_rows = await conn.fetch(
+        f"""SELECT direction, currency, COALESCE(SUM(amount), 0) AS total
+            FROM transactions
+            WHERE {where_sql} AND void_reason = ''
+            GROUP BY direction, currency""",
+        *where_params,
+    )
+    rows = await conn.fetch(
+        f"""SELECT * FROM transactions
+            WHERE {where_sql}
+            ORDER BY on_date DESC, id DESC LIMIT ${len(where_params) + 1}""",
+        *where_params,
+        row_limit,
+    )
+    trunc_note = f"，下示最近 {len(rows)} 笔" if total_cnt > len(rows) else ""
+    subtitle = f"{label_prefix}（共 {total_cnt} 笔{trunc_note}）"
 
     spent_bag: dict[str, float] = {}
-    for r in rows:
-        if r["direction"] == "支出" and not r["void_reason"]:
-            observatory.add_money(spent_bag, r["currency"], float(r["amount"] or 0.0))
-    phrase = observatory.format_money_phrase(spent_bag)
+    income_bag: dict[str, float] = {}
+    for ar in agg_rows:
+        if ar["direction"] == "支出":
+            observatory.add_money(spent_bag, ar["currency"], float(ar["total"] or 0.0))
+        elif ar["direction"] == "收入":
+            observatory.add_money(income_bag, ar["currency"], float(ar["total"] or 0.0))
+    fields = [
+        {"label": "账本", "value": "、".join(books)},
+        {"label": "笔数", "value": f"{total_cnt} 笔" + (f"（下示 {len(rows)} 笔）" if total_cnt > len(rows) else "")},
+    ]
+    if income_bag and spent_bag:
+        income_phrase = observatory.format_money_phrase(income_bag)
+        spent_phrase = observatory.format_money_phrase(spent_bag)
+        summary = f"本组收入合计 {income_phrase}，支出合计 {spent_phrase}（只算{'、'.join(books)}；重复的收据和退货了的不算）。"
+        fields.append({"label": "收入合计", "value": income_phrase})
+        fields.append({"label": "支出合计", "value": spent_phrase})
+    elif income_bag:
+        income_phrase = observatory.format_money_phrase(income_bag)
+        summary = f"本组收入合计 {income_phrase}（只算{'、'.join(books)}；重复的收据和退货了的不算）。"
+        fields.append({"label": "收入合计", "value": income_phrase})
+    else:
+        spent_phrase = observatory.format_money_phrase(spent_bag)
+        summary = f"本组支出合计 {spent_phrase}（只算{'、'.join(books)}；重复的收据和退货了的不算）。"
+        fields.append({"label": "支出合计", "value": spent_phrase})
+    cm_map = await _charge_meta_for_tx_rows(conn, list(rows))
     return {
         "kind": kind,
         "id": key or "recent",
@@ -527,32 +776,11 @@ async def _sheet_owner_finance(
         "title": f"{track_label}核验单",
         "subtitle": subtitle,
         "verified_at": datetime.now(timezone.utc).isoformat(),
-        "summary": f"本组支出合计 {phrase}（只算{'、'.join(books)}；重复的收据和退货了的不算）。",
-        "fields": [
-            {"label": "账本", "value": "、".join(books)},
-            {"label": "笔数", "value": f"{len(rows)} 笔"},
-            {"label": "支出合计", "value": phrase},
-        ],
+        "summary": summary,
+        "fields": fields,
         "body_text": "",
         "items": [
-            {
-                "id": str(r["id"]),
-                "kind": kind,
-                "title": r["merchant"] or r["category"] or f"{who}流水",
-                "subtitle": " · ".join(
-                    x for x in (
-                        r["book"] if len(books) > 1 else "",
-                        r["category"] or "其他",
-                        f"不计入：{r['void_reason']}" if r["void_reason"] else "",
-                        "拿不准，等你确认" if r["book_by"] == "guess" else "",
-                        _open_if_sealed(sealer, r["note"])[:40],
-                    ) if x
-                ),
-                "amount": float(r["amount"] or 0.0) * (-1 if r["direction"] == "支出" else 1),
-                "currency": observatory.currency_code(r["currency"]),
-                "at": _iso(r["on_date"]),
-                "record": _tx_record(r, sealer),
-            }
+            _tx_list_item(r, sealer, kind, books, who, cm_map.get(int(r["id"])))
             for r in rows
         ],
     }
@@ -642,22 +870,28 @@ async def _sheet_mercari(conn: asyncpg.Connection, sealer: Sealer, ident: str) -
 
     if key.startswith("stage:"):
         st_name = key.split(":", 1)[1].strip()
+        agg = await conn.fetchrow(
+            "SELECT count(*) AS cnt, COALESCE(SUM(COALESCE(est_net_amount, gross_amount, 0)), 0) AS net_sum FROM escrow_orders WHERE stage = $1",
+            st_name,
+        )
+        total_orders = int(agg["cnt"] or 0) if agg else 0
+        net_sum = round(float(agg["net_sum"] or 0.0), 2) if agg else 0.0
         es_rows = await conn.fetch(
             "SELECT * FROM escrow_orders WHERE stage = $1 ORDER BY ordered_on DESC, id DESC LIMIT 50",
             st_name,
         )
-        net_sum = round(sum(float(r["est_net_amount"] or r["gross_amount"] or 0.0) for r in es_rows), 2)
+        trunc_s = f"（下示最近 {len(es_rows)} 单）" if total_orders > len(es_rows) else ""
         return {
             "kind": "mercari",
             "id": key,
             "kind_label": "煤炉订单漏斗明细",
             "title": f"煤炉订单 · {st_name}",
-            "subtitle": f"共 {len(es_rows)} 单，预计净额合计 ¥{net_sum:,.0f}",
+            "subtitle": f"共 {total_orders} 单{trunc_s}，预计净额合计 ¥{net_sum:,.0f}",
             "verified_at": datetime.now(timezone.utc).isoformat(),
             "summary": "在途订单独立核算，结算回款前不混入已结算现金流。",
             "fields": [
                 {"label": "漏斗阶段", "value": st_name},
-                {"label": "订单数", "value": f"{len(es_rows)} 单"},
+                {"label": "订单数", "value": f"{total_orders} 单{trunc_s}"},
                 {"label": "预计净额", "value": f"¥{net_sum:,.0f}"},
             ],
             "body_text": "",
@@ -736,13 +970,15 @@ async def _sheet_mercari(conn: asyncpg.Connection, sealer: Sealer, ident: str) -
 
 async def _sheet_person(conn: asyncpg.Connection, sealer: Sealer, ident: str) -> dict[str, Any] | None:
     if not ident:
+        total_people = int(await conn.fetchval("SELECT count(*) FROM people") or 0)
         rows = await conn.fetch("SELECT id, name, aka, relation, how_met, updated_at FROM people ORDER BY updated_at DESC LIMIT 30")
+        trunc_p = f"（下示最近 {len(rows)} 位）" if total_people > len(rows) else ""
         return {
             "kind": "person",
             "id": "list",
             "kind_label": "人脉档案册",
             "title": "人脉与往来原件",
-            "subtitle": f"共 {len(rows)} 位联系人",
+            "subtitle": f"共 {total_people} 位联系人{trunc_p}",
             "verified_at": datetime.now(timezone.utc).isoformat(),
             "summary": "点选联系人可解密查看联络方式、历史往来与承诺事项。",
             "fields": [],
@@ -810,7 +1046,7 @@ _SHIELD_DISPOSITION_LABELS: dict[str, str] = {
     "auto_ledger": "已自动记入账本",
     "auto_fixed": "已自动恢复",
     "queued": "暂存待整理",
-    "coalesced": "已转交助手汇总",
+    "coalesced": "已转交虹夏汇总",
     "dispatched": "已即时提醒处理",
 }
 
@@ -875,6 +1111,7 @@ _SHIELD_KIND_LABELS: dict[str, str] = {
 
 _SHIELD_RULE_LABELS: dict[str, str] = {
     "flea-platform": "二手交易平台通知静音",
+    "mercari-shops-hifi": "煤炉 Shops HiFi 卖家侧来信静音",
     "ci-notification": "代码仓库构建通知静音",
     "promo": "推广促销自动静音",
 }
@@ -1196,7 +1433,7 @@ async def _sheet_generic(
             "id": row_n["key"],
             "kind_label": "随身备忘",
             "title": row_n["key"],
-            "subtitle": "你记下的偏好" if row_n["by_user"] else "助手整理的随身笔记",
+            "subtitle": "你记下的偏好" if row_n["by_user"] else "虹夏整理的随身笔记",
             "verified_at": _iso(row_n["updated_at"]),
             "summary": "",
             "fields": [{"label": "标识", "value": row_n["key"]}],
@@ -1222,6 +1459,9 @@ async def _sheet_generic(
             "body_text": w["note"],
             "items": [],
         }
+    provider = domain_registry.get_cellar_provider_for_kind(kind)
+    if provider is not None:
+        return await provider.sheet_fn(conn, ident)
     if kind in ("goal", "project"):
         if ident.isdigit():
             g = await conn.fetchrow("SELECT * FROM goals WHERE id = $1", int(ident))
@@ -1290,12 +1530,12 @@ async def _sheet_generic(
                 n_next = len(pulse_entry.get("open_next") or [])
                 n_arc = len(pulse_entry.get("recent_arcs") or [])
                 parts_m = []
-                if n_fail:
-                    parts_m.append(f"{n_fail} 项欠缺")
                 if n_next:
                     parts_m.append(f"{n_next} 项待推进")
                 if n_arc:
                     parts_m.append(f"{n_arc} 轮近期对话")
+                if n_fail:
+                    parts_m.append(f"{n_fail} 条近期经验")
                 if parts_m:
                     fields.append({"label": "近两周脉络", "value": " · ".join(parts_m)})
             # 本机仓库路径是内部细节，对他没用，不放进给他看的详情（docs/ux-ledger.md U29）
@@ -1312,8 +1552,8 @@ async def _sheet_generic(
             sub_parts = []
             if awaiting_cnt:
                 sub_parts.append(f"{awaiting_cnt} 份改动等你点头")
-            elif pulse_entry and (pulse_entry.get("open_failures") or []):
-                sub_parts.append(f"{len(pulse_entry['open_failures'])} 项欠缺待处理")
+            elif pulse_entry and (pulse_entry.get("open_next") or []):
+                sub_parts.append(f"{len(pulse_entry['open_next'])} 项待推进")
             elif deliverables:
                 sub_parts.append(f"最近 {len(deliverables)} 份改动可点开核验")
             if pulse_entry:
@@ -1334,9 +1574,31 @@ async def _sheet_generic(
                 "deliverables": deliverables,
             }
     if kind in ("machine", "node"):
-        raw_node = (ident or "server").strip().lower()
-        sample_key = raw_node
-        node_titles: dict[str, str] = {}
+        raw_node = (ident or "oci").strip().lower()
+        # home 始终是 Windows 主机。wsl-nijika / wsl 跟着桥的 host 走，和观测台同一张映射。
+        if raw_node in ("wsl-nijika", "wsl"):
+            bridge_host = await conn.fetchval("SELECT host FROM nijika_bridge_state WHERE id = 1")
+            sample_key = observatory.nijika_host_sample_key(bridge_host)
+            title = observatory.nijika_room_name(sample_key)
+            sheet_id = sample_key or raw_node
+        else:
+            sample_key = raw_node
+            meta = observatory.FLEET_MACHINES.get(raw_node)
+            title = meta[0] if meta else f"机器 · {raw_node}"
+            sheet_id = sample_key
+        if sample_key is None:
+            return {
+                "kind": "machine",
+                "id": sheet_id,
+                "kind_label": "机器清单与采样记录",
+                "title": title,
+                "subtitle": "硬件规格与服务盘点",
+                "verified_at": "",
+                "summary": "",
+                "fields": [],
+                "body_text": "",
+                "items": [],
+            }
         inv = await inventory.snapshot(conn)
         run_info = (inv.get("runs") or {}).get(sample_key)
         inv_items = inv.get("items")
@@ -1358,7 +1620,7 @@ async def _sheet_generic(
                ORDER BY sampled_at DESC LIMIT 12""",
             sample_key,
         )
-        if not mach and not run_info and not s_rows and sample_key not in node_titles:
+        if not mach and not run_info and not s_rows and sample_key not in observatory.FLEET_MACHINES:
             return None
 
         fields_m: list[dict[str, str]] = []
@@ -1427,9 +1689,9 @@ async def _sheet_generic(
 
         return {
             "kind": "machine",
-            "id": sample_key,
+            "id": sheet_id,
             "kind_label": "机器清单与采样记录",
-            "title": node_titles.get(sample_key, f"机器 · {sample_key}"),
+            "title": title,
             "subtitle": f"最近 {len(sample_items)} 次真实资源采样" if sample_items else "硬件规格与服务盘点",
             "verified_at": _iso(s_rows[0]["sampled_at"]) if s_rows else (str(run_info.get("collected_at") or "") if run_info else ""),
             "summary": "",
@@ -1480,83 +1742,36 @@ async def _sheet_generic(
         if target_d is not None:
             day_lo = datetime(target_d.year, target_d.month, target_d.day, 0, 0, tzinfo=tz)
             day_hi = day_lo + timedelta(days=1)
-            raw_rows = list(reversed(await conn.fetch(
-                """SELECT id, title, payload, occurred_at FROM events
-                   WHERE source = 'mac-collector' AND kind = 'activitywatch'
-                     AND occurred_at >= $1 AND occurred_at < $2
-                   ORDER BY occurred_at DESC LIMIT 240""",
-                day_lo - timedelta(hours=2),
-                day_hi + timedelta(hours=3),
-            )))
         else:
-            raw_rows = await conn.fetch(
-                """SELECT id, title, payload, occurred_at FROM events
-                   WHERE source = 'mac-collector' AND kind = 'activitywatch'
-                   ORDER BY occurred_at DESC LIMIT 24"""
-            )
+            day_hi = datetime.now(tz)
+            day_lo = day_hi - timedelta(days=1)
 
+        st = await screen_time.load(conn, sealer, day_lo, day_hi, now=datetime.now(tz), tz=tz)
+        mac_hrs = st.mac_hours(day_lo, day_hi)
         items_out: list[dict[str, Any]] = []
         total_mins = 0.0
         app_totals: dict[str, float] = {}
-        for r in raw_rows:
-            raw_title = _open_if_sealed(sealer, r["title"]).strip()
-            if raw_title.startswith("enc:v1:"):
-                raw_title = ""
-            raw_p = _open_if_sealed(sealer, r["payload"])
-            p_obj: dict[str, Any] = {}
-            if raw_p and not raw_p.startswith("enc:v1:"):
-                try:
-                    parsed = json.loads(raw_p)
-                    if isinstance(parsed, dict):
-                        p_obj = parsed
-                except ValueError:
-                    p_obj = {}
-            ws_loc = observatory.window_start_local(p_obj, r["occurred_at"])
+        for h in mac_hrs:
+            ws_loc = h.start.astimezone(tz)
             if target_d is not None and ws_loc.date() != target_d:
                 continue
             if target_h is not None and ws_loc.hour != target_h:
                 continue
-
-            mins = (
-                max(0.0, float(p_obj.get("active_seconds") or 0.0)) / 60.0
-                if p_obj.get("active_seconds") is not None
-                else max(0.0, float(p_obj.get("minutes") or 0.0))
-            )
+            mins = round(float(h.minutes or 0.0), 1)
             total_mins += mins
             app_parts: list[str] = []
-            apps_field = p_obj.get("apps") or p_obj.get("top_apps")
-            if isinstance(apps_field, list):
-                for it in apps_field:
-                    if isinstance(it, dict):
-                        aname, amin = screen_time.app_minutes(it)
-                        if aname and not aname.startswith("enc:v1:") and amin > 0:
-                            app_totals[aname] = app_totals.get(aname, 0.0) + amin
-                            if len(app_parts) < 3:
-                                app_parts.append(f"{aname} {int(round(amin))}m")
-            elif isinstance(apps_field, dict):
-                for raw_app, raw_val in apps_field.items():
-                    aname = str(raw_app or "").strip()
-                    try:
-                        amin = float(raw_val or 0.0)
-                    except (TypeError, ValueError):
-                        amin = 0.0
-                    if aname and not aname.startswith("enc:v1:") and amin > 0:
-                        app_totals[aname] = app_totals.get(aname, 0.0) + amin
-                        if len(app_parts) < 3:
-                            app_parts.append(f"{aname} {int(round(amin))}m")
-
+            for aname, amin in sorted((h.apps or {}).items(), key=lambda kv: kv[1], reverse=True):
+                if aname and not aname.startswith("enc:v1:") and amin > 0:
+                    app_totals[aname] = app_totals.get(aname, 0.0) + amin
+                    if len(app_parts) < 3:
+                        app_parts.append(f"{aname} {int(round(amin))}m")
             sub_txt = " · ".join(app_parts) if app_parts else "本机窗口节律采集"
-            if raw_title:
-                # 采集器写的标题末尾是 UTC 的小时段（东京凌晨 1 点写成「16:00-17:00」），换成东京时间（2026-11-15）
-                ws_tok = ws_loc.astimezone(tz)
-                raw_title = _HOUR_RANGE_TAIL_RE.sub(
-                    f"{ws_tok:%H:%M}-{(ws_tok + timedelta(hours=1)):%H:%M}", raw_title)
+            slot_lbl = f"{ws_loc:%H:%M}-{(ws_loc + timedelta(hours=1)):%H:%M}"
             title_txt = (
-                raw_title
-                or (f"{ws_loc.strftime('%H:%M')} 窗口活跃 {int(round(mins))} 分钟" if mins > 0 else f"{ws_loc.strftime('%H:%M')} 专注片段")
+                f"{slot_lbl} 窗口活跃 {int(round(mins))} 分钟" if mins > 0 else f"{slot_lbl} 专注片段"
             )
             items_out.append({
-                "id": str(r["id"]),
+                "id": f"mac-{ws_loc:%Y%m%d%H}",
                 "kind": "rhythm_sample",
                 "title": title_txt,
                 "subtitle": sub_txt,
@@ -1596,13 +1811,25 @@ async def _sheet_generic(
 _SUB_PERIOD_WORDS = {"week": "每周", "month": "每月", "quarter": "每季", "year": "每年"}
 
 
-def _sub_subtitle(r: Any, *, source_label: str = "固定订阅") -> str:
-    parts = [source_label, _SUB_PERIOD_WORDS.get(str(r["period"] or "month"), "每月")]
-    if r["next_renewal"]:
-        parts.append(f"下次 {r['next_renewal'].month}/{r['next_renewal'].day}")
-    elif r["active"]:
+def _sub_subtitle(r: Any, *, source_label: str = "手记", bank_notice: dict[str, Any] | None = None) -> str:
+    d = r if isinstance(r, dict) else dict(r)
+    kind = str(d.get("kind") or "fixed")
+    if kind == "variable":
+        mode_word = "浮动月账单"
+    elif kind == "installment" and d.get("installment_total"):
+        mode_word = f"第 {int(d.get('installment_current') or 1)}/{int(d['installment_total'])} 期"
+    else:
+        mode_word = _SUB_PERIOD_WORDS.get(str(d.get("period") or "month"), "每月")
+    parts = [source_label, mode_word]
+    nxt = d.get("next_renewal")
+    if nxt:
+        parts.append(f"下次 {nxt.month}/{nxt.day}")
+    elif d.get("active"):
         parts.append("没写下次扣款")
-    if not r["active"]:
+    if bank_notice and bank_notice.get("scheduled_on"):
+        so = str(bank_notice["scheduled_on"])
+        parts.append(f"银行预告已核对（{so[5:].replace('-', '/')}）")
+    if not d.get("active", True):
         parts.append("已停")
     return " · ".join(parts)
 
@@ -1701,6 +1928,8 @@ async def get_cellar_sheet(
         out = await _sheet_shield(conn, sealer, raw_id)
     elif k == "dossier":
         out = await _sheet_dossier(conn, sealer, raw_id)
+    elif k in ("butler_item", "butler_items"):
+        out = await _sheet_butler_item(conn, sealer, raw_id)
     elif k in ("journal", "diary"):
         out = await _sheet_journal(conn, sealer, raw_id)
     elif k in ("life_event", "life_events"):
@@ -1715,7 +1944,39 @@ async def get_cellar_sheet(
     return {"ok": True, **out}
 
 
-# ---------- 日记、经历、年轮里的决定（全局搜索点进来看原文） ----------
+# ---------- 日记、经历、年轮里的决定、待拍板事项（全局搜索/台面点进来看原文） ----------
+
+
+async def _sheet_butler_item(conn: asyncpg.Connection, sealer: Sealer, ident: str) -> dict[str, Any] | None:
+    if not ident.isdigit():
+        return None
+    r = await conn.fetchrow("SELECT * FROM butler_items WHERE id = $1", int(ident))
+    if r is None:
+        return None
+    title = _open_if_sealed(sealer, r["title"]) or f"待拍板事项 #{r['id']}"
+    why = _open_if_sealed(sealer, r["why"])
+    result_text = _open_if_sealed(sealer, r["result"]) if r["result"] else ""
+    status_map = {"open": "待定夺", "accepted": "已采纳", "rejected": "已拒绝", "done": "已完成", "later": "稍后再看", "undone": "已撤销", "failed": "未成功"}
+    st_label = status_map.get(str(r["status"] or ""), str(r["status"] or "待定"))
+    fields = [
+        {"label": "类别", "value": str(r["kind"] or "事项")},
+        {"label": "状态", "value": st_label},
+    ]
+    if r["snooze_until"]:
+        fields.append({"label": "延后至", "value": _iso(r["snooze_until"])})
+    body_parts = [p for p in (why, f"【处理结果】\n{result_text}" if result_text else "") if p]
+    return {
+        "kind": "butler_item",
+        "id": str(r["id"]),
+        "kind_label": "待拍板事项",
+        "title": title,
+        "subtitle": f"{r['kind'] or '事项'} · {st_label}",
+        "verified_at": _iso(r["decided_at"] or r["created_at"]),
+        "summary": why or result_text,
+        "fields": fields,
+        "body_text": "\n\n".join(body_parts),
+        "items": [],
+    }
 
 
 async def _sheet_journal(conn: asyncpg.Connection, sealer: Sealer, ident: str) -> dict[str, Any] | None:
@@ -1977,10 +2238,13 @@ async def _search_more(
                 got += 1
                 if got >= per:
                     break
-        if nenrin is not None and len(q) >= 2:
+        if nenrin is not None and (len(q) >= 2 or (not q and want_kind == "decision")):
             try:
-                res = await asyncio.wait_for(nenrin.call_tool("search_facts", query=q, categories=["decision"], limit=per), timeout=4.0)
-                facts = res.get("facts") or []
+                if q:
+                    res = await asyncio.wait_for(nenrin.call_tool("search_facts", query=q, categories=["decision"], limit=per), timeout=4.0)
+                    facts = res.get("facts") or []
+                else:
+                    facts = await asyncio.wait_for(nenrin.facts(categories=["decision"], limit=per), timeout=4.0)
             except Exception as exc:  # noqa: BLE001  年轮慢或连不上：透出 unavailable 标记而非静默装成没找到（规范 1）
                 log.warning("cellar: nenrin search unavailable: %s", str(exc)[:160])
                 if unavailable is not None and "nenrin" not in unavailable:
@@ -1991,6 +2255,120 @@ async def _search_more(
                 out.append({"id": str(f.get("id")), "kind": "decision", "kind_label": "决定", "title": _one_line_cut(text, 40),
                             "subtitle": f"决定 · {f.get('project') or ''} · {f.get('evidence_date') or ''}",
                             "amount": None, "at": str(f.get("evidence_date") or "")})
+
+    if everything or want_kind in ("atelier", "art", "drawing"):
+        has_atl = await conn.fetchval("SELECT to_regclass('public.atelier_works') IS NOT NULL")
+        if has_atl:
+            atl_rows = await conn.fetch(
+                """SELECT w.id, w.title, w.updated_at,
+                          (SELECT v.segments FROM atelier_versions v WHERE v.work_id = w.id ORDER BY v.id DESC LIMIT 1) AS segs
+                   FROM atelier_works w
+                   WHERE w.archived_at IS NULL
+                   ORDER BY w.updated_at DESC NULLS LAST LIMIT 150"""
+            )
+
+            def _scan_atelier() -> list[dict[str, Any]]:
+                found: list[dict[str, Any]] = []
+                for r in atl_rows:
+                    ttl = _open_if_sealed(sealer, r["title"]) or f"画桌作品 #{r['id']}"
+                    segs_raw = _open_if_sealed(sealer, r["segs"])
+                    if not _matches_terms(f"画桌 {ttl} {segs_raw}", terms):
+                        continue
+                    found.append({
+                        "id": str(r["id"]),
+                        "work_id": int(r["id"]),
+                        "kind": "atelier_work",
+                        "kind_label": "画桌",
+                        "title": ttl,
+                        "subtitle": "画桌作品" + (f" · {_snippet(segs_raw, q, 30)}" if segs_raw else ""),
+                        "amount": None,
+                        "at": _iso(r["updated_at"]),
+                    })
+                    if len(found) >= per:
+                        break
+                return found
+
+            out.extend(await asyncio.to_thread(_scan_atelier))
+
+    if everything or want_kind in ("sanctuary", "creation", "tool"):
+        has_sanc = await conn.fetchval("SELECT to_regclass('public.sanctuary_creations') IS NOT NULL")
+        if has_sanc:
+            sanc_rows = await conn.fetch(
+                """SELECT slug, kind, title, nijika_words, updated_at
+                   FROM sanctuary_creations
+                   ORDER BY updated_at DESC NULLS LAST LIMIT 100"""
+            )
+
+            def _scan_sanc() -> list[dict[str, Any]]:
+                found: list[dict[str, Any]] = []
+                for r in sanc_rows:
+                    words = _open_if_sealed(sealer, r["nijika_words"])
+                    blob = f"自留地 小工具 {r['slug']} {r['kind']} {r['title']} {words}"
+                    if not _matches_terms(blob, terms):
+                        continue
+                    found.append({
+                        "id": str(r["slug"]),
+                        "slug": str(r["slug"]),
+                        "kind": "sanctuary_creation",
+                        "kind_label": "自留地",
+                        "title": r["title"] or r["slug"],
+                        "subtitle": " · ".join(x for x in ("自留地", r["kind"], _one_line_cut(words, 28)) if x),
+                        "amount": None,
+                        "at": _iso(r["updated_at"]),
+                    })
+                    if len(found) >= per:
+                        break
+                return found
+
+            out.extend(await asyncio.to_thread(_scan_sanc))
+
+    if everything or want_kind in ("goal", "goals", "project"):
+        g_rows = await conn.fetch(
+            "SELECT id, title, area, status, progress, why, created_at FROM goals ORDER BY id DESC LIMIT 80"
+        )
+        got_g = 0
+        for r in g_rows:
+            why_txt = _open_if_sealed(sealer, r["why"])
+            if _matches_terms(f"目标 {r['title'] or ''} {r['area'] or ''} {r['status'] or ''} {why_txt}", terms):
+                out.append({
+                    "id": str(r["id"]),
+                    "kind": "goal",
+                    "kind_label": "目标",
+                    "title": r["title"] or f"目标 #{r['id']}",
+                    "subtitle": f"{r['area'] or '主线'} · {r['status'] or '进行中'} · {int(r['progress'] or 0)}%",
+                    "amount": None,
+                    "at": _iso(r["created_at"]),
+                })
+                got_g += 1
+                if got_g >= per:
+                    break
+
+    if everything or want_kind in ("wish", "wishes"):
+        has_w = await conn.fetchval("SELECT to_regclass('public.wishes') IS NOT NULL")
+        if has_w:
+            w_rows = await conn.fetch(
+                "SELECT slug, title, kind, status, note_sealed, updated_at FROM wishes ORDER BY updated_at DESC NULLS LAST LIMIT 80"
+            )
+            got_w = 0
+            for r in w_rows:
+                note_txt = _open_if_sealed(sealer, r["note_sealed"])
+                if _matches_terms(f"心愿 {r['title'] or ''} {r['kind'] or ''} {r['status'] or ''} {note_txt}", terms):
+                    out.append({
+                        "id": str(r["slug"]),
+                        "kind": "wish",
+                        "kind_label": "心愿",
+                        "title": r["title"] or r["slug"],
+                        "subtitle": f"心愿 · {r['status'] or '留意中'}",
+                        "amount": None,
+                        "at": _iso(r["updated_at"]),
+                    })
+                    got_w += 1
+                    if got_w >= per:
+                        break
+
+    for provider in domain_registry.iter_cellar_providers():
+        if everything or want_kind in provider.kinds:
+            out.extend(await provider.search_fn(conn, terms, per, _matches_terms))
     return out
 
 
@@ -2013,23 +2391,17 @@ async def search_cellar(
     # 有搜索词又是「全部」：每一处各自找满，下面再每处留几条；不然前一处（信件）找满 30 条，后面几处根本轮不到
     scan_cap = 400 if (q and want_kind in ("all", "")) else cap
 
-    # 先批量取 SQL 原行，再卸载到工作线程统一解密与多词过滤，避免阻塞单进程事件循环
-    m_rows = (
-        await conn.fetch(
-            """SELECT m.id, m.subject, m.sender, m.received_at, m.sealed_body, i.summary, i.action
-               FROM mail_messages m LEFT JOIN mail_info i ON i.message_id = m.id
-               ORDER BY m.received_at DESC NULLS LAST LIMIT $1""",
-            400 if q else 80,
-        )
-        if want_kind in ("all", "", "mail", "email")
-        else []
-    )
+    # 先批量取 SQL 原行：有搜索词的邮件优先复用 mail_search 已有 GIN 盲索引（含 spam/trash 全箱全历史），
+    # 纯 CJK(>=2 字)查询可跳过 400 封密文全扫（仅补扫未索引或触顶截断信）；含 ASCII/单字查词则并入近 400 封确保子串与域名 100% 零漏召回
+    m_rows: list[asyncpg.Record] = []
+    if want_kind in ("all", "", "mail", "email"):
+        m_rows = await mail_projection.fetch_cellar_mail_candidates(conn, sealer, q, terms)
     p_rows = (
         await conn.fetch(
-            "SELECT id, on_date, direction, amount, currency, category, merchant, note FROM transactions WHERE owner = '个人' AND dup_of IS NULL ORDER BY on_date DESC, id DESC LIMIT $1",
+            "SELECT id, on_date, direction, amount, currency, category, merchant, book, note FROM transactions WHERE owner = '个人' AND dup_of IS NULL ORDER BY on_date DESC, id DESC LIMIT $1",
             400 if q else 100,
         )
-        if want_kind in ("all", "", "personal_finance", "finance")
+        if want_kind in ("all", "", "personal_finance", "finance", "daigou")
         else []
     )
     c_rows = (
@@ -2041,7 +2413,10 @@ async def search_cellar(
         else []
     )
     sub_rows = (
-        await conn.fetch("SELECT * FROM manual_subscriptions ORDER BY active DESC, next_renewal NULLS LAST, id DESC LIMIT 120")
+        await conn.fetch(
+            "SELECT * FROM manual_subscriptions WHERE ($1::boolean OR COALESCE(owner, '个人') = '个人') ORDER BY active DESC, next_renewal NULLS LAST, id DESC LIMIT 120",
+            want_kind != "personal_finance",
+        )
         if want_kind in ("all", "", "personal_finance", "finance", "subscription")
         else []
     )
@@ -2092,15 +2467,18 @@ async def search_cellar(
                 })
                 if len(out) >= scan_cap:
                     return out
-        # 2. 个人账本（严格 owner = '个人'）
+        # 2. 个人账本（区分个人收支与代购账本，避免点开代购流水 404）
         for r in p_rows:
             note = _open_if_sealed(sealer, r["note"])
-            if _matches_terms(f"{r['merchant'] or ''} {r['category'] or ''} {note}", terms):
+            book_name = str(r.get("book") or "个人收支")
+            is_daigou = book_name == "代购"
+            if _matches_terms(f"{r['merchant'] or ''} {r['category'] or ''} {book_name} {note}", terms):
                 out.append({
                     "id": str(r["id"]),
-                    "kind": "personal_finance",
-                    "title": r["merchant"] or r["category"] or "个人收支",
-                    "subtitle": f"个人账本 · {r['category'] or '其他'}",
+                    "kind": "daigou" if is_daigou else "personal_finance",
+                    "kind_label": "代购" if is_daigou else "个人账本",
+                    "title": r["merchant"] or r["category"] or ("代购垫付" if is_daigou else "个人收支"),
+                    "subtitle": f"{'代购账本' if is_daigou else '个人账本'} · {r['category'] or '其他'}",
                     "amount": float(r["amount"] or 0.0) * (-1 if r["direction"] == "支出" else 1),
                     "currency": observatory.currency_code(r["currency"]),
                     "at": _iso(r["on_date"]),
@@ -2187,10 +2565,11 @@ async def search_cellar(
     items = await asyncio.to_thread(_filter_base)
 
     unavailable: list[str] = []
-    if q:
-        # 有搜索词：每一处最多给几条，再按时间新的在前排，免得信件和账目把对话、日程挤出前 30 条
+    _MORE_KINDS = ("chat", "calendar", "life", "recording", "note", "notes", "decision", "atelier", "art", "drawing", "sanctuary", "creation", "tool", "cinema", "movie", "anime")
+    if q or want_kind in _MORE_KINDS:
+        # 有搜索词或显式切到对话/日程/日记/项目决定等页签：每一处最多给几条，再按时间新的在前排
         per = 6 if want_kind in ("all", "") else cap
-        if want_kind in ("all", ""):
+        if q and want_kind in ("all", ""):
             counted: dict[str, int] = {}
             trimmed: list[dict[str, Any]] = []
             for it in items:
@@ -2202,18 +2581,21 @@ async def search_cellar(
         items = items + await _search_more(conn, sealer, q, want_kind, per, nenrin, unavailable=unavailable)
         items.sort(key=lambda it: str(it.get("at") or ""), reverse=True)
 
+    total_hits = len(items)
+    shown_items = items[:cap]
+    trunc_search = f"（展示前 {len(shown_items)} 条）" if total_hits > len(shown_items) else ""
     return {
         "ok": True,
         "kind": want_kind or "all",
         "kind_label": "原件地窖检索",
         "title": f"地窖检索：「{query}」" if query else "原件地窖总览",
-        "subtitle": f"命中 {len(items)} 条可核验原件" + ("（年轮暂不可用）" if "nenrin" in unavailable else ""),
+        "subtitle": f"命中 {total_hits} 条可核验原件{trunc_search}" + ("（年轮暂不可用）" if "nenrin" in unavailable else ""),
         "verified_at": datetime.now(timezone.utc).isoformat(),
         "summary": "个人生活账与煤炉经营账已按独立轨道标注，点选条目可展开完整原件。",
-        "fields": [{"label": "检索词", "value": query or "全部"}, {"label": "结果数", "value": f"{len(items)} 条"}],
+        "fields": [{"label": "检索词", "value": query or "全部"}, {"label": "结果数", "value": f"{total_hits} 条{trunc_search}"}],
         "body_text": "",
         "unavailable": unavailable,
-        "items": items[:cap],
+        "items": shown_items,
     }
 
 
@@ -2236,13 +2618,32 @@ def build_routes(
 
     @api_wrap("sealed")
     async def api_cellar_search(request: Request, who: Principal) -> Response:
-        del who
         q = request.query_params.get("q") or ""
         kind = request.query_params.get("kind") or ""
         lim_raw = request.query_params.get("limit") or "30"
         limit = int(lim_raw) if lim_raw.isdigit() else 30
         async with state.pool.acquire() as conn:
             out = await search_cellar(conn, state.sealer, query=q, kind=kind, limit=limit, nenrin=getattr(state, "nenrin", None))
+            clean_q = q.strip()
+            if (
+                who.kind == "owner"
+                and len(clean_q) >= 2
+                and not clean_q.startswith("【验收】")
+                and not out.get("items")
+                and not out.get("unavailable")
+            ):
+                try:
+                    async with conn.transaction():
+                        await growth.record_friction_signal(
+                            conn,
+                            state.sealer,
+                            kind="zero_search",
+                            module="cellar",
+                            dedupe_key=f"zero:{kind or 'all'}:{clean_q[:40]}",
+                            summary=f"底册搜索「{clean_q[:60]}」（分类：{kind or 'all'}）未命中任何记录",
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
         return json_fn(200, out)
 
     return [

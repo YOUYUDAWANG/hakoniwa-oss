@@ -5,9 +5,11 @@
 // 4. 高风险操作就地拍板弹窗（直连 butler_items 依据与拍板接口，无需切走）
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
+import { ordinaryChoice, visibleMultiChoice, boundedChoiceDisplay, currentDecision, decisionLabel, decisionReceipt, decisionState, savedInquiryAnswer } from '../../hakoniwa/static/space/converse-core.js';
+import { createPlaceMapCard } from '../../hakoniwa/static/space/place-map.js';
 import { chatApi } from './ask-api';
 import type {
-  ApprovalPart, ButlerItemDetail, OpItem, SecretRequestPart, SecretSentPart,
+  ApprovalPart, ButlerItemDetail, OpItem, PlaceMapPart, SecretRequestPart, SecretSentPart,
   SuggestionsPart, VaultEntry, WidgetPart, WidgetQuestion,
 } from './ask-api';
 import type { AskStore } from './ask-store';
@@ -16,7 +18,7 @@ import { Icon } from './ask-icons';
 type Toast = (message: string, kind?: string) => void;
 const isImeEnter = (e: React.KeyboardEvent) => e.nativeEvent.isComposing || (e as any).keyCode === 229;
 
-function InteractDialog({
+export function InteractDialog({
   open, onClose, title, kicker, icon, wide, children, footer,
 }: {
   open: boolean;
@@ -62,19 +64,20 @@ function InteractDialog({
 // ---------- 1. 选择框（单选 / 多选 / 多题向导弹窗） ----------
 
 function ChoiceModal({
-  open, onClose, card, disabled, onSubmit, onDismiss,
+  open, onClose, card, disabled, onSubmit, onDismiss, dismissLabel,
 }: {
   open: boolean;
   onClose: () => void;
   card: WidgetPart;
   disabled: boolean;
   onSubmit: (submission: {value?: string; values?: string[]; answers?: Record<string, string | string[]>; custom?: string; label?: string; summary?: string}) => void;
-  onDismiss: () => void;
+  onDismiss?: () => void;
+  dismissLabel?: string;
 }) {
   const mode = card.mode || (card.questions?.length ? 'form' : 'single');
   const questions: WidgetQuestion[] = mode === 'form' && card.questions?.length
     ? card.questions
-    : [{id: 'q1', prompt: card.prompt, help_text: card.help_text, multi: mode === 'multi', allow_custom: card.allow_custom !== false, options: card.options}];
+    : [{id: 'q1', prompt: card.prompt, help_text: card.help_text, multi: mode === 'multi', allow_custom: card.allow_custom !== false, required: card.required, options: card.options}];
 
   const [picks, setPicks] = useState<Record<string, string[]>>({});
   const [customs, setCustoms] = useState<Record<string, string>>({});
@@ -99,15 +102,18 @@ function ChoiceModal({
     });
   };
 
-  const answeredCount = questions.filter(q => {
+  const isQuestionAnswered = (q: WidgetQuestion) => {
     const p = picks[q.id] || [];
     const c = customOn[q.id] ? (customs[q.id] || '').trim() : '';
     return p.length > 0 || Boolean(c);
-  }).length;
-  const allReady = answeredCount === questions.length && !disabled;
+  };
+  const answeredCount = questions.filter(isQuestionAnswered).length;
+  const requiredQuestions = questions.filter(q => q.required !== false);
+  const allReady = (requiredQuestions.length === 0 || requiredQuestions.every(isQuestionAnswered)) && !disabled;
 
   const handleConfirm = () => {
     if (!allReady) return;
+    const ordinary = ordinaryChoice(card);
     if (mode === 'form') {
       const answers: Record<string, string | string[]> = {};
       const summaries: string[] = [];
@@ -116,16 +122,19 @@ function ChoiceModal({
         const custom = customOn[q.id] ? (customs[q.id] || '').trim() : '';
         if (q.multi) {
           if (custom && !chosen.includes(custom)) chosen.push(custom);
+          if (!chosen.length && q.required === false) continue;
           answers[q.id] = chosen;
-          const lbls = chosen.map(v => q.options.find(o => o.value === v)?.label || v);
-          summaries.push(lbls.join('、'));
+          summaries.push(visibleMultiChoice(q.options, chosen, ordinary));
         } else {
           const v = custom || chosen[0] || '';
+          if (!v && q.required === false) continue;
           answers[q.id] = v;
-          summaries.push(q.options.find(o => o.value === v)?.label || v);
+          summaries.push(visibleMultiChoice(q.options, [v], ordinary));
         }
       }
-      onSubmit({answers, summary: summaries.join(' / ')});
+      const summary = summaries.join(' / ');
+      onSubmit({answers, summary: (ordinary
+        ? boundedChoiceDisplay(summary, 180, '多项选择，详见回答') : summary) || '选填留空'});
       onClose();
       return;
     }
@@ -134,12 +143,14 @@ function ChoiceModal({
     const custom = customOn[q0.id] ? (customs[q0.id] || '').trim() : '';
     if (mode === 'multi') {
       if (custom && !chosen.includes(custom)) chosen.push(custom);
-      const lbls = chosen.map(v => q0.options.find(o => o.value === v)?.label || v);
-      onSubmit({values: chosen, ...(custom ? {custom} : {}), summary: lbls.join('、')});
+      const text = visibleMultiChoice(q0.options, chosen, ordinary);
+      const summary = ordinary ? boundedChoiceDisplay(text, 160, `共 ${chosen.length} 项，详见回答`) : text;
+      onSubmit({values: chosen, ...(custom ? {custom} : {}), summary: summary || '选填留空'});
     } else {
       const v = custom || chosen[0] || '';
       const lbl = q0.options.find(o => o.value === v)?.label || v;
-      onSubmit({value: v, label: lbl, summary: lbl});
+      const summary = visibleMultiChoice(q0.options, [v], ordinary);
+      onSubmit({value: v, ...(lbl ? {label: lbl} : {}), summary: summary || '选填留空'});
     }
     onClose();
   };
@@ -156,7 +167,7 @@ function ChoiceModal({
     icon="sliders"
     wide={mode === 'form'}
     footer={<div className="ask-modal-acts">
-      <button type="button" className="ask-pill is-ghost" onClick={() => { onClose(); onDismiss(); }}>略过</button>
+      {onDismiss && <button type="button" className="ask-pill is-ghost" onClick={() => { onClose(); onDismiss(); }}>{dismissLabel || '略过'}</button>}
       <span className="ask-grow" />
       <button type="button" className="ask-pill" onClick={onClose}>暂不提交</button>
       <button type="button" className="ask-pill is-primary" disabled={!allReady} onClick={handleConfirm}>
@@ -173,6 +184,7 @@ function ChoiceModal({
           {questions.length > 1 && <div className="ask-choice-qhead">
             <span className="ask-choice-qnum">{qi + 1}</span>
             <h4 className="ask-choice-qtitle">{q.prompt}</h4>
+            {q.required === false && <span className="ask-choice-tag">选填</span>}
             {q.multi && <span className="ask-choice-tag">可多选</span>}
           </div>}
           {q.help_text && questions.length > 1 && <p className="ask-choice-qhelp">{q.help_text}</p>}
@@ -236,32 +248,83 @@ function ChoiceModal({
 }
 
 export function WidgetCard({
-  nodeKey, nodeId, streaming, card, store,
+  nodeKey, nodeId, streaming, awaitingServer, card, store, onOpenWorkshop,
 }: {
-  nodeKey: string; nodeId: number | null; streaming: boolean; card: WidgetPart; store: AskStore;
+  nodeKey: string; nodeId: number | null; streaming: boolean; awaitingServer?: boolean; card: WidgetPart; store: AskStore;
+  onOpenWorkshop?: (t3: Record<string, unknown>) => void;
 }) {
   const [customOpen, setCustomOpen] = useState(false);
   const [customText, setCustomText] = useState('');
   const [multiPicked, setMultiPicked] = useState<string[]>([]);
   const [modalOpen, setModalOpen] = useState(false);
-  const state = card.state || 'open';
+  const [actionBusy, setActionBusy] = useState(false);
+  const state: string = card.state || 'open';
+  const t3Target = card.t3_target;
+  const openWorkshop = t3Target && onOpenWorkshop ? () => onOpenWorkshop(t3Target) : null;
 
-  if (state === 'answered') {
+  if (state === 'answered' || state === 'accepted') {
     return <p className="ask-op ask-settled-chip" data-state="answered">
       <Icon name="check" />
       <span>已选：{card.chosen || '已回应'}</span>
       {card.prompt && <span className="ask-widget-origin">· {card.prompt}</span>}
     </p>;
   }
+  if (state === 'submitting' || state === 'dispatching') {
+    return <p className="ask-op ask-settled-chip" data-state="submitting">
+      <span>正在提交给工坊…</span>
+      {card.prompt && <span className="ask-widget-origin">· {card.prompt}</span>}
+    </p>;
+  }
+  if (state === 'unknown') {
+    return <p className="ask-op ask-widget-settled" data-state="unknown" role="status">
+      <span>{card.delivery_detail || '投递结果待核对（请勿重复提交）'}</span>
+      {card.prompt && <span className="ask-widget-origin">· {card.prompt}</span>}
+      {t3Target && nodeId != null && <button type="button" className="ask-link" disabled={actionBusy || streaming}
+        onClick={() => { setActionBusy(true); void store.reconcileWidget(nodeKey, card.id).finally(() => setActionBusy(false)); }}>
+        {actionBusy ? '核对中…' : '重新核对状态'}
+      </button>}
+      {openWorkshop && <button type="button" className="ask-link" onClick={openWorkshop}>去工坊确认 ›</button>}
+    </p>;
+  }
   if (state === 'dismissed') {
     return <p className="ask-op ask-widget-settled" data-state="dismissed">
-      <span>已略过：{card.prompt}</span>
+      <span>{card.discussed ? '已转文字聊' : '已略过'}：{card.prompt}</span>
+      {card.discussed && card.reopenable !== false && t3Target && nodeId != null && <button type="button" className="ask-link" disabled={actionBusy || streaming}
+        onClick={() => { setActionBusy(true); void store.reopenWidget(nodeKey, card.id).finally(() => setActionBusy(false)); }}>
+        {actionBusy ? '展开中…' : '重新展开选择'}
+      </button>}
+      {openWorkshop && <button type="button" className="ask-link" onClick={openWorkshop}>去工坊 ›</button>}
+    </p>;
+  }
+
+  if (card.t3_target && awaitingServer) {
+    return <p className="ask-op ask-settled-chip" role="status">
+      <span>正在同步最新状态…</span>
+      {card.prompt && <span className="ask-widget-origin">· {card.prompt}</span>}
     </p>;
   }
 
   const disabled = streaming || nodeId == null || store.isBusy();
   const mode = card.mode || (card.questions?.length ? 'form' : 'single');
   const preferModal = mode === 'form' || card.presentation === 'modal';
+  const t3Kind = String(t3Target?.kind || '').toLowerCase();
+  const hasAllowedDecs = Array.isArray(t3Target?.allowed_decisions) && t3Target.allowed_decisions.length > 0;
+  const isT3Approval = Boolean(
+    t3Target && (
+      t3Target.is_approval
+      || hasAllowedDecs
+      || t3Kind.includes('approv')
+      || t3Kind.includes('permission')
+      || t3Kind === 'command'
+      || t3Kind === 'file_change'
+      || (t3Kind === 'plan' && Boolean(t3Target?.has_actionable_plan))
+    ),
+  );
+  const canDiscussT3 = Boolean(t3Target && !isT3Approval);
+  const startDiscuss = () => {
+    void store.dismissWidget(nodeKey, card.id, {discuss: true});
+    (document.querySelector('.ask-composer textarea, .ask-input') as HTMLTextAreaElement | null)?.focus();
+  };
 
   // 多题问卷或显式弹窗卡：内联保留干净触发条，点击以居中光学弹窗作答
   if (preferModal) {
@@ -277,8 +340,10 @@ export function WidgetCard({
           {card.help_text && <p className="ask-trigger-sub">{card.help_text}</p>}
         </div>
         <div className="ask-trigger-acts">
-          <button type="button" className="ask-pill is-ghost" disabled={disabled}
-            onClick={() => void store.dismissWidget(nodeKey, card.id)}>略过</button>
+          {!isT3Approval && <button type="button" className="ask-pill is-ghost" disabled={disabled}
+            onClick={canDiscussT3 ? startDiscuss : () => void store.dismissWidget(nodeKey, card.id)}>
+            {canDiscussT3 ? '先聊聊' : '略过'}
+          </button>}
           <button type="button" className="ask-pill is-primary" disabled={disabled}
             onClick={() => setModalOpen(true)}>打开选择框</button>
         </div>
@@ -289,7 +354,8 @@ export function WidgetCard({
         card={card}
         disabled={disabled}
         onSubmit={sub => store.submitWidget(nodeKey, card.id, sub)}
-        onDismiss={() => void store.dismissWidget(nodeKey, card.id)}
+        onDismiss={isT3Approval ? undefined : (canDiscussT3 ? startDiscuss : () => void store.dismissWidget(nodeKey, card.id))}
+        dismissLabel={canDiscussT3 ? '先聊聊' : '略过'}
       />
     </>;
   }
@@ -299,16 +365,18 @@ export function WidgetCard({
     const toggle = (val: string) => setMultiPicked(cur => (cur.includes(val) ? cur.filter(x => x !== val) : [...cur, val]));
     const customClean = customOpen ? customText.trim() : '';
     const totalSel = multiPicked.length + (customClean ? 1 : 0);
-    const minSel = Math.max(1, card.min_select || 1);
+    const minSel = card.required === false ? 0 : Math.max(1, card.min_select || 1);
     const canSend = totalSel >= minSel && !disabled;
     const submitMulti = () => {
       if (!canSend) return;
       const vals = customClean && !multiPicked.includes(customClean) ? [...multiPicked, customClean] : [...multiPicked];
-      const lbls = vals.map(v => card.options.find(o => o.value === v)?.label || v);
+      const ordinary = ordinaryChoice(card);
+      const text = visibleMultiChoice(card.options, vals, ordinary);
+      const summary = ordinary ? boundedChoiceDisplay(text, 160, `共 ${vals.length} 项，详见回答`) : text;
       setMultiPicked([]);
       setCustomText('');
       setCustomOpen(false);
-      store.submitWidget(nodeKey, card.id, {values: vals, ...(customClean ? {custom: customClean} : {}), summary: lbls.join('、')});
+      store.submitWidget(nodeKey, card.id, {values: vals, ...(customClean ? {custom: customClean} : {}), summary: summary || '选填留空'});
     };
     return <div className="ask-widget is-multi" role="group" aria-label={card.prompt}>
       <div className="ask-widget-head">
@@ -345,14 +413,17 @@ export function WidgetCard({
       </div>}
       <div className="ask-widget-foot">
         <button type="button" className="ask-pill is-primary" disabled={!canSend} onClick={submitMulti}>
-          {totalSel > 0 ? `确认提交（${totalSel} 项）` : `至少选 ${minSel} 项`}
+          {totalSel > 0 ? `确认提交（${totalSel} 项）` : (minSel === 0 ? '留空提交' : `至少选 ${minSel} 项`)}
         </button>
-        <button type="button" className="ask-pill is-ghost" disabled={disabled}
-          onClick={() => void store.dismissWidget(nodeKey, card.id)}>略过</button>
+        {!isT3Approval && <button type="button" className="ask-pill is-ghost" disabled={disabled}
+          onClick={canDiscussT3 ? startDiscuss : () => void store.dismissWidget(nodeKey, card.id)}>
+          {canDiscussT3 ? '先聊聊' : '略过'}
+        </button>}
       </div>
       <ChoiceModal open={modalOpen} onClose={() => setModalOpen(false)} card={card} disabled={disabled}
         onSubmit={sub => store.submitWidget(nodeKey, card.id, sub)}
-        onDismiss={() => void store.dismissWidget(nodeKey, card.id)} />
+        onDismiss={isT3Approval ? undefined : (canDiscussT3 ? startDiscuss : () => void store.dismissWidget(nodeKey, card.id))}
+        dismissLabel={canDiscussT3 ? '先聊聊' : '略过'} />
     </div>;
   }
 
@@ -369,13 +440,18 @@ export function WidgetCard({
     <div className="ask-widget-opts">
       {card.options.map((opt, idx) => <button key={`${opt.value}-${idx}`} type="button"
         className={`ask-widget-opt${opt.style === 'primary' || opt.recommended ? ' is-primary' : opt.style === 'danger' ? ' is-danger' : ''}`}
-        disabled={disabled} onClick={() => store.submitWidget(nodeKey, card.id, {value: opt.value, label: opt.label, summary: opt.label})}>
+        disabled={disabled} onClick={() => store.submitWidget(nodeKey, card.id, {value: opt.value, label: opt.label,
+          summary: visibleMultiChoice([opt], [opt.value], ordinaryChoice(card))})}>
         <span className="ask-widget-lbl">{opt.label}</span>
         {opt.recommended && <span className="ask-widget-rec">推荐</span>}
         {opt.description && <span className="ask-widget-desc">· {opt.description}</span>}
       </button>)}
       {card.allow_custom !== false && !customOpen && <button type="button" className="ask-widget-opt is-custom-toggle" disabled={disabled}
         onClick={() => setCustomOpen(true)}>自己写一句…</button>}
+      {card.required === false && <button type="button" className="ask-widget-opt is-custom-toggle" disabled={disabled}
+        onClick={() => store.submitWidget(nodeKey, card.id, {value: '', summary: '选填留空'})}>留空提交</button>}
+      {canDiscussT3 && <button type="button" className="ask-widget-opt is-custom-toggle" disabled={disabled}
+        onClick={startDiscuss}>先聊聊</button>}
     </div>
     {customOpen && <div className="ask-widget-custom">
       <input type="text" className="ask-widget-input" autoFocus maxLength={240} value={customText} placeholder="写下你的想法，回车发出"
@@ -415,6 +491,15 @@ export function SecretModal({
   const [vaultPicked, setVaultPicked] = useState('');
   const [vaultLoading, setVaultLoading] = useState(false);
 
+  const [vaultError, setVaultError] = useState('');
+  const loadVault = () => {
+    setVaultLoading(true);
+    setVaultError('');
+    chatApi.vaultList()
+      .then(r => { setVaultItems(r.items || []); if (r.items?.[0]) setVaultPicked(r.items[0].name); })
+      .catch(err => { setVaultItems([]); setVaultError(err?.message || '保险箱目录暂时读不到'); })
+      .finally(() => setVaultLoading(false));
+  };
   useEffect(() => {
     if (!open) return;
     setTab('new');
@@ -426,13 +511,8 @@ export function SecretModal({
     setMultiline(Boolean(requestCard?.multiline));
     setSaveToVault(Boolean(requestCard?.default_save));
     setVaultPicked('');
-    if (!requestCard) {
-      setVaultLoading(true);
-      chatApi.vaultList()
-        .then(r => { setVaultItems(r.items || []); if (r.items?.[0]) setVaultPicked(r.items[0].name); })
-        .catch(() => setVaultItems([]))
-        .finally(() => setVaultLoading(false));
-    }
+    setVaultError('');
+    if (!requestCard) loadVault();
   }, [open, requestCard]);
 
   const canSendNew = Boolean(val.trim()) && !disabled;
@@ -516,7 +596,12 @@ export function SecretModal({
     {!isPrompted && tab === 'vault' ? (
       <div className="ask-vault-pick">
         {vaultLoading && <p className="ask-modal-muted">正在读取保险箱目录…</p>}
-        {!vaultLoading && !vaultItems.length && <p className="ask-modal-muted">保险箱还是空的。切换到「输入新内容」并勾选存入保险箱即可保存。</p>}
+        {!vaultLoading && vaultError && <p className="ask-modal-muted" role="alert">
+          {vaultError}
+          {' '}
+          <button type="button" className="ask-link" onClick={loadVault}>重试</button>
+        </p>}
+        {!vaultLoading && !vaultError && !vaultItems.length && <p className="ask-modal-muted">保险箱还是空的。切换到「输入新内容」并勾选存入保险箱即可保存。</p>}
         {vaultItems.length > 0 && <div className="ask-choice-grid" role="radiogroup" aria-label="选择已存密钥">
           {vaultItems.map(item => {
             const on = vaultPicked === item.name;
@@ -531,7 +616,7 @@ export function SecretModal({
           })}
         </div>}
         <label className="ask-modal-field">
-          <span className="ask-modal-lbl">给助手附带一句话（可选，会进对话）</span>
+          <span className="ask-modal-lbl">给小夏附带一句话（可选，会进对话）</span>
           <input type="text" className="ask-modal-input" maxLength={300} value={note}
             placeholder="例如：用这个帮我登录配置一下" onChange={e => setNote(e.target.value)} />
         </label>
@@ -604,7 +689,7 @@ export function SecretModal({
           <input type="checkbox" checked={saveToVault} onChange={e => setSaveToVault(e.target.checked)} />
           <span>
             <strong>顺便加密存入箱庭保险箱以便复用</strong>
-            <small>不勾选时仅本轮直传助手使用，回合结束立即覆写销毁</small>
+            <small>不勾选时仅本轮直传小夏使用，回合结束立即覆写销毁</small>
           </span>
         </label>}
       </div>
@@ -708,9 +793,9 @@ function ApprovalModal({
   open: boolean;
   onClose: () => void;
   itemId: number;
-  preview: {title: string; kind?: string; did?: string; why?: string; due?: string | null; options?: OpItem['options']};
+  preview: {title: string; kind?: string; did?: string; why?: string; due?: string | null; high_risk?: boolean; high_impact_reason?: string; can_allow_24h?: boolean; options?: OpItem['options']};
   toast: Toast;
-  onDecided: (label: string) => void;
+  onDecided: (label: string, state: string) => void;
 }) {
   const [detail, setDetail] = useState<ButlerItemDetail | null>(null);
   const [loading, setLoading] = useState(false);
@@ -725,10 +810,13 @@ function ApprovalModal({
     setReplyText('');
     setInviteCode('');
     setLoading(true);
+    let live = true;
+    setDetail(null);
     chatApi.getButlerItem(itemId)
-      .then(r => setDetail(r.item))
-      .catch(e => setErr(e?.message || '详情没取到，请稍后重试'))
-      .finally(() => setLoading(false));
+      .then(r => { if (live) setDetail(currentDecision(r.item, itemId)); })
+      .catch(e => { if (live) setErr(e?.message || '详情没取到，请稍后重试'); })
+      .finally(() => { if (live) setLoading(false); });
+    return () => { live = false; };
   }, [open, itemId]);
 
   const title = detail?.title || preview.title;
@@ -736,33 +824,41 @@ function ApprovalModal({
   const did = detail?.did || preview.did || '';
   const why = detail?.why || preview.why || '';
   const due = detail?.due ?? preview.due ?? null;
-  const options = (detail?.options?.length ? detail.options : preview.options) || [
-    {label: '同意执行', does: 'accept', recommended: true},
-    {label: '不用', does: 'reject'},
-  ];
-  const isInquire = detail?.action?.type === 'inquire';
+  const highRisk = Boolean(detail?.high_risk ?? preview.high_risk);
+  const highImpactReason = detail?.high_impact_reason || preview.high_impact_reason || '';
+  const canAllow24h = !highRisk && (detail?.can_allow_24h ?? preview.can_allow_24h ?? true);
+  const ready = !loading && detail?.status === 'open';
+  const isInquire = ready && detail?.action?.type === 'inquire';
+  const options = detail?.options || [];
+  const hasAcceptOpt = options.some(o => o.does === 'accept');
+  const close = () => {
+    if (inviteCode) onDecided('', 'accepted');
+    else if (detail && detail.status !== 'open') onDecided(savedInquiryAnswer(detail), decisionState(detail));
+    onClose();
+  };
 
-  const runAction = async (opt: NonNullable<OpItem['options']>[number]) => {
-    if (busy) return;
+  const runAction = async (opt: NonNullable<OpItem['options']>[number], extra?: {allow_24h?: boolean}) => {
+    if (busy || !ready) return;
     setBusy(true);
     setErr('');
     try {
-      if (opt.does === 'answer' || isInquire) {
-        await chatApi.replyButlerItem(itemId, opt.label);
-        toast(`已回复：${opt.label}`);
-        onDecided(opt.label);
-        onClose();
-        return;
-      }
-      const res = await chatApi.decideButlerItem(itemId, {decision: opt.does});
-      if (res.invite_code) {
+      const res = opt.does === 'answer'
+        ? await chatApi.replyButlerItem(itemId, opt.label, detail?.revision)
+        : await chatApi.decideButlerItem(itemId, {decision: opt.does, ...(extra?.allow_24h ? {allow_24h: true} : {})});
+      const {state, result, text} = decisionReceipt(res, itemId, opt.label);
+      if ('invite_code' in res && typeof res.invite_code === 'string' && res.invite_code) {
         setInviteCode(res.invite_code);
         toast('已生成邀请码');
-        onDecided(opt.label);
         return;
       }
-      toast(`已定：${opt.label}`);
-      onDecided(opt.label);
+      const resumed = 'resumed_task_threads' in res && Array.isArray(res.resumed_task_threads) && res.resumed_task_threads.length > 0;
+      const granted = 'grant_created' in res && Boolean(res.grant_created);
+      const finalToast = granted
+        ? (resumed ? '已批准（24h 内同类低危放行），任务已继续推进' : '已批准，并记住 24 小时同类低危放行')
+        : (resumed ? `${text}，任务次对话已自动继续推进` : text);
+      toast(finalToast, state === 'failed' ? 'error' : 'info');
+      window.dispatchEvent(new CustomEvent('hk-tasks-changed'));
+      onDecided(result, state);
       onClose();
     } catch (e: any) {
       setErr(e?.message || '没办成，可以再试一次');
@@ -773,44 +869,43 @@ function ApprovalModal({
 
   const runFreeReply = async () => {
     const t = replyText.trim();
-    if (!t || busy) return;
-    setBusy(true);
-    setErr('');
-    try {
-      await chatApi.replyButlerItem(itemId, t);
-      toast('已把你的决定告诉助手');
-      onDecided(t);
-      onClose();
-    } catch (e: any) {
-      setErr(e?.message || '没发出去');
-    } finally {
-      setBusy(false);
-    }
+    if (t && isInquire) await runAction({does: 'answer', label: t});
   };
 
   const kicker = [kind, due ? `截止 ${due}` : ''].filter(Boolean).join(' · ');
 
   return <InteractDialog
     open={open}
-    onClose={onClose}
+    onClose={close}
     title={title}
     kicker={kicker || '等你拍板'}
     icon="shield"
-    footer={!inviteCode ? <div className="ask-modal-acts">
+    footer={inviteCode || !ready ? <div className="ask-modal-acts">
+      <button type="button" className="ask-pill" onClick={close}>{inviteCode ? '记好了，关闭' : '关闭'}</button>
+    </div> : <div className="ask-modal-acts">
       <button type="button" className="ask-pill is-ghost" disabled={busy}
         onClick={() => void runAction({label: '以后再说', does: 'later'})}>以后再说</button>
       <span className="ask-grow" />
-      <button type="button" className="ask-pill" disabled={busy} onClick={onClose}>先不定</button>
-      {options.map((opt, i) => <button
+      {options.filter(o => o.does === 'reject').map((opt, i) => <button
+        key={`rej-${opt.label}-${i}`}
+        type="button"
+        disabled={busy}
+        className="ask-pill is-danger"
+        onClick={() => void runAction(opt)}
+      >{opt.label}</button>)}
+      {canAllow24h && !isInquire && hasAcceptOpt && <button
+        type="button"
+        disabled={busy}
+        className="ask-pill is-24h"
+        onClick={() => void runAction({label: '24 小时同类放行', does: 'accept'}, {allow_24h: true})}
+      >24h 同类放行</button>}
+      {options.filter(o => o.does !== 'reject').map((opt, i) => <button
         key={`${opt.does}-${opt.label}-${i}`}
         type="button"
         disabled={busy}
-        className={`ask-pill${opt.recommended ? ' is-primary' : opt.does === 'reject' ? ' is-danger' : ''}`}
+        className={`ask-pill${opt.recommended ? ' is-primary' : ''}`}
         onClick={() => void runAction(opt)}
-      >{opt.label}</button>)}
-    </div> : <div className="ask-modal-acts">
-      <span className="ask-grow" />
-      <button type="button" className="ask-pill is-primary" onClick={onClose}>记好了，关闭</button>
+      >{opt.does === 'accept' && canAllow24h && !isInquire ? '单次允许' : opt.label}</button>)}
     </div>}
   >
     {inviteCode ? <div className="ask-invite-box">
@@ -820,7 +915,12 @@ function ApprovalModal({
         <button type="button" className="ask-pill" onClick={() => { void navigator.clipboard?.writeText(inviteCode); toast('已复制邀请码'); }}>复制</button>
       </div>
     </div> : <>
-      {loading && !did && !why && <p className="ask-modal-muted">正在加载依据…</p>}
+      {highRisk && ready && <div className="ask-appr-floor" role="note">
+        <strong>高危硬底线</strong>
+        <span>{highImpactReason ? `${highImpactReason}；` : ''}必须本人单次确认，不支持 24 小时自动放行。</span>
+      </div>}
+      {loading && <p className="ask-modal-muted">正在加载依据…</p>}
+      {detail && !ready && <p role="status">{decisionLabel(decisionState(detail))}：{savedInquiryAnswer(detail) || detail.title}</p>}
       {did && <div className="ask-appr-block"><span className="ask-appr-k">她已经核对过</span><p>{did}</p></div>}
       {why && <div className="ask-appr-block"><span className="ask-appr-k">为什么问你</span><p>{why}</p></div>}
       {detail?.evidence && detail.evidence.length > 0 && <details className="ask-appr-ev">
@@ -844,15 +944,15 @@ export function ApprovalStrip({
   nodeKey, item, store, toast,
 }: {
   nodeKey: string;
-  item: {id: number; title: string; kind?: string; did?: string; why?: string; due?: string | null; high_risk?: boolean; options?: OpItem['options']; state?: string; result?: string};
+  item: {id: number; title: string; kind?: string; did?: string; why?: string; due?: string | null; high_risk?: boolean; high_impact_reason?: string; can_allow_24h?: boolean; options?: OpItem['options']; state?: string; result?: string};
   store: AskStore;
   toast: Toast;
 }) {
   const [open, setOpen] = useState(false);
   if (item.state && item.state !== 'open' && item.state !== 'ask') {
     return <p className="ask-op ask-settled-chip">
-      <Icon name="check" />
-      <span>已拍板：{item.title}{item.result ? `（${item.result}）` : ''}</span>
+      {['accepted', 'answered'].includes(item.state) && <Icon name="check" />}
+      <span>{decisionLabel(item.state)}：{item.title}{item.result ? `（${item.result}）` : ''}</span>
     </p>;
   }
   return <>
@@ -870,17 +970,38 @@ export function ApprovalStrip({
         <button type="button" className="ask-pill is-primary" onClick={() => setOpen(true)}>查看并拍板</button>
       </div>
     </div>
-    <ApprovalModal
+    {open && <ApprovalModal
       open={open}
       onClose={() => setOpen(false)}
       itemId={item.id}
       preview={item}
       toast={toast}
-      onDecided={lbl => store.markItemDecided(nodeKey, item.id, lbl)}
-    />
+      onDecided={(lbl, state) => store.markItemDecided(nodeKey, item.id, lbl, state)}
+    />}
   </>;
 }
 
+export function PlaceMapCard({card, toast}: {card: PlaceMapPart; toast: Toast}) {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const toastRef = useRef(toast);
+  toastRef.current = toast;
+  const sig = JSON.stringify(card);
+  useEffect(() => {
+    const box = hostRef.current;
+    if (!box) return;
+    const mounted = createPlaceMapCard(card, { toast: (m: string, k?: string) => toastRef.current(m, k) });
+    if (!mounted) return;
+    box.replaceChildren(mounted.root);
+    return () => {
+      mounted.destroy();
+      box.replaceChildren();
+    };
+  }, [sig]); // eslint-disable-line react-hooks/exhaustive-deps
+  return <div ref={hostRef} className="ask-place-map-host" />;
+}
+
+export const isPlaceMapCard = (p: {type: string; [k: string]: unknown}): p is PlaceMapPart =>
+  p.type === 'place_map' && typeof p.id === 'string' && Array.isArray(p.places) && p.places.length > 0;
 export const isApprovalCard = (p: {type: string; [k: string]: unknown}): p is ApprovalPart =>
   p.type === 'approval' && typeof p.item_id === 'number';
 export const isSuggestionsCard = (p: {type: string; [k: string]: unknown}): p is SuggestionsPart =>

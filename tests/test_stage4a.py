@@ -48,7 +48,7 @@ async def test_health_deep_reports_stale_loops(pool, clean, settings, monkeypatc
         assert set(r.json()["stale"]) >= {"schedule", "follow", "sense_sync"}
         assert "backup" in r.json()["waiting"]   # 一天一次的，等一小时还不算停
         async with pool.acquire() as c:
-            for name in ("schedule", "follow", "router", "nenrin_feed", "sense_sync"):
+            for name in r.json()["stale"]:
                 await db.heartbeat(c, name)
         r = tc.get("/health/deep")
         assert r.status_code == 200 and r.json()["ok"] and r.json()["stale"] == []

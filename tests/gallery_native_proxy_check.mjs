@@ -77,6 +77,12 @@ assert.deepEqual(seen.picked, ['/static/nijika/x.webp']);
 assert.deepEqual(seen.remembered, ['/static/nijika/x.webp']);
 assert.deepEqual(seen.notes, ['已用作背景']);
 
+// 切走这一页：conceal 通知外壳收起并停止上报所在页面
+proxy.conceal();
+assert.deepEqual(sent[sent.length - 1], { gallery: { action: 'close' } });
+win.__hkGalleryNative({ type: 'state', label: '看图', state: {} });
+assert.equal(seen.presence.length, 2);
+
 // 离开这一页：叫外壳收起；之后的状态不再上报所在页面
 proxy.destroy();
 assert.deepEqual(sent[sent.length - 1], { gallery: { action: 'close' } });

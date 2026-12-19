@@ -17,6 +17,7 @@ export function connectSpaceSession(surface, controller, post, onChange = () => 
   let enabled = readEnabled();
   let busy = false;
   let disposed = false;
+  let cinemaPending = false;
   const handled = new Set();
   const receipts = new Map();
 
@@ -28,10 +29,12 @@ export function connectSpaceSession(surface, controller, post, onChange = () => 
         await post(`/api/space/sessions/${id}/commands/${cid}`, receipt);
         receipts.delete(cid);
       }
+      if (surface === 'cinema' && disposed) return;
       const response = await post(`/api/space/sessions/${id}`, {
         surface, state: controller.snapshot(), enabled,
       });
       for (const c of response.commands || []) {
+        if (surface === 'cinema' && disposed) return; // 旧会话不能驱动重新打开的播放器
         if (handled.has(c.id)) continue;
         handled.add(c.id);
         let result;
@@ -54,7 +57,7 @@ export function connectSpaceSession(surface, controller, post, onChange = () => 
             detail: { surface, action: c.action, state: result.state },
           }));
         } else if (wasDisabled) {
-          // 关了动手时别静默吞指令（）
+          // 关了动手时别静默吞指令（ref）
           window.dispatchEvent(new CustomEvent('hk-space-nijika-control', {
             detail: { surface, action: c.action, blocked: true, state: {} },
           }));
@@ -67,16 +70,23 @@ export function connectSpaceSession(surface, controller, post, onChange = () => 
   const FAST = 1500; const IDLE = 6000; const HIDDEN = 12000;
   let boostUntil = 0; let timer = null;
   const nextDelay = () => (document.hidden ? HIDDEN : (Date.now() < boostUntil ? FAST : IDLE));
-  const loop = async () => { await tick(); if (!disposed) timer = setTimeout(loop, nextDelay()); };
+  const loop = async () => {
+    await tick();
+    if (disposed) return;
+    if (cinemaPending) { cinemaPending = false; void loop(); }
+    else timer = setTimeout(loop, nextDelay());
+  };
   const kick = (ms = 0) => {
     if (disposed) return;
     if (ms > 0) boostUntil = Math.max(boostUntil, Date.now() + ms);
+    // 在途时暂停、换集、关闭只需补最新一帧，不能等下一次空闲心跳。
+    if (surface === 'cinema' && busy) { cinemaPending = true; return; }
     clearTimeout(timer);
     loop();
   };
   const onRun = (e) => { boostUntil = e.detail?.running ? Infinity : Date.now() + 10000; kick(); };
   const onVisible = () => { if (!document.hidden) kick(); };
-  // 操纵未命中刚切到本页：立刻心跳，把短时寄存取走（）
+  // 操纵未命中刚切到本页：立刻心跳，把短时寄存取走（ref）
   const onMissKick = (e) => {
     if (e?.detail?.surface && e.detail.surface !== surface) return;
     kick(10000);
@@ -108,7 +118,15 @@ export function connectSpaceSession(surface, controller, post, onChange = () => 
     toggle() { return setEnabled(!enabled); },
     kick,
     dispose() {
+      if (disposed) return;
       disposed = true;
+      if (cinemaPending) {
+        // conceal 已关闭页面播放器。此刻冻结旧会话的关闭态，不等旧请求回来再读共用播放器。
+        const state = controller.snapshot();
+        if (!state.playing) {
+          void post(`/api/space/sessions/${id}`, { surface, state, enabled: false }).catch(() => {});
+        }
+      }
       clearTimeout(timer);
       window.removeEventListener('hk-agent-run', onRun);
       document.removeEventListener('visibilitychange', onVisible);

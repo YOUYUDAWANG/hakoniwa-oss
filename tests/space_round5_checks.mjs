@@ -11,26 +11,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { createRequire } from 'node:module';
+import { launchChromium } from './_playwright_helper.mjs';
 import { fileURLToPath } from 'node:url';
 
-const require = createRequire(import.meta.url);
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const STATIC = path.join(ROOT, 'hakoniwa', 'static');
-
-function loadChromium() {
-  const tries = ['playwright-core', 'playwright'];
-  const cache = path.join(process.env.HOME || '', '.bun/install/cache');
-  if (fs.existsSync(cache)) {
-    for (const d of fs.readdirSync(cache).filter((x) => /^playwright(-core)?@/.test(x)).sort().reverse()) {
-      tries.push(path.join(cache, d));
-    }
-  }
-  for (const t of tries) {
-    try { return require(t).chromium; } catch { /* next */ }
-  }
-  throw new Error('找不到 playwright-core');
-}
 
 const HTML = `<!doctype html>
 <meta charset="utf-8">
@@ -69,7 +55,7 @@ const TYPES = {
 };
 
 const song = {
-  id: 's1', title: '青春コンプレックス', artist: '示例乐队', album: '青春コンプレックス',
+  id: 's1', title: '青春コンプレックス', artist: '結束バンド', album: '青春コンプレックス',
   duration: 210, starred: false, by: 'user',
 };
 
@@ -101,8 +87,8 @@ const API = {
   '/api/subscriptions': [],
   '/api/music': {
     now: song, queue: [song], recent: [song], liked: [song],
-    albums: [{ id: 'a1', name: '青春コンプレックス', artist: '示例乐队', song_count: 1 }],
-    playlists: [], artists: [{ id: 'ar1', name: '示例乐队', song_count: 1 }],
+    albums: [{ id: 'a1', name: '青春コンプレックス', artist: '結束バンド', song_count: 1 }],
+    playlists: [], artists: [{ id: 'ar1', name: '結束バンド', song_count: 1 }],
     brought: [], status: { ok: true },
   },
   '/api/music/autocontinue': { on: false },
@@ -206,8 +192,7 @@ const server = http.createServer((req, res) => {
 
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const port = server.address().port;
-const chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-const browser = await loadChromium().launch({ executablePath: fs.existsSync(chrome) ? chrome : undefined, headless: true });
+const browser = await launchChromium();
 const fails = [];
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 async function boot(page, hash) {
@@ -250,12 +235,16 @@ try {
   await wait(300);
   const layer = () => phone.evaluate(() => ({
     viewer: !document.querySelector('.sp-gal-viewer')?.hidden,
-    info: !document.querySelector('.sp-gal-viewer .gx-info')?.hidden,
+    info: document.querySelector('.sp-gal-viewer')?.classList.contains('is-info') ||
+      document.querySelector('.sp-gal-viewer')?.scrollTop > 48,
   }));
   const withInfo = await layer();
   if (!withInfo.info) fails.push('看大图点「信息」没打开（夹具问题）');
   await phone.keyboard.press('Escape');
-  await wait(400);
+  await phone.waitForFunction(() => {
+    const viewer = document.querySelector('.sp-gal-viewer');
+    return viewer && viewer.scrollTop <= 48 && !viewer.classList.contains('is-info');
+  }, null, {timeout:3000});
   const afterInfoEsc = await layer();
   if (afterInfoEsc.info || !afterInfoEsc.viewer) fails.push(`看大图开着信息按 Esc 没有只收信息：${JSON.stringify(afterInfoEsc)}`);
   await phone.keyboard.press('Escape');

@@ -44,7 +44,7 @@ async def test_webdav_round_trip(pool, clean, settings, wired):  # noqa: F811
         assert tc.request("PROPFIND", d + "/%E8%AE%B0%E5%BD%95/", headers=ok).status_code == 404
         assert tc.request("MKCOL", d + "/%E8%AE%B0%E5%BD%95/", headers=ok).status_code == 201
         assert tc.request("MKCOL", d + "/%E8%AE%B0%E5%BD%95/", headers=ok).status_code == 405                      # 已经有了
-        body = "# 2026-11-11\n示例联系人：下周把合同发你".encode()
+        body = "# 2026-11-11\n华哥：下周把合同发你".encode()
         tmp, final = d + "/%E8%AE%B0%E5%BD%95/2026/11/11/.day.md.tmp", d + "/%E8%AE%B0%E5%BD%95/2026/11/11/day.md"
         assert tc.put(tmp, content=body, headers=ok).status_code == 201             # 上层目录没建过也能直接放
         assert tc.put(tmp, content=body, headers=ok).status_code == 204

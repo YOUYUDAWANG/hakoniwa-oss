@@ -110,6 +110,7 @@
 .toast-pop .toast-act::after { content: ""; position: absolute; inset: -6px; }
 .toast-pop.error .ico { color: var(--ribbon); }
 body.is-os-mode .toast-pop { inset-block-start: 40px; }   /* 让开桌面形态的菜单栏 */
+body.is-space-mode .toast-pop { inset-block-start: calc(env(safe-area-inset-top, 0px) + 56px); }   /* 让开新空间顶栏图标与左上角歌名条 */
 @keyframes ui-drop-in { from { opacity: 0; transform: translateY(-8px) scale(0.96); } }
 @media (prefers-reduced-motion: reduce) {
   .toast-pop:popover-open, .toast-pop[data-open="true"] { animation: ui-fade-in var(--dur-2) linear; }
@@ -195,6 +196,16 @@ dialog.ui-sheet {
   .ui-sheet-acts .btn { flex: 1; }
 }
 @keyframes ui-sheet-up { from { transform: translateY(100%); } }
+html[data-hk-kb-open="1"] dialog.ui-alert {
+  max-block-size: calc(var(--hk-vv-height, 100dvh) - 24px);
+  margin-block-start: calc(var(--hk-vv-top, 0px) + max(12px, (var(--hk-vv-height, 100dvh) - 220px) / 2));
+  margin-block-end: auto;
+}
+html[data-hk-kb-open="1"] dialog.ui-sheet {
+  max-block-size: calc(var(--hk-vv-height, 100dvh) - 16px);
+  margin-block-end: var(--hk-kb-inset, 0px);
+  padding-block-end: env(safe-area-inset-bottom, 0px);
+}
 @media (prefers-reduced-motion: reduce) {
   dialog.ui-alert[open], dialog.ui-sheet[open] { animation: ui-fade-in var(--dur-2) linear; }
 }
@@ -408,7 +419,7 @@ details.ui-disclosure[open] > summary::after { transform: rotate(90deg); }
 .chat-stop-summary { display: grid; justify-items: start; gap: var(--space-1); }
 .chat-stop-summary .meta { margin: 0; }
 
-/* ---------- 助手的一句话和选项（2026-11-10，static/views/nijika-offer.js）----------
+/* ---------- 虹夏的一句话和选项（2026-11-10，static/views/nijika-offer.js）----------
    颜色跟着所在的地方走（currentColor）：印在壁纸上是白字，放进窗口里是正文色。 */
 .nj-offer { display: flex; flex-direction: column; gap: var(--space-2); }
 .nj-offer[hidden], .nj-offer-options[hidden] { display: none; }
@@ -427,7 +438,7 @@ details.ui-disclosure[open] > summary::after { transform: rotate(90deg); }
 .nj-offer-mute:hover, .nj-offer-chat:hover { opacity: 1; }
 .nj-offer-mute:focus-visible, .nj-offer-chat:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; border-radius: var(--r-badge); }
 
-/* ---------- 定事卡：助手带着结果请你定一件事（views/say-card.js，设计稿 docs/plans/say-things-20261110.md）----------
+/* ---------- 定事卡：虹夏带着结果请你定一件事（views/say-card.js，设计稿 docs/plans/say-things-20261110.md）----------
    从上到下：来源和缓急 → 一句结论 → 她做了什么 → 可展开的逐条依据 → 最多三个写明结果的选项 → 下面一行别的动作。
    全页只有最上面那张卡的推荐项用主要按钮（.btn），其余都是次要按钮（.btn.quiet）；别的动作是文字链接（.say-link）。 */
 .say-board { display: grid; align-content: start; gap: var(--space-4); padding: var(--space-4); background: var(--bg); color: var(--label); font-family: var(--font-sans); font-size: var(--text-body); line-height: var(--leading-body); text-align: start; }

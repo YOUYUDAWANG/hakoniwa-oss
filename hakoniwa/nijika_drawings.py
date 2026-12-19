@@ -1,6 +1,6 @@
-"""助手自己画图（2026-11-15）。
+"""虹夏自己画图（2026-11-15）。
 
-设计说明：「我原本是想要为了实现我的愿景 尽可能给她权限」，看过方案后答「接成工具」。
+设计约定：「我原本是想要为了实现我的愿景 尽可能给她权限」，看过方案后答「接成工具」。
 以下是 agent 定的做法，可以改：
 - 走箱庭已经存着的模型网关和钥匙（设置里的生图模型），钥匙只在服务端，她拿不到，也不会进她派出去的手里。
 - 画好先存进 nijika_drawings，不直接换壁纸；想挂时用 mount 挂，挂法和 generate_wallpaper 一样（上一张可以回退）。
@@ -9,7 +9,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
+import logging
 from typing import Any
 
 import asyncpg
@@ -18,9 +20,12 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import atelier, blobstore, space_wallpaper, viewer
+from . import atelier, blobstore, gallery_runtime_adapter, space_wallpaper, viewer
 from .auth import NIJIKA_SCOPE_HINT, Principal, can_nijika
 from .seal import Sealer
+
+log = logging.getLogger("hakoniwa.nijika_drawings")
+_BG_MIRROR_TASKS: set[asyncio.Task[Any]] = set()
 
 DAILY_LIMIT = 200
 DEFAULT_SIZE = "1536x1024"
@@ -58,9 +63,11 @@ async def drawn_today(conn: asyncpg.Connection) -> int:
 
 
 def _row_out(row: Any, sealer: Sealer) -> dict[str, Any]:
+    url = image_url(row["id"])
     return {
         "id": int(row["id"]),
-        "url": image_url(row["id"]),
+        "url": url,
+        "markdown": f"![图片]({url})",
         "prompt": sealer.open(row["prompt"]) if row["prompt"] else "",
         "note": sealer.open(row["note"]) if row["note"] else "",
         "model": row["model"] or "",
@@ -69,7 +76,34 @@ def _row_out(row: Any, sealer: Sealer) -> dict[str, Any]:
         "bytes": int(row["nbytes"] or 0),
         "created_at": row["created_at"].isoformat(),
         "mounted_at": row["mounted_at"].isoformat() if row["mounted_at"] else None,
+        "atelier_image_id": int(row["atelier_image_id"]) if row.get("atelier_image_id") else None,
     }
+
+
+async def _mirror_drawing_bg(
+    st: Any,
+    *,
+    drawing_id: int,
+    raw: bytes,
+    mime: str,
+    title: str,
+    who: str,
+) -> None:
+    """异步镜像画作到谷歌相册（经 gallery_runtime_adapter 双模调用），不阻塞对话热路径。"""
+    try:
+        await gallery_runtime_adapter.mirror_drawing(
+            None,
+            st,
+            drawing_id=drawing_id,
+            raw=raw,
+            mime=mime,
+            title=title,
+            who=who,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001
+        log.debug("background gphotos mirror_drawing failed drawing_id=%s", drawing_id, exc_info=True)
 
 
 async def draw(
@@ -114,6 +148,7 @@ async def draw(
         return {"ok": False, "error": space_wallpaper._redact(str(exc), cfg.api_key)}
     blob_dir = getattr(getattr(st, "settings", None), "blob_dir", None)
     bkey = await blobstore.put_async(raw, "nijika_drawings", sealer=st.sealer, blob_dir=blob_dir)
+    has_gphotos = False
     async with st.pool.acquire() as conn:
         row = await conn.fetchrow(
             """INSERT INTO nijika_drawings (prompt, note, model, size, content_type, image, blob_key, nbytes, created_by)
@@ -129,9 +164,10 @@ async def draw(
             len(raw),
             actor[:200],
         )
+        has_gphotos = await gallery_runtime_adapter.is_gphotos_connected(conn, st=st)
     out = _row_out(row, st.sealer)
     out.update({"ok": True, "today": used + 1, "daily_limit": DAILY_LIMIT})
-    # 2026-11-16 画桌阶段 3：她画的也并进画桌（用户四项里定的「助手的画并进画桌」，）。并不进去不影响这次画画的结果。
+    # 2026-11-16 画桌阶段 3：她画的也并进画桌（用户四项里定的「虹夏的画并进画桌」，ref）。并不进去不影响这次画画的结果。
     try:
         async with st.pool.acquire() as conn:
             linked = await atelier.link_drawing(conn, st.sealer, int(row["id"]))
@@ -139,29 +175,25 @@ async def draw(
             out["atelier_image_id"] = linked
     except Exception:  # noqa: BLE001
         pass
-    # 连了谷歌相册就镜像一份；失败不影响画画结果（2026-11-16 存图到 Photos）。
-    try:
-        from . import gphotos
-        import httpx
-        transport = getattr(st, "google_transport", None)
-        async with httpx.AsyncClient(timeout=60.0, transport=transport) as http, st.pool.acquire() as conn:
-            mirrored = await gphotos.mirror_drawing(
-                conn, st.sealer, http,
-                drawing_id=int(row["id"]), raw=raw, mime=mime,
-                title=text[:120], who=actor,
+    # 连了谷歌相册就在后台异步镜像一份；失败不影响画画结果，不再把 3MB 上传阻塞在对话回合里。
+    if has_gphotos:
+        try:
+            task = asyncio.create_task(
+                _mirror_drawing_bg(
+                    st, drawing_id=int(row["id"]), raw=raw, mime=mime, title=text[:120], who=actor,
+                )
             )
-        if mirrored:
-            out["gallery_media_id"] = mirrored.get("id")
-            out["gallery_url"] = mirrored.get("url")
-    except Exception:  # noqa: BLE001
-        pass
+            _BG_MIRROR_TASKS.add(task)
+            task.add_done_callback(_BG_MIRROR_TASKS.discard)
+        except RuntimeError:
+            pass
     return out
 
 
 async def recent(conn: asyncpg.Connection, sealer: Sealer, limit: int = 12) -> dict[str, Any]:
     n = max(1, min(int(limit or 12), LIST_MAX))
     rows = await conn.fetch(
-        """SELECT id, prompt, note, model, size, content_type,
+        """SELECT id, prompt, note, model, size, content_type, atelier_image_id,
                   COALESCE(NULLIF(nbytes, 0), octet_length(image), 0) AS nbytes, created_at, mounted_at
              FROM nijika_drawings ORDER BY id DESC LIMIT $1""",
         n,
@@ -209,6 +241,48 @@ async def mount(conn: asyncpg.Connection, sealer: Sealer, *, drawing_id: int = 0
     await conn.execute("UPDATE nijika_drawings SET mounted_at = now() WHERE id = $1", row["id"])
     hung.update({"drawing_id": int(row["id"]), "drawing_url": image_url(row["id"])})
     return hung
+
+
+async def delete_drawing(conn: asyncpg.Connection, drawing_id: int, *, state: Any = None) -> dict[str, Any]:
+    """永久删除一张虹夏画作；若已并入画桌则联动彻底删除画桌成图及谷歌相册「箱庭」专辑项。"""
+    did = int(drawing_id)
+    row = await conn.fetchrow("SELECT id, blob_key, atelier_image_id FROM nijika_drawings WHERE id = $1", did)
+    if row is None:
+        return {"ok": False, "error": "没有这张画"}
+    if row["atelier_image_id"]:
+        try:
+            out = await atelier.delete_result_image(conn, int(row["atelier_image_id"]), state=state)
+            return {**out, "drawing_id": did}
+        except atelier.AtelierError as exc:
+            return {"ok": False, "error": str(exc)}
+    bkey = str(row["blob_key"] or "")
+    async with conn.transaction():
+        await gallery_runtime_adapter.clear_trash_entry(conn, kind="draw", local_key=str(did), st=state)
+        await conn.execute("DELETE FROM nijika_drawings WHERE id = $1", did)
+    if bkey:
+        blob_dir = getattr(getattr(state, "settings", None), "blob_dir", None)
+        try:
+            still_used = await conn.fetchval("SELECT 1 FROM nijika_drawings WHERE blob_key = $1 LIMIT 1", bkey)
+            if not still_used:
+                p = blobstore.blob_path(bkey, "nijika_drawings", blob_dir=blob_dir)
+                if p.exists():
+                    p.unlink(missing_ok=True)
+        except OSError:
+            log.debug("nijika_drawings: 清理本地 blob %s 跳过", bkey, exc_info=True)
+    gp_res: dict[str, Any] = {"purged": 0, "gphotos_removed": False, "gphotos_note": ""}
+    if state is not None and getattr(state, "sealer", None) is not None:
+        gp_res = await gallery_runtime_adapter.purge_media(
+            conn,
+            state,
+            kind_keys=[("drawing", str(did))],
+        )
+    return {
+        "ok": True,
+        "drawing_id": did,
+        "deleted": True,
+        "gphotos_removed": bool(gp_res.get("gphotos_removed")),
+        "gphotos_note": str(gp_res.get("gphotos_note") or ""),
+    }
 
 
 async def stage_drawing_op(st: Any, who: Principal, *, op: str, prompt: str, size: str, note: str,
@@ -260,7 +334,7 @@ def build_routes(*, api_wrap: Any, state: Any, json_fn: Any) -> list[Route]:
             return json_fn(404, {"error": "not_found", "detail": "没有这张画"})
         return Response(raw, media_type=row["content_type"], headers=_IMAGE_HEADERS)
 
-    # 本人在画廊里「用作背景」：权限与换回默认背景同级（write + owner），不要求助手钥匙。
+    # 本人在画廊里「用作背景」：权限与换回默认背景同级（write + owner），不要求虹夏钥匙。
     @api_wrap("write", owner_only=True)
     async def api_drawing_mount(request: Request, who: Principal) -> Response:
         if who.via == "viewer" or not viewer.writes_allowed():
@@ -275,8 +349,24 @@ def build_routes(*, api_wrap: Any, state: Any, json_fn: Any) -> list[Route]:
             return json_fn(404 if "没有这张画" in str(out.get("error") or "") else 400, out)
         return json_fn(200, out)
 
+    @api_wrap("write", owner_only=True)
+    async def api_drawing_delete(request: Request, who: Principal) -> Response:
+        if who.via == "viewer" or not viewer.writes_allowed():
+            return json_fn(403, {"ok": False, "error": "read_only", "detail": "只读旁观不能删画"})
+        try:
+            did = int(request.path_params["drawing_id"])
+        except (KeyError, ValueError):
+            return json_fn(404, {"ok": False, "error": "没有这张画"})
+        async with state.pool.acquire() as conn:
+            out = await delete_drawing(conn, did, state=state)
+        if not out.get("ok"):
+            return json_fn(404 if "没有这张" in str(out.get("error") or "") else 400, out)
+        return json_fn(200, out)
+
     return [
         Route("/api/nijika/drawings/{drawing_id:int}/image", api_drawing_image, methods=["GET"]),
         Route("/api/nijika/drawings/{drawing_id:int}/mount", api_drawing_mount, methods=["POST"]),
+        Route("/api/nijika/drawings/{drawing_id:int}/delete", api_drawing_delete, methods=["POST"]),
+        Route("/api/nijika/drawings/{drawing_id:int}", api_drawing_delete, methods=["DELETE"]),
         Route("/api/nijika/drawings", api_drawings, methods=["GET"]),
     ]

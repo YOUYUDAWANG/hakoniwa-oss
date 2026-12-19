@@ -69,3 +69,27 @@ def test_handoff_preserves_unlimited_queue_and_merge_pending_picks():
     b = [{'id': 's2'}, {'id': 's3'}]
     assert [x['id'] for x in music_control._merge_pending_picks(a, b, position='next')] == ['s2', 's3', 's1']
     assert [x['id'] for x in music_control._merge_pending_picks(a, b, position='tail')] == ['s1', 's2', 's3']
+
+
+@pytest.mark.asyncio(loop_scope='session')
+async def test_readonly_ios_heartbeat_never_hijacks_enabled_desktop_session(pool, clean):
+    desktop_sid = str(uuid.uuid4())
+    ios_sid = str(uuid.uuid4())
+    async with pool.acquire() as c:
+        await music_control.heartbeat(
+            c, desktop_sid, 'owner',
+            {'revision': 1, 'status': 'paused', 'song': {'id': 's1', 'title': '歌A', 'artist': '歌手'}},
+            True,
+        )
+        # Newer iOS read-only foreground heartbeat must not steal enabled=True control routing
+        await music_control.heartbeat(
+            c, ios_sid, 'owner',
+            {'revision': 9, 'status': 'playing', 'song': {'id': 's2', 'title': '歌B', 'artist': '歌手'}},
+            False,
+        )
+        picked = await music_control.push_picks(
+            c, [{'id': 's3', 'title': '歌C', 'artist': '歌手'}], owner='owner', position='next',
+        )
+        ctrl = await music_control.push_control(c, 'resume', owner='owner')
+        assert picked['queued'] is True and picked['session'] == desktop_sid
+        assert ctrl['queued'] is True and ctrl['session'] == desktop_sid

@@ -59,13 +59,13 @@ def test_r2_1_scene_adaptive_review_social_and_monologue():
     soc_turns = [
         {"idx": 0, "time_label": "19:10", "speaker_label": "我", "raw_speaker": "我", "has_explicit_speaker": True,
          "is_self": True, "person_id": None, "text": "最近你那边做美容项目价格怎么样？"},
-        {"idx": 1, "time_label": "19:11", "speaker_label": "示例联系人", "raw_speaker": "示例联系人", "has_explicit_speaker": True,
+        {"idx": 1, "time_label": "19:11", "speaker_label": "唐延", "raw_speaker": "唐延", "has_explicit_speaker": True,
          "is_self": False, "person_id": 2, "text": "做美容一个三千一个五千，客单还可以。"},
     ]
     raw_soc = {
         "scene_profile": "social",
         "title": "西池袋烤肉叙旧聊美容行情",
-        "conclusions": [{"text": "示例联系人分享美容项目报价区间在三千到五千", "turn_idx": 1, "quote_anchor": "做美容一个三千一个五千"}],
+        "conclusions": [{"text": "唐延分享美容项目报价区间在三千到五千", "turn_idx": 1, "quote_anchor": "做美容一个三千一个五千"}],
         "four_dimensions": {
             "my_expression": {"conclusion_first": None, "hedging_and_fillers": [], "ja_corrections": []},
             "my_gaps": {"items": []},
@@ -77,7 +77,7 @@ def test_r2_1_scene_adaptive_review_social_and_monologue():
             },
         },
         "promises": [],
-        "people_increments": [{"person_name": "示例联系人", "kind": "见面", "summary": "西池袋聚餐聊起美容项目报价", "note_append": "熟悉三千/五千档位美容项目", "turn_idx": 1, "quote_anchor": "做美容一个三千一个五千"}],
+        "people_increments": [{"person_name": "唐延", "kind": "见面", "summary": "西池袋聚餐聊起美容项目报价", "note_append": "熟悉三千/五千档位美容项目", "turn_idx": 1, "quote_anchor": "做美容一个三千一个五千"}],
     }
     v_soc = review_analysis.validate_and_anchor_analysis(
         raw_soc, turns=soc_turns, full_text="", session_kind="substantive", ja_active=False, history_catalog={},
@@ -114,7 +114,7 @@ async def test_r2_2_manual_merge_and_split_persist_across_sync_and_cuts(pool, cl
 
         # 给第 1 场绑定一个说话人，验证合并与拆分均不丢 speaker_map
         await review_hub.bind_session_speaker(
-            conn, sealer, settings, session_id=active_before[0]["id"], raw_speaker="对方", new_person_name="示例联系人",
+            conn, sealer, settings, session_id=active_before[0]["id"], raw_speaker="对方", new_person_name="唐延",
         )
 
     # 通过真实 HTTP 路由手动合并跨静音+跨 50 分钟间隔的两场
@@ -131,7 +131,7 @@ async def test_r2_2_manual_merge_and_split_persist_across_sync_and_cuts(pool, cl
         assert len(merged_body["sessions"]) == 1
         merged_id = merged_body["merged_session_id"]
         assert merged_body["session"]["chunk_ids"] == ["c0", "c1", "c2"]
-        assert merged_body["session"]["speaker_map"].get("对方", {}).get("name") == "示例联系人"
+        assert merged_body["session"]["speaker_map"].get("对方", {}).get("name") == "唐延"
 
         # 再次同步场次与跑切点判断：手工合并永久生效，不会被重新拆开
         async with pool.acquire() as conn:
@@ -149,7 +149,7 @@ async def test_r2_2_manual_merge_and_split_persist_across_sync_and_cuts(pool, cl
         assert len(split_body["sessions"]) == 2
         assert split_body["sessions"][0]["chunk_ids"] == ["c0", "c1"]
         assert split_body["sessions"][1]["chunk_ids"] == ["c2"]
-        assert split_body["sessions"][1]["speaker_map"].get("对方", {}).get("name") == "示例联系人"
+        assert split_body["sessions"][1]["speaker_map"].get("对方", {}).get("name") == "唐延"
 
 
 @pytest.mark.asyncio(loop_scope="session")

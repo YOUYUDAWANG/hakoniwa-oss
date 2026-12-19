@@ -1,10 +1,10 @@
-"""助手把图片发进对话（2026-11-15）。
+"""虹夏把图片发进对话（2026-11-15）。
 
 起因是用户当天的原话：「它也没法发图」「我说的发图是它没法发图给我」。让她挑一张画过的图发过来，她回
 「只存到我这边了，没能直接嵌进对话框」，然后想从命令行、浏览器把图传到外面去（被出口闸拦了）。
 
 做法：她在回复里用 Markdown 图片写。箱庭自己的地址原样留着；她电脑上的图片路径由常驻进程
-（deploy/agent_host_15/nijika_hermes_daemon.py）读出来，随 done 事件给桥接客户端，客户端随 complete 给云端，
+（deploy/runtime/nijika_hermes_daemon.py）读出来，随 done 事件给桥接客户端，客户端随 complete 给云端，
 云端（hakoniwa/nijika_bridge.py）存进 chat_files 并把路径换成 /api/chat/files/<id>。
 三处渲染回复的地方只显示这两种同源地址的图。
 """
@@ -38,7 +38,7 @@ STATIC = ROOT / "hakoniwa" / "static"
 
 
 def _load(name: str, filename: str):
-    spec = importlib.util.spec_from_file_location(name, ROOT / "deploy" / "agent_host_15" / filename)
+    spec = importlib.util.spec_from_file_location(name, ROOT / "deploy" / "runtime" / filename)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -111,6 +111,8 @@ def test_daemon_picks_local_image_paths_and_says_why_not(tmp_path):
         "![是个目录](~/dir.png)",
         "![相对路径](pics/a.png)",
         "![画过的图](/api/nijika/drawings/7/image)",
+        "![画桌的图](/api/atelier/images/1803/image)",
+        "![相册的图](/api/gallery/media/1267/image)",
         "![存过的图](/api/chat/files/AbC_d-1)",
         "![外链](https://example.com/x.png)",
         f"![同一张再写一次]({home}/pics/a.png)",
@@ -154,7 +156,7 @@ def test_daemon_picks_local_image_paths_and_says_why_not(tmp_path):
     assert mod.collect_reply_images("", home=home, roots=(home,)) == []
 
 
-def test_daemon_caps_count_size_and_total_and_shrinks_big_pictures(tmp_path):
+def test_daemon_caps_count_size_and_total_and_preserves_original_pictures(tmp_path):
     mod = _daemon()
     home = tmp_path / "niji"
     home.mkdir()
@@ -165,12 +167,12 @@ def test_daemon_caps_count_size_and_total_and_shrinks_big_pictures(tmp_path):
     assert [bool(g.get("b64")) for g in got] == [True] * 4 + [False] * 2      # 最多 4 张
     assert got[4]["why"] == got[5]["why"] == "一次最多带 4 张"
 
-    # 单张原文件超过 12MB：不读
+    # 单张原文件超过上限（20MB）：不读
     (home / "huge.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * mod.REPLY_IMAGE_MAX_BYTES)
     huge = mod.collect_reply_images("![大](~/huge.png)", home=home, roots=(home,))
-    assert huge == [{"path": "~/huge.png", "name": "huge.png", "why": "超过 12MB"}]
+    assert huge == [{"path": "~/huge.png", "name": "huge.png", "why": f"超过 {mod.REPLY_IMAGE_MAX_BYTES // (1024 * 1024)}MB"}]
 
-    # 一轮的图加起来有上限：超出的那张不带（没装 Pillow、缩不了的时候靠这条不把 done 那一行撑爆）
+    # 一轮的图加起来有上限：超出的那张不带（内联通道下靠这条不把 done 那一行撑爆）
     two = len((home / "p0.png").read_bytes()) + len((home / "p1.png").read_bytes())
     tight = mod.collect_reply_images(six, home=home, roots=(home,), total_bytes=two)
     assert [bool(g.get("b64")) for g in tight[:3]] == [True, True, False] and tight[2]["why"] == "这一轮的图加起来太大"
@@ -178,22 +180,27 @@ def test_daemon_caps_count_size_and_total_and_shrinks_big_pictures(tmp_path):
     assert mod.REPLY_IMAGES_TOTAL_BYTES * 4 / 3 + 4 * 1024 * 1024 < mod.UNIX_STREAM_LIMIT
     assert _client().UNIX_STREAM_LIMIT == mod.UNIX_STREAM_LIMIT
 
-    # 有 Pillow：长边缩到 2000 再带走
-    (home / "wide.png").write_bytes(_photo())
-    wide = mod.collect_reply_images("![宽](~/wide.png)", home=home, roots=(home,))
-    shrunk = base64.b64decode(wide[0]["b64"])
-    with Image.open(io.BytesIO(shrunk)) as im:
-        assert im.size == (2000, 1000)
-    assert len(shrunk) < len((home / "wide.png").read_bytes())
-    # 缩了反而更大的（纯色图）原样带走，不白白变糊
-    (home / "flat.png").write_bytes(_img(size=(3000, 1500)))
-    flat = mod.collect_reply_images("![纯色](~/flat.png)", home=home, roots=(home,))
-    assert base64.b64decode(flat[0]["b64"]) == (home / "flat.png").read_bytes()
+    # 超 2000px 的壁纸原图（如 iPhone 17 Pro 1206x2622 PNG）：原样直出不缩放、不转有损 JPEG
+    iphone_wall = _img("PNG", size=(1206, 2622), color=(240, 210, 120))
+    (home / "iphone17pro.png").write_bytes(iphone_wall)
+    kept = mod.collect_reply_images("![锁屏壁纸](~/iphone17pro.png)", home=home, roots=(home,))
+    assert base64.b64decode(kept[0]["b64"]) == iphone_wall
+    with Image.open(io.BytesIO(base64.b64decode(kept[0]["b64"]))) as im:
+        assert im.format == "PNG" and im.size == (1206, 2622)
+
+    # 超过流式阈值的大原图提供 stage_dir 时走本地暂存流式通道，字节一字不差
+    stage = tmp_path / "stage"
+    big_raw = _photo(size=(2400, 1800))
+    assert len(big_raw) >= mod.STREAM_FILE_THRESHOLD_BYTES
+    (home / "big_wall.png").write_bytes(big_raw)
+    staged = mod.collect_reply_images("![4K原图](~/big_wall.png)", home=home, roots=(home,), stage_dir=stage)
+    assert len(staged) == 1 and staged[0].get("stream_path") and "b64" not in staged[0]
+    assert Path(staged[0]["stream_path"]).read_bytes() == big_raw
 
 
 def test_she_is_told_how_to_send_a_picture():
     rule = _daemon().USER_CHAT_AUTONOMY_RULE
-    assert "Markdown 图片" in rule and "完整的文件路径" in rule and "不要想办法把图传到外面的网站" in rule
+    assert "![一句说明]" in rule and "完整本机路径" in rule and "原图直出不压缩" in rule and "勿贴裸网址或传外网" in rule
 
 
 # ---------- 2. 桥接客户端：带图的 complete ----------
@@ -299,7 +306,7 @@ async def test_complete_stores_images_encrypted_and_rewrites_paths(pool, clean, 
     enc_raw = blobstore.blob_path(f["blob_key"], "chat_files", blob_dir=settings.blob_dir).read_bytes()
     assert enc_raw.startswith(b"enc:v1:") and b"JFIF" not in enc_raw and b"PNG" not in enc_raw
     assert f["name"].startswith("enc:v1:") and seal.open(f["name"]) == "a b (1).png"
-    assert f["mime"] == "image/jpeg" and f["text"] == ""
+    assert f["mime"] == "image/png" and f["text"] == "" and f["size"] == len(png)
 
     assert summary == inbox
     lines = summary.split("\n")
@@ -325,22 +332,75 @@ async def test_complete_stores_images_encrypted_and_rewrites_paths(pool, clean, 
         assert await c.fetchval("SELECT count(*) FROM chat_files") == 1
         assert seal.open(await c.fetchval("SELECT summary FROM butler_runs WHERE id=$1", rid)) == summary
 
-    # 本人从 /api/chat/files/{id} 取得回来：已经缩到长边 2000、重新编码
+    # 本人从 /api/chat/files/{id} 取得回来：原图分辨率与无损 PNG 字节完整保留，支持 ?download=1 直接下载
     fake, real = FakeNenrin(), nenrin.NenrinClient
     monkeypatch.setattr(server, "NenrinClient", lambda s: real(s, transport=httpx.MockTransport(fake.handler)))
     app = server.build_app(settings.model_copy(update={"dev_owner": True}))
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 5000)), base_url="http://testserver") as ac:
             got = await ac.get(f"/api/chat/files/{fid}")
-            assert got.status_code == 200 and got.headers["content-type"] == "image/jpeg" and len(got.content) == f["size"]
+            assert got.status_code == 200 and got.headers["content-type"] == "image/png" and got.content == png
+            assert got.headers["content-disposition"].startswith("inline;")
             with Image.open(io.BytesIO(got.content)) as im:
-                assert im.format == "JPEG" and im.size == (2000, 1000)
+                assert im.format == "PNG" and im.size == (3000, 1500)
+            dl = await ac.get(f"/api/chat/files/{fid}?download=1")
+            assert dl.status_code == 200 and dl.content == png and dl.headers["content-disposition"].startswith("attachment;")
             assert (await ac.get("/api/chat/files/nope")).status_code == 404
     # 没登录的人取不到
     anon = server.build_app(settings.model_copy(update={"dev_owner": False}))
     async with anon.router.lifespan_context(anon):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=anon, client=("127.0.0.1", 5000)), base_url="http://testserver") as ac:
             assert (await ac.get(f"/api/chat/files/{fid}")).status_code == 401
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_reply_images_preserve_animated_gif_and_streamed_original_png(pool, clean, settings):
+    """回归（2026-11-27 设计约定「为什么你不能直接发原图呢」）：动图保留全部帧，流式预上传的大原图直接复用不压缩。"""
+    from hakoniwa import blobstore
+
+    seal = Sealer(settings.seal_key.get_secret_value())
+    # 1) 多帧动图 GIF 保留原样不拍扁成静态图
+    f1 = Image.new("RGB", (32, 32), (240, 60, 60))
+    f2 = Image.new("RGB", (32, 32), (60, 200, 240))
+    gif_buf = io.BytesIO()
+    f1.save(gif_buf, format="GIF", save_all=True, append_images=[f2], duration=120, loop=0)
+    gif_raw = gif_buf.getvalue()
+
+    # 2) 模拟大原图（iPhone 17 Pro 1206x2622 PNG）经 _prepare_stream_upload 预先落库
+    wall_raw = _img("PNG", size=(1206, 2622), color=(255, 224, 150))
+    mime, size, sealed, txt = nijika_bridge._prepare_stream_upload(seal, "iphone17pro.png", wall_raw)
+    assert mime == "image/png" and size == len(wall_raw) and txt == ""
+    assert seal.open_bytes(sealed) == wall_raw
+
+    pre_fid = "stream_wall_1206x2622"
+    bkey = await blobstore.put_async(wall_raw, "chat_files", sealer=seal, blob_dir=settings.blob_dir)
+    async with pool.acquire() as c:
+        await c.execute(
+            "INSERT INTO chat_files(id, name, mime, size, data, blob_key, text) VALUES($1, $2, $3, $4, NULL, $5, '')",
+            pre_fid, seal.seal("iphone17pro.png"), mime, size, bkey,
+        )
+
+    rid, tid = await _new_chat_task(pool, seal, "发一张适配 iPhone 17 Pro 的壁纸原图")
+    reply = "原图和动图都给你：\n![锁屏原图](/srv/niji/iphone17pro.png)\n![小动图](/srv/niji/wave.gif)"
+    out = await nijika_bridge.complete_task(pool, seal, SimpleNamespace(live_runs={}, settings=settings), {
+        "task_id": tid, "run_id": rid, "status": "done", "reply": reply,
+        "reply_images": [
+            {"path": "/srv/niji/iphone17pro.png", "name": "iphone17pro.png", "file_id": pre_fid},
+            {"path": "/srv/niji/wave.gif", "name": "wave.gif", "b64": _b64(gif_raw)},
+        ],
+    })
+    assert out["ok"] and out["status"] == "done"
+    async with pool.acquire() as c:
+        summary = seal.open(await c.fetchval("SELECT summary FROM butler_runs WHERE id=$1", rid))
+        rows = {r["id"]: r for r in await c.fetch("SELECT id, mime, size, blob_key FROM chat_files")}
+    assert f"![锁屏原图](/api/chat/files/{pre_fid})" in summary
+    assert len(rows) == 2
+    gif_id = next(k for k in rows if k != pre_fid)
+    assert rows[gif_id]["mime"] == "image/gif" and rows[gif_id]["size"] == len(gif_raw)
+    saved_gif = blobstore.get(rows[gif_id]["blob_key"], "chat_files", sealer=seal, blob_dir=settings.blob_dir)
+    assert saved_gif == gif_raw
+    with Image.open(io.BytesIO(saved_gif)) as im:
+        assert getattr(im, "n_frames", 1) == 2
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -438,7 +498,8 @@ async def test_picture_travels_from_her_disk_to_the_conversation(pool, clean, se
 
     with tempfile.TemporaryDirectory(dir="/tmp") as td:      # /tmp 在常驻进程允许读的目录里；socket 路径也要短
         pic = Path(td) / "她画的 图.png"
-        pic.write_bytes(_photo(size=(2400, 1200)))
+        orig_bytes = _img("PNG", size=(1206, 2622), color=(240, 180, 90))
+        pic.write_bytes(orig_bytes)
         reply = f"挑了这张给你：\n\n![上周画的]({pic})\n\n还有画过的那张 ![旧图](/api/nijika/drawings/3/image)，另一张找不到了 ![丢了]({td}/none.png)"
 
         class FakeAgent:
@@ -476,11 +537,10 @@ async def test_picture_travels_from_her_disk_to_the_conversation(pool, clean, se
         finally:
             await daemon.close()
 
-    # 客户端把常驻进程读出来的图原样带给了云端：一张带上了，一张说了原因
+    # 客户端把常驻进程读出来的原图原样带给了云端：一张带上了，一张说了原因
     carried = sent["reply_images"]
     assert [(c["path"], bool(c.get("b64")), c.get("why")) for c in carried] == [(str(pic), True, None), (f"{td}/none.png", False, "没找到这个文件")]
-    with Image.open(io.BytesIO(base64.b64decode(carried[0]["b64"]))) as im:
-        assert im.size == (2000, 1000)                       # 出门前已经缩过
+    assert base64.b64decode(carried[0]["b64"]) == orig_bytes
     assert len(http.completes) == 1
 
     from hakoniwa import blobstore
@@ -488,30 +548,62 @@ async def test_picture_travels_from_her_disk_to_the_conversation(pool, clean, se
         row = await c.fetchrow("SELECT id, mime, data, blob_key FROM chat_files")
         summary = seal.open(await c.fetchval("SELECT summary FROM butler_runs WHERE id=$1", rid))
         status = await c.fetchval("SELECT status FROM butler_runs WHERE id=$1", rid)
-    assert status == "done" and row is not None and row["data"] is None and row["blob_key"]
+    assert status == "done" and row is not None and row["data"] is None and row["blob_key"] and row["mime"] == "image/png"
     enc_raw = blobstore.blob_path(row["blob_key"], "chat_files", blob_dir=settings.blob_dir).read_bytes()
     assert enc_raw.startswith(b"enc:v1:")
     assert summary == (f"挑了这张给你：\n\n![上周画的](/api/chat/files/{row['id']})\n\n"
                        "还有画过的那张 ![旧图](/api/nijika/drawings/3/image)，另一张找不到了 （图没带过来：没找到这个文件）")
     plain_img = blobstore.get(row["blob_key"], "chat_files", sealer=seal, blob_dir=settings.blob_dir)
+    assert plain_img == orig_bytes
     with Image.open(io.BytesIO(plain_img)) as im:
-        assert im.size == (2000, 1000) and im.getpixel((10, 10))[0] > 200   # 就是那张图
+        assert im.format == "PNG" and im.size == (1206, 2622) and im.getpixel((10, 10)) == (240, 180, 90)
 
 
-# ---------- 6. 页面：只显示箱庭自己的图 ----------
+# ---------- 6. 页面与裸链接归一：四类同源图直显，裸贴网址自动收口，外链绝不偷跑 ----------
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_bare_own_image_urls_and_atelier_gallery_paths_normalize_cleanly(pool, clean, settings):
+    """复现 2026-11-27 05:13 虹夏直接贴裸 https://hakoniwa.example.com/api/nijika/drawings/36/image 导致全端变文字链接的真故障。"""
+    seal = Sealer(settings.seal_key.get_secret_value())
+    rid, tid = await _new_chat_task(pool, seal, "再来一个全身照吧")
+    raw_reply = "\n".join([
+        "喏，这回把手机架远了点，从呆毛到帆布鞋都拍进去了。",
+        "",
+        "https://hakoniwa.example.com/api/nijika/drawings/36/image",
+        "画桌那张：![草稿](https://hakoniwa.example.com/api/atelier/images/1803/image)",
+        "相册那张：[排练室](/api/gallery/media/1267/image)",
+        "文档保持普通链接：[账单.pdf](https://hakoniwa.example.com/api/chat/files/doc_123)",
+        "代码里提到的 `https://hakoniwa.example.com/api/nijika/drawings/99/image` 不动。",
+        "伪造域名不认：https://evil.example.com/api/nijika/drawings/36/image",
+    ])
+    out = await nijika_bridge.complete_task(pool, seal, SimpleNamespace(live_runs={}), {
+        "task_id": tid, "run_id": rid, "status": "done", "reply": raw_reply,
+    })
+    assert out["ok"] and out["status"] == "done"
+    async with pool.acquire() as c:
+        summary = seal.open(await c.fetchval("SELECT summary FROM butler_runs WHERE id=$1", rid))
+    lines = summary.split("\n")
+    assert lines[2] == "![画作](/api/nijika/drawings/36/image)"
+    assert lines[3] == "画桌那张：![草稿](/api/atelier/images/1803/image)"
+    assert lines[4] == "相册那张：![排练室](/api/gallery/media/1267/image)"
+    assert lines[5] == "文档保持普通链接：[账单.pdf](/api/chat/files/doc_123)"
+    assert lines[6] == "代码里提到的 `https://hakoniwa.example.com/api/nijika/drawings/99/image` 不动。"
+    assert lines[7] == "伪造域名不认：https://evil.example.com/api/nijika/drawings/36/image"
+
 
 def test_three_renderers_only_allow_own_image_addresses():
-    """源码层面的守门：几处都用同一条「只认两种同源地址」的规则，样式不超过消息栏、不超过 60vh、圆角 12、不加边框。
-    2026-11-16 旧整页对话（chat.tsx → agent-ui/chat.js）删了（计划阶段 7.1），整页对话现在是 ask.tsx（ask-markdown.tsx 里认图）。"""
-    own = r"/^\/api\/(?:nijika\/drawings\/\d+\/image|chat\/files\/[\w-]+)$/"
+    """源码层面的守门：统一认箱庭自有四类图源（画作、画桌、相册、聊天文件），样式不超过消息栏、不超过 60vh、圆角 12、不加边框。"""
+    own = r"/^\/api\/(?:nijika\/drawings\/\d+\/image|atelier\/images\/\d+\/image|gallery\/media\/\d+\/(?:image|thumb)|chat\/files\/[\w-]+)$/"
     core = (STATIC / "views" / "chat-core.js").read_text(encoding="utf-8")
     md = (ROOT / "frontend" / "src" / "ask-markdown.tsx").read_text(encoding="utf-8")
     assert own in core and own in md
+    assert "normalizeOwnMediaMarkdown" in core and "normalizeOwnMediaMarkdown" in md
     assert "keepOwnImages(DOMPurify.sanitize(" in core and "new DOMParser()" in core   # 放进页面之前挑，不然 <img> 已经发请求了
     assert "'srcset'" in core and "'picture'" in core
     built = (STATIC / "agent-ui" / "ask.js").read_text(encoding="utf-8")
-    assert "chat\\/files\\/[\\w-]+" in built                                         # 产物是从改过的源码构建的
-    assert "setImageOpener" in md and "e.preventDefault()" in md and "onClick={zoom(src" in md   # 整页对话里点她的图也在本页放大
+    assert "atelier\\/images\\/\\d+\\/image" in built and "chat\\/files\\/[\\w-]+" in built  # 产物是从改过的源码构建的
+    assert "setImageOpener" in md and "e.preventDefault()" in md and "openImage(src, alt)" in md
+    assert "else zoom(src, alt)(e)" in md  # 只有加载成功后，整页对话才就地放大
     ask_css = (ROOT / "frontend" / "src" / "ask.css").read_text(encoding="utf-8")
     assert ".ask-md img { display: block; width: auto; height: auto; max-width: 100%; max-height: 60vh; margin: 10px 0 14px; border: 0; border-radius: 12px; }" in ask_css
     app_css = (STATIC / "app.css").read_text(encoding="utf-8")
@@ -524,37 +616,16 @@ _BROWSER_CHECK = r"""
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { createRequire } from 'node:module';
-const require = createRequire(import.meta.url);
+import { pathToFileURL } from 'node:url';
 const STATIC = process.argv[2];
-function loadChromium() {
-  const tries = ['playwright-core', 'playwright'];
-  const cache = path.join(process.env.HOME || '', '.bun/install/cache');
-  if (fs.existsSync(cache)) for (const d of fs.readdirSync(cache).filter((x) => /^playwright(-core)?@/.test(x)).sort().reverse()) tries.push(path.join(cache, d));
-  for (const t of tries) { try { return require(t).chromium; } catch { /* 下一个 */ } }
-  return null;
-}
-const chromium = loadChromium();
-if (!chromium) { console.log(JSON.stringify({skip: '找不到 playwright-core'})); process.exit(0); }
-async function launch() {
-  try { return await chromium.launch(); } catch { /* playwright 和装着的浏览器版本对不上：直接用缓存里现成的无头 Chromium */ }
-  // 这台 Mac 没装 playwright 自带的浏览器，别的浏览器检查（space_round2_checks.mjs 等）都用系统的 Chrome：这里也用，不然这条一直是跳过
-  const chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-  if (fs.existsSync(chrome)) { try { return await chromium.launch({executablePath: chrome, headless: true}); } catch { /* 下一个 */ } }
-  const cache = path.join(process.env.HOME || '', 'Library/Caches/ms-playwright');
-  const dirs = fs.existsSync(cache) ? fs.readdirSync(cache).filter((d) => d.startsWith('chromium_headless_shell-')).sort().reverse() : [];
-  for (const d of dirs) for (const sub of fs.readdirSync(path.join(cache, d))) {
-    const exe = path.join(cache, d, sub, 'chrome-headless-shell');
-    if (fs.existsSync(exe)) { try { return await chromium.launch({executablePath: exe}); } catch { /* 下一个 */ } }
-  }
-  return null;
-}
+const HELPER = process.argv[3];
+const { launchChromium } = await import(pathToFileURL(HELPER).href);
 const MIME = {'.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml'};
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname === '/page') { res.writeHead(200, {'content-type': 'text/html'}); res.end('<!doctype html><meta charset=utf-8><link rel=stylesheet href=/static/ui/tokens.css><link rel=stylesheet href=/static/app.css><body><div id=host style="height:600px;width:700px"></div><div id=bubble style="width:340px"></div></body>'); return; }
-  if (/^\/api\/(chat\/files|nijika\/drawings)\//.test(url.pathname)) { res.writeHead(200, {'content-type': 'image/png'}); res.end(PNG); return; }
+  if (/^\/api\/(chat\/files|nijika\/drawings|atelier\/images|gallery\/media)\//.test(url.pathname)) { res.writeHead(200, {'content-type': 'image/png'}); res.end(PNG); return; }
   if (url.pathname.startsWith('/static/')) {
     const f = path.join(STATIC, url.pathname.slice('/static/'.length));
     if (fs.existsSync(f) && fs.statSync(f).isFile()) { res.writeHead(200, {'content-type': MIME[path.extname(f)] || 'application/octet-stream'}); res.end(fs.readFileSync(f)); return; }
@@ -563,8 +634,8 @@ const server = http.createServer((req, res) => {
 });
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const base = `http://127.0.0.1:${server.address().port}`;
-const browser = await launch();
-if (!browser) { console.log(JSON.stringify({skip: '找不到能启动的 Chromium'})); server.close(); process.exit(0); }
+let browser = null;
+try { browser = await launchChromium(); } catch (err) { console.log(JSON.stringify({skip: String(err?.message || err)})); server.close(); process.exit(0); }
 const page = await browser.newPage({viewport: {width: 1000, height: 800}});
 const requests = [];
 page.on('request', (r) => requests.push(r.url()));
@@ -576,7 +647,10 @@ const out = await page.evaluate(async () => {
     '给你看：', '',
     '![存下的图](/api/chat/files/AbC_d-1)', '',
     '![画过的](/api/nijika/drawings/7/image)', '',
+    'https://hakoniwa.example.com/api/nijika/drawings/36/image', '',
+    '![画桌图](https://hakoniwa.example.com/api/atelier/images/18/image)', '',
     '![外链](https://tracker.example/pixel.png)', '',
+    'https://tracker.example/api/nijika/drawings/99/image', '',
     '![本机](/srv/niji/secret.png)', '',
     '![穿越](/api/chat/files/../../secrets)', '',
     '![内嵌](data:image/png;base64,iVBORw0KGgo=)', '',
@@ -596,7 +670,7 @@ const out = await page.evaluate(async () => {
   await new Promise((r) => setTimeout(r, 300));
   return {bubble: describe(bubble)};
 });
-// 点她发的图：在本页放大，不开新页、不跳走；Esc 退出，再开一次点一下也退出（2026-11-16 需求说明：「放大看就退不出去了」）
+// 点她发的图：在本页放大，不开新页、不跳走；Esc 退出，再开一次点一下也退出（2026-11-16 需求：「放大看就退不出去了」）
 const pagesBefore = page.context().pages().length;
 await page.locator('#bubble a.chat-img').first().click();
 await page.waitForSelector('dialog.hk-image-viewer[open]', {timeout: 3000});
@@ -618,13 +692,13 @@ console.log(JSON.stringify({...out, zoom, errors, requests: requests.filter((u) 
 def test_bubble_loads_only_own_images_in_a_real_browser(tmp_path):
     script = tmp_path / "reply_images_browser.mjs"
     script.write_text(_BROWSER_CHECK, encoding="utf-8")
-    r = subprocess.run(["node", str(script), str(STATIC)], capture_output=True, text=True, timeout=120)
+    r = subprocess.run(["node", str(script), str(STATIC), str(ROOT / "tests" / "_playwright_helper.mjs")], capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stderr[-2000:]
     got = json.loads(r.stdout.strip().splitlines()[-1])
     if got.get("skip"):
         pytest.skip(got["skip"])
     assert got["errors"] == []
-    own = ["/api/chat/files/AbC_d-1", "/api/nijika/drawings/7/image"]
+    own = ["/api/chat/files/AbC_d-1?protected=09", "/api/nijika/drawings/7/image", "/api/nijika/drawings/36/image", "/api/atelier/images/18/image?protected=09"]
     for where in ("bubble",):
         view = got[where]
         assert view["imgs"] == own, where                                   # 只剩箱庭自己的两张
@@ -635,5 +709,5 @@ def test_bubble_loads_only_own_images_in_a_real_browser(tmp_path):
     # 浏览器实际发出去的请求：只有这两张同源图片；没有一条去外面
     assert sorted(set(got["requests"])) == sorted(own)
     assert not any("tracker.example" in u for u in got["requests"])
-    # 点开放大不离开这一页、不开新页；Esc 和点一下都能退出（2026-11-16 需求说明：「现在对话里点开图 放大看就退不出去了」）
+    # 点开放大不离开这一页、不开新页；Esc 和点一下都能退出（2026-11-16 需求：「现在对话里点开图 放大看就退不出去了」）
     assert got["zoom"] == {"opened": True, "pages": 0, "url": "/page", "escClosed": True, "clickClosed": True}

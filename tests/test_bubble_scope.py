@@ -1,4 +1,4 @@
-"""台面气泡并进整页对话以后，页面话题那一句照旧隔离（2026-11-16 需求说明：「同一段，那句照旧隔离」，年轮 、）。
+"""台面气泡并进整页对话以后，页面话题那一句照旧隔离（2026-11-16 需求：「同一段，那句照旧隔离」，年轮 ref、ref）。
 
 以前：气泡带着页面话题（chat_scope）说的每一句，话题一换，云端就把她那边的会话链断开（scoped_parent），一页一段。
 现在：气泡说的照旧带着页面话题——那一轮她只围绕这一页答、记忆包不注入无关隐私——但带着 scope_same_thread，接在同一段后面。
@@ -19,11 +19,11 @@ from test_butler import FakeLLM, make_brain
 async def _online(pool, brain):
     async with pool.acquire() as c:
         await nijika_bridge.ensure_state_row(c)
-        await c.execute("UPDATE nijika_bridge_state SET host='agent_host_15-nijika', last_seen_at=now() WHERE id=1")
+        await c.execute("UPDATE nijika_bridge_state SET host='wsl-nijika', last_seen_at=now() WHERE id=1")
 
 
 async def _claim(pool, brain) -> dict:
-    return (await nijika_bridge.poll_and_claim(pool, brain.sealer, host="agent_host_15-nijika", wait_sec=0, lane="chat"))["task"]
+    return (await nijika_bridge.poll_and_claim(pool, brain.sealer, host="wsl-nijika", wait_sec=0, lane="chat"))["task"]
 
 
 @pytest.mark.asyncio(loop_scope="session")

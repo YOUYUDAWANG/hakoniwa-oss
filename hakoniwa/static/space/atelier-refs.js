@@ -1,6 +1,6 @@
 // 画桌参考图一次放几张。超过上限整批拒绝，不截成前几张。
 
-export const REF_MAX = 4;
+export const REF_MAX = 16;
 
 export function planRefAdds(existing, incoming, max = REF_MAX) {
   const have = Number.isFinite(existing) ? Math.max(0, existing) : 0;

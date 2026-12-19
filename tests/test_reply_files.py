@@ -43,12 +43,17 @@ def test_daemon_picks_whitelisted_files_and_says_why_not(tmp_path):
     (home / ".hermes" / "auth.json").write_text('{"x": 1}', encoding="utf-8")
     (home / "out" / "api_keys.txt").write_text("k", encoding="utf-8")
     (home / "out" / "big.txt").write_text("x" * 2048, encoding="utf-8")
-    (home / "out" / "pic.png").write_bytes(_img())
+    orig_png = _img("PNG", size=(1206, 2622), color=(250, 210, 120))
+    (home / "out" / "pic.png").write_bytes(orig_png)
+    (home / "out" / "wall.png").write_bytes(orig_png)
+    (home / "out" / "fake.png").write_text("不是真图", encoding="utf-8")
     reply = "\n".join([
         "账单和报告都在这：",
         "[11 月账单](~/out/月度账单 (11月).csv)",
         f"[报告]({home}/out/report.pdf)",
         "[打包](~/out/pack.zip \"标题\")",
+        "[壁纸原图](~/out/wall.png)",
+        "[冒充图](~/out/fake.png)",
         "[冒充 pdf](~/out/fake.pdf)",
         "[二进制当文本](~/out/bin.txt)",
         "[登录信息](~/.hermes/auth.json)",
@@ -59,13 +64,16 @@ def test_daemon_picks_whitelisted_files_and_says_why_not(tmp_path):
         "![图片走图片那条](~/out/pic.png)",
         "[不存在](~/out/none.md)",
     ])
-    got = mod.collect_reply_files(reply, home=home, roots=(home,), max_files=5)
+    got = mod.collect_reply_files(reply, home=home, roots=(home,), max_files=6)
     by_path = {g["path"]: g for g in got}
-    assert set(by_path) == {"~/out/月度账单 (11月).csv", f"{home}/out/report.pdf", "~/out/pack.zip", "~/out/fake.pdf",
-                            "~/out/bin.txt", "~/.hermes/auth.json", "~/out/api_keys.txt", "~/out/none.md"}
+    assert set(by_path) == {"~/out/月度账单 (11月).csv", f"{home}/out/report.pdf", "~/out/pack.zip", "~/out/wall.png",
+                            "~/out/fake.png", "~/out/fake.pdf", "~/out/bin.txt", "~/.hermes/auth.json",
+                            "~/out/api_keys.txt", "~/out/none.md"}
     assert base64.b64decode(by_path["~/out/月度账单 (11月).csv"]["b64"]).decode() == "日期,金额\n2026-11-01,1200\n"
     assert by_path["~/out/月度账单 (11月).csv"]["name"] == "月度账单 (11月).csv"
     assert base64.b64decode(by_path[f"{home}/out/report.pdf"]["b64"]) == PDF and by_path["~/out/pack.zip"].get("b64")
+    assert base64.b64decode(by_path["~/out/wall.png"]["b64"]) == orig_png
+    assert by_path["~/out/fake.png"]["why"] == "内容和后缀对不上"
     assert by_path["~/out/fake.pdf"]["why"] == "内容和后缀对不上" and by_path["~/out/bin.txt"]["why"] == "内容和后缀对不上"
     assert by_path["~/.hermes/auth.json"]["why"] == "不在能读的目录里"            # 隐藏目录一律不带
     assert by_path["~/out/api_keys.txt"]["why"] == "看着像钥匙或登录信息"
@@ -82,7 +90,7 @@ def test_daemon_picks_whitelisted_files_and_says_why_not(tmp_path):
 
 def test_she_is_told_how_to_hand_over_a_file():
     rule = _daemon().USER_CHAT_AUTONOMY_RULE
-    assert "[文件名](完整的文件路径)" in rule and "他点了就能下载" in rule
+    assert "[文件名](完整路径)" in rule and "含原图文件" in rule and "下载" in rule
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -102,15 +110,18 @@ async def test_complete_stores_files_encrypted_and_rewrites_links(pool, clean, s
     seal = Sealer(settings.seal_key.get_secret_value())
     rid, tid = await _new_chat_task(pool, seal, said="把 11 月账单导出成 csv 给我")
     csv = "日期,金额\n2026-11-01,1200\n".encode()
+    wall_png = _img("PNG", size=(1206, 2622), color=(235, 200, 120))
     reply = "\n".join([
         "导出好了：[11 月账单](/srv/niji/out/bill.csv)，原始报告 [报告](/srv/niji/out/r.pdf)。",
         "压缩包没带上：[打包](/srv/niji/out/p.zip)",
         "这个是冒充的：[假的](/srv/niji/out/fake.pdf)",
+        "原图：[壁纸原图.png](/srv/niji/out/wall.png)",
         "普通链接 [文档](https://example.com/doc) 和代码路径 `~/out/bill.csv` 不动。",
     ])
     body = {"task_id": tid, "run_id": rid, "status": "done", "reply": reply,
             "reply_files": [{"path": "/srv/niji/out/bill.csv", "name": "bill.csv", "b64": _b64(csv)},
                             {"path": "/srv/niji/out/r.pdf", "name": "r.pdf", "b64": _b64(PDF)},
+                            {"path": "/srv/niji/out/wall.png", "name": "wall.png", "b64": _b64(wall_png)},
                             {"path": "/srv/niji/out/p.zip", "name": "p.zip", "why": "超过 20MB"},
                             {"path": "/srv/niji/out/fake.pdf", "name": "fake.pdf", "b64": _b64(b"not a pdf")}]}
     out = await nijika_bridge.complete_task(pool, seal, SimpleNamespace(live_runs={}), body)
@@ -119,12 +130,15 @@ async def test_complete_stores_files_encrypted_and_rewrites_links(pool, clean, s
     async with pool.acquire() as c:
         files = {seal.open(r["name"]): r for r in await c.fetch("SELECT id, name, mime, size, data, blob_key FROM chat_files")}
         summary = seal.open(await c.fetchval("SELECT summary FROM butler_runs WHERE id=$1", rid))
-    assert set(files) == {"bill.csv", "r.pdf"}
+    assert set(files) == {"bill.csv", "r.pdf", "wall.png"}
     assert files["bill.csv"]["mime"] == "text/csv" and files["bill.csv"]["data"] is None
+    assert files["wall.png"]["mime"] == "image/png" and files["wall.png"]["size"] == len(wall_png)
+    assert blobstore.get(files["wall.png"]["blob_key"], "chat_files", sealer=seal, blob_dir=settings.blob_dir) == wall_png
     assert blobstore.get(files["bill.csv"]["blob_key"], "chat_files", sealer=seal, blob_dir=settings.blob_dir) == csv
     assert blobstore.blob_path(files["bill.csv"]["blob_key"], "chat_files", blob_dir=settings.blob_dir).read_bytes().startswith(b"enc:v1:")
     assert f"[11 月账单](/api/chat/files/{files['bill.csv']['id']})" in summary
     assert f"[报告](/api/chat/files/{files['r.pdf']['id']})" in summary
+    assert f"[壁纸原图.png](/api/chat/files/{files['wall.png']['id']})" in summary
     assert "打包（文件没带过来：超过 20MB）" in summary and "假的（文件没带过来：内容和后缀对不上）" in summary
     assert "/srv/niji" not in summary and "[文档](https://example.com/doc)" in summary and "`~/out/bill.csv`" in summary
 
@@ -220,3 +234,29 @@ async def test_file_travels_from_her_disk_to_the_conversation(pool, clean, setti
     assert row["mime"] == "text/csv" and row["data"] is None
     assert blobstore.get(row["blob_key"], "chat_files", sealer=seal, blob_dir=settings.blob_dir).decode() == "日期,金额\n2026-11-16,980\n"
     assert summary == f"导出好了：[这周花销](/api/chat/files/{row['id']})"
+
+
+def test_epub_reply_files_are_accepted_end_to_end_and_reject_spoofed_headers(tmp_path, settings):
+    """回归：合法 .epub（ZIP 魔数）允许随聊天回复带出并入库为 application/epub+zip，伪造文件头被两端拦截。"""
+    mod = _daemon()
+    home = tmp_path / "home" / "niji"
+    (home / "books").mkdir(parents=True)
+    (home / "books" / "real.epub").write_bytes(ZIP)
+    (home / "books" / "fake.epub").write_text("<html>not epub</html>", encoding="utf-8")
+
+    got = mod.collect_reply_files(
+        "[真书](~/books/real.epub)\n[假书](~/books/fake.epub)",
+        home=home, roots=(home,), max_files=4,
+    )
+    by_path = {g["path"]: g for g in got}
+    assert base64.b64decode(by_path["~/books/real.epub"]["b64"]) == ZIP
+    assert by_path["~/books/fake.epub"]["why"] == "内容和后缀对不上"
+
+    seal = Sealer(settings.seal_key.get_secret_value())
+    ok_res = nijika_bridge._prepare_reply_file(seal, "real.epub", _b64(ZIP))
+    assert ok_res is not None and ok_res[0] == "application/epub+zip"
+    assert nijika_bridge._prepare_reply_file(seal, "fake.epub", _b64(b"<html>not epub</html>")) is None
+    mime, nbytes, _sealed, _txt = nijika_bridge._prepare_stream_upload(seal, "real.epub", ZIP)
+    assert mime == "application/epub+zip" and nbytes == len(ZIP)
+    with pytest.raises(ValueError):
+        nijika_bridge._prepare_stream_upload(seal, "fake.epub", b"<html>not epub</html>")

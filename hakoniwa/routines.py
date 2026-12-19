@@ -2,7 +2,7 @@
 
 一张表（routines）存「每天或周几、几点、做什么」。定时循环每分钟看一眼（brain/schedule.py 的 tick 里调 tick()），
 到点把那一期交给她：nijika_inbox 的 scheduled_job，job='routine'，上下文带 tell，她做完要说的话照「到点回来看」那条路写回
-指定的那段对话（tell_thread）或常驻对话（pin_key），没指定就进「助手找你」。她回「（不打扰）」就不写。
+指定的那段对话（tell_thread）或常驻对话（pin_key），没指定就进「虹夏找你」。她回「（不打扰）」就不写。
 她建例行走动作 routine_add（brain/actions.py）：他当面说的直接建，她自己想到的先提议；能撤销。
 程序写死的早报、摆台面这些不在这张表里，设置里「她定期做的事」把两样列在一起，写死的那几样能停（settings 的 schedule.off.<job>）。
 
@@ -21,7 +21,7 @@ import asyncpg
 
 from .seal import Sealer
 from .brain import schedule as bsched
-from . import http_core
+from . import http_core, interrupt_bandit, media_routines
 
 CATCH_UP = timedelta(hours=2)   # 到点以后多久之内还补交（家里离线、服务重启时不丢这一期）
 MAX_TIMES = 6
@@ -78,8 +78,8 @@ def when_text(times: list[str], weekdays: list[int]) -> str:
     return f"{days} {'、'.join(times)}"
 
 
-def slot(times: list[str], weekdays: list[int], last_slot: str, now: datetime) -> str | None:
-    """现在该交出去的那一期（「YYYY-MM-DD-HH:MM」），没有就 None。到点后 CATCH_UP 之内补交；交过的（不晚于 last_slot）不再交。"""
+def slot_window(times: list[str], weekdays: list[int], last_slot: str, now: datetime) -> tuple[str, datetime] | None:
+    """现在该交出去的那一期 (slot_name, scheduled_at)，没有就 None。到点后 CATCH_UP 之内补交；交过的不再交。"""
     for day in (now.date() - timedelta(days=1), now.date()):   # 23:30 的那一期过了零点还能补
         if weekdays and day.weekday() not in weekdays:
             continue
@@ -88,8 +88,14 @@ def slot(times: list[str], weekdays: list[int], last_slot: str, now: datetime) -
             at = datetime.combine(day, time(hh, mm), now.tzinfo)
             name = f"{day.isoformat()}-{hm}"
             if at <= now < at + CATCH_UP and name > (last_slot or ""):
-                return name
+                return name, at
     return None
+
+
+def slot(times: list[str], weekdays: list[int], last_slot: str, now: datetime) -> str | None:
+    """现在该交出去的那一期（「YYYY-MM-DD-HH:MM」），没有就 None。"""
+    win = slot_window(times, weekdays, last_slot, now)
+    return win[0] if win is not None else None
 
 
 def _action_of(r: Any) -> dict[str, Any] | None:
@@ -141,7 +147,12 @@ async def create(conn: asyncpg.Connection, sealer: Sealer, *, title: str, prompt
         raise RoutineError("要写清做什么")
     action_obj = None
     if action not in (None, "", {}):
-        raise RoutineError("开源核心版未启用外部影音自动化动作插件")
+        try:
+            action_obj = media_routines.clean_action(action)
+        except media_routines.MediaRoutineError as exc:
+            raise RoutineError(str(exc)) from exc
+        if not prompt or prompt == title:
+            prompt = f"影音例行：{action_obj['op']}"
     r = await conn.fetchrow(
         """INSERT INTO routines(title, prompt, times, weekdays, created_by, tell_thread, pin_key, action)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb) RETURNING *""",
@@ -191,28 +202,64 @@ async def stopped_builtin(conn: asyncpg.Connection) -> set[str]:
 
 
 async def run_media(st: Any, row: Any) -> dict[str, Any]:
-    """外部影音自动化动作在开源核心版中默认停用。"""
-    del st, row
-    raise RoutineError("开源核心版未启用外部影音自动化动作插件")
+    """立刻跑一条例行的影音动作（MCP run / 测试用）；更新 action 队列与 last_result。"""
+    action = _action_of(row)
+    if not action:
+        raise RoutineError("这条例行没有影音动作")
+    pool = getattr(st, "pool", None) or getattr(getattr(st, "brain", None), "pool", None)
+    now_fn = getattr(st, "now_fn", None) or getattr(getattr(st, "brain", None), "now_fn", None)
+    if pool is None or now_fn is None:
+        raise RoutineError("跑影音例行缺 pool/now_fn")
+    async with pool.acquire() as conn:
+        result = await media_routines.execute(
+            conn, st, action, owner=str(row["created_by"] or "owner"),
+            day=now_fn().date(),
+        )
+        new_action = result.get("action_update")
+        if new_action:
+            await conn.execute(
+                """UPDATE routines SET action = $2::jsonb, last_result = $3::jsonb, updated_at = now()
+                   WHERE id = $1""",
+                row["id"], json.dumps(new_action, ensure_ascii=False),
+                json.dumps(result, ensure_ascii=False),
+            )
+        else:
+            await conn.execute(
+                """UPDATE routines SET last_result = $2::jsonb, updated_at = now() WHERE id = $1""",
+                row["id"], json.dumps(result, ensure_ascii=False),
+            )
+    result["summary"] = media_routines.summarize(result)
+    return result
 
 
 async def tick(brain: Any, now: datetime) -> list[tuple[int, str, int | None]]:
     """到点的例行交给她。返回 [(例行编号, 这一期, 这一轮编号或 None)]。
 
     有影音 action 的：先程序执行，再把回执塞进交接话（她只负责口述，不另搜片）。
+    非本人亲手定的软性找聊例行（如「有值得说的就来找他聊一句」）或影音播报：过一道专注断点赌博机门卫，
+    深度专注中顺延等任务切换断点（最长 90 分钟兜底，早于 2 小时补交上限绝不丢期）；本人亲口定的硬时间提醒照常准点交。
     """
     ran: list[tuple[int, str, int | None]] = []
     async with brain.pool.acquire() as conn:
         rows = await conn.fetch("SELECT * FROM routines WHERE enabled")
     for r in rows:
-        s = slot(list(r["times"] or []), list(r["weekdays"] or []), r["last_slot"], now)
-        if s is None:
+        win = slot_window(list(r["times"] or []), list(r["weekdays"] or []), r["last_slot"], now)
+        if win is None:
             continue
+        s, scheduled_at = win
         action = _action_of(r)
+        is_soft_proactive = str(r["created_by"] or "") != "owner" or bool(action)
+        if is_soft_proactive:
+            async with brain.pool.acquire() as conn:
+                gate = await interrupt_bandit.should_deliver_now(
+                    conn, brain.sealer, oldest_queued_at=scheduled_at, now=now,
+                )
+            if not gate["deliver"]:
+                continue
         if action:
             try:
                 result = await run_media(brain, r)
-                summary = str(result.get("summary") or "已完成")
+                summary = result.get("summary") or media_routines.summarize(result)
             except Exception as exc:  # noqa: BLE001 — 例行失败也要交一期，避免卡槽
                 summary = f"没做成：{type(exc).__name__}"
                 result = {"ok": False, "error": str(exc)}
@@ -229,7 +276,7 @@ async def tick(brain: Any, now: datetime) -> list[tuple[int, str, int | None]]:
         enq = await bsched._enqueue_bridge_scheduled_job(
             brain, JOB, f"r{r['id']}-{s}", prompt,
             extra_ctx={"routine_id": int(r["id"]), "tell": True, "tell_thread": r["tell_thread"], "tell_topic": r["pin_key"],
-                       "media": bool(action)},
+                       "media": bool(action), "owner_scheduled": (str(r["created_by"] or "") == "owner" and not bool(action))},
             now=now, budgeted=False)
         async with brain.pool.acquire() as conn:
             await conn.execute("UPDATE routines SET last_slot = $2, last_run_at = now() WHERE id = $1", r["id"], s)

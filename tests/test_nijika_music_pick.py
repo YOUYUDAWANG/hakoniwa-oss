@@ -1,6 +1,6 @@
-"""助手在对话里挑歌，要排进正在开着的播放器，默认成为真正的下一首。
+"""虹夏在对话里挑歌，要排进正在开着的播放器，默认成为真正的下一首。
 
-以前 op=pick 只把 JSON 交回助手。需求说明「下一首给我安排类似的歌」，切下一首放出来的仍是旧队列里的《7 Senses》。
+以前 op=pick 只把 JSON 交回虹夏。预期「下一首给我安排类似的歌」，切下一首放出来的仍是旧队列里的《7 Senses》。
 """
 
 from __future__ import annotations
@@ -74,7 +74,7 @@ def picked(monkeypatch):
         return {"songs": box["songs"], "offer": {"line": "接着听这几首"}}
 
     async def conf():
-        return music.Conf(url="http://music.test", user="chaoyi", password="secret-not-logged")
+        return music.Conf(url="http://music.test", user="demo_user", password="secret-not-logged")
 
     monkeypatch.setattr(server, "_music_conf", conf)
     monkeypatch.setattr(server, "_music_client", lambda _c: _Library())
@@ -258,3 +258,27 @@ async def test_a_pending_pause_is_delivered_before_the_picked_songs(pool, clean,
             "revision": 3, "status": "playing", "song": {"id": "now", "title": "正在放"},
         }, True)
     assert [c["id"] for c in second] == [pause_id] and second[0]["action"] == "pause"
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_pick_logs_one_nijika_batch_and_stamps_it_on_songs_for_the_player_and_the_report(pool, clean, settings, picked):
+    """她在对话里排的这一批记成 nijika 来处；批次号跟着歌交给虹夏和播放器，网页放完报回来时带同一个号。"""
+    from hakoniwa import music_recs
+    sid = "11111111-1111-4111-8111-111111111111"
+    picked["songs"] = _picked("pick1", "pick2")
+    st = _state(pool, settings)
+    async with pool.acquire() as conn:
+        await _open(conn, sid, "owner:listener", revision=3)
+    out = await _call(st, _who(), direction="像刚才那首")
+    assert out["ok"] is True
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("SELECT owner, batch, song_id, surface, station, slot FROM music_rec_picks ORDER BY id")
+        cmd = await conn.fetchrow("SELECT args FROM music_commands WHERE id=$1", out["command"])
+    assert [(r["batch"], r["song_id"], r["surface"], r["station"], r["slot"]) for r in rows] == [
+        (rows[0]["batch"], "pick1", "nijika", "", 1), (rows[0]["batch"], "pick2", "nijika", "", 2)]
+    batch = rows[0]["batch"]
+    assert [(s["id"], s["recBatch"], s["recSurface"]) for s in out["songs"]] == [("pick1", batch, "nijika"), ("pick2", batch, "nijika")]
+    assert [(s["id"], s["recBatch"], s["recSurface"]) for s in cmd["args"]["songs"]] == [("pick1", batch, "nijika"), ("pick2", batch, "nijika")]
+    async with pool.acquire() as conn:      # 挑选记录记在调用方（虹夏的钥匙）名下，和原来一样
+        assert await music_recs.surface_stats(conn, rows[0]["owner"], days=30) == {
+            "nijika": {"picked": 2, "generated": 2, "presented": 0, "chosen": 0, "batches": 1, "played": 0, "finished": 0, "skipped": 0}}

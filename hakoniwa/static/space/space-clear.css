@@ -1,5 +1,5 @@
 /* 新空间 · 透明玻璃（2026-11-12）。最后加载，盖在 space.css 和 space-music.css 上面。
-   设计说明（同一天，先后三句）：
+   设计约定（同一天，先后三句）：
      「这个ui我感觉还是不够好 透明感不够 能不能改成透明玻璃」
      「其他 三个也改 我觉得很多框也都可以去掉了 就要是这种透明感 顶上的导航条给他只保留图标 左上的标识也不要了
        歌词里面的聊这句 也给他删了 底部的聊天框也给删了 我按侧面或者顶部 按钮或者cmd + k呼出」
@@ -8,7 +8,7 @@
    - 原来的玻璃是「白底 + 把背后的画提亮」，好让深色字读得清，暗处看着发灰。现在反过来：玻璃几乎不上色，字用浅色；
      画上铺一层暗纱幕（听歌页本来就有），浅色字在哪张背景上都读得清。
    - 框能去的去：顶栏不要底和边，图标直接浮在画上；卡片只留一道很淡的亮边；卡片里面的小件不再各套一圈线。
-   - 顶栏只留图标；和助手说话的那一栏平时收着，顶栏按钮或 ⌘K 叫出来。
+   - 顶栏只留图标；和虹夏说话的那一栏平时收着，顶栏按钮或 ⌘K 叫出来。
    只对「晴窗」这一套（现在界面上唯一的一套）定了值。 */
 
 .hk-space-root,
@@ -44,8 +44,16 @@
   --sp-shadow: 0 24px 50px -30px rgba(0, 0, 0, 0.6);
   --sp-highlight: 0 0 0 0 transparent;
   --sp-halo: 0 1px 3px rgba(0, 0, 0, 0.55), 0 0 14px rgba(0, 0, 0, 0.35);
+  /* 全空间一套暗纱形态（形态在 space.css，切页过渡 --sp-veil-*）+ 页面呼吸内边距 */
+  --sp-veil-a: 0.84;
+  --sp-veil-b: 0.72;
+  --sp-veil-c: 0.58;
+  --sp-page-pad: clamp(24px, 4vw, 56px);
+  /* 台面主卡可读行宽（约两掌宽），不要从最左拉到最右 */
+  --sp-desk-measure: 28rem;
   color: var(--sp-ink-1);
   color-scheme: dark;
+  scrollbar-color: rgba(255, 255, 255, 0.24) transparent;
 }
 
 .hk-space-root ::selection,
@@ -72,65 +80,10 @@ body:has(.hk-space-root) dialog .ui-switch:checked::after {
   background: #fffdf8;
 }
 
-/* ---------- 背后的画：全空间一套暗纱形态 + 尽量同一档强度 ----------
-   形态在 space.css；切页过渡 --sp-veil-*（）。
-   2026-11-16 ：尽量统一强度，减少切页感知。基准 = 台面有卡 / 整页对话（）。
-   例外只留：纯享/空台面归零；台面只有细行时略轻一点。 */
-.hk-space-root {
-  --sp-veil-a: 0.84;
-  --sp-veil-b: 0.72;
-  --sp-veil-c: 0.58;
-}
-.hk-space-root[data-posture="talk"],
-.hk-space-root[data-posture="desk"]:not(:has(.is-pure-wallpaper)):not(:has(.is-whisper-only)) {
-  --sp-veil-a: 0.84;
-  --sp-veil-b: 0.72;
-  --sp-veil-c: 0.58;
-}
-/* 顶栏、输入栏后面的渐进模糊带会把画糊掉一片：不要了 */
-.hk-space-root .sp-topbar::before,
-.hk-space-root .sp-omni-dock::before { display: none; }
-
-/* ---------- 玻璃 ---------- */
-.hk-space-root .sp-glass-card,
-.hk-space-root .sp-artifact-card,
-.hk-space-root .sp-kpi-tile,
-.hk-space-root .sp-obs-side-card,
-.hk-space-root .sp-omni-bar {
-  background: var(--spm-glass), rgba(18, 14, 12, var(--spm-shade, 0));
-  backdrop-filter: blur(var(--spm-blur, 3px)) saturate(155%);
-  -webkit-backdrop-filter: blur(var(--spm-blur, 3px)) saturate(155%);
-  border: 1px solid transparent;
-  box-shadow: var(--spm-edge);
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.30);
-}
-.hk-space-root .sp-artifact-card,
-.hk-space-root .sp-kpi-tile,
-.hk-space-root .sp-obs-side-card { background: var(--sp-glass-fill-thin); box-shadow: none; }
-@media (hover: hover) {
-  .hk-space-root .sp-compass-card:hover,
-  .hk-space-root .sp-artifact-card:hover,
-  .hk-space-root .sp-kpi-tile:hover { box-shadow: 0 30px 60px -30px rgba(0, 0, 0, 0.7); }}
-/* 字多、会盖在别的东西上面的几块：模糊多一点、自己带一层暗色 */
-.hk-space-root .spm-side, .hk-space-root .spm-bar { --spm-blur: 6px; }
+/* ---------- 听歌页局部磨砂层级参数 ---------- */
+.hk-space-root .spm-side { --spm-blur: 6px; }
 .hk-space-root .spm-main { --spm-blur: 12px; --spm-shade: 0.16; }
 .hk-space-root .spm-right { --spm-blur: 14px; --spm-shade: 0.44; --sp-ink-3: rgba(255, 248, 235, 0.72); }
-
-.hk-space-root dialog.sp-dialog,
-dialog.sp-dialog {
-  /* 透气透明干净 + 可读妥协：略深一整块暗纱与字晕，仍无毛玻璃 */
-  background:
-    radial-gradient(120% 100% at 50% 42%, rgba(12, 10, 9, 0.38) 0%, rgba(12, 10, 9, 0.54) 100%);
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  border: 0;
-  box-shadow: none;
-  color: #fffdf8;
-  text-shadow:
-    0 1px 2px rgba(0, 0, 0, 0.85),
-    0 0 22px rgba(0, 0, 0, 0.5),
-    0 0 3px rgba(0, 0, 0, 0.7);
-}
 
 /* ---------- 顶栏：不要底、不要框，只留图标 ---------- */
 .hk-space-root .sp-topbar {
@@ -145,7 +98,7 @@ dialog.sp-dialog {
   padding-right: max(12px, env(safe-area-inset-right, 0px));
 }
 
-/* 全屏：藏掉浏览器顶栏后整页沉浸；左右底同样吃满安全区（2026-11-16 ） */
+/* 全屏：藏掉浏览器顶栏后整页沉浸；左右底同样吃满安全区（2026-11-16 ref） */
 .hk-space-root.is-fullscreen {
   width: 100%;
   height: 100%;
@@ -173,15 +126,130 @@ html.hk-space-fullscreen body {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
   padding: 0;
-  gap: 6px;
+  gap: 4px;
+}
+@media (min-width: 761px) and (max-width: 1180px) {
+  .hk-space-root .sp-topbar .sp-posture-tabs { gap: 2px; }
+  .hk-space-root .sp-topbar .sp-posture-tab.is-group-start { margin-left: 6px; }
+  .hk-space-root .sp-topbar .sp-posture-tab.is-group-start::before { left: -4px; }
+  .hk-space-root .sp-topbar .sp-posture-tab,
+  .hk-space-root .sp-topbar .sp-top-pill,
+  .hk-space-root .sp-topbar .sp-icon-btn { width: 32px; height: 32px; }
+}
+@media (max-width: 760px) {
+  .hk-space-root .sp-topbar .sp-posture-tab.is-group-start { margin-left: 0; }
+  .hk-space-root .sp-topbar .sp-posture-tab.is-group-start::before { display: none; }
 }
 .hk-space-root .sp-topbar .sp-tab-label,
 .hk-space-root .sp-topbar .sp-tab-num,
 .hk-space-root .sp-topbar .sp-top-pill > span:not(.sp-ico),
 .hk-space-root .sp-topbar .sp-top-pill > .sp-kbd { display: none; }
+
+/* 连接态是只读信息，不参与顶栏排版。窄屏断线时也不挤掉导航或改变触点。 */
+.hk-space-root .sp-topbar .sp-top-right { position: relative; }
+.hk-space-root .sp-topbar .sp-conn-pill {
+  position: absolute;
+  inset-inline-end: 0;
+  top: calc(100% + 5px);
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  background: rgba(24, 20, 18, 0.62);
+  color: rgba(255, 248, 235, 0.82);
+  box-shadow: inset 0 0 0 1px rgba(255, 248, 235, 0.12);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  text-shadow: none;
+}
+.hk-space-root .sp-topbar .sp-conn-pill[hidden] { display: none; }
+.hk-space-root .sp-topbar .sp-conn-pill::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #e6be70;
+  flex: none;
+}
+.hk-space-root[data-light-stage] .sp-topbar .sp-conn-pill {
+  background: rgba(28, 27, 25, 0.07);
+  color: #4a453e;
+  box-shadow: inset 0 0 0 1px rgba(28, 27, 25, 0.10);
+}
+.hk-space-root[data-light-stage] .sp-topbar .sp-conn-pill::before {
+  background: #b45309;
+}
+
+/* 顶栏共享顺滑 Tooltip（取代原生 title，复用同一载体移动，motion-13） */
+.hk-space-root .sp-top-tip {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 95;
+  pointer-events: none;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(20, 17, 15, 0.88);
+  color: #fffdf8;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  max-width: calc(100vw - 20px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-sizing: border-box;
+  box-shadow: inset 0 1px 0 rgba(255, 250, 240, 0.12), 0 8px 20px -8px rgba(0, 0, 0, 0.55);
+  opacity: 0;
+  transform: translate3d(calc(var(--tip-x, 0px) - 50%), var(--tip-y, 0px), 0);
+}
+.hk-space-root .sp-top-tip.is-moving {
+  transition: transform var(--dur-1) var(--ease-out);
+}
+.hk-space-root .sp-top-tip.is-on {
+  opacity: 1;
+}
+.hk-space-root[data-light-stage] .sp-top-tip {
+  background: rgba(28, 27, 25, 0.90);
+  color: #faf8f4;
+}
+
+/* 按住 ⌘/Alt 原地浮现顶栏快捷键小徽标（平常隐藏不添噪，interactivity-4） */
+.hk-space-root.is-mod-hint .sp-topbar .sp-posture-tab .sp-tab-num:not([hidden]),
+.hk-space-root.is-mod-hint .sp-topbar .sp-top-pill > .sp-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  border-radius: 5px;
+  background: rgba(20, 17, 15, 0.88);
+  color: #ffe8a3;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  box-shadow: 0 0 0 1px rgba(255, 248, 235, 0.18);
+  pointer-events: none;
+}
+.hk-space-root[data-light-stage].is-mod-hint .sp-topbar .sp-posture-tab .sp-tab-num,
+.hk-space-root[data-light-stage].is-mod-hint .sp-topbar .sp-top-pill > .sp-kbd {
+  background: #1c1b19;
+  color: #faf8f4;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.3);
+}
 .hk-space-root .sp-topbar .sp-posture-tab,
 .hk-space-root .sp-topbar .sp-top-pill,
 .hk-space-root .sp-topbar .sp-icon-btn {
+  position: relative;
   width: 36px;
   height: 36px;
   min-width: 0;
@@ -226,12 +294,22 @@ html.hk-space-fullscreen body {
 }
 .hk-space-root .spm-capsule { border-right: 0; margin-right: 2px; padding-right: 0; }
 
-/* ---------- 和助手说话的那一栏：平时收着，顶栏按钮或 ⌘K 叫出来 ---------- */
+/* ---------- 和虹夏说话的那一栏：平时收着，顶栏按钮或 ⌘K 叫出来 ---------- */
 .hk-space-root:not(.is-chat-summoned) .sp-omni-dock { display: none; }
-/* 叫出来的时候浮在内容上面（原来占一行，一叫出来整页内容往上跳一截）。
+/* 叫出来的时候浮在内容上面（原来占一行，一叫出来整页内容往上跳一截），并保护底部安全区（iPhone Home Indicator）。
    听歌页里底下有唱机舱 / 播放条，浮在它们上面一点，不盖住播控。 */
-.hk-space-root .sp-stage-main { padding-bottom: 18px; }
-.hk-space-root .sp-omni-dock { position: absolute; left: 0; right: 0; bottom: 0; grid-row: auto; pointer-events: none; animation: spDockIn var(--dur-spring-snappy) var(--spring-snappy); }
+.hk-space-root .sp-omni-dock {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  grid-row: auto;
+  box-sizing: border-box;
+  max-width: 100%;
+  padding-bottom: max(12px, calc(8px + env(safe-area-inset-bottom, 0px)));
+  pointer-events: none;
+  animation: spDockIn var(--dur-spring-snappy) var(--spring-snappy);
+}
 .hk-space-root .sp-omni-dock > * { pointer-events: auto; }
 /* 呼出后、气泡还没起来：一句轻提示（对齐整页 ask-hello-hint） */
 .hk-space-root .sp-omni-idle-hint {
@@ -244,14 +322,11 @@ html.hk-space-fullscreen body {
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
   pointer-events: none;
 }
-.hk-space-root[data-posture="music"][data-music-mode="clean"] .sp-omni-dock { bottom: 170px; }
-.hk-space-root[data-posture="music"][data-music-mode="library"] .sp-omni-dock { bottom: 82px; }
+.hk-space-root[data-posture="music"] .sp-omni-dock { bottom: var(--sp-dock-lift, 224px); }
 @keyframes spDockIn { from { opacity: 0; transform: translateY(10px); } }
 @media (prefers-reduced-motion: reduce) { .hk-space-root .sp-omni-dock { animation: none; }}
-.hk-space-root .sp-omni-bar { --spm-blur: 10px; --spm-shade: 0.34; text-shadow: none; }
 .hk-space-root .sp-omni-presence { background: var(--spm-raise-soft); font-weight: 500; text-shadow: none; color: var(--sp-ink-2); }
 .hk-space-root .sp-omni-input { color: var(--sp-ink-1); }
-.hk-space-root .sp-omni-input::placeholder { color: var(--sp-ink-3); }
 .hk-space-root .sp-omni-send-btn { background: var(--spm-raise); color: var(--spm-accent-text); box-shadow: none; }
 .hk-space-root .sp-omni-bar:has(.sp-omni-input:not(:placeholder-shown)) .sp-omni-send-btn { background: var(--sp-accent); color: var(--sp-accent-ink); }
 /* 回答中的「停下」：压过上面两条，别还像「再发一句」的实心琥珀 */
@@ -268,8 +343,7 @@ html.hk-space-fullscreen body {
 .hk-space-root .sp-chip-btn.is-active,
 .hk-space-root[data-cartridge="sunlit"] .sp-chip-btn.is-active { background: var(--sp-accent-soft); color: var(--spm-accent-text); border-color: transparent; }
 .hk-space-root .spm-chip-primary.sp-chip-btn, .hk-space-root .spm-chip-primary.sp-chip-btn:hover { background: var(--sp-accent); color: var(--sp-accent-ink); }
-.hk-space-root .sp-seg-btn.is-active,
-.hk-space-root .sp-track-btn.is-active { background: var(--spm-raise); color: var(--sp-ink-1); box-shadow: none; }
+.hk-space-root .sp-seg-btn.is-active { background: var(--spm-raise); color: var(--sp-ink-1); box-shadow: none; }
 .hk-space-root[data-cartridge="sunlit"] .sp-kicker-pill { color: var(--spm-accent-text); }
 .hk-space-root .sp-mark-btn:hover { background: var(--spm-raise); color: var(--sp-ink-1); }
 .hk-space-root .sp-diff { background: rgba(0, 0, 0, 0.28); }
@@ -279,18 +353,16 @@ html.hk-space-fullscreen body {
 .hk-space-root .spm-search, .hk-space-root .spm-radio, .hk-space-root .spm-switch, .hk-space-root .spm-bubble { border-color: transparent; }
 .hk-space-root .spm-thead { border-bottom-color: rgba(255, 255, 255, 0.10); }
 .hk-space-root .spm-offset { border-top-color: rgba(255, 255, 255, 0.10); }
-.hk-space-root .sp-play-fab, .hk-space-root .spm-mix, .hk-space-root .sp-primary-btn { text-shadow: none; }
-.hk-space-root .spm-bar .sp-play-fab { background: #fffdf8; color: #2a2118; }
+.hk-space-root .sp-play-fab, .hk-space-root .spm-mix { text-shadow: none; }
 .hk-space-root .spm-range { --spm-track-bg: linear-gradient(90deg, var(--spm-fill, var(--spm-tint, var(--sp-accent))) var(--spm-pct, 0%), rgba(255, 255, 255, 0.26) var(--spm-pct, 0%)); }
 .hk-space-root .spm-vol { --spm-fill: rgba(255, 250, 240, 0.86); }
 .hk-space-root .spm-offer-host-clean .nj-offer { text-shadow: 0 1px 10px rgba(0, 0, 0, 0.55); }
-.hk-space-root { scrollbar-color: rgba(255, 255, 255, 0.24) transparent; }
 .hk-space-root ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.22); border-radius: 999px; }
 
-/* ---------- 再去一轮框（需求说明：「很多框也都可以去掉了」） ---------- */
-/* 台面上下两条细条只是一行字：不套玻璃，不画线 */
-.hk-space-root .sp-desk-whisper-bar,
+/* ---------- 再去一轮框（需求：「很多框也都可以去掉了」） ---------- */
+/* 台面底沿只是一行字：不套玻璃，不画线 */
 .hk-space-root .sp-desk-foot {
+  grid-area: foot;
   background: transparent;
   border-color: transparent;
   box-shadow: none;
@@ -307,21 +379,16 @@ html.hk-space-fullscreen body {
 .hk-space-root .sp-sanc-item { border-color: transparent; background: transparent; }
 .hk-space-root .sp-sanc-item:hover { background: var(--spm-raise-soft); }
 .hk-space-root .sp-sanc-item.is-active { border-color: transparent; background: var(--spm-raise); box-shadow: none; }
-.hk-space-root .sp-funnel-row { border-color: transparent; }
 .hk-space-root .spm-search input::placeholder,
 .hk-space-root .sp-search-input::placeholder,
 .hk-space-root .sp-omni-input::placeholder { color: var(--sp-ink-3); opacity: 1; }
 
-/* 玻璃的棱边（space.css 里用 ::before 画的一圈 1px 亮线，还会跟着指针亮）：不要了。
-   用户 2026-11-12：「亮边也去掉」。卡面跟着指针的那点提亮（::after）不是边，留着。 */
-.hk-space-root .sp-glass-card::before { content: none; }
-
 /* ================= 无边界（2026-11-12 定下） =================
-   设计说明：「能不能试试 就纯无边界的感觉 连那块玻璃都去掉」，看过线上后：「留下无边界」。
-   做法（agent 定的）：卡片、面板不再有底、模糊和投影，字和图直接浮在画上；可读性全靠背后的暗纱幕和字的投影。
-   弹出菜单和对话框留着底。和助手说话的输入、回复也是透明的，浮在当前画面上（见文末「说话浮在当前画面」）。
-   上面那些透明玻璃的规则现在大多被本段盖住，弹出层和各处的小件还在用。 */
-.hk-space-root .sp-glass-card:not(.sp-chat-sheet),
+   设计约定：「能不能试试 就纯无边界的感觉 连那块玻璃都去掉」，看过线上后：「留下无边界」。
+   卡片、面板不再有底、模糊、亮边和投影，字和图直接浮在画上；可读性全靠背后的暗纱幕和字的投影。 */
+.hk-space-root .sp-glass-card::before,
+.hk-space-root .sp-glass-card::after { content: none; }
+.hk-space-root .sp-glass-card,
 .hk-space-root[data-posture="music"] .spm-root .sp-glass-card,
 .hk-space-root .sp-artifact-card,
 .hk-space-root .sp-kpi-tile,
@@ -330,11 +397,10 @@ html.hk-space-fullscreen body {
   background: transparent;
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
-  border-color: transparent;
+  border: 1px solid transparent;
   box-shadow: none;
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.55), 0 0 12px rgba(0, 0, 0, 0.30);
 }
-.hk-space-root .sp-glass-card:not(.sp-chat-sheet)::after { content: none; }      /* 跟着指针的提亮会把卡片的方块照出来 */
 @media (hover: hover) {
   .hk-space-root .sp-compass-card:hover,
   .hk-space-root .sp-artifact-card:hover,
@@ -346,15 +412,13 @@ html.hk-space-fullscreen body {
   backdrop-filter: blur(22px) saturate(150%);
   -webkit-backdrop-filter: blur(22px) saturate(150%);
   box-shadow: 0 22px 50px -24px rgba(0, 0, 0, 0.7);
-  border-color: transparent;
+  border: 1px solid transparent;
+  text-shadow: none;
 }
 
-/* 待验收选择弹层与交付抽屉内控件：延续无亮边暗色玻璃 */
-.hk-space-root .sp-handoff-hit,
+/* 交付抽屉内控件与主线/机器条目：无边框，靠轻雾底与选中态区分 */
 .hk-space-root .sp-ws-revise-input { border-color: transparent; }
-
-/* 主线与算力行条目、机器切换块与资源波动底盘：无边框，靠轻雾底与选中态区分 */
-.hk-space-root .sp-proj-row-card { border-color: transparent; background: transparent; }
+.hk-space-root .sp-proj-row-card { border-color: transparent; background: transparent; min-height: 76px; }
 .hk-space-root .sp-proj-row-card.is-awaiting { background: rgba(255, 196, 132, 0.07); }
 .hk-space-root .sp-proj-row-card:hover { border-color: transparent; background: var(--spm-raise-soft); }
 .hk-space-root .sp-node-pill { border-color: transparent; background: rgba(255, 255, 255, 0.04); }
@@ -371,17 +435,26 @@ html.hk-space-fullscreen body {
 .hk-space-root[data-posture="desk"]:has(.sp-desk-posture.is-empty) .sp-bg-vignette { opacity: 0; }
 .hk-space-root[data-posture="desk"]:has(.sp-desk-posture.is-empty) .sp-bg-img { filter: none; }
 .sp-desk-history { position: absolute; right: 24px; bottom: 20px; }
-.sp-desk-history > summary { list-style: none; cursor: pointer; width: 36px; height: 36px; display: grid; place-items: center; opacity: .65; }
+.sp-desk-foot .sp-desk-history { position: relative; right: auto; bottom: auto; margin-left: auto; flex-shrink: 0; }
+.sp-desk-history > summary { list-style: none; width: 36px; height: 36px; display: grid; place-items: center; opacity: .65; color: var(--sp-ink-2); }
+.sp-desk-history > summary:hover,
+.sp-desk-history[open] > summary { opacity: 1; color: var(--sp-ink-1); }
 .sp-desk-history > summary::-webkit-details-marker { display: none; }
-.sp-desk-history svg { width: 18px; height: 18px; }
+.sp-desk-history svg { width: 18px; height: 18px; filter: drop-shadow(0 1px 2px rgba(0, 0, 0, .75)); }
 .sp-desk-history-body {
-  position: absolute; bottom: 44px; right: 0; width: min(340px, 80vw); padding: 18px; border-radius: 14px;
+  position: absolute; bottom: 44px; right: 0; z-index: 6; width: min(340px, calc(100vw - 32px)); padding: 16px 18px; border-radius: 14px;
   background:
-    radial-gradient(120% 100% at 50% 42%, rgba(12, 10, 9, 0.28) 0%, rgba(12, 10, 9, 0.42) 100%);
+    radial-gradient(120% 100% at 50% 42%, rgba(12, 10, 9, 0.56) 0%, rgba(12, 10, 9, 0.72) 100%);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
+  border: 0;
   box-shadow: none;
+  text-shadow:
+    0 1px 1px rgba(0, 0, 0, 0.75),
+    0 0 16px rgba(0, 0, 0, 0.4);
 }
+.sp-desk-history-body p { margin: 0 0 10px; font-size: 13px; line-height: 1.6; color: var(--sp-ink-1); }
+.sp-desk-history-body p:last-child { margin-bottom: 0; }
 .sp-ws-current { margin-bottom: 20px; }
 .sp-ws-current p { margin: 6px 0 0; color: var(--sp-ink-2); }
 .hk-space-root[data-posture="desk"]:has(.sp-desk-posture.is-empty) .sp-topbar { text-shadow: 0 1px 3px rgba(0,0,0,.9); }
@@ -410,15 +483,7 @@ html.hk-space-fullscreen body {
 }
 
 /* ================= 占满顶栏以下的整页（2026-11-13） =================
-   设计说明：「这些页面都没有占整页 还是让它们都能够占整页 然后舒展开来就好了」。
-   之前为了给画留出固定比例，把台面、看数、听歌、自留地、整页对话收成窄栏或矮框，再竖向居中。
-   现在这些页的容器铺满顶栏下方的整页，左右只留一层呼吸内边距；分栏和图表跟着变宽变高。
-   没有卡片的台面不在这条里：上面的纯享规则仍把暗纱去掉，壁纸满屏。 */
-.hk-space-root {
-  --sp-page-pad: clamp(24px, 4vw, 56px);
-  /* 台面主卡可读行宽（约两掌宽），不要从最左拉到最右 */
-  --sp-desk-measure: 28rem;
-}
+   容器铺满顶栏下方的整页，左右只留一层呼吸内边距；没有卡片的台面不在这条里（纯享规则仍把暗纱去掉）。 */
 .hk-space-root .sp-stage-main {
   display: flex;
   flex-direction: column;
@@ -428,7 +493,6 @@ html.hk-space-fullscreen body {
   padding: 70px var(--sp-page-pad) clamp(16px, 2vh, 28px);
 }
 .hk-space-root .sp-stage-main > .sp-posture,
-.hk-space-root .sp-stage-main > .sp-talk,
 .hk-space-root .sp-stage-main > .sp-ask {
   flex: 1 1 0;
   align-self: stretch;
@@ -438,12 +502,10 @@ html.hk-space-fullscreen body {
   min-height: 0;
 }
 
-/* 整页对话：页壳铺满顶栏以下，消息列另限 42rem。舞台不再自己滚动，免得输入栏被卷出视口。
-   .sp-ask 的铺满规则必须写在常驻的 space-clear 里：ask.css 是第一次进对话才加载的，
-   若只靠它，进场动画会作用在还没撑开的小块上，看起来像「从小方块变大」（2026-11-16）。 */
+/* 整页对话：页壳铺满顶栏以下，消息列另限 42rem。舞台不再自己滚动，免得输入栏被卷出视口；顶距包含安全区避免滚动正文钻到顶栏图标底下。 */
 .hk-space-root[data-posture="talk"] .sp-stage-main {
   overflow: hidden;
-  padding-top: 72px;
+  padding-top: max(72px, calc(env(safe-area-inset-top, 0px) + 58px));
   padding-bottom: 0;
 }
 .hk-space-root .sp-ask {
@@ -453,7 +515,7 @@ html.hk-space-fullscreen body {
   min-height: 0;
 }
 
-/* 有内容的台面：分块排序（低语 → 主句|器物 → 手头工具 → 日程好价 → 底沿），整页可下滑 */
+/* 有内容的台面：字只待在左边，其余的事一行一件（2026-11-22），整页可下滑 */
 .hk-space-root .sp-desk-posture:not(.is-empty) {
   overflow-x: hidden;
   overflow-y: auto;
@@ -467,18 +529,102 @@ html.hk-space-fullscreen body {
   min-height: 100%;
   height: auto;
   display: grid;
-  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.9fr);
+  grid-template-columns: minmax(0, var(--sp-desk-measure, 28rem)) minmax(0, 1fr);
   grid-template-areas:
-    "whisper whisper"
-    "lead side"
+    "grok ."
+    "lead ."
+    "side ."
     "tool tool"
     "pulse pulse"
     "foot foot";
   align-content: start;
   gap: clamp(18px, 2.2vw, 36px);
+  row-gap: clamp(14px, 1.8vw, 26px);
   padding-bottom: clamp(48px, 8vh, 96px);
 }
-.hk-space-root .sp-desk-whisper-bar { grid-area: whisper; }
+.hk-space-root .sp-desk-posture:not(.is-empty) .sp-desk-column.has-focus-bar {
+  grid-template-areas:
+    "focus focus"
+    "grok ."
+    "lead ."
+    "side ."
+    "tool tool"
+    "pulse pulse"
+    "foot foot";
+}
+/* 跨端专注 / 出门倒计时轻浮条：无边界浮字，琥珀点与等宽数字，无会话时零占位 */
+.hk-space-root .sp-desk-focus-bar {
+  grid-area: focus;
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  max-width: min(100%, 42rem);
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  color: var(--sp-ink-1);
+  text-shadow: var(--sp-halo);
+  font-size: 15px;
+  line-height: 1.45;
+}
+.hk-space-root .sp-desk-focus-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: none;
+  background: var(--sp-accent, #f7d78b);
+  box-shadow: 0 0 8px rgba(247, 215, 139, 0.55);
+  animation: spDeskFocusPulse calc(var(--dur-4) * 3) var(--ease-in-out) 3;
+}
+.hk-space-root .sp-desk-focus-title {
+  font-weight: 600;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.hk-space-root .sp-desk-focus-time {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--sp-accent, #f7d78b);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.hk-space-root .sp-desk-focus-btn {
+  appearance: none;
+  border: 0;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--sp-ink-1);
+  padding: 2px 10px;
+  border-radius: 999px;
+  font: 500 12.5px/1.5 inherit;
+  text-shadow: none;
+  white-space: nowrap;
+  transition: background-color var(--dur-1) var(--ease-out), opacity var(--dur-1) var(--ease-out);
+}
+.hk-space-root .sp-desk-focus-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16);
+}
+.hk-space-root .sp-desk-focus-btn.is-done {
+  background: var(--sp-accent-soft, rgba(255, 196, 132, 0.2));
+  color: var(--spm-accent-text, #ffd3a0);
+}
+.hk-space-root .sp-desk-focus-btn.is-done:hover:not(:disabled) {
+  background: var(--sp-accent, oklch(0.77 0.135 70));
+  color: var(--sp-accent-ink, #2a1c0c);
+}
+.hk-space-root .sp-desk-focus-btn:disabled {
+  opacity: 0.45;
+}
+@keyframes spDeskFocusPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.55; transform: scale(0.86); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hk-space-root .sp-desk-focus-dot { animation: none; }
+}
 /* 主卡：靠左、可读行宽；没有器物时也不横拉整屏（用户 2026-11-14「从最左到最右」） */
 .hk-space-root .sp-compass-card {
   grid-area: lead;
@@ -527,13 +673,13 @@ html.hk-space-fullscreen body {
 }
 .hk-space-root .sp-desk-artifacts {
   grid-area: side;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
   width: 100%;
   max-width: none;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: clamp(16px, 1.6vw, 28px);
   align-content: start;
 }
-.hk-space-root .sp-kit-widget { grid-area: tool; }
 .hk-space-root .desk-whisper-list {
   grid-area: pulse;
   background: transparent;
@@ -557,7 +703,6 @@ html.hk-space-fullscreen body {
   color: inherit;
   text-shadow: inherit;
   text-align: left;
-  cursor: pointer;
 }
 .hk-space-root .desk-whisper-due:hover .desk-whisper-title,
 .hk-space-root .desk-whisper-due:focus-visible .desk-whisper-title {
@@ -571,7 +716,6 @@ html.hk-space-fullscreen body {
 .hk-space-root .sp-desk-column.is-whisper-only {
   padding-top: clamp(8px, 2vh, 22px);
 }
-.hk-space-root .sp-desk-foot { grid-area: foot; }
 
 /* 五块看数：列铺满，图表吃掉剩下的高度 */
 .hk-space-root .sp-obs-posture { overflow: auto; }
@@ -654,8 +798,8 @@ html.hk-space-fullscreen body {
 }
 .hk-space-root .sp-obs-body.is-solo .sp-proj-list {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
-  gap: clamp(12px, 1.6vw, 24px);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr));
+  gap: 12px 20px;
   max-height: none;
   overflow: visible;
   align-content: start;
@@ -801,6 +945,7 @@ html.hk-space-fullscreen body {
 .hk-space-root .sp-fops-btn-row {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
 }
 .hk-space-root .sp-fops-pill {
@@ -815,7 +960,6 @@ html.hk-space-fullscreen body {
   font: inherit;
   font-size: 13px;
   font-weight: 540;
-  cursor: pointer;
   text-shadow: none;
   flex: 0 0 auto;
 }
@@ -827,7 +971,7 @@ html.hk-space-fullscreen body {
   font-size: 13px;
   color: var(--sp-ink-2);
 }
-.hk-space-root .sp-fops-answer > summary { cursor: pointer; color: var(--sp-ink-3); }
+.hk-space-root .sp-fops-answer > summary { color: var(--sp-ink-3); }
 .hk-space-root .sp-fops-answer > p { margin: 6px 0 0; white-space: pre-wrap; line-height: 1.5; }
 .hk-space-root .sp-fops-fold {
   border-top: 1px solid rgba(255, 248, 235, 0.12);
@@ -838,7 +982,6 @@ html.hk-space-fullscreen body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  cursor: pointer;
   font-size: 14px;
   font-weight: 600;
   color: var(--sp-ink-2);
@@ -851,8 +994,8 @@ html.hk-space-fullscreen body {
   gap: 10px;
 }
 .hk-space-root .sp-fleet-card > .sp-machine-chart {
-  flex: 1 1 auto;
-  min-height: clamp(200px, 28vh, 420px);
+  flex: 0 0 auto;
+  min-height: 0;
 }
 .hk-space-root .sp-node-grid {
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
@@ -860,17 +1003,19 @@ html.hk-space-fullscreen body {
 }
 .hk-space-root .sp-obs-body.is-solo .sp-hand-list {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
   gap: 12px clamp(16px, 2vw, 32px);
   max-height: none;
   overflow: visible;
 }
 .hk-space-root .sp-mchart-stage {
   aspect-ratio: auto;
-  flex: 1 1 auto;
-  min-height: clamp(180px, 26vh, 360px);
-  height: auto;
+  flex: 0 0 auto;
+  height: clamp(160px, 24vh, 240px);
+  min-height: 0;
 }
+.hk-space-root .sp-mchart-sub-row { justify-content: flex-start; flex-wrap: wrap; gap: 12px 28px; }
+.hk-space-root .sp-mchart-readout { text-align: left; }
 /* 自留地：整页可滚；「她在想什么」在上、画廊在下，不再截死想法区 */
 .hk-space-root .sp-sanctuary-posture {
   overflow-x: hidden;
@@ -915,7 +1060,7 @@ html.hk-space-fullscreen body {
   flex-direction: column;
 }
 .hk-space-root .sp-sanc-frame-wrap {
-  /* 无边界：极薄暗纱护字，不要近不透明厚底（ / ） */
+  /* 无边界：极薄暗纱护字，不要近不透明厚底（ref / ref） */
   background: linear-gradient(180deg, rgba(8, 6, 10, 0.34), rgba(8, 6, 10, 0.18));
   border: 0;
   box-shadow: none;
@@ -951,29 +1096,143 @@ html.hk-space-fullscreen body {
   --sp-veil-b: 0.64;
   --sp-veil-c: 0.48;
 }
-/* 听歌清爽态盖着曲绘时：左边保留暗纱护歌词，右侧透出曲绘画面 */
+/* 听歌清爽态盖着曲绘时：按画面左侧实测亮度光学自适应暗晕（暗底零闷雾原画直出，亮底柔和托住白字歌词） */
 .hk-space-root[data-posture="music"][data-music-mode="clean"][data-song-art="on"]:not([data-music-mv]):not([data-music-right="open"]) {
-  --sp-veil-a: 0.78;
-  --sp-veil-b: 0.42;
-  --sp-veil-c: 0.14;
+  --sp-veil-a: var(--sp-art-veil-a, 0.44);
+  --sp-veil-b: var(--sp-art-veil-b, 0.20);
+  --sp-veil-c: var(--sp-art-veil-c, 0.04);
 }
+/* 铺着曲绘（清爽界面、宽屏）：控件固定贴底成一条（2026-11-28「按这套做」），歌词全部贴一侧排成一栏（同日在四种放法里选的
+   「全部侧边一栏式」）：照 Apple Music 的歌词栏，贴哪边看画面左右哪边更静（stage-fx.js 量出来写 data-art-side），暗纱从那一边往里化开。
+   窄屏沿用原排版 */
+/* 亮画面上唱机舱的字和按钮要看得清：字带投影，画面底部垫一层往上化开的暗纱 */
+.hk-space-root[data-posture="music"][data-song-art="on"]:not([data-music-mv]) {
+  .sp-vinyl-pod { text-shadow: 0 1px 4px rgb(0 0 0 / 0.75); }
+  .sp-topbar .sp-ico { filter: drop-shadow(0 1px 2px rgb(0 0 0 / 0.9)) drop-shadow(0 0 6px rgb(0 0 0 / 0.6)); }
+  .sp-bg-vignette::before { content: ""; position: absolute; inset: 0 0 auto; height: 120px; background: linear-gradient(180deg, rgb(12 10 14 / 0.66), rgb(12 10 14 / 0.34) 42%, transparent); }
+  .sp-bg-vignette::after { content: ""; position: absolute; inset: auto 0 0; height: 230px; background: linear-gradient(0deg, rgb(12 10 14 / 0.84), rgb(12 10 14 / 0.46) 48%, transparent); }
+}
+/* 宽屏左上让给画面；从 1212px 随宽度平滑淡出，保留导航对比，不因跨断点突然变亮。 */
+@media (min-width: 1212px) {
+  .hk-space-root[data-posture="music"][data-song-art="on"]:not([data-music-mv]):not([data-music-mode="clean"][data-music-right="open"]) {
+    .sp-bg-vignette::before {
+      mask-image: linear-gradient(90deg, transparent clamp(0px, calc(100vw - 1212px), 14vw), black clamp(0px, calc(200vw - 2424px), 27vw));
+    }
+  }
+}
+@media (min-width: 861px) {
+  .hk-space-root[data-posture="music"][data-music-mode="clean"][data-song-art="on"]:not([data-music-mv]):not([data-music-right="open"]) {
+    --art-vignette-x: 22%;
+    .sp-bg-vignette {
+      background:
+        radial-gradient(64% 68% at var(--art-vignette-x) 44%, rgb(var(--sp-art-tint-rgb, 24 19 16) / 0.56) 0%, rgb(var(--sp-art-tint-rgb, 24 19 16) / 0.24) 56%, transparent 86%);
+    }
+
+    /* 读图后只调整整栏位置，焦点句停在可用高度 36% 处，不随每句跳动。 */
+    .spm-root[data-mode="clean"] .sp-lyrics-stage { position: fixed; left: var(--sp-verse-inset, 56px); right: auto; top: calc(72px + clamp(0px, var(--sp-verse-top, 0vh) * 1.45, 100vh - 556px)); bottom: 120px; width: min(520px, 35vw); height: auto; min-height: 0; animation: spm-art-in var(--dur-3) var(--ease-out) both; }
+    .spm-root .sp-lyrics-scroller .sp-lyric-jp { font-size: clamp(26px, 2.2vw, 33px); }
+    .spm-root .sp-lyrics-scroller .sp-lyric-zh { font-size: clamp(14px, 1.1vw, 16.5px); }
+    .spm-root .sp-lyrics-scroller:not(.is-synced) .sp-lyric-jp { font-size: 22px; }
+  }
+  /* 右边更静：栏移到右侧安静区，栏内文字仍保持左对齐（2026-11-28 用户确认 Demo 方案） */
+  .hk-space-root[data-posture="music"][data-music-mode="clean"][data-song-art="on"][data-art-side="right"]:not([data-music-mv]):not([data-music-right="open"]) {
+    --art-vignette-x: 78%;
+    .spm-root[data-mode="clean"] .sp-lyrics-stage { left: auto; right: var(--sp-verse-inset, 56px); }
+  }
+  .hk-space-root[data-posture="music"]:not([data-music-mv]):not([data-music-mode="clean"][data-music-right="open"]) {
+
+    /* 贴底一条：左边封面和歌名，中间走带，右边动作；进度线压在最下面。
+       左右两侧按对称定宽槽位锁定，中间走带严格居中，切歌时歌名长短、MV 异步显隐、曲绘张数变化均不推挤任何按钮。 */
+    .sp-music-left-col { justify-content: flex-end; }
+    .spm-root .sp-vinyl-pod {
+      /* 两侧都含一份歌名宽。先给固定按钮、走带和列间距留空间，再平分剩余宽度。 */
+      --spm-info-w: clamp(120px, min(16vw, (100% - 800px) / 2), 220px);
+      width: 100%;
+      padding: 0 4px;
+      display: grid;
+      grid-template-columns: 52px var(--spm-info-w) 32px 32px 32px minmax(8px, 1fr) auto minmax(8px, 1fr) max(364px, 180px + var(--spm-info-w));
+      grid-template-areas: "disc info heart dislike more . transport . actions" "seek seek seek seek seek seek seek seek seek";
+      align-items: center;
+      column-gap: 8px;
+      row-gap: 10px;
+    }
+    .sp-vinyl-pod :is(.sp-vinyl-top, .sp-vinyl-info, .sp-vinyl-controls) { display: contents; }
+    .sp-vinyl-pod .sp-vinyl-disc-wrap { grid-area: disc; width: 52px; height: 52px; }
+    .sp-vinyl-pod :is(.sp-vinyl-title-row, .sp-vinyl-meta) { grid-area: info; width: 100%; max-width: 100%; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sp-vinyl-pod .sp-vinyl-title-row { align-self: start; margin-top: 6px; height: 22px; }
+    .sp-vinyl-pod .sp-vinyl-meta { align-self: end; margin-bottom: 6px; }
+    .sp-vinyl-pod .sp-vinyl-title { font-size: 15px; min-width: 0; }
+    .sp-vinyl-pod .sp-vinyl-top > .spm-heart { grid-area: heart; }
+    .sp-vinyl-pod .sp-vinyl-top > .spm-dislike { grid-area: dislike; }
+    .spm-root .sp-vinyl-pod .sp-vinyl-top > .spm-pod-more { grid-area: more; align-self: center; margin: 0; position: static; }
+    .sp-vinyl-pod .sp-seek-row { grid-area: seek; width: 100%; margin: 0; }
+    .sp-vinyl-pod .sp-transport-group { grid-area: transport; width: auto; gap: 6px; }
+    .sp-vinyl-pod .spm-vol { width: 56px; }
+    .spm-root .sp-vinyl-pod .sp-music-actions {
+      grid-area: actions;
+      width: 100%;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 34px 34px 34px 202px;
+      grid-template-areas: "mv about queue lib art";
+      align-items: center;
+      justify-items: center;
+      column-gap: 4px;
+    }
+    .sp-vinyl-pod .sp-music-actions > .spm-actions-lead { grid-area: mv; justify-self: end; display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; min-width: 0; }
+    .sp-vinyl-pod .sp-music-actions > .spm-act-about { grid-area: about; }
+    .sp-vinyl-pod .sp-music-actions > .spm-act-queue { grid-area: queue; }
+    .sp-vinyl-pod .sp-music-actions > .spm-act-library { grid-area: lib; }
+    .sp-vinyl-pod .sp-music-actions :is(.sp-music-actions > .sp-chip-btn, .spm-mv-slot > .sp-chip-btn) { background: none; border: 0; box-shadow: none; padding: 8px; }
+    .sp-vinyl-pod .sp-music-actions :is(.sp-music-actions > .sp-chip-btn, .spm-mv-slot > .sp-chip-btn) > span:not(.sp-ico) { display: none; }
+    .sp-vinyl-pod .sp-music-actions :is(.sp-music-actions > .sp-chip-btn, .spm-mv-slot > .sp-chip-btn):hover { background: rgb(255 252 246 / 0.12); }
+    .sp-vinyl-pod .sp-music-actions .sp-ico { width: 18px; height: 18px; }
+    .spm-root .sp-vinyl-pod .spm-art-capsule { grid-area: art; justify-self: end; margin-left: 8px; }
+  }
+  /* 无歌词 / 纯音乐时画面留白给曲绘，撤掉侧边歌词暗晕 */
+  .hk-space-root[data-posture="music"][data-music-mode="clean"][data-song-art="on"]:not([data-music-mv]):not([data-music-right="open"]):has(.sp-lyrics-stage .spm-lyrics-view[data-empty]) .sp-bg-vignette {
+    background: none;
+  }
+}
+/* 窗口不够宽时先让掉音量条和「不喜欢」，歌名要读得出来 */
+@media (min-width: 861px) and (max-width: 1180px) {
+  .hk-space-root[data-posture="music"]:not([data-music-mv]):not([data-music-mode="clean"][data-music-right="open"]) {
+    .sp-vinyl-pod :is(.spm-vol, .spm-dislike) { display: none; }
+    .spm-root .sp-vinyl-pod {
+      --spm-info-w: clamp(96px, 13vw, 146px);
+      grid-template-columns: 48px var(--spm-info-w) 30px 30px minmax(0, 1fr) auto minmax(0, 1fr) calc(120px + var(--spm-info-w));
+      grid-template-areas: "disc info heart more . transport . actions" "seek seek seek seek seek seek seek seek";
+      column-gap: 4px;
+    }
+    .sp-vinyl-pod .sp-vinyl-disc-wrap { width: 48px; height: 48px; }
+    .sp-vinyl-pod .sp-transport-group { gap: 0; }
+    .spm-root .sp-vinyl-pod .sp-music-actions {
+      grid-template-columns: minmax(0, 1fr) 28px 28px 28px 156px;
+      column-gap: 2px;
+    }
+    .sp-vinyl-pod .sp-music-actions > .sp-chip-btn { padding: 6px 4px; }
+    .spm-root .sp-vinyl-pod .spm-art-capsule { margin-left: 2px; }
+    .sp-vinyl-pod :is(.spm-song-art-prev, .spm-song-art-next) { width: 32px; min-width: 32px; }
+    .sp-vinyl-pod .spm-song-art-pos { min-width: 40px; }
+    .sp-vinyl-pod .spm-song-art-more > .sp-ico { display: none; }
+    .spm-root .sp-vinyl-pod .spm-song-art-more { padding: 0 7px; }
+  }
+}
+@keyframes spm-art-in { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .hk-space-root .sp-lyrics-stage { animation: none !important; } }
+
 /* 看 MV：同一层暗纱，右边压暗一些，视频淡出去的边落在暗处，接得上 */
 .hk-space-root[data-posture="music"][data-music-mode][data-music-right][data-music-mv] .sp-bg-vignette {
   background: linear-gradient(90deg, rgba(12, 10, 14, 0.66) 0%, rgba(12, 10, 14, 0.58) 42%, rgba(10, 9, 11, 0.78) 62%, rgba(10, 9, 11, 0.86) 100%);
 }
 
-/* 底部输入栏安全区（iPhone Home Indicator）保护 */
-.hk-space-root .sp-omni-dock {
-  box-sizing: border-box;
-  max-width: 100%;
-  padding-bottom: max(12px, calc(8px + env(safe-area-inset-bottom, 0px)));
-}
-
 @media (max-width: 980px) {
   .hk-space-root .sp-desk-posture:not(.is-empty) .sp-desk-column {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-areas: "whisper" "lead" "side" "tool" "pulse" "foot";
+    grid-template-areas: "lead" "side" "tool" "pulse" "foot";
     height: auto;
+  }
+  .hk-space-root .sp-desk-posture:not(.is-empty) .sp-desk-column.has-focus-bar {
+    grid-template-areas: "focus" "lead" "side" "tool" "pulse" "foot";
   }
   .hk-space-root .sp-obs-column {
     height: auto;
@@ -1008,13 +1267,13 @@ html.hk-space-fullscreen body {
   .hk-space-root {
     --sp-page-pad: 16px;
   }
-  /* 手机顶栏收归单行：左侧 4 个固定主入口，右侧隐藏无用全屏钮；整页对话另隐冗余的打开对话钮 */
+  /* 手机顶栏收归单行：左侧 5 个固定主入口（台面/听歌/对话/工坊/启动台），右侧隐藏无用全屏钮；整页对话另隐冗余的打开对话钮 */
   .hk-space-root .sp-topbar {
     grid-template-columns: minmax(0, 1fr) auto;
     grid-template-rows: auto;
-    gap: 0 6px;
+    gap: 0 4px;
     min-height: 0;
-    padding: max(8px, env(safe-area-inset-top, 0px)) max(10px, env(safe-area-inset-right, 0px)) 6px max(10px, env(safe-area-inset-left, 0px));
+    padding: max(8px, env(safe-area-inset-top, 0px)) max(6px, env(safe-area-inset-right, 0px)) 6px max(6px, env(safe-area-inset-left, 0px));
     width: 100%;
     max-width: 100%;
     box-sizing: border-box;
@@ -1023,6 +1282,7 @@ html.hk-space-fullscreen body {
   .hk-space-root .sp-topbar .spm-capsule {
     flex: none;
     margin-right: 0;
+    gap: 0;
   }
   .hk-space-root .sp-topbar .sp-posture-tabs {
     grid-column: 1;
@@ -1036,17 +1296,20 @@ html.hk-space-fullscreen body {
     flex-wrap: nowrap;
     scrollbar-width: none;
     -webkit-overflow-scrolling: touch;
-    gap: 2px;
+    gap: 1px;
   }
   .hk-space-root .sp-topbar .sp-posture-tabs::-webkit-scrollbar {
     display: none;
+  }
+  .hk-space-root .sp-topbar .sp-posture-tab.is-group-start {
+    margin-left: 0;
   }
   .hk-space-root .sp-topbar .sp-posture-tab,
   .hk-space-root .sp-topbar .sp-top-pill,
   .hk-space-root .sp-topbar .sp-icon-btn {
     flex: 0 0 auto;
-    width: 34px;
-    height: 34px;
+    width: 32px;
+    height: 32px;
   }
   .hk-space-root .sp-topbar .sp-more-nav-btn {
     flex: 0 0 auto;
@@ -1059,17 +1322,18 @@ html.hk-space-fullscreen body {
     display: none;
   }
   .hk-space-root .sp-topbar .spm-capsule .sp-icon-btn {
-    width: 32px;
-    height: 32px;
+    width: 29px;
+    height: 29px;
   }
   .hk-space-root .sp-topbar .sp-top-right {
     grid-column: 2;
     grid-row: 1;
     justify-self: end;
     flex-shrink: 0;
-    gap: 2px;
+    gap: 1px;
   }
   .hk-space-root .sp-topbar .sp-fullscreen-btn,
+  .hk-space-root .sp-topbar .sp-appearance-btn,
   .hk-space-root[data-posture="talk"] .sp-topbar .sp-chat-toggle {
     display: none;
   }
@@ -1081,10 +1345,16 @@ html.hk-space-fullscreen body {
     padding-top: calc(max(8px, env(safe-area-inset-top, 0px)) + 50px);
     padding-bottom: 0;
   }
-  /* 往下滚的内容页：内容滑到单行顶栏底下时淡出去，不和图标叠在一起。看图、听歌、放映厅、台面有自己的处理 */
+  /* 往下滚的内容页：内容滑到单行顶栏底下时淡出去，不和图标叠在一起；右侧留出 12px 给滚动条 */
   .hk-space-root:is([data-posture="calendar"], [data-posture="mail"], [data-posture="economy"], [data-posture="review"], [data-posture="projects"], [data-posture="fleet"]) .sp-stage-main {
-    -webkit-mask-image: linear-gradient(to bottom, transparent 0, transparent 42px, #000 56px);
-    mask-image: linear-gradient(to bottom, transparent 0, transparent 42px, #000 56px);
+    -webkit-mask-image:
+      linear-gradient(to left, #000 0, #000 12px, transparent 12px),
+      linear-gradient(to bottom, transparent 0, transparent 42px, #000 56px);
+    -webkit-mask-composite: source-over;
+    mask-image:
+      linear-gradient(to left, #000 0, #000 12px, transparent 12px),
+      linear-gradient(to bottom, transparent 0, transparent 42px, #000 56px);
+    mask-composite: add;
   }
   .hk-space-root .sp-omni-dock {
     padding: 6px 12px max(12px, calc(10px + env(safe-area-inset-bottom, 0px)));
@@ -1180,20 +1450,20 @@ html.hk-space-fullscreen body {
     white-space: nowrap;
   }}
 
-.hk-space-root .spm-root[data-mode="clean"] .sp-vinyl-pod {
+.hk-space-root .spm-root .sp-vinyl-pod {
   width: min(100%, 780px);
   box-sizing: border-box;
+}
+@media (max-width: 374px) {
+  .hk-space-root[data-posture="music"] .sp-stage-main {
+    padding-inline: 8px;
+  }
 }
 .hk-space-root .spm-root[data-mode="clean"] .sp-lyrics-stage {
   width: min(100%, 860px);
 }
 
-/* 项目摘要需要读得完；机器曲线和额度各有完整高度，不能互相挤压。 */
-.hk-space-root .sp-obs-body.is-solo .sp-proj-list {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr));
-  gap: 12px 20px;
-}
-.hk-space-root .sp-proj-row-card { min-height: 76px; }
+/* 项目摘要需要读得完 */
 .hk-space-root .sp-proj-mile {
   white-space: normal;
   display: -webkit-box;
@@ -1201,20 +1471,13 @@ html.hk-space-fullscreen body {
   -webkit-line-clamp: 2;
   line-height: 1.5;
 }
-.hk-space-root .sp-fleet-card > .sp-machine-chart { flex: 0 0 auto; min-height: 0; }
-.hk-space-root .sp-mchart-stage { flex: 0 0 auto; height: clamp(160px, 24vh, 240px); min-height: 0; }
-.hk-space-root .sp-mchart-sub-row { justify-content: flex-start; flex-wrap: wrap; gap: 12px 28px; }
-.hk-space-root .sp-mchart-readout { text-align: left; }
-.hk-space-root .sp-obs-body.is-solo .sp-hand-list {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
-}
 
 /* 三环名称和读数留在同一阅读组，单列窗口也不把数值推到屏幕最右。 */
 .hk-space-root .sp-ring-legend { max-width: 360px; min-width: 0; }
 .hk-space-root .sp-ring-stat-row { gap: 18px; }
 
 /* ================= 二级浮层统一（2026-11-14） =================
-   透气透明干净、一整块面；可读妥协（）：略加深暗纱 + 字晕，仍无毛玻璃。 */
+   透气透明干净、一整块面；可读妥协（ref）：略加深暗纱 + 字晕，仍无毛玻璃。 */
 .hk-space-root dialog.sp-dialog:not(.sp-settings),
 dialog.sp-dialog:not(.sp-settings) {
   border: 0;
@@ -1230,7 +1493,7 @@ dialog.sp-dialog:not(.sp-settings) {
     0 0 3px rgba(0, 0, 0, 0.7);
 }
 
-/* 工坊交付抽屉要能读：台面卡字透上来会和「做了什么」缠在一起（2026-11-14 需求说明依然神秘）。 */
+/* 工坊交付抽屉要能读：台面卡字透上来会和「做了什么」缠在一起（2026-11-14 预期依然神秘）。 */
 .hk-space-root dialog.sp-dialog.is-wide:has(.sp-ws-wrap),
 dialog.sp-dialog.is-wide:has(.sp-ws-wrap) {
   background:
@@ -1244,7 +1507,7 @@ dialog.sp-dialog:not(.sp-settings)::backdrop {
   -webkit-backdrop-filter: none;
 }
 /* 浮层开着时把后面那一页的字和顶栏收起来，只留壁纸透上来（2026-11-15 体验审查 + U42 手机弹层关钮撞顶栏全屏钮）：
-   浮层本身仍是用户要的透气透明薄暗纱（「透气 透明 干净」、 可读性妥协），不加厚底。 */
+   浮层本身仍是用户要的透气透明薄暗纱（ref「透气 透明 干净」、ref 可读性妥协），不加厚底。 */
 .hk-space-root:has(> dialog.sp-dialog[open]) :is(.sp-stage-main, .sp-topbar, .sp-omni-dock, .sp-recent-change),
 body:has(dialog.ui-alert[open], dialog.ui-sheet[open]) .hk-space-root :is(.sp-stage-main, .sp-topbar, .sp-omni-dock, .sp-recent-change) {
   opacity: 0;
@@ -1262,10 +1525,10 @@ body:has(dialog.ui-alert[open], dialog.ui-sheet[open]) .hk-space-root :is(.sp-st
 .hk-space-root .sp-curve-dot::after { content: ""; position: absolute; inset: -10px; }
 @media (max-width: 743px), (pointer: coarse) {
   .hk-space-root .sp-curve-dot::after { inset: -16px; }
-  .hk-space-root :is(.sp-mark-btn, .desk-whisper-undo, .desk-whisper-chat, .spm-song-art-more) {
+  .hk-space-root :is(.sp-mark-btn, .desk-whisper-undo, .desk-whisper-chat, .desk-whisper-dismiss, .sp-thought-expand-btn, .sp-sanc-rail-head .sp-icon-btn, .sp-cal-nav-group .sp-cal-nav-btn, .sp-brief-link) {
     position: relative;
   }
-  .hk-space-root :is(.sp-mark-btn, .desk-whisper-undo, .desk-whisper-chat, .spm-song-art-more)::after {
+  .hk-space-root :is(.sp-mark-btn, .desk-whisper-undo, .desk-whisper-chat, .desk-whisper-dismiss, .sp-thought-expand-btn, .sp-sanc-rail-head .sp-icon-btn, .sp-cal-nav-group .sp-cal-nav-btn, .sp-brief-link)::after {
     content: "";
     position: absolute;
     inset-inline: min(0px, calc((100% - 44px) / 2));
@@ -1313,26 +1576,6 @@ body:has(dialog.ui-alert[open], dialog.ui-sheet[open]) .hk-space-root :is(.sp-st
 
 .hk-space-root .sp-sheet-row:hover {
   background: rgba(255, 255, 255, 0.04);
-}
-
-.hk-space-root .sp-ws-frame-wrap,
-.hk-space-root .sp-ws-mock-browser {
-  border: 0;
-  background: rgba(255, 255, 255, 0.04);
-  box-shadow: none;
-}
-
-.hk-space-root .sp-ws-mock-alert,
-.hk-space-root .sp-desk-history-body {
-  background:
-    radial-gradient(120% 100% at 50% 42%, rgba(12, 10, 9, 0.28) 0%, rgba(12, 10, 9, 0.42) 100%);
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  border: 0;
-  box-shadow: none;
-  text-shadow:
-    0 1px 1px rgba(0, 0, 0, 0.75),
-    0 0 16px rgba(0, 0, 0, 0.4);
 }
 
 .hk-space-root .sp-btn:not(.sp-btn-primary),
@@ -1441,10 +1684,10 @@ body:has(.hk-space-root) .ui-code {
 .hk-space-root .hk-artifact-dialog .sp-sanc-showcase{display:flex;flex-direction:column;flex:1;min-height:0;height:100%;padding:0}
 .hk-space-root .hk-artifact-dialog .sp-sanc-frame-wrap{flex:1;min-height:160px}
 .hk-space-root .hk-artifact-dialog .sp-sanc-iframe{height:100%;width:100%}
-.hk-space-root .hk-artifact-dialog .sp-sanc-stage-head{flex-wrap:wrap}
 
-/* 主页手头工具：无边界——不套底、不描边、不亮边；字浮在壁纸上（ / user-taste 箱庭新空间） */
+/* 主页手头工具：无边界——不套底、不描边、不亮边；字浮在壁纸上（ref / user-taste 箱庭新空间） */
 .hk-space-root .sp-kit-widget{
+  grid-area: tool;
   position:relative;display:flex;flex-direction:column;gap:6px;
   width:min(100%, var(--sp-desk-measure, 36rem));
   max-width:min(100%, var(--sp-desk-measure, 36rem));
@@ -1477,7 +1720,7 @@ body:has(.hk-space-root) .ui-code {
 .hk-space-root .sp-kit-list{display:flex;flex-direction:column;gap:0;min-width:0}
 .hk-space-root .sp-kit-row{
   display:flex;align-items:flex-start;gap:12px;min-height:48px;padding:12px 0;
-  border:0;border-bottom:1px solid rgba(255,248,238,.10);cursor:pointer;
+  border:0;border-bottom:1px solid rgba(255,248,238,.10); 
   background:transparent;box-shadow:none;
 }
 .hk-space-root .sp-kit-row:last-child{border-bottom:0}
@@ -1488,18 +1731,53 @@ body:has(.hk-space-root) .ui-code {
 .hk-space-root .sp-kit-row-label{font-size:15px;line-height:1.4}
 .hk-space-root .sp-kit-row-meta{font-size:12px;color:rgba(255,248,238,.65)}
 .hk-space-root .sp-kit-row.is-done .sp-kit-row-label{opacity:.55;text-decoration:line-through}
+.sp-kit-count-status{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .hk-space-root .sp-kit-count{
   font:750 40px/1.1 ui-monospace,SFMono-Regular,Menlo,monospace;
   font-variant-numeric:tabular-nums;letter-spacing:-.03em;padding:8px 0 4px;
 }
 .hk-space-root .sp-kit-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:4px}
 .hk-space-root .sp-kit-primary,.hk-space-root .sp-kit-ghost{
-  min-height:44px;padding:9px 16px;border-radius:999px;border:0;font:600 14px/1 inherit;cursor:pointer;
+  min-height:44px;padding:9px 16px;border-radius:999px;border:0;font:600 14px/1 inherit; 
   box-shadow:none;
 }
 .hk-space-root .sp-kit-primary{background:#f5cd73;color:#211f1b;text-shadow:none}
 .hk-space-root .sp-kit-primary:disabled{opacity:.45;cursor:not-allowed}
 .hk-space-root .sp-kit-ghost{background:rgba(255,248,238,.12);color:#fff8ee;text-shadow:none}
+.hk-space-root .sp-kit-section{display:flex;flex-direction:column;gap:6px;padding:10px 0 4px;border-top:1px solid rgba(255,248,238,.10)}
+.hk-space-root .sp-kit-section:first-of-type{border-top:0;padding-top:2px}
+.hk-space-root .sp-kit-sec-title{margin:0;font:600 13px/1.35 inherit;color:rgba(255,248,238,.72);letter-spacing:.01em}
+.hk-space-root .sp-kit-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:14px 18px;padding:4px 0 6px}
+.hk-space-root .sp-kit-metric{display:flex;flex-direction:column;gap:2px;min-width:0}
+.hk-space-root .sp-kit-metric-label{font-size:12px;color:rgba(255,248,238,.66)}
+.hk-space-root .sp-kit-metric-val{font:750 22px/1.15 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums;letter-spacing:-.02em;color:#fff8ee}
+.hk-space-root .sp-kit-metric-val.is-up{color:oklch(0.8 0.15 160)}
+.hk-space-root .sp-kit-metric-val.is-down{color:#fda4af}
+.hk-space-root .sp-kit-metric-sub{font-size:12px;color:rgba(255,248,238,.65);font-variant-numeric:tabular-nums}
+.hk-space-root .sp-kit-compare{display:flex;flex-direction:column;gap:0}
+.hk-space-root .sp-kit-opt{display:flex;flex-direction:column;gap:4px;padding:10px 0;border:0;border-bottom:1px solid rgba(255,248,238,.10);background:transparent;color:inherit;text-align:left;cursor:pointer;transition:opacity .12s ease}
+.hk-space-root .sp-kit-opt:last-child{border-bottom:0}
+.hk-space-root .sp-kit-opt-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;min-width:0}
+.hk-space-root .sp-kit-opt-title{font:650 15px/1.35 inherit;display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px 8px;min-width:0}
+.hk-space-root .sp-kit-opt-dot{width:14px;height:14px;border-radius:999px;border:1.5px solid rgba(255,248,238,.48);display:inline-block;flex:none;transition:background .12s ease,border-color .12s ease}
+.hk-space-root .sp-kit-opt.is-picked .sp-kit-opt-dot{background:#f5cd73;border-color:#f5cd73}
+.hk-space-root .sp-kit-opt-badge{font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;background:rgba(245,205,115,.18);color:#f5cd73;text-shadow:none}
+.hk-space-root .sp-kit-opt-price{font:650 14px/1.2 inherit;font-variant-numeric:tabular-nums;color:rgba(255,248,238,.86);flex:none;white-space:nowrap}
+.hk-space-root .sp-kit-opt-points{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px;color:rgba(255,248,238,.74)}
+.hk-space-root .sp-kit-opt-pro{color:oklch(0.84 0.12 160)}
+.hk-space-root .sp-kit-opt-con{color:#fda4af}
+.hk-space-root .sp-kit-opt-link{font-size:12px;color:#f5cd73;text-decoration:none;align-self:flex-start}
+.hk-space-root .sp-kit-sched-row{display:flex;align-items:flex-start;gap:12px;padding:10px 0;border:0;border-bottom:1px solid rgba(255,248,238,.10);background:transparent;color:inherit;text-align:left;cursor:pointer;width:100%}
+.hk-space-root .sp-kit-sched-row:last-child{border-bottom:0}
+.hk-space-root .sp-kit-sched-time{font:650 13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums;color:#f5cd73;min-width:48px;flex:none}
+.hk-space-root .sp-kit-sched-row.is-done .sp-kit-row-label{opacity:.52;text-decoration:line-through}
+.hk-space-root .sp-kit-note{margin:2px 0 4px;font-size:15px;line-height:1.55;color:rgba(255,248,238,.86)}
+.hk-space-root .sp-kit-add-row{display:flex;align-items:center;gap:8px;padding:8px 0 2px;min-width:0}
+.hk-space-root .sp-kit-add-row .sp-kit-ghost{flex:none;white-space:nowrap}
+.hk-space-root .sp-kit-add-input{flex:1;min-width:0;min-height:38px;padding:6px 10px;border:0;border-bottom:1px solid rgba(255,248,238,.22);background:transparent;color:inherit;font:14px/1.4 inherit;outline:none}
+.hk-space-root .sp-kit-add-input:focus{border-bottom-color:#f5cd73}
+.hk-space-root .sp-kit-add-input::placeholder{color:rgba(255,248,238,.45)}
+.hk-space-root .sp-kit-action-bar{display:flex;flex-wrap:wrap;gap:8px;padding-top:8px}
 @media(max-width:600px) {
   .hk-space-root .sp-kit-widget{width:100%;max-width:none}}
 /* 主页嵌入：高度跟内容走，上限 70vh，超出才在 iframe 里滚动。
@@ -1521,6 +1799,7 @@ body:has(.hk-space-root) .ui-code {
 .hk-space-root .is-embedded-creation .sp-thoughts-exhibit,
 .hk-space-root .is-embedded-creation .sp-sanc-words,
 .hk-space-root .is-embedded-creation .sp-sanc-stage-head{display:none}
+.hk-space-root .hk-artifact-dialog .is-embedded-creation .sp-sanc-stage-head{display:flex;flex-wrap:wrap}
 .hk-space-root .is-embedded-creation .sp-sanc-layout{
   display:block;
   width:100%;
@@ -1584,15 +1863,7 @@ body:has(.hk-space-root) .ui-code {
   .hk-space-root .sp-omni-hist-btn { padding: 6px; }
   .hk-space-root .sp-omni-send-btn { padding: 8px 12px; }}
 
-/* 手机及窄屏（≤720）听歌页：曲库双行播放条距视口底约 141px、清爽唱机舱收紧后约 172px，说话栏抬到它们上方并留出呼吸间距（docs/ux-ledger.md U34） */
-@media (max-width: 720px) {
-  .hk-space-root[data-posture="music"][data-music-mode="library"] .sp-omni-dock { bottom: 146px; }
-  .hk-space-root[data-posture="music"][data-music-mode="clean"] .sp-omni-dock { bottom: 194px; }}
-
-/* 721–980 宽（半屏）听歌页，右栏（歌词、接下来、推荐）不再占一栏，而是侧浮在内容上面：
-   提高暗底遮蔽度（不用毛玻璃），防止底层卡片文字、按钮与封面穿透（docs/ux-ledger.md U38）；
-   清爽模式下唱机横在底下约 160 像素，右栏下沿停在它上面，不盖「曲绘」「曲库」（docs/ux-ledger.md U43）。
-   宽屏（>980）并排三栏时仍保持无边界透明。 */
+/* 721–980 宽（半屏）听歌页，右栏（歌词、接下来、推荐）侧浮在内容上面 */
 @media (min-width: 721px) and (max-width: 980px) {
   .hk-space-root[data-posture="music"] .spm-root > .spm-right.sp-glass-card {
     background: linear-gradient(90deg, rgba(12, 10, 9, 0.94), rgba(12, 10, 9, 0.98) 28px);
@@ -1600,14 +1871,11 @@ body:has(.hk-space-root) .ui-code {
   }
   .hk-space-root[data-posture="music"] .spm-root[data-mode="clean"] > .spm-right { bottom: 180px; }}
 
-/* 手机（≤720）上播放条两行高（约 123 像素）、清爽模式的唱机舱收紧后约 172 像素：右栏浮起来时整屏宽，
-   下沿停在它们上面，打开「接下来」也能直接暂停、下一首（docs/ux-ledger.md U39）；
-   同时隐藏底层被覆盖区域并禁掉穿透点击，让右栏干净浮在壁纸暗纱上，杜绝双曝光叠字。 */
+/* 手机及窄屏（≤720）听歌页：说话栏与右栏浮层均抬到播控上方并隐藏底层穿透区域（docs/ux-ledger.md U34/U39） */
 @media (max-width: 720px) {
-  /* 浮起来的右栏以它所在的网格栏为定位框：清爽模式第 2 栏、曲库模式第 3 栏都是 0 宽，只写 left:0 会缩成一条线。先让它横跨所有栏 */
+  .hk-space-root[data-posture="music"] .sp-omni-dock { bottom: var(--sp-dock-lift, 194px); }
   .hk-space-root[data-posture="music"] .spm-root > .spm-right { grid-column: 1 / -1; left: 0; width: auto; border-radius: 18px; }
-  .hk-space-root[data-posture="music"] .spm-root[data-mode="library"] > .spm-right { bottom: 132px; }
-  .hk-space-root[data-posture="music"] .spm-root[data-mode="clean"] > .spm-right { bottom: 186px; }
+  .hk-space-root[data-posture="music"] .spm-root[data-mode="clean"] > .spm-right { bottom: calc(var(--spm-pod-height, 186px) + 8px); }
   .hk-space-root[data-posture="music"] .spm-root[data-mode="library"][data-right-open] > .spm-side,
   .hk-space-root[data-posture="music"] .spm-root[data-mode="library"][data-right-open] > .spm-main,
   .hk-space-root[data-posture="music"] .spm-root[data-mode="clean"][data-right-open] .sp-lyrics-stage,
@@ -1617,30 +1885,7 @@ body:has(.hk-space-root) .ui-code {
     pointer-events: none;
   }}
 
-/* ================= 台面：字只待在左边，其余的事一行一件（2026-11-22） =================
-   用户看过样板（现在线上 / A 只摆开一件 / B 三件都摆开）后选「A」。
-   原来主卡在左、两张副卡并排在右，字铺满整屏，正好压在画中间的人物上，整张画也只能一起压暗。
-   现在（做法是 agent 定的）：主卡摆开，副卡排在它下面各缩成一行，点一行原地摆开；
-   宽屏上暗纱只压左边这一栏，右边的画是原色。窄屏字本来就占满宽度，暗纱不变。
-   容器仍铺满顶栏以下的整页（11-13「占满整页」那条量的是容器），只是字不再往右边排。 */
-.hk-space-root .sp-desk-posture:not(.is-empty) .sp-desk-column {
-  grid-template-columns: minmax(0, var(--sp-desk-measure, 28rem)) minmax(0, 1fr);
-  grid-template-areas:
-    "whisper ."
-    "lead ."
-    "side ."
-    "tool tool"
-    "pulse pulse"
-    "foot foot";
-  row-gap: clamp(14px, 1.8vw, 26px);
-}
-.hk-space-root .sp-desk-artifacts {
-  grid-area: side;
-  display: flex;
-  flex-direction: column;
-  gap: 0;
-  width: 100%;
-}
+/* ================= 台面：其余的事一行一件与宽屏左栏暗纱（2026-11-22） ================= */
 .hk-space-root .sp-desk-rest-label {
   margin: 0 22px 2px;
   font-size: var(--text-xs, 12px);
@@ -1668,7 +1913,6 @@ body:has(.hk-space-root) .ui-code {
   border: 0;
   background: transparent;
   color: var(--sp-ink-3);
-  cursor: pointer;
   border-radius: 8px;
 }
 .hk-space-root .sp-row-toggle svg { display: none; }
@@ -1682,7 +1926,6 @@ body:has(.hk-space-root) .ui-code {
   align-items: center;
   column-gap: 12px;
   padding: 11px 22px;
-  cursor: pointer;
 }
 .hk-space-root .sp-desk-row.is-folded > :not(.sp-artifact-head):not(.sp-artifact-title):not(.sp-row-toggle) { display: none; }
 .hk-space-root .sp-desk-row.is-folded .sp-artifact-head { padding: 0; min-width: 0; }
@@ -1730,15 +1973,9 @@ body:has(.hk-space-root) .ui-code {
   .hk-space-root[data-posture="desk"] .sp-topbar { text-shadow: 0 1px 3px rgba(0, 0, 0, .9); }
   .hk-space-root[data-posture="desk"] .sp-topbar svg { filter: drop-shadow(0 1px 2px rgba(0, 0, 0, .9)); }
 }
-@media (max-width: 980px) {
-  .hk-space-root .sp-desk-posture:not(.is-empty) .sp-desk-column {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-areas: "whisper" "lead" "side" "tool" "pulse" "foot";
-  }
-}
 
-/* 自留地左栏最下面：她和外部代理的悄悄话（whispers-view.js）。点了右边的作品区换成对话。 */
-.hk-space-root .sp-sanc-whispers { margin-top: auto; padding: 10px 4px 2px; border: 0; background: none; color: var(--sp-ink-2); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+/* 自留地左栏最下面：她和爱丽丝的悄悄话（whispers-view.js）。点了右边的作品区换成对话。 */
+.hk-space-root .sp-sanc-whispers { margin-top: auto; padding: 10px 4px 2px; border: 0; background: none; color: var(--sp-ink-2); font: inherit; font-size: 13px; text-align: left; }
 .hk-space-root .sp-sanc-whispers:hover, .hk-space-root .sp-sanc-whispers:focus-visible, .hk-space-root [data-whispers="1"] .sp-sanc-whispers { color: var(--sp-ink); }
 .hk-space-root [data-whispers="1"] .sp-sanc-showcase, .hk-space-root [data-whispers="0"] .sp-whispers { display: none; }
 /* ================= 搜索：一个输入框浮在画上（2026-11-22） =================
@@ -1846,7 +2083,6 @@ dialog.sp-dialog.sp-search-dialog::backdrop {
   font-weight: 500;
   line-height: 1;
   white-space: nowrap;
-  cursor: pointer;
   transition: background-color var(--dur-1, 140ms), transform var(--dur-1, 140ms);
 }
 .sp-search-dialog .sp-search-quick-btn .sp-ico { width: 14px; height: 14px; opacity: 0.86; flex: none; }
@@ -1920,3 +2156,824 @@ dialog.sp-dialog.sp-search-dialog::backdrop {
   }
   .sp-search-dialog .sp-search-quick-btn .sp-ico { width: 13px; height: 13px; }
 }
+
+/* ================= 设置页分段三选一（外观：画境 / 浅色 / 跟随系统） ================= */
+.sp-set-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--set-surface, rgba(255, 255, 255, 0.08));
+  flex-shrink: 0;
+}
+.sp-set-seg-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--set-ink-2, rgba(255, 249, 238, 0.78));
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  text-shadow: none;
+  transition: background-color var(--dur-1) var(--ease-out), color var(--dur-1) var(--ease-out), box-shadow var(--dur-1) var(--ease-out);
+}
+.sp-set-seg-btn:hover {
+  color: var(--set-ink-1, #fffdf8);
+}
+.sp-set-seg-btn.is-active {
+  background: var(--set-surface-hi, rgba(255, 255, 255, 0.16));
+  color: var(--set-ink-1, #fffdf8);
+  font-weight: 600;
+}
+.sp-set-seg-btn:focus-visible {
+  outline: 2px solid var(--set-accent, #e8a45a);
+  outline-offset: 2px;
+}
+
+/* ================= 现代暖纸浅色模式（2026-11-26） =================
+   - 舞台与顶栏走 .hk-space-root[data-light-stage]（沉浸影音页 cinema 与 music 清爽歌词/曲绘/MV 自动豁免保留画境）
+   - 全局二级弹窗、搜索、确认框走 .hk-space-root[data-appearance="light"] / html[data-space-appearance="light"]
+   - 对齐 PinPix / 手机版箱庭暖纸色板：暖纸白底 #f6f4f0、深墨字 #1c1b19、零文字黑影、极细分隔线与纯白轻浮层 */
+
+html[data-space-appearance="light"].hk-space-fullscreen,
+html[data-space-appearance="light"].hk-space-fullscreen body {
+  background: #f6f4f0;
+}
+
+.hk-space-root[data-appearance="light"] .sp-set-seg,
+html[data-space-appearance="light"] .sp-set-seg {
+  background: rgba(28, 27, 25, 0.07);
+}
+.hk-space-root[data-appearance="light"] .sp-set-seg-btn.is-active,
+html[data-space-appearance="light"] .sp-set-seg-btn.is-active {
+  background: #ffffff;
+  color: #1c1b19;
+  box-shadow: 0 1px 3px rgba(28, 24, 18, 0.12), 0 0 0 1px rgba(28, 27, 25, 0.06);
+}
+
+.hk-space-root[data-light-stage] {
+  --sp-ink-1: #1c1b19;
+  --sp-ink-2: #4a453e;
+  --sp-ink-3: #575149;
+  --sp-border: rgba(28, 27, 25, 0.09);
+  --sp-border-strong: rgba(28, 27, 25, 0.16);
+  --sp-surface: rgba(255, 255, 255, 0.78);
+  --sp-surface-strong: #ffffff;
+  --sp-surface-subtle: rgba(28, 27, 25, 0.04);
+  --sp-surface-inset: rgba(28, 27, 25, 0.055);
+  --sp-accent: #9e4708;
+  --sp-accent-ink: #ffffff;
+  --sp-accent-soft: rgba(180, 83, 9, 0.10);
+  --sp-accent-border: rgba(180, 83, 9, 0.28);
+  --sp-heart: #c83a32;
+  --sp-ok: #157347;
+  --sp-ok-soft: rgba(21, 115, 71, 0.10);
+  --sp-ring-1: #c26210;
+  --sp-ring-2: #2b6cb0;
+  --sp-ring-3: #1e7e5a;
+  --spm-accent-text: #9a4406;
+  --spm-raise: rgba(28, 27, 25, 0.09);
+  --spm-raise-soft: rgba(28, 27, 25, 0.05);
+  --spm-glass: #ffffff;
+  --spm-edge: 0 12px 32px -18px rgba(28, 24, 18, 0.14);
+  --sp-glass-fill: #ffffff;
+  --sp-glass-fill-thin: rgba(255, 255, 255, 0.78);
+  --sp-glass-fill-bar: rgba(255, 255, 255, 0.90);
+  --sp-blur: blur(16px) saturate(140%);
+  --sp-shadow: 0 12px 32px -18px rgba(28, 24, 18, 0.14);
+  --sp-halo: none;
+  background: #f6f4f0;
+  color: var(--sp-ink-1);
+  color-scheme: light;
+  scrollbar-color: rgba(28, 27, 25, 0.20) transparent;
+}
+
+.hk-space-root[data-light-stage] ::-webkit-scrollbar-thumb {
+  background: rgba(28, 27, 25, 0.18);
+}
+
+.hk-space-root[data-light-stage] ::selection,
+html[data-space-appearance="light"] body:has(.hk-space-root) dialog ::selection {
+  background: rgba(180, 83, 9, 0.18);
+  color: #1c1b19;
+}
+
+/* 收起背景插画壁纸、视频与暗黑遮罩，呈现干净暖纸桌面 */
+.hk-space-root[data-light-stage] .sp-backdrop,
+.hk-space-root[data-light-stage][data-posture="desk"]:has(.is-pure-wallpaper) .sp-backdrop {
+  background: #f6f4f0;
+}
+.hk-space-root[data-light-stage] :is(.sp-bg-img, .sp-bg-video, .sp-bg-vignette, .sp-backdrop canvas),
+.hk-space-root[data-light-stage][data-posture="desk"]:has(.is-pure-wallpaper) .sp-bg-img.is-active {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* 清零浅色桌面下的所有黑字影与图标黑投影，保证白底黑字干净利落 */
+.hk-space-root[data-light-stage] .sp-topbar,
+.hk-space-root[data-light-stage][data-posture="desk"] .sp-topbar,
+.hk-space-root[data-light-stage][data-posture="desk"]:has(.sp-desk-posture.is-empty) .sp-topbar,
+.hk-space-root[data-light-stage] .sp-omni-idle-hint,
+.hk-space-root[data-light-stage] .sp-desk-foot,
+.hk-space-root[data-light-stage] .sp-glass-card,
+.hk-space-root[data-light-stage][data-posture="music"] .spm-root .sp-glass-card,
+.hk-space-root[data-light-stage] .sp-artifact-card,
+.hk-space-root[data-light-stage] .sp-kpi-tile,
+.hk-space-root[data-light-stage] .sp-obs-side-card,
+.hk-space-root[data-light-stage] .sp-funnel-row,
+.hk-space-root[data-light-stage] .sp-compass-why,
+.hk-space-root[data-light-stage] .sp-desk-rest-label,
+.hk-space-root[data-light-stage] .spm-offer-host-clean .nj-offer {
+  text-shadow: none;
+}
+
+.hk-space-root[data-light-stage] .sp-topbar .sp-ico,
+.hk-space-root[data-light-stage][data-posture="desk"] .sp-topbar svg,
+.hk-space-root[data-light-stage][data-posture="desk"]:has(.sp-desk-posture.is-empty) .sp-topbar svg,
+.hk-space-root[data-light-stage] .sp-desk-history svg {
+  filter: none;
+}
+
+.hk-space-root[data-light-stage] .sp-topbar .sp-tab-dot {
+  box-shadow: 0 0 0 1.5px #f6f4f0;
+}
+
+.hk-space-root[data-light-stage] .sp-top-badge {
+  box-shadow: 0 1px 4px rgba(28, 24, 18, 0.22);
+}
+
+.hk-space-root[data-light-stage] .ui-switch,
+html[data-space-appearance="light"] body:has(.hk-space-root) dialog .ui-switch {
+  background: rgba(28, 27, 25, 0.16);
+}
+.hk-space-root[data-light-stage] .ui-switch:checked,
+html[data-space-appearance="light"] body:has(.hk-space-root) dialog .ui-switch:checked {
+  background: var(--sp-accent, #b45309);
+}
+.hk-space-root[data-light-stage] .ui-switch:checked::after,
+html[data-space-appearance="light"] body:has(.hk-space-root) dialog .ui-switch:checked::after {
+  background: #ffffff;
+}
+
+/* 随叫对话浮舱：纯白轻浮层配细边与空气投影 */
+.hk-space-root[data-light-stage] .sp-omni-bar,
+.hk-space-root[data-light-stage][data-posture="music"] .sp-omni-bar {
+  background: #ffffff;
+  border: 1px solid rgba(28, 27, 25, 0.10);
+  box-shadow: 0 16px 40px -18px rgba(28, 24, 18, 0.16), 0 1px 3px rgba(28, 24, 18, 0.05);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* 次级胶囊、按钮与分段 */
+.hk-space-root[data-light-stage] .sp-btn-tonal:hover,
+.hk-space-root[data-light-stage] .sp-btn-secondary:hover {
+  background: rgba(28, 27, 25, 0.13);
+}
+.hk-space-root[data-light-stage] .sp-btn:not(.sp-btn-primary) {
+  background: rgba(28, 27, 25, 0.06);
+  color: #1c1b19;
+}
+.hk-space-root[data-light-stage] .sp-btn:not(.sp-btn-primary):hover:not(:disabled) {
+  background: rgba(28, 27, 25, 0.11);
+}
+.hk-space-root[data-light-stage] .sp-btn-primary {
+  background: #1c1b19;
+  color: #f6f4f0;
+}
+.hk-space-root[data-light-stage] .sp-btn-primary:hover:not(:disabled) {
+  background: #302e2a;
+}
+.hk-space-root[data-light-stage] .sp-diff {
+  background: rgba(28, 27, 25, 0.05);
+}
+.hk-space-root[data-light-stage] .sp-proj-row-card.is-awaiting {
+  background: rgba(180, 83, 9, 0.07);
+}
+.hk-space-root[data-light-stage] .sp-node-pill,
+.hk-space-root[data-light-stage] .sp-machine-chart {
+  background: rgba(28, 27, 25, 0.035);
+}
+
+/* 台面折叠行、手头工具与历史小浮层 */
+.hk-space-root[data-light-stage] .sp-desk-row {
+  border-top-color: rgba(28, 27, 25, 0.09);
+}
+.hk-space-root[data-light-stage] .sp-desk-artifacts > .sp-desk-row:first-child,
+.hk-space-root[data-light-stage] .sp-desk-rest-label + .sp-desk-row {
+  border-top-color: transparent;
+}
+@media (hover: hover) {
+  .hk-space-root[data-light-stage] .sp-desk-row.is-folded:hover .sp-artifact-title {
+    color: #1c1b19;
+  }
+}
+.hk-space-root[data-light-stage] .sp-desk-history-body {
+  background: #ffffff;
+  border: 1px solid rgba(28, 27, 25, 0.09);
+  box-shadow: 0 14px 36px -16px rgba(28, 24, 18, 0.16);
+  text-shadow: none;
+}
+.hk-space-root[data-light-stage] .sp-kit-widget {
+  color: #1c1b19;
+  text-shadow: none;
+}
+.hk-space-root[data-light-stage] .sp-kit-sub {
+  color: var(--sp-ink-2);
+  text-shadow: none;
+}
+.hk-space-root[data-light-stage] .sp-kit-row {
+  border-bottom-color: rgba(28, 27, 25, 0.09);
+}
+.hk-space-root[data-light-stage] .sp-kit-row input[type=checkbox] {
+  accent-color: #b45309;
+}
+.hk-space-root[data-light-stage] .sp-kit-row-meta {
+  color: var(--sp-ink-3);
+}
+.hk-space-root[data-light-stage] .sp-kit-primary {
+  background: #1c1b19;
+  color: #f6f4f0;
+}
+.hk-space-root[data-light-stage] .sp-kit-ghost {
+  background: rgba(28, 27, 25, 0.06);
+  color: #1c1b19;
+}
+.hk-space-root[data-light-stage] .sp-kit-section,
+.hk-space-root[data-light-stage] .sp-kit-opt,
+.hk-space-root[data-light-stage] .sp-kit-sched-row {
+  border-color: rgba(28, 27, 25, 0.09);
+}
+.hk-space-root[data-light-stage] .sp-kit-sec-title,
+.hk-space-root[data-light-stage] .sp-kit-metric-label,
+.hk-space-root[data-light-stage] .sp-kit-metric-sub,
+.hk-space-root[data-light-stage] .sp-kit-opt-points {
+  color: var(--sp-ink-2);
+}
+.hk-space-root[data-light-stage] .sp-kit-metric-val,
+.hk-space-root[data-light-stage] .sp-kit-opt-price,
+.hk-space-root[data-light-stage] .sp-kit-note {
+  color: #1c1b19;
+}
+.hk-space-root[data-light-stage] .sp-kit-metric-val.is-up,
+.hk-space-root[data-light-stage] .sp-kit-opt-pro {
+  color: #0f766e;
+}
+.hk-space-root[data-light-stage] .sp-kit-metric-val.is-down,
+.hk-space-root[data-light-stage] .sp-kit-opt-con {
+  color: #be123c;
+}
+.hk-space-root[data-light-stage] .sp-kit-opt-dot {
+  border-color: rgba(28, 27, 25, 0.35);
+}
+.hk-space-root[data-light-stage] .sp-kit-opt.is-picked .sp-kit-opt-dot {
+  background: #1c1b19;
+  border-color: #1c1b19;
+}
+.hk-space-root[data-light-stage] .sp-kit-opt-badge {
+  background: rgba(28, 27, 25, 0.08);
+  color: #1c1b19;
+}
+.hk-space-root[data-light-stage] .sp-kit-sched-time,
+.hk-space-root[data-light-stage] .sp-kit-opt-link {
+  color: #b45309;
+}
+.hk-space-root[data-light-stage] .sp-kit-add-input {
+  border-bottom-color: rgba(28, 27, 25, 0.22);
+}
+.hk-space-root[data-light-stage] .sp-kit-add-input:focus {
+  border-bottom-color: #1c1b19;
+}
+.hk-space-root[data-light-stage] .sp-kit-add-input::placeholder {
+  color: rgba(28, 27, 25, 0.42);
+}
+
+/* 机器页运维区与自留地画框 */
+.hk-space-root[data-light-stage] .sp-fleet-ops-card,
+.hk-space-root[data-light-stage] .sp-fops-row,
+.hk-space-root[data-light-stage] .sp-fops-run-item,
+.hk-space-root[data-light-stage] .sp-fops-fold {
+  border-top-color: rgba(28, 27, 25, 0.09);
+}
+.hk-space-root[data-light-stage] .sp-fops-warn {
+  color: #92400e;
+}
+.hk-space-root[data-light-stage] .sp-fops-tag,
+.hk-space-root[data-light-stage] .sp-fops-pill {
+  background: rgba(28, 27, 25, 0.06);
+  color: var(--sp-ink-1);
+}
+.hk-space-root[data-light-stage] .sp-fops-pill:hover:not(:disabled) {
+  background: rgba(28, 27, 25, 0.11);
+}
+.hk-space-root[data-light-stage] .sp-fops-tag.is-ok {
+  background: rgba(21, 115, 71, 0.12);
+  color: #157347;
+}
+.hk-space-root[data-light-stage] .sp-fops-tag.is-warn {
+  background: rgba(180, 83, 9, 0.12);
+  color: #92400e;
+}
+.hk-space-root[data-light-stage] .sp-fops-tag.is-bad,
+.hk-space-root[data-light-stage] .sp-fops-pill.is-danger:hover:not(:disabled) {
+  background: rgba(200, 58, 50, 0.12);
+  color: #b42318;
+}
+.hk-space-root[data-light-stage] .sp-sanc-frame-wrap {
+  background: #ffffff;
+  border: 1px solid rgba(28, 27, 25, 0.08);
+  border-radius: 14px;
+}
+
+.hk-space-root[data-light-stage] .spm-range {
+  --spm-track-bg: linear-gradient(90deg, var(--spm-fill, var(--spm-tint, var(--sp-accent))) var(--spm-pct, 0%), rgba(28, 27, 25, 0.16) var(--spm-pct, 0%));
+}
+.hk-space-root[data-light-stage] .spm-vol {
+  --spm-fill: #1c1b19;
+}
+
+/* 全局二级弹窗（记一笔、原件核对单、交付抽屉、作品弹窗等） */
+.hk-space-root[data-appearance="light"] dialog.sp-dialog:not(.sp-settings):not(.sp-search-dialog),
+html[data-space-appearance="light"] dialog.sp-dialog:not(.sp-settings):not(.sp-search-dialog),
+.hk-space-root[data-appearance="light"] dialog.sp-dialog.is-wide:has(.sp-ws-wrap),
+html[data-space-appearance="light"] dialog.sp-dialog.is-wide:has(.sp-ws-wrap) {
+  color-scheme: light;
+  background: #faf8f5;
+  color: #1c1b19;
+  border: 1px solid rgba(28, 27, 25, 0.09);
+  box-shadow: 0 24px 60px -20px rgba(28, 24, 18, 0.18), 0 1px 3px rgba(28, 24, 18, 0.05);
+  text-shadow: none;
+  --sp-ink-1: #1c1b19;
+  --sp-ink-2: #4a453e;
+  --sp-ink-3: #575149;
+  --sp-border: rgba(28, 27, 25, 0.09);
+  --sp-border-strong: rgba(28, 27, 25, 0.16);
+  --sp-surface-inset: rgba(28, 27, 25, 0.055);
+  --sp-accent: #b45309;
+  --sp-accent-ink: #ffffff;
+}
+.hk-space-root[data-appearance="light"] dialog.sp-dialog:not(.sp-settings):not(.sp-search-dialog)::backdrop,
+html[data-space-appearance="light"] dialog.sp-dialog:not(.sp-settings):not(.sp-search-dialog)::backdrop {
+  background: rgba(28, 24, 20, 0.28);
+}
+.hk-space-root[data-appearance="light"] .sp-dialog-head,
+.hk-space-root[data-appearance="light"] .sp-dialog-foot,
+html[data-space-appearance="light"] .sp-dialog-head,
+html[data-space-appearance="light"] .sp-dialog-foot {
+  border-color: rgba(28, 27, 25, 0.09);
+}
+.hk-space-root[data-appearance="light"] dialog.sp-dialog .sp-pill-tag,
+html[data-space-appearance="light"] dialog.sp-dialog .sp-pill-tag,
+.hk-space-root[data-light-stage] .sp-pill-tag {
+  background: rgba(28, 27, 25, 0.065);
+  color: #4a453e;
+}
+.hk-space-root[data-light-stage] .sp-pill-tag.is-accent {
+  background: var(--sp-accent-soft);
+  color: var(--sp-accent);
+}
+.hk-space-root[data-light-stage] .sp-pill-tag.is-emerald {
+  background: var(--sp-ok-soft);
+  color: var(--sp-ok);
+}
+.hk-space-root[data-light-stage] .sp-card-marks {
+  opacity: 0.78;
+}
+.hk-space-root[data-light-stage] .sp-mark-btn:hover {
+  background: rgba(28, 27, 25, 0.07);
+}
+.hk-space-root[data-light-stage] .desk-whisper-sep,
+.hk-space-root[data-light-stage] .desk-whisper-loc {
+  opacity: 1;
+  color: var(--sp-ink-3);
+}
+.hk-space-root[data-light-stage] .desk-whisper-undo,
+.hk-space-root[data-light-stage] .desk-whisper-chat,
+.hk-space-root[data-light-stage] .desk-whisper-dismiss {
+  opacity: 0.85;
+  color: var(--sp-ink-2);
+}
+.hk-space-root[data-light-stage] .desk-whisper-undo:hover:not(:disabled),
+.hk-space-root[data-light-stage] .desk-whisper-chat:hover,
+.hk-space-root[data-light-stage] .desk-whisper-dismiss:hover:not(:disabled) {
+  opacity: 1;
+  color: var(--sp-ink-1);
+}
+.hk-space-root[data-light-stage] .sp-desk-focus-bar {
+  text-shadow: none;
+}
+.hk-space-root[data-light-stage] .sp-desk-focus-dot {
+  background: #b45309;
+  box-shadow: none;
+}
+.hk-space-root[data-light-stage] .sp-desk-focus-time {
+  color: #b45309;
+}
+.hk-space-root[data-light-stage] .sp-desk-focus-btn {
+  background: rgba(28, 27, 25, 0.06);
+  color: #1c1b19;
+}
+.hk-space-root[data-light-stage] .sp-desk-focus-btn:hover:not(:disabled) {
+  background: rgba(28, 27, 25, 0.12);
+}
+.hk-space-root[data-light-stage] .sp-desk-focus-btn.is-done {
+  background: rgba(180, 83, 9, 0.12);
+  color: #92400e;
+}
+.hk-space-root[data-light-stage] .sp-desk-focus-btn.is-done:hover:not(:disabled) {
+  background: #b45309;
+  color: #fffaf3;
+}
+.hk-space-root[data-light-stage] .sp-thought-time {
+  opacity: 1;
+  color: var(--sp-ink-3);
+}
+.hk-space-root[data-appearance="light"] .sp-dialog-head .sp-icon-btn,
+html[data-space-appearance="light"] .sp-dialog-head .sp-icon-btn {
+  color: #4a453e;
+}
+.hk-space-root[data-appearance="light"] .sp-dialog-head .sp-icon-btn:hover:not(:disabled),
+html[data-space-appearance="light"] .sp-dialog-head .sp-icon-btn:hover:not(:disabled) {
+  background: rgba(28, 27, 25, 0.07);
+  color: #1c1b19;
+}
+.hk-space-root[data-appearance="light"] dialog.sp-dialog :is(.sp-sheet-callout, .sp-sheet-letter),
+html[data-space-appearance="light"] dialog.sp-dialog :is(.sp-sheet-callout, .sp-sheet-letter) {
+  background: rgba(28, 27, 25, 0.04);
+}
+.hk-space-root[data-appearance="light"] dialog.sp-dialog .sp-sheet-row,
+html[data-space-appearance="light"] dialog.sp-dialog .sp-sheet-row {
+  border-bottom-color: rgba(28, 27, 25, 0.09);
+}
+.hk-space-root[data-appearance="light"] dialog.sp-dialog .sp-sheet-row:hover,
+html[data-space-appearance="light"] dialog.sp-dialog .sp-sheet-row:hover {
+  background: rgba(28, 27, 25, 0.035);
+}
+.hk-space-root[data-appearance="light"] dialog.sp-dialog .sp-btn:not(.sp-btn-primary),
+html[data-space-appearance="light"] dialog.sp-dialog .sp-btn:not(.sp-btn-primary) {
+  background: rgba(28, 27, 25, 0.06);
+  color: #1c1b19;
+}
+.hk-space-root[data-appearance="light"] dialog.sp-dialog .sp-btn-primary,
+html[data-space-appearance="light"] dialog.sp-dialog .sp-btn-primary {
+  background: #1c1b19;
+  color: #f6f4f0;
+}
+.hk-space-root[data-appearance="light"] dialog.sp-dialog :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, textarea),
+html[data-space-appearance="light"] dialog.sp-dialog :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, textarea) {
+  background: #ffffff;
+  color: #1c1b19;
+  border-color: rgba(28, 27, 25, 0.14);
+}
+
+/* Spotlight 全局搜索浅色版 */
+.hk-space-root[data-appearance="light"] dialog.sp-dialog.sp-search-dialog,
+html[data-space-appearance="light"] dialog.sp-dialog.sp-search-dialog {
+  color: #1c1b19;
+  text-shadow: none;
+  --sp-ink-1: #1c1b19;
+  --sp-ink-2: #4a453e;
+  --sp-ink-3: #575149;
+}
+.hk-space-root[data-appearance="light"] dialog.sp-dialog.sp-search-dialog::backdrop,
+html[data-space-appearance="light"] dialog.sp-dialog.sp-search-dialog::backdrop {
+  background: radial-gradient(75% 85% at 50% 34%, rgba(246, 244, 240, 0.94), rgba(246, 244, 240, 0.88) 70%, rgba(246, 244, 240, 0.80));
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+.hk-space-root[data-appearance="light"] .sp-search-dialog .sp-search-input,
+html[data-space-appearance="light"] .sp-search-dialog .sp-search-input {
+  background: #ffffff;
+  color: #1c1b19;
+  border: 1px solid rgba(28, 27, 25, 0.10);
+  box-shadow: 0 16px 40px -20px rgba(28, 24, 18, 0.16), 0 1px 3px rgba(28, 24, 18, 0.05);
+}
+.hk-space-root[data-appearance="light"] .sp-search-dialog .sp-search-input:focus-visible,
+html[data-space-appearance="light"] .sp-search-dialog .sp-search-input:focus-visible {
+  box-shadow: 0 16px 40px -20px rgba(28, 24, 18, 0.18), 0 0 0 1.5px rgba(180, 83, 9, 0.42);
+}
+.hk-space-root[data-appearance="light"] .sp-search-dialog .sp-search-quick-btn,
+html[data-space-appearance="light"] .sp-search-dialog .sp-search-quick-btn {
+  background: rgba(28, 27, 25, 0.06);
+  color: #1c1b19;
+}
+.hk-space-root[data-appearance="light"] .sp-search-dialog .sp-search-quick-btn:hover,
+html[data-space-appearance="light"] .sp-search-dialog .sp-search-quick-btn:hover,
+.hk-space-root[data-appearance="light"] .sp-search-dialog .sp-search-quick-btn:focus-visible,
+html[data-space-appearance="light"] .sp-search-dialog .sp-search-quick-btn:focus-visible {
+  background: rgba(28, 27, 25, 0.11);
+}
+.hk-space-root[data-appearance="light"] .sp-search-dialog .sp-search-hit,
+html[data-space-appearance="light"] .sp-search-dialog .sp-search-hit {
+  border-top-color: rgba(28, 27, 25, 0.08);
+  text-shadow: none;
+}
+.hk-space-root[data-appearance="light"] .sp-search-dialog .sp-hit-ico,
+html[data-space-appearance="light"] .sp-search-dialog .sp-hit-ico {
+  background: rgba(28, 27, 25, 0.06);
+  color: #1c1b19;
+}
+.hk-space-root[data-appearance="light"] .sp-search-dialog .sp-search-hit:hover,
+.hk-space-root[data-appearance="light"] .sp-search-dialog .sp-search-hit:focus-visible,
+.hk-space-root[data-appearance="light"] .sp-search-dialog .sp-search-hit.is-kb-active,
+html[data-space-appearance="light"] .sp-search-dialog .sp-search-hit.is-kb-active {
+  background: rgba(28, 27, 25, 0.06);
+  border-top-color: transparent;
+}
+
+/* 挂在 body 顶层的通用确认框与 sheet 浅色版 */
+html[data-space-appearance="light"] body:has(.hk-space-root) dialog.ui-alert,
+html[data-space-appearance="light"] body:has(.hk-space-root) dialog.ui-sheet {
+  color-scheme: light;
+  color: #1c1b19;
+  background: #faf8f5;
+  border: 1px solid rgba(28, 27, 25, 0.09);
+  box-shadow: 0 24px 60px -20px rgba(28, 24, 18, 0.18);
+  text-shadow: none;
+}
+html[data-space-appearance="light"] body:has(.hk-space-root) dialog.ui-alert::backdrop,
+html[data-space-appearance="light"] body:has(.hk-space-root) dialog.ui-sheet::backdrop {
+  background: rgba(28, 24, 20, 0.28);
+}
+html[data-space-appearance="light"] body:has(.hk-space-root) :is(.ui-alert-title, .ui-sheet-title) {
+  color: #1c1b19;
+}
+html[data-space-appearance="light"] body:has(.hk-space-root) :is(.ui-alert-detail, .ui-note) {
+  color: #4a453e;
+}
+html[data-space-appearance="light"] body:has(.hk-space-root) .ui-sheet-close {
+  background: rgba(28, 27, 25, 0.06);
+  color: #4a453e;
+}
+html[data-space-appearance="light"] body:has(.hk-space-root) dialog.ui-alert .btn:not(.danger),
+html[data-space-appearance="light"] body:has(.hk-space-root) dialog.ui-sheet .btn:not(.danger) {
+  background: rgba(28, 27, 25, 0.06);
+  color: #1c1b19;
+}
+html[data-space-appearance="light"] body:has(.hk-space-root) dialog.ui-alert .btn:not(.quiet):not(.ghost):not(.danger),
+html[data-space-appearance="light"] body:has(.hk-space-root) dialog.ui-sheet .btn:not(.quiet):not(.ghost):not(.danger) {
+  background: #1c1b19;
+  color: #f6f4f0;
+}
+html[data-space-appearance="light"] body:has(.hk-space-root) .ui-code {
+  background: rgba(28, 27, 25, 0.06);
+  color: #1c1b19;
+}
+
+/* 工坊驻留兜底（防止可选样式表未就绪时驻留 iframe 占位溢出，固定几何 + visibility:hidden 彻底停绘且零 resize） */
+.hk-space-root .sp-stage-main > .sp-t3-posture {
+  position: fixed;
+  top: max(50px, calc(42px + env(safe-area-inset-top, 0px)));
+  left: 0;
+  right: 0;
+  bottom: 0;
+}
+.hk-space-root .sp-stage-main > .sp-t3-posture.is-parked {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  z-index: -1;
+}
+.hk-space-root .sp-t3-frame {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: transparent;
+}
+.hk-space-root .sp-t3-frame.is-concealed {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  z-index: -1;
+}
+
+/* ---------- 全站脱浏览器化：禁用两指前进后退、防误选字与幽灵拖图、滚动隔离（interactivity-9 / interactivity-10） ---------- */
+html:has(body.is-space-mode),
+body.is-space-mode,
+.hk-space-root,
+.hk-space-root .sp-stage-main,
+body.is-space-mode dialog {
+  overscroll-behavior: none;
+  overscroll-behavior-x: none;
+}
+
+.hk-space-root,
+body.is-space-mode dialog {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* 真实内容阅读区与输入区显式放行选字拷贝 */
+.hk-space-root :is(
+  input, textarea, [contenteditable="true"], [contenteditable=""],
+  pre, code, .sp-mono, .sp-diff,
+  .ask-said, .ask-answer, .ask-md, .sp-turn-bubble, .sp-chat-stream p, .sp-chat-stream li, .sp-chat-stream blockquote,
+  .sp-mail-read-pane, .sp-mail-body-slot, .sp-mail-subject, .sp-mail-meta,
+  .sp-rev-thatday, .sp-rev-words-fold, .sp-rev-transcript, .sp-rev-turn, .sp-rev-conc-item, .sp-rev-critique-row, .sp-rev-brief-body, .sp-rev-analysis,
+  .sp-artifact-desc, .sp-desk-body, .sp-sheet-body, .sp-cellar-body, .sp-t3-msg-list, .sp-decide-board .say-evidence,
+  .sp-cal-detail, .sp-cin-ov, .gx-info, .atl-prompt, .spm-bio, .sp-whispers, [data-selectable]
+),
+body.is-space-mode dialog :is(
+  input, textarea, [contenteditable="true"], [contenteditable=""],
+  pre, code, .sp-mono, .sp-diff, .sp-search-hit-sub, .sp-cellar-body, [data-selectable]
+) {
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-touch-callout: default;
+}
+
+/* 禁止浏览器图片与普通链接的幽灵拖拽（保留歌单等显式 draggable="true" 项） */
+.hk-space-root :is(img, svg, a):not([draggable="true"]),
+body.is-space-mode dialog :is(img, svg, a):not([draggable="true"]) {
+  -webkit-user-drag: none;
+  user-drag: none;
+}
+
+.hk-space-root .sp-posture-tabs,
+.hk-space-root .sp-econ-tracks,
+.hk-space-root .sp-filter-pills,
+.hk-space-root .sp-search-quick-row,
+.hk-space-root .sp-wall-cats,
+.hk-space-root .gx-related-row,
+.hk-space-root .gx-reader[data-mode="hlist"] .gx-reader-track,
+.hk-space-root .gx-reader-thumbs,
+.hk-space-root .sp-gal-chrome > .gx-group:first-child,
+.hk-space-root .sp-gal-posture .gx-subrow > .gx-sub,
+.hk-space-root .sp-cin-cats.is-wallhead,
+.hk-space-root .spm-src-tabs,
+.hk-space-root .spm-root .sp-vinyl-pod .sp-music-actions,
+.hk-space-root .spm-root[data-mode="library"] > .spm-side,
+dialog.sp-dialog .sp-filter-pills,
+dialog.sp-dialog .sp-search-quick-row {
+  overscroll-behavior-x: none;
+}
+
+.hk-space-root .sp-lyrics-scroller,
+.hk-space-root .sp-sanc-list,
+.hk-space-root .sp-chat-stream,
+.hk-space-root .sp-obs-posture,
+.hk-space-root .ask-side,
+.hk-space-root .ask-viewport,
+.hk-space-root .sp-mail-scope-menu,
+.hk-space-root .sp-mail-read-pane,
+.hk-space-root .sp-t3-card-section.is-in-workspace,
+.hk-space-root .sp-t3-msg-list,
+.hk-space-root .sp-gal-sheet,
+.hk-space-root .gx-info,
+.hk-space-root .gx-spot-list,
+.hk-space-root .gx-reader[data-mode="scroll"] .gx-reader-track,
+.hk-space-root .gx-rset,
+.hk-space-root .sp-cin-scroll,
+.hk-space-root .sp-cin-menu,
+.hk-space-root .sp-cin-drawer-list,
+.hk-space-root .sp-cin-submodal-list,
+.hk-space-root .spm-side,
+.hk-space-root .spm-page,
+.hk-space-root .spm-pane,
+.hk-space-root .spm-mv-tune,
+.hk-space-root .spm-src-menu,
+.hk-space-root .sp-wall-grid,
+.hk-space-root .sp-diff,
+.hk-space-root .sp-shot-lb-stage,
+dialog.sp-dialog .sp-dialog-body,
+dialog.sp-dialog .sp-search-results {
+  overscroll-behavior: contain;
+  overscroll-behavior-x: none;
+}
+
+dialog.sp-dialog.sp-search-dialog {
+  margin-top: min(12vh, 96px);
+  margin-bottom: auto;
+}
+
+/* ---------- 原生桌面光标克制：原地操控按钮回退系统箭头，仅真正跳转链接用手型（interactivity-3） ---------- */
+.hk-space-root :is(button, summary):not(a):not([role="link"]):not(.sp-turn-link):not(.ask-link):not(.sp-cm-ext),
+.hk-space-root .sp-t3-wt-toggle {
+  cursor: default;
+}
+.hk-space-root :is(a[href], [role="link"], .sp-turn-link, .ask-link, .sp-cm-ext) {
+  cursor: pointer;
+}
+
+/* 记一笔弹层顶部小票 / 支付截图识图栏与手机经济首屏紧凑布局（2026-11-27） */
+.sp-receipt-parse-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  margin-bottom: 4px;
+  border-radius: 12px;
+  background: var(--sp-surface-subtle);
+  border: 1px dashed var(--sp-border);
+}
+.sp-receipt-status {
+  font-size: 12px;
+  color: var(--sp-ink-3);
+}
+
+@media (max-width: 760px) {
+  .hk-space-root .sp-econ-wrap .sp-kpi-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .hk-space-root .sp-econ-wrap .sp-kpi-tile {
+    padding: 10px;
+    gap: 2px;
+  }
+  .hk-space-root .sp-econ-wrap .sp-kpi-label {
+    font-size: 11px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .hk-space-root .sp-econ-wrap .sp-kpi-value {
+    font-size: 16px;
+    line-height: 1.2;
+  }
+  .hk-space-root .sp-econ-wrap .sp-kpi-value.is-split {
+    font-size: 13px;
+  }
+  .hk-space-root .sp-econ-wrap .sp-kpi-sub {
+    font-size: 11px;
+    display: -webkit-box;
+    -webkit-line-clamp: 1;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .hk-space-root .sp-econ-wrap .sp-curve-wrap {
+    height: 124px;
+  }
+}
+
+/* Wave 3：单元素指针焦点去噪、无框浮字失败重试与移动端触控热区 */
+.hk-space-root #sp-stage-main:focus {
+  outline: none;
+}
+.hk-space-root [data-pointer-focus="1"]:focus:not(:focus-visible) {
+  outline: none;
+}
+.hk-space-root .sp-inline-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 18px 4px;
+  color: var(--sp-ink-2, rgba(255, 250, 242, 0.78));
+  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.55);
+}
+.hk-space-root .sp-inline-error-text {
+  margin: 0;
+  font-size: 14px;
+}
+.hk-space-root .sp-inline-retry-btn {
+  min-height: 36px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--sp-ink, #fffaf2);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.hk-space-root[data-light-stage] .sp-inline-retry-btn {
+  background: rgba(28, 27, 25, 0.08);
+  color: #1c1b19;
+}
+@media (max-width: 760px), (pointer: coarse) {
+  .hk-space-root .sp-mark-btn,
+  .hk-space-root .sp-draft-toggle,
+  .hk-space-root .sp-cal-mode-btn,
+  .hk-space-root .sp-mail-chip,
+  .hk-space-root .spm-act-about,
+  .hk-space-root .spm-act-queue,
+  .hk-space-root .spm-act-library,
+  .hk-space-root .spm-song-art,
+  .hk-space-root .spm-song-art-more,
+  .hk-space-root .sp-btn-sm,
+  .hk-space-root .sp-fops-pill,
+  .hk-space-root .sp-mchart-sheet-btn,
+  .hk-space-root .sp-rev-nav-btn,
+  .hk-space-root .sp-rev-today-btn,
+  .hk-space-root .sp-rev-quiet-act {
+    min-height: 36px;
+  }
+  .hk-space-root .sp-mark-btn:not(.has-label),
+  .hk-space-root .spm-song-art-more,
+  .hk-space-root .sp-rev-nav-btn {
+    min-width: 36px;
+  }
+}
+
+/* 箱庭 Mac 桌面端安全区适配（保留完整晴窗壁纸 .sp-backdrop 与原版清爽单顶栏 .sp-topbar；仅给红绿灯与铺刘海全屏让位） */
+html.hk-mac-desktop:not(.hk-space-fullscreen) .hk-space-root > .sp-topbar .sp-top-left { min-width: 72px; }
+html.hk-mac-desktop.hk-space-fullscreen .hk-space-root > .sp-topbar { padding-top: max(12px, var(--hk-mac-top-inset, 36px)); }

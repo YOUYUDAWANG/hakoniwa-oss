@@ -15,7 +15,7 @@ from hakoniwa import db
 from hakoniwa import inventory as inv
 
 LINUX_OUT = """@@host
-name=cloud_server-box
+name=oci-box
 os=Oracle Linux Server 9.8
 cpus=4
 mem=24000000000
@@ -92,13 +92,13 @@ user|com.google.keystone.agent|GoogleSoftwareUpdateAgent
 @@loaded
 123|0|com.nenrin.judge
 @@repos
-hakoniwa|https://user:ghp_secret@example.com/example_org/hakoniwa.git|2026-11-06T07:00:00+09:00|2|main
+hakoniwa|https://user:user@example.com/example-owner/hakoniwa.git|2026-11-06T07:00:00+09:00|2|main
 @@end
 """)
     svc = {i["name"]: i["detail"] for i in mac if i["kind"] == "service"}
     assert svc["com.nenrin.judge"]["state"] == "running" and svc["com.google.keystone.agent"]["vendor"] is True
     repo = next(i for i in mac if i["kind"] == "repo")["detail"]
-    assert repo["remote"] == "https://github.com/example_org/hakoniwa.git" and repo["dirty_files"] == 2  # 地址里的 token 去掉
+    assert repo["remote"] == "https://github.com/example-owner/hakoniwa.git" and repo["dirty_files"] == 2  # 地址里的 token 去掉
     win = inv.parse_windows('#< CLIXML\r\n{"host":{"name":"HOME","os":"Windows 11","cpu":"Ryzen  ","mem":34000000000},"gpus":[{"name":"RTX 5070 Ti"}],'
                             '"disks":[{"id":"C:","size":1000000000000,"free":250000000000}],"services":[{"name":"Tailscale","display":"Tailscale"}],"tasks":[],"listen":[{"port":8188,"addr":"0.0.0.0","proc":"python"}]}')
     m = next(i for i in win if i["kind"] == "machine")["detail"]
@@ -113,17 +113,17 @@ async def test_ingest_marks_missing_and_failures_keep_the_list(pool, clean):
     t0 = datetime.now(timezone.utc) - timedelta(hours=3)
     items = inv.parse_linux(LINUX_OUT)
     async with pool.acquire() as c:
-        n = await inv.ingest(c, _batch("cloud_server", t0, items))
+        n = await inv.ingest(c, _batch("oci", t0, items))
         assert n["service"] == 2 and n["gone"] == 0 and n["missing"] == 0
-        n = await inv.ingest(c, _batch("cloud_server", t0 + timedelta(minutes=30), [i for i in items if i["name"] != "nenrin"]))
+        n = await inv.ingest(c, _batch("oci", t0 + timedelta(minutes=30), [i for i in items if i["name"] != "nenrin"]))
         assert n["missing"] == 1 and n["gone"] == 0  # 一次没看到先待确认
-        await inv.ingest(c, {"source": "cloud_server", "via": "本机", "collected_at": (t0 + timedelta(hours=1)).isoformat(), "error": "ssh 连不上", "items": []})
+        await inv.ingest(c, {"source": "oci", "via": "本机", "collected_at": (t0 + timedelta(hours=1)).isoformat(), "error": "ssh 连不上", "items": []})
         snap = await inv.snapshot(c)
-    assert snap["runs"]["cloud_server"]["ok"] is False and "ssh" in snap["runs"]["cloud_server"]["error"]
-    assert "hakoniwa" in {x["name"] for x in snap["items"]["cloud_server"]["service"]}  # 一次没采到不清空
+    assert snap["runs"]["oci"]["ok"] is False and "ssh" in snap["runs"]["oci"]["error"]
+    assert "hakoniwa" in {x["name"] for x in snap["items"]["oci"]["service"]}  # 一次没采到不清空
     assert [g["name"] for g in snap["missing"]] == ["nenrin"] and snap["gone"] == []
     marked = inv.mark_registered(snap, [{"name": "箱庭", "endpoints": ["https://hakoniwa.example.org/"]}])
-    assert marked["items"]["cloud_server"]["route"][0]["registered"] == "箱庭" and marked["unregistered_routes"] == []
+    assert marked["items"]["oci"]["route"][0]["registered"] == "箱庭" and marked["unregistered_routes"] == []
     marked = inv.mark_registered(await _snap(pool), [])
     assert [m["hostname"] for m in marked["unregistered_routes"]] == ["hakoniwa.example.org"]
 
@@ -187,7 +187,7 @@ echo "@@end"
 def test_linux_script_reports_real_command_failures(tmp_path):
     """真脚本、假命令：用户级 systemd 连不上、podman 出错、没有免密 sudo 时，这几段报失败，系统服务照样采到。"""
     stubs = r"""
-hostname() { echo cloud_server-box; }
+hostname() { echo oci-box; }
 uname() { echo Linux; }
 nproc() { echo 4; }
 df() { printf 'Filesystem 1-blocks Used\n/dev/sda 100 40\n'; }
@@ -233,19 +233,19 @@ async def test_failed_partitions_keep_their_items(pool, clean, monkeypatch):
         return next(outs)
     monkeypatch.setattr(inv, "_run", fake_run)
     async with pool.acquire() as c:
-        first = await inv.collect("cloud_server", {"cloud_server"})
+        first = await inv.collect("oci", {"oci"})
         await inv.ingest(c, first)
-        second = await inv.collect("cloud_server", {"cloud_server"})
+        second = await inv.collect("oci", {"oci"})
         n = await inv.ingest(c, second)
         snap = await inv.snapshot(c)
         rows = {r["kind"]: r for r in await c.fetch("SELECT kind, last_seen, missing_since, gone_at FROM inventory WHERE kind IN ('container', 'route')")}
     assert second["partitions"]["containers"] == {"ok": False, "error": "Error: cannot connect to Podman"}
     assert n["gone"] == 0 and n["missing"] == 0 and n["skipped"] == ["containers", "tunnel", "secrets"]  # 样例是旧版脚本的输出，没有密钥这一段：算没采到
-    assert [x["name"] for x in snap["items"]["cloud_server"]["container"]] == ["nenrin-pg"] and [x["name"] for x in snap["items"]["cloud_server"]["route"]] == ["hakoniwa.example.org"]
+    assert [x["name"] for x in snap["items"]["oci"]["container"]] == ["nenrin-pg"] and [x["name"] for x in snap["items"]["oci"]["route"]] == ["hakoniwa.example.org"]
     assert rows["container"]["last_seen"] == datetime.fromisoformat(first["collected_at"])  # 最后一次真看到的时间留着
     assert rows["container"]["missing_since"] is None and rows["route"]["gone_at"] is None
-    assert snap["runs"]["cloud_server"]["partitions"]["tunnel"] == {"ok": False, "error": "缺少读取权限（要免密 sudo）", "raw": "读不了 /etc/cloudflared（要免密 sudo）"}
-    assert snap["runs"]["cloud_server"]["partitions"]["containers"]["error"] == "Podman 没开"
+    assert snap["runs"]["oci"]["partitions"]["tunnel"] == {"ok": False, "error": "缺少读取权限（要免密 sudo）", "raw": "读不了 /etc/cloudflared（要免密 sudo）"}
+    assert snap["runs"]["oci"]["partitions"]["containers"]["error"] == "Podman 没开"
     assert snap["missing"] == [] and snap["gone"] == []
 
 
@@ -257,23 +257,23 @@ async def test_gone_only_after_two_complete_misses(pool, clean):
     rest = [i for i in items if i["name"] != "nenrin"]
     units_failed = _ok("linux") | {"system_units": {"ok": False, "error": "Failed to connect to bus"}}
     async with pool.acquire() as c:
-        await inv.ingest(c, _batch("cloud_server", t0, items))
-        n1 = await inv.ingest(c, _batch("cloud_server", t0 + timedelta(minutes=30), rest))
+        await inv.ingest(c, _batch("oci", t0, items))
+        n1 = await inv.ingest(c, _batch("oci", t0 + timedelta(minutes=30), rest))
         s1 = await inv.snapshot(c)
-        n2 = await inv.ingest(c, _batch("cloud_server", t0 + timedelta(minutes=60), rest, units_failed))
-        n3 = await inv.ingest(c, _batch("cloud_server", t0 + timedelta(minutes=90), rest))
+        n2 = await inv.ingest(c, _batch("oci", t0 + timedelta(minutes=60), rest, units_failed))
+        n3 = await inv.ingest(c, _batch("oci", t0 + timedelta(minutes=90), rest))
         s3 = await inv.snapshot(c)
-        n4 = await inv.ingest(c, _batch("cloud_server", t0 + timedelta(minutes=120), items))
+        n4 = await inv.ingest(c, _batch("oci", t0 + timedelta(minutes=120), items))
         s4 = await inv.snapshot(c)
     assert (n1["missing"], n1["gone"]) == (1, 0)
-    pending = next(x for x in s1["items"]["cloud_server"]["service"] if x["name"] == "nenrin")
+    pending = next(x for x in s1["items"]["oci"]["service"] if x["name"] == "nenrin")
     assert pending["missing_since"] == (t0 + timedelta(minutes=30)).isoformat() and pending["last_seen"] == t0.isoformat()
     assert [m["name"] for m in s1["missing"]] == ["nenrin"] and s1["gone"] == []
     assert (n2["missing"], n2["gone"]) == (0, 0)  # 系统服务这次没采全：不算第二次
     assert (n3["missing"], n3["gone"]) == (0, 1)
-    assert "nenrin" not in {x["name"] for x in s3["items"]["cloud_server"]["service"]} and [g["name"] for g in s3["gone"]] == ["nenrin"] and s3["missing"] == []
+    assert "nenrin" not in {x["name"] for x in s3["items"]["oci"]["service"]} and [g["name"] for g in s3["gone"]] == ["nenrin"] and s3["missing"] == []
     assert s3["gone"][0]["last_seen"] == t0.isoformat()
-    assert n4["gone"] == 0 and s4["gone"] == [] and next(x for x in s4["items"]["cloud_server"]["service"] if x["name"] == "nenrin")["missing_since"] is None  # 又看到了就回来
+    assert n4["gone"] == 0 and s4["gone"] == [] and next(x for x in s4["items"]["oci"]["service"] if x["name"] == "nenrin")["missing_since"] is None  # 又看到了就回来
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -283,19 +283,19 @@ async def test_older_batch_cannot_change_state(pool, clean):
     items = inv.parse_linux(LINUX_OUT)
     rest = [i for i in items if i["name"] != "nenrin"]
     async with pool.acquire() as c:
-        await inv.ingest(c, _batch("cloud_server", t0, items))
-        await inv.ingest(c, _batch("cloud_server", t0 + timedelta(minutes=60), rest))
-        late = await inv.ingest(c, _batch("cloud_server", t0 + timedelta(minutes=30), items))
-        again = await inv.ingest(c, _batch("cloud_server", t0 + timedelta(minutes=60), rest))
-        late_err = await inv.ingest(c, {"source": "cloud_server", "via": "本机", "collected_at": (t0 + timedelta(minutes=45)).isoformat(), "error": "超时", "items": []})
+        await inv.ingest(c, _batch("oci", t0, items))
+        await inv.ingest(c, _batch("oci", t0 + timedelta(minutes=60), rest))
+        late = await inv.ingest(c, _batch("oci", t0 + timedelta(minutes=30), items))
+        again = await inv.ingest(c, _batch("oci", t0 + timedelta(minutes=60), rest))
+        late_err = await inv.ingest(c, {"source": "oci", "via": "本机", "collected_at": (t0 + timedelta(minutes=45)).isoformat(), "error": "超时", "items": []})
         other = await inv.ingest(c, _batch("macbook", t0 + timedelta(minutes=10), []))  # 别的来源不受影响
         future = await inv.ingest(c, _batch("home", datetime.now(timezone.utc) + timedelta(days=1), []))  # 时钟错了的不收，免得后面正常的全被当成旧的
         snap = await inv.snapshot(c)
-        row = await c.fetchrow("SELECT last_seen, miss_count, gone_at FROM inventory WHERE source='cloud_server' AND name='nenrin'")
+        row = await c.fetchrow("SELECT last_seen, miss_count, gone_at FROM inventory WHERE source='oci' AND name='nenrin'")
     assert "rejected" in late and "更早" in late["rejected"] and "rejected" in again and "rejected" in late_err
     assert "rejected" not in other and "比现在晚" in future["rejected"]
     assert row["last_seen"] == t0 and row["miss_count"] == 1 and row["gone_at"] is None  # 旧批次没把它救回来，重发也没多记一次
-    assert snap["runs"]["cloud_server"]["collected_at"] == (t0 + timedelta(minutes=60)).isoformat() and snap["runs"]["cloud_server"]["ok"] is True
+    assert snap["runs"]["oci"]["collected_at"] == (t0 + timedelta(minutes=60)).isoformat() and snap["runs"]["oci"]["ok"] is True
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -304,14 +304,14 @@ async def test_old_payload_without_partitions_marks_nothing(pool, clean):
     t0 = datetime.now(timezone.utc) - timedelta(hours=3)
     items = inv.parse_linux(LINUX_OUT)
     async with pool.acquire() as c:
-        await inv.ingest(c, _batch("cloud_server", t0, items, parts=None))
-        n = await inv.ingest(c, _batch("cloud_server", t0 + timedelta(minutes=30), [i for i in items if i["kind"] == "machine"], parts=None))
+        await inv.ingest(c, _batch("oci", t0, items, parts=None))
+        n = await inv.ingest(c, _batch("oci", t0 + timedelta(minutes=30), [i for i in items if i["kind"] == "machine"], parts=None))
         snap = await inv.snapshot(c)
         seen = {r["kind"]: r["last_seen"] for r in await c.fetch("SELECT kind, max(last_seen) AS last_seen FROM inventory GROUP BY kind")}
     assert n["machine"] == 1 and n["missing"] == 0 and n["gone"] == 0
-    assert {k: len(v) for k, v in snap["items"]["cloud_server"].items()} == {"machine": 1, "service": 2, "container": 1, "port": 2, "route": 1}
+    assert {k: len(v) for k, v in snap["items"]["oci"].items()} == {"machine": 1, "service": 2, "container": 1, "port": 2, "route": 1}
     assert seen["machine"] == t0 + timedelta(minutes=30) and seen["container"] == t0
-    assert snap["runs"]["cloud_server"]["partitions"] is None and snap["missing"] == [] and snap["gone"] == []
+    assert snap["runs"]["oci"]["partitions"] is None and snap["missing"] == [] and snap["gone"] == []
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -343,8 +343,8 @@ async def test_migration_turns_old_gone_into_pending(settings):
         await c.execute("DROP SCHEMA IF EXISTS mig_inv CASCADE; CREATE SCHEMA mig_inv; SET search_path TO mig_inv")
         await c.execute(files["006_inventory.sql"])
         await c.execute("""INSERT INTO inventory(source, kind, key, name, last_seen, gone_at) VALUES
-                           ('cloud_server', 'container', 'a', 'a', '2026-11-06T10:00:00Z', NULL), ('cloud_server', 'container', 'b', 'b', '2026-11-06T09:00:00Z', '2026-11-06T10:00:00Z')""")
-        await c.execute("INSERT INTO inventory_runs(source, collected_at, ok) VALUES ('cloud_server', '2026-11-06T10:00:00Z', true)")
+                           ('oci', 'container', 'a', 'a', '2026-11-06T10:00:00Z', NULL), ('oci', 'container', 'b', 'b', '2026-11-06T09:00:00Z', '2026-11-06T10:00:00Z')""")
+        await c.execute("INSERT INTO inventory_runs(source, collected_at, ok) VALUES ('oci', '2026-11-06T10:00:00Z', true)")
         await c.execute(files["013_inventory_partitions.sql"])
         rows = {r["key"]: r for r in await c.fetch("SELECT key, last_seen, missing_since, miss_count, gone_at FROM inventory")}
         assert rows["a"]["miss_count"] == 0 and rows["a"]["missing_since"] is None and rows["a"]["gone_at"] is None
@@ -359,7 +359,7 @@ def test_macos_listen_survives_truncated_multibyte_process_names(tmp_path):
     """回归（2026-11-09）：lsof 把中文进程名截成半个字符，macOS 的 sort 在 UTF-8 下报 Illegal byte sequence，
     MacBook 的监听端口整段没采到。"""
     stubs = (
-        "scutil() { echo host_12; }\nsysctl() { echo 1; }\ndf() { :; }\nplutil() { return 1; }\nlaunchctl() { printf 'PID Status Label\\n'; }\n"
+        "scutil() { echo mbp; }\nsysctl() { echo 1; }\ndf() { :; }\nplutil() { return 1; }\nlaunchctl() { printf 'PID Status Label\\n'; }\n"
         "docker() { return 0; }\nbrew() { return 0; }\n"
         "lsof() { printf 'COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\\nnode 1 u 3u IPv4 0 0t0 TCP 127.0.0.1:3000\\n\\xe5\\x80 2 u 3u IPv4 0 0t0 TCP 127.0.0.1:4000\\n'; }\n"
     )
@@ -451,19 +451,19 @@ async def test_secrets_overview_filters_and_flags(pool, clean):
                                "~/services/alist/config/mytoken.txt|644|1794172677|"])
     mac = inv.parse_keychain(["nenrin-hook-claude|20261031120000"])
     async with pool.acquire() as c:
-        await inv.ingest(c, _batch("cloud_server", t0, [{"kind": "machine", "key": "machine", "name": "cloud_server", "detail": {}}] + items))
+        await inv.ingest(c, _batch("oci", t0, [{"kind": "machine", "key": "machine", "name": "oci", "detail": {}}] + items))
         await inv.ingest(c, _batch("macbook", t0, mac, parts={**_ok("macos"), "secrets": {"ok": False, "error": "x"}}))
         snap = await inv.snapshot(c)
     allv = inv.secrets_overview(snap)
-    assert allv["total"] == 4 and allv["by_machine"] == {"cloud_server": 3, "macbook": 1} and allv["backups"] == 1
-    assert allv["loose"] == [{"machine": "cloud_server", "at": "~/services/alist/config/mytoken.txt", "mode": "644"}]
-    assert allv["runs"]["cloud_server"]["complete"] is True and allv["runs"]["macbook"]["complete"] is False and "home" not in allv["runs"]
+    assert allv["total"] == 4 and allv["by_machine"] == {"oci": 3, "macbook": 1} and allv["backups"] == 1
+    assert allv["loose"] == [{"machine": "oci", "at": "~/services/alist/config/mytoken.txt", "mode": "644"}]
+    assert allv["runs"]["oci"]["complete"] is True and allv["runs"]["macbook"]["complete"] is False and "home" not in allv["runs"]
     nen = inv.secrets_overview(snap, owner="Nenrin")
-    assert [(r["machine"], r["at"]) for r in nen["items"]] == [("macbook", "钥匙串：nenrin-hook-claude"), ("cloud_server", "~/services/nenrin/.env"), ("cloud_server", "~/services/nenrin/.env.bak-1")]
+    assert [(r["machine"], r["at"]) for r in nen["items"]] == [("macbook", "钥匙串：nenrin-hook-claude"), ("oci", "~/services/nenrin/.env"), ("oci", "~/services/nenrin/.env.bak-1")]
     assert nen["items"][1]["vars"] == ["NENRIN_API_KEY"] and inv.secrets_overview(snap, source="macbook")["total"] == 1
 
 
-# ---------- 2026-11-11 ACT-301/402：workstation_3 的 OrbStack 没开、采集器拆开跑 ----------
+# ---------- 2026-11-11 ACT-301/402：Mac mini 的 OrbStack 没开、采集器拆开跑 ----------
 
 def _containers_script():
     body = "p_containers()" + inv.MACOS.split("p_containers()")[1].split("p_brew()")[0]
@@ -516,7 +516,7 @@ def _run_containers(behaviour, sockets=()):
 
 
 def test_macos_containers_engine_off_is_empty_not_a_broken_partition():
-    """workstation_3 的 OrbStack 没开（socket 不存在），旧版整段报「failed to connect to the docker API」，盘点一直有一个坏分区。
+    """Mac mini 的 OrbStack 没开（socket 不存在），旧版整段报「failed to connect to the docker API」，盘点一直有一个坏分区。
     引擎没开 = 没有在跑的容器，按空算；Docker Desktop 留下的没人听的旧 socket 也一样。"""
     assert "@@containers\n@@ok" in _run_containers("nosock")
     assert "@@containers\n@@ok" in _run_containers("refused", sockets=(".docker/run/docker.sock",))

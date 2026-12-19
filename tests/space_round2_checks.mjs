@@ -2,7 +2,7 @@
 // - 手机宽度（390）听歌曲库：播放条歌名看得见、有进度条、工具不挤出屏幕；带话题签叫出说话栏，输入框够宽。
 // - 看图开着「显示选项」按 Esc：只关面板，还在看图。
 // - 放映厅按 /：落到搜片名的框，不开全局搜索；搜不到时「库里没有 · 去下载」占满一行。
-// - 桌面顶栏右上的图标按钮：指针停上去马上出名字（和左边导航一样），最右那颗的名字不出屏幕；944 宽时它们不盖住入口那排。
+// - 桌面顶栏右上的图标按钮：悬停后很快在共享提示浮层里显示名字，提示不超出视口右缘；944 宽时按钮不盖住入口那排。
 // 夹具和数据沿用 space_keyboard_audit.mjs。用法：node tests/space_round2_checks.mjs
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -51,7 +51,7 @@ const TYPES = {
 };
 
 const song = {
-  id: 's1', title: '青春コンプレックス', artist: '示例乐队', album: '青春コンプレックス',
+  id: 's1', title: '青春コンプレックス', artist: '結束バンド', album: '青春コンプレックス',
   duration: 210, starred: false, by: 'user',
 };
 
@@ -83,8 +83,8 @@ const API = {
   '/api/subscriptions': [],
   '/api/music': {
     now: song, queue: [song], recent: [song], liked: [song],
-    albums: [{ id: 'a1', name: '青春コンプレックス', artist: '示例乐队', song_count: 1 }],
-    playlists: [], artists: [{ id: 'ar1', name: '示例乐队', song_count: 1 }],
+    albums: [{ id: 'a1', name: '青春コンプレックス', artist: '結束バンド', song_count: 1 }],
+    playlists: [], artists: [{ id: 'ar1', name: '結束バンド', song_count: 1 }],
     brought: [], status: { ok: true },
   },
   '/api/music/autocontinue': { on: false },
@@ -263,7 +263,7 @@ const inspectOmniBar = (page) => page.evaluate(() => {
       right: Math.round(b.getBoundingClientRect().right * 10) / 10,
     }))
     .filter((b) => b.right > br.right + 0.5 || b.left < br.left - 0.5);
-  const spmBar = document.querySelector('.spm-bar');
+  const spmBar = document.querySelector('.sp-vinyl-pod');
   const spmRect = spmBar && spmBar.getClientRects().length ? spmBar.getBoundingClientRect() : null;
   return {
     scrollWidth: bar.scrollWidth,
@@ -294,10 +294,10 @@ try {
   await boot(phone, '#/space/music');
   await wait(800);
   const bar = await phone.evaluate(() => {
-    const b = document.querySelector('.spm-bar');
-    const title = b?.querySelector('.spm-np > div');
-    const prog = b?.querySelector('.spm-prog');
-    const tools = [...(b?.querySelectorAll('.spm-tools > *') || [])].filter((n) => getComputedStyle(n).display !== 'none');
+    const b = document.querySelector('.sp-vinyl-pod');
+    const title = b?.querySelector('.sp-vinyl-info > div');
+    const prog = b?.querySelector('.sp-seek-row');
+    const tools = [...(b?.querySelectorAll('.sp-vinyl-pod > *') || [])].filter((n) => getComputedStyle(n).display !== 'none');
     return {
       titleW: Math.round(title?.getBoundingClientRect().width || 0),
       progShown: Boolean(prog && getComputedStyle(prog).display !== 'none' && prog.getBoundingClientRect().width > 200),
@@ -331,14 +331,14 @@ try {
   await phone.keyboard.press('Escape');
   await phone.keyboard.press('Escape');      // 说话栏开着时浮条会先寄存，收起来再看
   await wait(300);
-  await phone.evaluate(() => window.__hkRecentChange?.show({ ui: { kind: 'page', page: 'desk' }, text: '助手改了台面' }));
+  await phone.evaluate(() => window.__hkRecentChange?.show({ ui: { kind: 'page', page: 'desk' }, text: '虹夏改了台面' }));
   await wait(300);
   const chipLib = await box('.sp-recent-change');
   if (!chipLib) fails.push('手机曲库模式：浮条没出来（夹具问题）');
-  if (overlapY(chipLib, await box('.spm-bar'))) fails.push('手机曲库模式：「去看看」浮条压在播放条上');
+  if (overlapY(chipLib, await box('.sp-vinyl-pod'))) fails.push('手机曲库模式：「去看看」浮条压在播放条上');
   await phone.evaluate(() => document.querySelector('.spm-to-clean')?.click());
   await wait(900);
-  await phone.evaluate(() => window.__hkRecentChange?.show({ ui: { kind: 'page', page: 'desk' }, text: '助手改了台面' }));
+  await phone.evaluate(() => window.__hkRecentChange?.show({ ui: { kind: 'page', page: 'desk' }, text: '虹夏改了台面' }));
   await wait(300);
   const pod = await box('.sp-vinyl-pod');
   const chipClean = await box('.sp-recent-change');
@@ -363,16 +363,16 @@ try {
     const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
     return hit?.closest('.spm-right') ? 'covered' : 'ok';
   }, where);
-  await phone.evaluate(() => [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === '接下来' && b.getClientRects().length)?.click());
+  await phone.evaluate(() => [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === '播放列表' && b.getClientRects().length)?.click());
   await wait(600);
   const cleanPlay = await playCovered('.sp-vinyl-pod');
-  if (cleanPlay !== 'ok') fails.push(`手机清爽模式打开「接下来」：唱机的播放键 ${cleanPlay}`);
+  if (cleanPlay !== 'ok') fails.push(`手机清爽模式打开「播放列表」：唱机的播放键 ${cleanPlay}`);
   await phone.evaluate(() => document.querySelector('.spm-right button[aria-label="收起"], .spm-right button[aria-label="关闭"]')?.click());
   await phone.evaluate(() => [...document.querySelectorAll('.sp-vinyl-pod button')].find((b) => b.textContent.trim() === '曲库')?.click());
   await wait(800);
-  await phone.evaluate(() => [...document.querySelectorAll('.spm-bar button')].find((b) => /^接下来/.test(b.getAttribute('aria-label') || ''))?.click());
+  await phone.evaluate(() => [...document.querySelectorAll('.sp-vinyl-pod button')].find((b) => /^播放列表/.test(b.getAttribute('aria-label') || ''))?.click());
   await wait(600);
-  const libPlay = await playCovered('.spm-bar');
+  const libPlay = await playCovered('.sp-vinyl-pod');
   if (libPlay !== 'ok') fails.push(`手机曲库模式打开「接下来」：播放条的播放键 ${libPlay}`);
   await phone.close();
 
@@ -469,7 +469,7 @@ try {
   await page.keyboard.press('Escape');
   await wait(300);
   for (const [id, name] of [['cinema', '放映厅'], ['atelier', '画桌']]) {
-    await page.evaluate((x) => document.querySelector(`[data-posture-tab="${x}"]`)?.click(), id);
+    await page.evaluate((x) => { location.hash = `#/space/${x}`; }, id);
     await wait(900);
     await page.evaluate(() => document.querySelector('.sp-topbar [aria-label="打开对话"]')?.click());
     await wait(500);
@@ -515,7 +515,7 @@ try {
     // 有歌在放：顶栏右上多出播放、下一首两颗，左上出歌词，这时最挤
     await half.evaluate(async () => {
       const mod = await import('/static/views/os-music.js');
-      await mod.musicPlayer.play([{ id: 's1', title: '青春コンプレックス（とても長い曲名のテスト用バージョン）', artist: '示例乐队', album: '青春コンプレックス', duration: 3 }], 0);
+      await mod.musicPlayer.play([{ id: 's1', title: '青春コンプレックス（とても長い曲名のテスト用バージョン）', artist: '結束バンド', album: '青春コンプレックス', duration: 3 }], 0);
       for (let i = 0; i < 40 && !mod.musicPlayer.snapshot().song; i += 1) await new Promise((r) => setTimeout(r, 50));
       mod.musicPlayer.pause?.();
     });
@@ -543,21 +543,21 @@ try {
     await mp.addInitScript(() => { try { localStorage.setItem('hk.space.music.mode', 'library'); } catch { /* */ } });
     await boot(mp, '#/space/music');
     await wait(800);
-    await mp.evaluate(() => [...document.querySelectorAll('.spm-bar button')].find((b) => /^接下来/.test(b.getAttribute('aria-label') || ''))?.click());
+    await mp.evaluate(() => [...document.querySelectorAll('.sp-vinyl-pod button')].find((b) => /^播放列表/.test(b.getAttribute('aria-label') || ''))?.click());
     await wait(600);
     const side = await mp.evaluate(() => {
       const s = document.querySelector('.spm-root > .spm-right');
-      if (!s || !s.getClientRects().length) return { dbg: { found: !!s, open: document.querySelector('.spm-root')?.hasAttribute('data-right-open'), btns: [...document.querySelectorAll('.spm-bar button')].map((b) => b.getAttribute('aria-label')).slice(0, 20), mode: document.querySelector('.spm-root')?.dataset.mode } };
+      if (!s || !s.getClientRects().length) return { dbg: { found: !!s, open: document.querySelector('.spm-root')?.hasAttribute('data-right-open'), btns: [...document.querySelectorAll('.sp-vinyl-pod button')].map((b) => b.getAttribute('aria-label')).slice(0, 20), mode: document.querySelector('.spm-root')?.dataset.mode } };
       const cs = getComputedStyle(s);
       return { pos: cs.position, bgImg: cs.backgroundImage, bg: cs.backgroundColor };
     });
-    if (!side || side.dbg) fails.push(`半屏宽听歌点「接下来」右栏没出来（夹具问题）：${JSON.stringify(side?.dbg)}`);
+    if (!side || side.dbg) fails.push(`半屏宽听歌点「播放列表」右栏没出来（夹具问题）：${JSON.stringify(side?.dbg)}`);
     else if (side.pos === 'absolute' && side.bgImg === 'none' && /rgba\(0, 0, 0, 0\)|transparent/.test(side.bg)) fails.push(`半屏宽听歌右栏浮在内容上却是透明的：${JSON.stringify(side)}`);
     // 清爽模式：右栏浮起来时不盖唱机上的按钮（U43）
     await mp.evaluate(() => document.querySelector('.spm-right button[aria-label="收起"], .spm-right button[aria-label="关闭"]')?.click());
     await mp.evaluate(() => document.querySelector('.spm-to-clean')?.click());
     await wait(800);
-    await mp.evaluate(() => [...document.querySelectorAll('.sp-vinyl-pod button')].find((b) => b.textContent.trim() === '接下来')?.click());
+    await mp.evaluate(() => [...document.querySelectorAll('.sp-vinyl-pod button')].find((b) => b.textContent.trim() === '播放列表')?.click());
     await wait(600);
     const podHidden = await mp.evaluate(() => {
       const side = document.querySelector('.spm-root > .spm-right');
@@ -577,16 +577,24 @@ try {
     const btn = page.locator(`.sp-topbar .sp-top-right [aria-label="${label}"]`).first();
     if (!(await btn.count())) { fails.push(`顶栏右上找不到「${label}」（夹具问题）`); continue; }
     await btn.hover();
-    await wait(350);
-    const tip = await btn.evaluate((b) => {
-      const cs = getComputedStyle(b, '::after');
-      const r = b.getBoundingClientRect();
-      // 伪元素量不到位置：按它的宽度和对齐方式推右边缘
-      const right = cs.right !== 'auto' && cs.left === 'auto' ? r.right - parseFloat(cs.right) : r.left + r.width / 2 + parseFloat(cs.width) / 2;
-      return { content: cs.content, opacity: Number(cs.opacity), right, vw: window.innerWidth };
-    });
-    if (tip.content !== `"${label}"` || tip.opacity < 0.9) fails.push(`顶栏右上「${label}」停上去没出名字：${JSON.stringify(tip)}`);
-    if (tip.right > tip.vw) fails.push(`顶栏右上「${label}」的名字出了屏幕：${JSON.stringify(tip)}`);
+    let tip;
+    try {
+      const result = await page.waitForFunction((name) => {
+        const tooltip = document.querySelector('.sp-top-tip[role="tooltip"][aria-hidden="false"]');
+        if (!tooltip?.textContent.includes(name)) return false;
+        const style = getComputedStyle(tooltip);
+        const rect = tooltip.getBoundingClientRect();
+        if (style.visibility !== 'visible' || Number(style.opacity) < 0.9 || !rect.width || !rect.height) return false;
+        return { right: rect.right, viewportRight: document.documentElement.clientWidth };
+      }, label, { timeout: 350 });
+      tip = await result.jsonValue();
+      await result.dispose();
+    } catch (error) {
+      if (error.name !== 'TimeoutError') throw error;
+      fails.push(`顶栏右上「${label}」悬停后 350ms 内没有显示含按钮名字的提示`);
+      continue;
+    }
+    if (tip.right > tip.viewportRight) fails.push(`顶栏右上「${label}」的提示超出视口右缘：${JSON.stringify(tip)}`);
   }
 
   // —— 桌面：听歌搜完歌按两次 Esc 离开搜框，单键快捷键（Q 接下来）又能用（U46）——
@@ -595,7 +603,7 @@ try {
     await mp.addInitScript(() => { try { localStorage.setItem('hk.space.music.mode', 'library'); } catch { /* */ } });
     await boot(mp, '#/space/music');
     await wait(800);
-    const box = mp.locator('input[placeholder="搜曲库与全网音乐"]');
+    const box = mp.locator('.spm-search input');
     await box.click();
     await mp.keyboard.type('abc');
     await mp.keyboard.press('Enter');
@@ -604,11 +612,11 @@ try {
     await wait(200);
     await mp.keyboard.press('Escape');
     await wait(200);
-    const st = await mp.evaluate(() => ({ inBox: document.activeElement?.placeholder === '搜曲库与全网音乐', val: document.querySelector('input[placeholder="搜曲库与全网音乐"]')?.value }));
+    const st = await mp.evaluate(() => ({ inBox: document.activeElement === document.querySelector('.spm-search input'), val: document.querySelector('.spm-search input')?.value }));
     if (st.inBox) fails.push(`听歌搜框按两次 Esc 光标还在框里：${JSON.stringify(st)}`);
     await mp.keyboard.press('q');
     await wait(500);
-    const q = await mp.evaluate(() => ({ open: document.querySelector('.spm-root')?.hasAttribute('data-right-open'), val: document.querySelector('input[placeholder="搜曲库与全网音乐"]')?.value }));
+    const q = await mp.evaluate(() => ({ open: document.querySelector('.spm-root')?.hasAttribute('data-right-open'), val: document.querySelector('.spm-search input')?.value }));
     if (!q.open || q.val) fails.push(`离开搜框后按 Q 没打开「接下来」（或打进了搜框）：${JSON.stringify(q)}`);
     await mp.close();
   }
@@ -649,8 +657,8 @@ try {
       if (other) fails.push(`换到另一段对话，输入框里带着上一段的字：${JSON.stringify(other)}`);
       await openRow('甲对话');
       if (await inputVal() !== '草稿还没发') fails.push(`换到另一段对话再回来，打了一半的字没了：${JSON.stringify(await inputVal())}`);
-      await tp.locator('.sp-more-nav-btn').first().click();   // 日历收在启动台里（2026-11-22）
-      await tp.locator('[data-launch="calendar"]').first().click();
+      if (await tp.locator('[data-posture-tab="calendar"]').first().isVisible()) await tp.locator('[data-posture-tab="calendar"]').first().click();
+      else { await tp.locator('.sp-more-nav-btn').first().click(); await tp.locator('[data-launch="calendar"]').first().click(); }
       await wait(700);
       await tp.locator('[data-posture-tab="talk"]').first().click();
       await wait(900);
@@ -718,8 +726,8 @@ try {
       await cp.locator('.sp-cin-menu.is-pop [role="menuitem"]', { hasText: '标成看过' }).click();
       await wait(500);
       if (!sent.some(([p, b]) => p === '/api/cinema/played' && b?.played === true)) fails.push(`标成看过没发给服务端：${JSON.stringify(sent)}`);
-      // 详情页：有「从头放」和「标成看过」。首页先停在「继续观看」那一栏，换到库那一栏才有海报
-      await cp.locator('.sp-cin-cats.is-wallhead .sp-cin-cat').nth(1).click();
+      // 详情页：有「从头放」和「标成看过」。首页先停在「继续观看」那一栏，跳过「追番」切到第一个影视库才有海报
+      await cp.locator('.sp-cin-cats.is-wallhead .sp-cin-cat').filter({ hasNotText: /^(继续观看|追番)$/ }).first().click();
       await wait(700);
       if (await cp.evaluate(() => Boolean(document.querySelector('.sp-cin-row')))) fails.push('放映厅首页还有横着滑的一排');
       await cp.locator('.sp-cin-wall .sp-cin-poster').first().click();
@@ -836,6 +844,10 @@ try {
   // —— 桌面：画桌删作品（F16）：点「删掉」先问，删了列表里没了、提示条能撤销；「已删除」里能恢复 ——
   {
     const ap = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
+    await boot(ap, '#/space/atelier?work=5&v=9');
+    await ap.waitForSelector('.atl-work-title');
+    assert.equal(new URL(ap.url()).hash, '#/space/atelier?work=5&v=9');
+    assert.equal(await ap.locator('[data-posture-tab="gallery"]').getAttribute('aria-selected'), 'true');
     await boot(ap, '#/space/atelier');
     await ap.waitForSelector('.atl-tile', { timeout: 8000 }).catch(() => null);
     const tilesBefore = await ap.locator('.atl-tile').count();

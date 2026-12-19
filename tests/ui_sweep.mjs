@@ -18,7 +18,7 @@ function loadChromium() {
 }
 
 const BASE = process.argv[2];
-const APPS = ['助手', '今天', '目标', '项目', '人', '邮件', '钱', '健康', '回忆', '音乐', '设备与服务', '设置'];
+const APPS = ['虹夏', '今天', '目标', '项目', '人', '邮件', '钱', '健康', '回忆', '音乐', '设备与服务', '设置'];
 const SAFE = ['编辑', '记进展', '记一次往来', '导入 CSV', '我来定…', '结案…', '收起', '展开全文', '照片墙', '时间线', '全部', '个人', '公司'];
 const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const chromium = loadChromium();
@@ -48,7 +48,7 @@ for (const app of APPS) {
   await p.waitForTimeout(150);
   if (!(await openApp(app))) continue;
   await p.waitForTimeout(500);
-  // 点了 Dock 必须真的有窗口出来（2026-11-09：干净桌面后点「助手」什么都不发生，只数「点到了」没发现）
+  // 点了 Dock 必须真的有窗口出来（2026-11-09：干净桌面后点「虹夏」什么都不发生，只数「点到了」没发现）
   if (await p.evaluate(() => (window.__nijikaOS?.wm?.openSet?.size || 0) > 0 || !!document.querySelector('.om-root.is-expanded, .os-launchpad:not([hidden]), .os-launchpad.is-open'))) coverage.apps += 1;
   else errors.push(`${app}: 点了 Dock 没有窗口打开`);
   await p.waitForTimeout(450);

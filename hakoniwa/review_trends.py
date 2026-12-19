@@ -9,16 +9,21 @@ from typing import Any
 
 import asyncpg
 
-from .seal import Sealer
+from .seal import Sealer, open_if_sealed as _safe_open
 
+# 学习向条目各自取，不跟高频表达习惯抢同一条 LIMIT。数字是原来的展示上限。
+_SAMPLE_LIMIT = 400
+_JA_FLOOR = 20
+_GAP_SAMPLES = 12
+_HABIT_SAMPLES = 12
+_CP_FLOOR = 400
 
-def _safe_open(sealer: Sealer, val: str | None) -> str:
-    if not val:
-        return ""
-    try:
-        return sealer.open(val) or ""
-    except Exception:  # noqa: BLE001
-        return ""
+_ITEM_SQL = """SELECT i.session_id, i.on_date, i.dimension, i.category, i.person_id, i.speaker_label,
+                      i.pattern_tag, i.summary_sealed
+               FROM review_analysis_items i
+               WHERE i.on_date >= $1 AND i.on_date <= $2 AND i.dimension = $3
+               ORDER BY i.on_date DESC, i.id DESC
+               LIMIT $4"""
 
 
 async def sync_analysis_items(
@@ -100,6 +105,18 @@ async def sync_analysis_items(
         pass
 
 
+def _open_body(sealer: Sealer, sealed: str | None) -> dict[str, Any]:
+    try:
+        body = json.loads(_safe_open(sealer, sealed) or "{}")
+    except ValueError:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _on_iso(value: Any) -> str:
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+
 async def build_audio_trends(
     conn: asyncpg.Connection,
     sealer: Sealer,
@@ -110,68 +127,165 @@ async def build_audio_trends(
     """跨场四维剖析趋势汇总：近 N 天高频表达习惯、日语订正错题集、本人漏洞分类排行、对象漏洞模式。"""
     span = max(7, min(90, int(days or 30)))
     since_d = today_d - timedelta(days=span - 1)
+    total_items = 0
+    total_sessions = 0
+    recent_sessions: list[dict[str, Any]] = []
+    rows: list[Any] = []
+    ja_rows: list[Any] = []
+    gap_rows: list[Any] = []
+    gap_count_rows: list[Any] = []
+    cp_rows: list[Any] = []
+    dim_rows: list[Any] = []
     try:
+        cnt_row = await conn.fetchrow(
+            """SELECT count(*)::int AS total, count(DISTINCT session_id)::int AS sess_cnt
+               FROM review_analysis_items WHERE on_date >= $1 AND on_date <= $2""",
+            since_d, today_d,
+        )
+        if cnt_row:
+            total_items = int(cnt_row["total"] or 0)
+            total_sessions = int(cnt_row["sess_cnt"] or 0)
         rows = await conn.fetch(
             """SELECT i.session_id, i.on_date, i.dimension, i.category, i.person_id, i.speaker_label,
                       i.pattern_tag, i.summary_sealed
                FROM review_analysis_items i
                WHERE i.on_date >= $1 AND i.on_date <= $2
                ORDER BY i.on_date DESC, i.id DESC
-               LIMIT 400""",
+               LIMIT $3""",
             since_d,
             today_d,
+            _SAMPLE_LIMIT,
         )
+        dim_rows = await conn.fetch(
+            """SELECT dimension, count(*)::int AS n
+               FROM review_analysis_items
+               WHERE on_date >= $1 AND on_date <= $2
+               GROUP BY dimension""",
+            since_d, today_d,
+        )
+        ja_rows = await conn.fetch(_ITEM_SQL, since_d, today_d, "ja_correction", _JA_FLOOR)
+        gap_count_rows = await conn.fetch(
+            """SELECT category, count(*)::int AS n
+               FROM review_analysis_items
+               WHERE on_date >= $1 AND on_date <= $2 AND dimension = 'my_gap'
+               GROUP BY category""",
+            since_d, today_d,
+        )
+        gap_rows = await conn.fetch(_ITEM_SQL, since_d, today_d, "my_gap", _GAP_SAMPLES)
+        cp_rows = await conn.fetch(_ITEM_SQL, since_d, today_d, "counterparty_gap", _CP_FLOOR)
+        rs_rows = await conn.fetch(
+            """SELECT i.session_id, i.on_date, count(*)::int AS item_count, s.title
+               FROM review_analysis_items i
+               LEFT JOIN recording_sessions s ON s.id = i.session_id
+               WHERE i.on_date >= $1 AND i.on_date <= $2
+               GROUP BY i.session_id, i.on_date, s.title
+               ORDER BY i.on_date DESC, i.session_id DESC
+               LIMIT 6""",
+            since_d, today_d,
+        )
+        for rs in rs_rows:
+            recent_sessions.append({
+                "session_id": int(rs["session_id"]),
+                "on_date": _on_iso(rs["on_date"]),
+                "title": _safe_open(sealer, rs["title"]) or "对话复盘",
+                "item_count": int(rs["item_count"] or 0),
+            })
     except asyncpg.UndefinedTableError:
         rows = []
 
     session_ids: set[int] = set()
-    my_gap_counts: dict[str, int] = {}
-    my_gap_samples: list[dict[str, Any]] = []
     expr_samples: list[dict[str, Any]] = []
     ja_book: list[dict[str, Any]] = []
+    my_gap_samples: list[dict[str, Any]] = []
     cp_by_person: dict[str, dict[str, Any]] = {}
 
     for r in rows:
-        sid = int(r["session_id"])
-        session_ids.add(sid)
-        dim = str(r["dimension"] or "")
-        cat = str(r["category"] or "")
-        d_iso = r["on_date"].isoformat() if hasattr(r["on_date"], "isoformat") else str(r["on_date"])
-        try:
-            body = json.loads(_safe_open(sealer, r["summary_sealed"]) or "{}")
-        except ValueError:
-            body = {}
-        if dim == "my_gap":
-            my_gap_counts[cat] = my_gap_counts.get(cat, 0) + 1
-            if len(my_gap_samples) < 12:
-                my_gap_samples.append({"session_id": sid, "date": d_iso, "category": cat, "point": body.get("point") or "", "remedy": body.get("remedy") or ""})
-        elif dim == "expression_habit":
-            if len(expr_samples) < 12:
-                expr_samples.append({"session_id": sid, "date": d_iso, "issue": body.get("issue") or "", "better": body.get("better") or ""})
-        elif dim == "ja_correction":
-            if len(ja_book) < 20:
-                ja_book.append({
-                    "session_id": sid, "date": d_iso,
-                    "original": body.get("original") or "", "hint": body.get("hint") or "",
-                    "natural_ja": body.get("natural_ja") or "", "why": body.get("why") or "",
-                })
-        elif dim == "counterparty_gap":
-            key = f"p:{r['person_id']}" if r["person_id"] else f"s:{r['speaker_label']}"
-            bucket = cp_by_person.setdefault(key, {"person_id": r["person_id"], "speaker": str(r["speaker_label"] or "对方"), "count": 0, "categories": {}, "recent": []})
-            bucket["count"] += 1
-            bucket["categories"][cat] = bucket["categories"].get(cat, 0) + 1
-            if len(bucket["recent"]) < 4:
-                bucket["recent"].append({"session_id": sid, "date": d_iso, "category": cat, "point": body.get("point") or ""})
+        session_ids.add(int(r["session_id"]))
+        if str(r["dimension"] or "") != "expression_habit":
+            continue
+        if len(expr_samples) >= _HABIT_SAMPLES:
+            continue
+        body = _open_body(sealer, r["summary_sealed"])
+        expr_samples.append({
+            "session_id": int(r["session_id"]),
+            "date": _on_iso(r["on_date"]),
+            "issue": body.get("issue") or "",
+            "better": body.get("better") or "",
+        })
 
+    for r in ja_rows:
+        body = _open_body(sealer, r["summary_sealed"])
+        ja_book.append({
+            "session_id": int(r["session_id"]),
+            "date": _on_iso(r["on_date"]),
+            "original": body.get("original") or "",
+            "hint": body.get("hint") or "",
+            "natural_ja": body.get("natural_ja") or "",
+            "why": body.get("why") or "",
+        })
+
+    for r in gap_rows:
+        body = _open_body(sealer, r["summary_sealed"])
+        my_gap_samples.append({
+            "session_id": int(r["session_id"]),
+            "date": _on_iso(r["on_date"]),
+            "category": str(r["category"] or ""),
+            "point": body.get("point") or "",
+            "remedy": body.get("remedy") or "",
+        })
+
+    for r in cp_rows:
+        body = _open_body(sealer, r["summary_sealed"])
+        cat = str(r["category"] or "")
+        key = f"p:{r['person_id']}" if r["person_id"] else f"s:{r['speaker_label']}"
+        bucket = cp_by_person.setdefault(key, {
+            "person_id": r["person_id"],
+            "speaker": str(r["speaker_label"] or "对方"),
+            "count": 0,
+            "categories": {},
+            "recent": [],
+        })
+        bucket["count"] += 1
+        bucket["categories"][cat] = bucket["categories"].get(cat, 0) + 1
+        if len(bucket["recent"]) < 4:
+            bucket["recent"].append({
+                "session_id": int(r["session_id"]),
+                "date": _on_iso(r["on_date"]),
+                "category": cat,
+                "point": body.get("point") or "",
+            })
+
+    my_gap_counts = {str(r["category"] or ""): int(r["n"] or 0) for r in gap_count_rows}
+    dim_totals = {str(r["dimension"] or ""): int(r["n"] or 0) for r in dim_rows}
+    sampled_by_dim: dict[str, int] = {}
+    for r in rows:
+        dim = str(r["dimension"] or "")
+        sampled_by_dim[dim] = sampled_by_dim.get(dim, 0) + 1
+    # 独立查询已经收全的维度，不再说成被 400 行窗口截掉。
+    rescued = {
+        dim for dim, n in dim_totals.items()
+        if (dim == "ja_correction" and len(ja_rows) >= n)
+        or (dim == "my_gap")
+        or (dim == "counterparty_gap" and len(cp_rows) >= n)
+    }
+    truncated_dimensions = [
+        dim for dim, n in sorted(dim_totals.items())
+        if n > sampled_by_dim.get(dim, 0) and dim not in rescued
+    ]
+    sampled_items = len(rows)
     return {
         "days": span,
         "since": since_d.isoformat(),
         "until": today_d.isoformat(),
-        "sessions_covered": len(session_ids),
-        "total_items": len(rows),
+        "sessions_covered": total_sessions or len(session_ids),
+        "total_items": total_items or sampled_items,
+        "sampled_items": sampled_items,
+        "truncated": sampled_items < total_items,
+        "truncated_dimensions": truncated_dimensions,
         "my_gaps_top": [{"category": k, "count": v} for k, v in sorted(my_gap_counts.items(), key=lambda kv: (-kv[1], kv[0]))],
         "my_gap_samples": my_gap_samples,
         "expression_habits": expr_samples,
         "ja_corrections": ja_book,
+        "recent_sessions": recent_sessions,
         "counterparty_patterns": sorted(cp_by_person.values(), key=lambda x: -x["count"])[:10],
     }

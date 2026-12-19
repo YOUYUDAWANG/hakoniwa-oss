@@ -135,7 +135,7 @@ async def _setup(conn, sealer) -> None:
     assert await voice.import_seeds(conn, sealer, [
         {"kind": "self", "scene": "near", "label": "是我", "vec": BASE["self"].tolist(), "sample_seconds": 60, "source": "t:self"},
         {"kind": "nonspeech", "label": "环境声", "vec": BASE["noise"].tolist(), "source": "t:noise"},
-        {"kind": "person", "label": "示例联系人", "vec": BASE["guest"].tolist(), "source": "t:guest"}], "test") == 3
+        {"kind": "person", "label": "陈老师", "vec": BASE["guest"].tolist(), "source": "t:guest"}], "test") == 3
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -148,7 +148,7 @@ async def test_sync_fetches_audio_marks_sentences_and_feeds_the_review(pool, cle
         await _setup(conn, sealer)
         assert await voice.import_seeds(conn, sealer, [{"kind": "self", "label": "是我", "vec": BASE["self"].tolist(), "source": "t:self"}], "test") == 0   # 同一来源不重复存
         stored = await conn.fetchrow("SELECT label, vec FROM voiceprints WHERE kind = 'person'")
-        assert "示例联系人" not in stored["label"] and sealer.open(stored["label"]) == "示例联系人" and stored["vec"].startswith("enc:")                              # 名字和向量都是密文
+        assert "陈老师" not in stored["label"] and sealer.open(stored["label"]) == "陈老师" and stored["vec"].startswith("enc:")                              # 名字和向量都是密文
         # 10..14 为纯拟声杂音（硬非人声，先收起且不发模型）；15..19 虽被声纹标 nonspeech 但有完整业务句（R1-1 软参考，带提示发给模型由语境定夺）
         await fanear.store(conn, sealer, _push(
             me=lambda i: 10 <= i < 20,
@@ -658,7 +658,7 @@ def _dialogue(chunk: str, at: datetime, text: str, speaker: str) -> bytes:
     }, ensure_ascii=False).encode()
 
 
-_THERE = "并存这场饭耳对话要整段留下：示例联系人说明天下午三点在学校门口碰头，把报价单和合同一起确认。"
+_THERE = "并存这场饭耳对话要整段留下：华哥说明天下午三点在学校门口碰头，把报价单和合同一起确认。"
 _LATER = "后到这场饭耳对话要整段留下：李哥说坏掉的手表录音不该把这段原话从复盘场次里抹掉。"
 
 
@@ -732,7 +732,7 @@ async def test_unreadable_does_not_swallow_overlapping_fanear(pool, clean, setti
 
     async with pool.acquire() as conn, httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         await _setup(conn, sealer)
-        stayed = await fanear.store(conn, sealer, _dialogue("FE-THERE", there_at, _THERE, "示例联系人"))
+        stayed = await fanear.store(conn, sealer, _dialogue("FE-THERE", there_at, _THERE, "华哥"))
         assert stayed["created"] is True and stayed["mapped"] is True
         await voice.ingest_audio(
             conn, sealer, s, http=http, chunk_id="watch-BAD-LATER", device="箱庭手表",
@@ -918,7 +918,7 @@ def test_other_slot_hangs_on_the_closest_voiceprint():
     assert {m["voiceprint_id"] for m in got} == {None} and 0.5 < float(halfway / np.linalg.norm(halfway) @ BASE["guest"]) < voice.VOICE_T
 
 
-def _plan2(i, a, b):      # 0-9 本人，10-19 没见过的声音，20-29 认过的示例联系人
+def _plan2(i, a, b):      # 0-9 本人，10-19 没见过的声音，20-29 认过的陈老师
     if i < 10:
         return near("self"), 0.8
     if i < 20:
@@ -927,7 +927,7 @@ def _plan2(i, a, b):      # 0-9 本人，10-19 没见过的声音，20-29 认过
 
 
 async def _two_chunks(conn, sealer, settings, http, now):
-    """两块录音：第一块里本人、陌生声音、示例联系人各 10 句；半小时后的第二块全是那个陌生声音。"""
+    """两块录音：第一块里本人、陌生声音、陈老师各 10 句；半小时后的第二块全是那个陌生声音。"""
     await _setup(conn, sealer)
     await fanear.store(conn, sealer, _push(chunk="V1"))
     await fanear.store(conn, sealer, _push(chunk="V2", at=T0 + timedelta(minutes=30)))
@@ -966,15 +966,15 @@ async def test_new_voice_gets_one_number_across_chunks_and_one_confirm_names_it_
         assert len(v["clips"]) == 3 and {c["chunk"] for c in v["clips"]} == {"fanear:V1", "fanear:V2"} and v["suggest"] is None
         assert all("报价单" in c["text"] and c["at"].startswith("11-14 ") and c["seconds"] == 4.0 for c in v["clips"])
         known = {x["name"]: x for x in listed["voices"] if not x["pending"]}
-        assert set(known) == {"我", "示例联系人", "环境声"} and known["示例联系人"]["sentences"] == 10 and len(known["示例联系人"]["clips"]) == 3
+        assert set(known) == {"我", "陈老师", "环境声"} and known["陈老师"]["sentences"] == 10 and len(known["陈老师"]["clips"]) == 3
 
-        # 复盘：没认的显示编号，认过的（示例联系人）显示名字；饭耳没标名字也一样
+        # 复盘：没认的显示编号，认过的（陈老师）显示名字；饭耳没标名字也一样
         rows = await review_hub.sync_recording_sessions(conn, sealer, settings, T0.date())
         assert len(rows) == 2                                    # 隔了一刻钟，两块录音是两场
         sid, sid2 = rows[0]["id"], rows[1]["id"]
         detail = (await review_hub.get_session_detail(conn, sealer, settings, sid))["session"]
         who = {(t["raw_speaker"], t["speaker_label"], t["trust"]) for t in detail["turns"]}
-        assert who == {("我", "我", "session"), (f"声纹 {vid}", f"声纹 {vid}", "anonymous"), ("声纹 3", "示例联系人", "voice")}
+        assert who == {("我", "我", "session"), (f"声纹 {vid}", f"声纹 {vid}", "anonymous"), ("声纹 3", "陈老师", "voice")}
         assert {s["voice_id"] for s in detail["speakers"]} == {None, vid, 3}
 
         # 「像××」的提示：明显只像一个认过的人才提；和本人、和另一个人差不多像的不提（提了等于替用户先选）
@@ -983,18 +983,18 @@ async def test_new_voice_gets_one_number_across_chunks_and_one_confirm_names_it_
             return (await voice.list_voices(conn, sealer, JST))["voices"][0]["suggest"]
         keep = await conn.fetchval("SELECT vec FROM voiceprints WHERE id = $1", vid)
         only_guest = await hint(BASE["guest"] + 0.5 * STRANGER)
-        assert only_guest["as"] == "person" and only_guest["name"] == "示例联系人" and only_guest["score"] > 0.8
+        assert only_guest["as"] == "person" and only_guest["name"] == "陈老师" and only_guest["score"] > 0.8
         assert await hint(BASE["guest"] + 0.9 * BASE["self"] + 0.3 * STRANGER) is None
         await conn.execute("UPDATE voiceprints SET vec = $2 WHERE id = $1", vid, keep)
 
         # 认成一个人：两场里都是他了，不用重判
-        pid = await conn.fetchval("INSERT INTO people(name, created_by) VALUES ('示例联系人', 'owner') RETURNING id")
+        pid = await conn.fetchval("INSERT INTO people(name, created_by) VALUES ('华哥', 'owner') RETURNING id")
         done = await voice.confirm(conn, sealer, vid, as_="person", person_id=pid, who="owner")
         assert done["kind"] == "person" and await voice.pending_count(conn) == 0
         for one, chunk in ((sid, "fanear:V1"), (sid2, "fanear:V2")):
             detail = (await review_hub.get_session_detail(conn, sealer, settings, one))["session"]
             named = [t for t in detail["turns"] if t["raw_speaker"] == f"声纹 {vid}"]
-            assert named and all(t["speaker_label"] == "示例联系人" and t["person_id"] == pid and t["trust"] == "voice" and not t["is_self"] for t in named)
+            assert named and all(t["speaker_label"] == "华哥" and t["person_id"] == pid and t["trust"] == "voice" and not t["is_self"] for t in named)
             assert {t["chunk_id"] for t in named} == {chunk}
         assert (await voice.list_voices(conn, sealer, JST))["pending"] == 0
 
@@ -1066,12 +1066,12 @@ async def test_voice_page_api_lists_confirms_and_plays_a_clip_without_keeping_au
         assert tc.get("/api/space/review/voices/clip?chunk=fanear:V1", headers=OWNER_HEADERS).status_code == 400
 
         # 写个名字：没有这个人就新建，再认一个同名的就挂到同一个人上
-        r = tc.post(f"/api/space/review/voices/{vid}", headers=hdrs, json={"as": "person", "new_person_name": "示例联系人"})
+        r = tc.post(f"/api/space/review/voices/{vid}", headers=hdrs, json={"as": "person", "new_person_name": "华哥"})
         body = r.json()
-        assert r.status_code == 200 and body["pending"] == 0 and [p["name"] for p in body["people"]] == ["示例联系人"]
+        assert r.status_code == 200 and body["pending"] == 0 and [p["name"] for p in body["people"]] == ["华哥"]
         mine = next(v for v in body["voices"] if v["id"] == vid)
-        assert mine["name"] == "示例联系人" and mine["person_id"] == body["people"][0]["id"] and mine["kind"] == "person"
-        r = tc.post("/api/space/review/voices/3", headers=hdrs, json={"as": "person", "new_person_name": "示例联系人"})
+        assert mine["name"] == "华哥" and mine["person_id"] == body["people"][0]["id"] and mine["kind"] == "person"
+        r = tc.post("/api/space/review/voices/3", headers=hdrs, json={"as": "person", "new_person_name": "华哥"})
         assert len(r.json()["people"]) == 1 and next(v for v in r.json()["voices"] if v["id"] == 3)["person_id"] == mine["person_id"]
         assert tc.post(f"/api/space/review/voices/{vid}", headers=hdrs, json={"as": "nope"}).status_code == 400
 
@@ -1098,16 +1098,16 @@ def test_who_is_speaking_order_session_binding_then_confirmed_voice_then_number(
         sents = [{"seq": i, "started_at": T0 + timedelta(seconds=i * 3), "ended_at": T0 + timedelta(seconds=i * 3 + 2), "is_me": False, "speaker": "声音 28",
                   "text": f"第{i}句", "voice": "other", "voice_id": 5, "voice_person": person, "voice_name": name} for i in range(3)]
         return [{"client_id": "c1", "started_at": T0, "flagged": False, "plain_transcript": "", "sentences": sents}]
-    people = {2: {"id": 2, "name": "示例联系人"}, 9: {"id": 9, "name": "示例联系人"}}
+    people = {2: {"id": 2, "name": "华哥"}, 9: {"id": 9, "name": "陈功"}}
 
     def who(chunks, smap=None):
         turns, _ = review_hub.parse_transcript_turns(chunks, JST, speaker_map=smap or {}, people_by_id=people)
         return {(t["raw_speaker"], t["speaker_label"], t["person_id"], t["trust"]) for t in turns}
     assert who(chunk()) == {("声纹 5", "声纹 5", None, "anonymous")}                                   # 没认过：只有编号，不用饭耳标的「声音 28」
-    assert who(chunk(person=2)) == {("声纹 5", "示例联系人", 2, "voice")}                                    # 确认页上认过这条声纹
+    assert who(chunk(person=2)) == {("声纹 5", "华哥", 2, "voice")}                                    # 确认页上认过这条声纹
     assert who(chunk(name="一起吃饭的一个人")) == {("声纹 5", "一起吃饭的一个人", None, "voice")}       # 只写了名字、没挂人物
-    old = {"声音 28": {"name": "示例联系人", "person_id": 9, "is_self": False}}
-    assert who(chunk(), old) == {("声纹 5", "示例联系人", 9, "session")}                                     # 声纹尚未认人时，沿用历史饭耳占位绑定
+    old = {"声音 28": {"name": "陈功", "person_id": 9, "is_self": False}}
+    assert who(chunk(), old) == {("声纹 5", "陈功", 9, "session")}                                     # 声纹尚未认人时，沿用历史饭耳占位绑定
     assert who(chunk(person=2), old) == {("声纹 5", people[2]["name"], 2, "voice")}                    # 已确认的声纹高于陈旧饭耳占位标签，避免 UI 改不掉死锁
     new = {**old, "声纹 5": {"name": "我", "person_id": None, "is_self": True}}
     assert who(chunk(person=2), new) == {("声纹 5", "我", None, "session")}                            # 这一场按声纹认过：最优先
@@ -1118,17 +1118,17 @@ def test_who_is_speaking_order_session_binding_then_confirmed_voice_then_number(
 def test_short_leftovers_join_a_voice_only_on_solid_evidence():
     prints = PRINTS + [{"id": 9, "kind": "unknown", "scene": "", "vec": STRANGER}]
     lone = _apart(51)
-    base = ([{"seq": i, "dur": 4.0, "ratio": 0.9, "vec": near("guest"), "label": "示例联系人", "at": i * 5.0} for i in range(8)]                   # 示例联系人 32 秒
+    base = ([{"seq": i, "dur": 4.0, "ratio": 0.9, "vec": near("guest"), "label": "陈老师", "at": i * 5.0} for i in range(8)]                   # 陈老师 32 秒
             + [{"seq": 10 + i, "dur": 4.0, "ratio": 0.9, "vec": _like(STRANGER), "label": "声音 22", "at": 50 + i * 5.0} for i in range(8)])   # 没名字的声音 32 秒
     # 这几句自己聚成一个只有几秒的小声槽（都带着同一种杂音 lone），整段哪条声纹都够不上，要靠单句和标签
     extra = [
-        {"seq": 30, "dur": 1.2, "ratio": 0.9, "vec": BASE["guest"] + 1.7 * lone, "label": "", "at": 100.0},          # 单句像示例联系人（0.51），另一个声音一点不像 → 挂
+        {"seq": 30, "dur": 1.2, "ratio": 0.9, "vec": BASE["guest"] + 1.7 * lone, "label": "", "at": 100.0},          # 单句像陈老师（0.51），另一个声音一点不像 → 挂
         {"seq": 31, "dur": 0.5, "ratio": 0.9, "vec": None, "label": "声音 22", "at": 102.0},                          # 没有向量，但饭耳这个标签的句子全挂在声纹 9 上 → 挂
         {"seq": 32, "dur": 0.5, "ratio": 0.9, "vec": None, "label": "说话人 7", "at": 104.0},                         # 没证据 → 不挂
-        {"seq": 33, "dur": 1.2, "ratio": 0.9, "vec": BASE["guest"] + 1.7 * lone, "label": "声音 22", "at": 106.0},    # 声音说示例联系人、标签说声纹 9 → 不挂
+        {"seq": 33, "dur": 1.2, "ratio": 0.9, "vec": BASE["guest"] + 1.7 * lone, "label": "声音 22", "at": 106.0},    # 声音说陈老师、标签说声纹 9 → 不挂
         {"seq": 34, "dur": 1.5, "ratio": 0.9, "vec": BASE["guest"] + STRANGER + 1.5 * lone, "label": "", "at": 108.0},   # 两个都像（各 0.49）、分不出 → 不挂
         {"seq": 36, "dur": 1.2, "ratio": 0.9, "vec": 0.1 * BASE["guest"] + lone, "label": "", "at": 110.0},             # 谁都不像 → 不挂
-        {"seq": 35, "dur": 0.5, "ratio": 0.9, "vec": None, "label": "", "at": 22.0},                                   # 夹在示例联系人两句中间、没证据 → 不挂（多半是别人应的一声）
+        {"seq": 35, "dur": 0.5, "ratio": 0.9, "vec": None, "label": "", "at": 22.0},                                   # 夹在陈老师两句中间、没证据 → 不挂（多半是别人应的一声）
     ]
     got = {m["seq"]: m for m in voice.decide(base + extra, prints)}
     assert (got[30]["kind"], got[30]["voiceprint_id"]) == ("other", 3)
@@ -1154,30 +1154,30 @@ def test_leftover_fanear_codes_show_as_one_speaker_but_names_and_old_bindings_st
     def sent(seq, speaker, **kw):
         return {"seq": seq, "started_at": T0 + timedelta(seconds=seq * 3), "ended_at": T0 + timedelta(seconds=seq * 3 + 2), "is_me": False,
                 "speaker": speaker, "text": f"第{seq}句", "voice": "other", "voice_id": None, "voice_person": None, "voice_name": "", **kw}
-    sents = [sent(0, "说话人 3"), sent(1, "说话人 3"), sent(2, "声音 22"), sent(3, "示例联系人"), sent(4, ""), sent(5, "说话人 3", voice=None),
+    sents = [sent(0, "说话人 3"), sent(1, "说话人 3"), sent(2, "声音 22"), sent(3, "陈老师"), sent(4, ""), sent(5, "说话人 3", voice=None),
              sent(6, "说话人 9", voice="nonspeech")]
     chunks = [{"client_id": "c1", "started_at": T0, "flagged": False, "plain_transcript": "", "sentences": sents}]
     turns, _ = review_hub.parse_transcript_turns(chunks, JST)
     assert [(t["raw_speaker"], t["text"]) for t in turns] == [
         ("说话人", "第0句第1句"), ("说话人", "第2句"),          # 代号合成「说话人」，但饭耳的代号换了就另起一行
-        ("示例联系人", "第3句"), ("说话人", "第4句"),                # 它起的名字照旧
+        ("陈老师", "第3句"), ("说话人", "第4句"),                # 它起的名字照旧
         ("说话人 3", "第5句"),                                   # 没过声纹的句子不动
         ("说话人", "第6句")]                                     # 不是人声的行，饭耳给的代号也不留
-    smap = {"说话人 3": {"name": "示例联系人", "person_id": 2, "is_self": False}}
-    turns, _ = review_hub.parse_transcript_turns(chunks, JST, speaker_map=smap, people_by_id={2: {"id": 2, "name": "示例联系人"}})
-    assert [(t["raw_speaker"], t["speaker_label"], t["person_id"]) for t in turns][:2] == [("说话人 3", "示例联系人", 2), ("说话人", "说话人", None)]   # 这一场以前按代号认过的照旧
+    smap = {"说话人 3": {"name": "华哥", "person_id": 2, "is_self": False}}
+    turns, _ = review_hub.parse_transcript_turns(chunks, JST, speaker_map=smap, people_by_id={2: {"id": 2, "name": "华哥"}})
+    assert [(t["raw_speaker"], t["speaker_label"], t["person_id"]) for t in turns][:2] == [("说话人 3", "华哥", 2), ("说话人", "说话人", None)]   # 这一场以前按代号认过的照旧
 
 
 def test_humanlike_noise_print_does_not_swallow_people_in_the_same_room():
     # 回归（2026-11-15）：用户把一个带人声的声音（店里的嘈杂）标成「环境声或广播」后，同一间屋里的人和它有六成多像，
     # 整段被收成了「不是人声」。认过的人更像自己的声纹，不该被它盖掉
-    babble = BASE["guest"] + 1.1 * _apart(61)                       # 和示例联系人的声纹约 0.67 像
+    babble = BASE["guest"] + 1.1 * _apart(61)                       # 和陈老师的声纹约 0.67 像
     babble = babble / np.linalg.norm(babble)
     prints = PRINTS + [{"id": 21, "kind": "nonspeech", "scene": "", "vec": babble}]
     assert 0.6 < float(babble @ BASE["guest"]) < 0.75
     person = voice.decide([{"seq": i, "dur": 4.0, "ratio": 0.9, "vec": near("guest", 0.03)} for i in range(8)], prints)
     noise = voice.decide([{"seq": i, "dur": 4.0, "ratio": 0.9, "vec": babble + _r2.normal(size=DIM) * 0.02} for i in range(8)], prints)
-    assert {(m["kind"], m["voiceprint_id"]) for m in person} == {("other", 3)}            # 示例联系人还是示例联系人
+    assert {(m["kind"], m["voiceprint_id"]) for m in person} == {("other", 3)}            # 陈老师还是陈老师
     assert {(m["kind"], m["voiceprint_id"]) for m in noise} == {("nonspeech", 21)}        # 那个嘈杂声本身照旧收起
 
 
@@ -1201,8 +1201,8 @@ def test_two_self_prints_backing_each_other_beat_a_similar_sounding_person():
 
 
 def test_segment_as_close_to_me_as_to_a_named_person_gets_no_name():
-    # 回归（2026-11-15）：聚会里一段声音对「示例联系人」0.84、对本人的声纹 0.85。本人这边没高出 0.10 不算本人，
-    # 结果落到了示例联系人名下，那场 13 分钟「示例联系人」的话其实分不清是不是用户自己说的
+    # 回归（2026-11-15）：聚会里一段声音对「华维」0.84、对本人的声纹 0.85。本人这边没高出 0.10 不算本人，
+    # 结果落到了华维名下，那场 13 分钟「华维」的话其实分不清是不是用户自己说的
     u, v, w = _apart(81), _apart(82), _apart(83)
     v = v - (v @ u) * u
     v = v / np.linalg.norm(v)
@@ -1405,14 +1405,14 @@ async def test_bind_session_speaker_unbind_clears_mapping_alias_voice_and_preven
 
     sealer = Sealer(settings.seal_key.get_secret_value())
     async with pool.acquire() as conn:
-        p = await domains.create(conn, domains.COLLECTIONS["people"], {"name": "示例联系人", "relation": "朋友"}, sealer, "owner", "test")
+        p = await domains.create(conn, domains.COLLECTIONS["people"], {"name": "华哥", "relation": "朋友"}, sealer, "owner", "test")
         pid = int(p["id"])
         cid = "fanear:unbind-1"
         t0 = T0 - timedelta(days=1)
         await conn.execute(
             """INSERT INTO day_recordings(client_id, device, started_at, ended_at, on_date, lang, transcript, flagged, created_by)
                VALUES ($1, 'fanear', $2, $3, $4, 'zh', $5, false, 'owner')""",
-            cid, t0, t0 + timedelta(minutes=2), t0.date(), sealer.seal("示例联系人：下周我来对接。\n说话人A：好，我记一下。"),
+            cid, t0, t0 + timedelta(minutes=2), t0.date(), sealer.seal("华哥：下周我来对接。\n说话人A：好，我记一下。"),
         )
         turns_init, _ = review_hub.parse_transcript_turns(await recording_text.load_chunks(conn, sealer, [cid]), JST)
         analysis = {
@@ -1420,10 +1420,10 @@ async def test_bind_session_speaker_unbind_clears_mapping_alias_voice_and_preven
             "input_hash": review_hub.turns_hash(turns_init),
             "self_speaker": "说话人A",
             "four_dimensions": {
-                "counterparty_gaps": {"items": [{"turn_idx": 0, "speaker": "示例联系人", "person_id": pid, "issue": "待确认"}]},
+                "counterparty_gaps": {"items": [{"turn_idx": 0, "speaker": "华哥", "person_id": pid, "issue": "待确认"}]},
             },
-            "promises": [{"turn_idx": 0, "speaker": "示例联系人", "person_id": pid, "direction": "对方答应的", "text": "下周对接"}],
-            "people_increments": [{"turn_idx": 0, "person_id": pid, "person_name": "示例联系人", "note": "负责对接"}],
+            "promises": [{"turn_idx": 0, "speaker": "华哥", "person_id": pid, "direction": "对方答应的", "text": "下周对接"}],
+            "people_increments": [{"turn_idx": 0, "person_id": pid, "person_name": "华哥", "note": "负责对接"}],
         }
         sid = await conn.fetchval(
             """INSERT INTO recording_sessions(on_date, session_key, started_at, ended_at, chunk_ids, title, analysis_sealed, speaker_map)
@@ -1431,17 +1431,17 @@ async def test_bind_session_speaker_unbind_clears_mapping_alias_voice_and_preven
             t0.date(), t0, t0 + timedelta(minutes=2), [cid], sealer.seal("测试对话"), sealer.seal(json.dumps(analysis, ensure_ascii=False)),
         )
 
-        # 先绑定：示例联系人 -> 人物档案（写全局 speaker_aliases），说话人A -> 本人
-        await review_hub.bind_session_speaker(conn, sealer, settings, session_id=sid, raw_speaker="示例联系人", person_id=pid)
+        # 先绑定：华哥 -> 人物档案（写全局 speaker_aliases），说话人A -> 本人
+        await review_hub.bind_session_speaker(conn, sealer, settings, session_id=sid, raw_speaker="华哥", person_id=pid)
         await review_hub.bind_session_speaker(conn, sealer, settings, session_id=sid, raw_speaker="说话人A", is_self=True)
-        assert await conn.fetchval("SELECT person_id FROM speaker_aliases WHERE alias_name = '示例联系人'") == pid
+        assert await conn.fetchval("SELECT person_id FROM speaker_aliases WHERE alias_name = '华哥'") == pid
 
-        # 解绑「示例联系人」：清全局别名，写入 unbound=True 阻断姓名撞车建议（hint_person_id）与别名回落，并刷新 analysis_sealed
-        out = await review_hub.bind_session_speaker(conn, sealer, settings, session_id=sid, raw_speaker="示例联系人", unbind=True)
-        assert await conn.fetchval("SELECT count(*) FROM speaker_aliases WHERE alias_name = '示例联系人'") == 0
+        # 解绑「华哥」：清全局别名，写入 unbound=True 阻断姓名撞车建议（hint_person_id）与别名回落，并刷新 analysis_sealed
+        out = await review_hub.bind_session_speaker(conn, sealer, settings, session_id=sid, raw_speaker="华哥", unbind=True)
+        assert await conn.fetchval("SELECT count(*) FROM speaker_aliases WHERE alias_name = '华哥'") == 0
         smap = review_hub._json_dict(await conn.fetchval("SELECT speaker_map FROM recording_sessions WHERE id = $1", sid))
-        assert smap["示例联系人"] == {"name": "示例联系人", "person_id": None, "is_self": False, "unbound": True}
-        huage_sp = next(sp for sp in out["session"]["speakers"] if sp["raw_speaker"] == "示例联系人")
+        assert smap["华哥"] == {"name": "华哥", "person_id": None, "is_self": False, "unbound": True}
+        huage_sp = next(sp for sp in out["session"]["speakers"] if sp["raw_speaker"] == "华哥")
         assert huage_sp["person_id"] is None and not huage_sp["is_self"] and huage_sp["trust"] == "anonymous"
         assert huage_sp["hint_person_id"] is None and huage_sp["hint_name"] == ""
         saved_a = json.loads(sealer.open(await conn.fetchval("SELECT analysis_sealed FROM recording_sessions WHERE id = $1", sid)))
@@ -1460,11 +1460,11 @@ async def test_bind_session_speaker_unbind_clears_mapping_alias_voice_and_preven
     s = settings.model_copy(update={"dev_owner": True})
     with TestClient(server.build_app(s), client=("127.0.0.1", 5000)) as tc:
         hdrs = {**OWNER_HEADERS, "Origin": s.origin}
-        r_bind = tc.post("/api/space/review/bind-speaker", headers=hdrs, json={"session_id": sid, "raw_speaker": "示例联系人", "person_id": pid})
+        r_bind = tc.post("/api/space/review/bind-speaker", headers=hdrs, json={"session_id": sid, "raw_speaker": "华哥", "person_id": pid})
         assert r_bind.status_code == 200, r_bind.text
-        r_unbind = tc.post("/api/space/review/bind-speaker", headers=hdrs, json={"session_id": sid, "raw_speaker": "示例联系人", "unbind": True})
+        r_unbind = tc.post("/api/space/review/bind-speaker", headers=hdrs, json={"session_id": sid, "raw_speaker": "华哥", "unbind": True})
         assert r_unbind.status_code == 200, r_unbind.text
-        sp_after = next(sp for sp in r_unbind.json()["session"]["speakers"] if sp["raw_speaker"] == "示例联系人")
+        sp_after = next(sp for sp in r_unbind.json()["session"]["speakers"] if sp["raw_speaker"] == "华哥")
         assert sp_after["person_id"] is None and sp_after["trust"] == "anonymous" and sp_after["hint_person_id"] is None
 
     # 声纹代号（「声纹 <id>」）解绑：同步调用 voice.confirm(..., as_="pending") 退回待认并刷新本场与其他场次

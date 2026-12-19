@@ -68,7 +68,13 @@ function renderPasskeysSection(j, reload) {
       inviteBtn,
       el('button', {
         class: 'btn quiet', type: 'button',
-        onclick: async () => { await logout(); location.hash = '#/space'; location.reload(); },
+        onclick: async (e) => {
+          const btn = e.currentTarget;
+          if (!await confirmDialog('退出当前设备的登录状态？', { confirm: '退出', destructive: true })) return;
+          btn.disabled = true;
+          try { await logout(); location.hash = '#/space'; location.reload(); }
+          catch (err) { toast(err?.message || '退出失败', 'error'); btn.disabled = false; }
+        },
       }, '退出当前设备')),
     codeBox);
 }
@@ -104,10 +110,14 @@ function renderKeysSection(kdata, reload, secretState = { key: '' }) {
     );
     createBox.hidden = false;
   }
+  const issueSubmitBtn = el('button', { type: 'submit', class: 'btn quiet' }, '确认签发');
   createBox.append(el('form', {
     class: 'sp-set-form',
     onsubmit: async (e) => {
       e.preventDefault();
+      if (issueSubmitBtn.disabled) return;
+      issueSubmitBtn.disabled = true;
+      issueSubmitBtn.textContent = '签发中…';
       const scopes = Object.entries(scopeState).filter(([, v]) => v).map(([k]) => k);
       try {
         const r = await post('/api/keys', { name: nameIn.value.trim(), scopes, note: noteIn.value.trim() });
@@ -124,13 +134,16 @@ function renderKeysSection(kdata, reload, secretState = { key: '' }) {
       } catch (err) {
         outBox.hidden = false;
         outBox.textContent = err?.message || '签发失败';
+      } finally {
+        issueSubmitBtn.disabled = false;
+        issueSubmitBtn.textContent = '确认签发';
       }
     },
   },
     el('div', { class: 'sp-set-grid-2' }, nameIn, noteIn),
     scopeBar,
     el('div', { class: 'sp-set-actions' },
-      el('button', { type: 'submit', class: 'btn quiet' }, '确认签发'),
+      issueSubmitBtn,
       el('button', { type: 'button', class: 'btn quiet', onclick: () => { secretState.key = ''; createBox.hidden = true; } }, '收起')),
     outBox));
 
@@ -208,10 +221,12 @@ function renderVaultSection(vdata, reload) {
     autocomplete: 'new-password', spellcheck: false, 'data-1p-ignore': 'true', 'data-lpignore': 'true',
   });
   const errBox = el('p', { class: 'sp-set-err', hidden: true });
+  const vaultSubmitBtn = el('button', { type: 'submit', class: 'btn quiet' }, '加密保存');
   createBox.append(el('form', {
     class: 'sp-set-form',
     onsubmit: async (e) => {
       e.preventDefault();
+      if (vaultSubmitBtn.disabled) return;
       errBox.hidden = true;
       const name = nameIn.value.trim();
       const value = valIn.value.trim();
@@ -220,6 +235,8 @@ function renderVaultSection(vdata, reload) {
         errBox.hidden = false;
         return;
       }
+      vaultSubmitBtn.disabled = true;
+      vaultSubmitBtn.textContent = '保存中…';
       try {
         await post('/api/secrets/vault', { name, label: labelIn.value.trim(), value });
         toast(`已加密存入「${labelIn.value.trim() || name}」`);
@@ -231,6 +248,9 @@ function renderVaultSection(vdata, reload) {
       } catch (err) {
         errBox.textContent = err?.message || '保存失败';
         errBox.hidden = false;
+      } finally {
+        vaultSubmitBtn.disabled = false;
+        vaultSubmitBtn.textContent = '加密保存';
       }
     },
   },
@@ -238,7 +258,7 @@ function renderVaultSection(vdata, reload) {
     valIn,
     errBox,
     el('div', { class: 'sp-set-actions' },
-      el('button', { type: 'submit', class: 'btn quiet' }, '加密保存'),
+      vaultSubmitBtn,
       el('button', { type: 'button', class: 'btn quiet', onclick: () => { valIn.value = ''; createBox.hidden = true; } }, '收起'))));
 
   const list = items.length
@@ -293,18 +313,126 @@ function renderVaultSection(vdata, reload) {
     list);
 }
 
+const RC_STATUS_META = {
+  verified: { label: '已核验', cls: 'is-ok' },
+  confirmed_by_owner: { label: '已本人确认', cls: 'is-ok' },
+  pending_confirm: { label: '待你确认', cls: 'is-warn' },
+  revoked: { label: '已撤销', cls: 'is-bad' },
+  rejected: { label: '已拒绝', cls: 'is-bad' },
+  expired: { label: '已过期', cls: '' },
+};
+
+const RC_ACTION_LABELS = {
+  turn_authorized: '授权开工',
+  t3_start: '新开工坊会话',
+  t3_send: '工坊递话',
+  t3_respond: '回复工坊提问',
+  t3_interrupt: '暂停工坊',
+  t3_organize: '整理工坊',
+  dispatch: '派活执行',
+  subconscious: '后台续办',
+  owner_confirmed: '主对话一键确认',
+  owner_rejected: '主对话拒绝',
+  owner_revoked: '本人撤销',
+  action_record: '直接执行/记账',
+};
+
+function renderRelayedConsentsSection(rcState, reload) {
+  if (rcState?.error) {
+    return el('section', { class: 'sp-set-sec' },
+      el('div', { class: 'sp-set-sec-head' }, el('h2', {}, '转达授权与开工留痕')),
+      el('p', { class: 'sp-set-err' }, `读不到转达授权记录：${rcState.error}`),
+      el('div', { class: 'sp-set-actions' },
+        el('button', { type: 'button', class: 'btn quiet', onclick: reload }, '重试')));
+  }
+  const items = rcState?.consents || [];
+  const activeCount = items.filter((it) => it.status === 'verified' || it.status === 'confirmed_by_owner').length;
+
+  const list = items.length
+    ? el('ul', { class: 'sp-set-list' }, ...items.map((it) => {
+      const stMeta = RC_STATUS_META[it.status] || { label: it.status || '未知', cls: '' };
+      const inactive = it.status === 'revoked' || it.status === 'rejected' || it.status === 'expired';
+      const canRevoke = it.status === 'verified' || it.status === 'confirmed_by_owner' || it.status === 'pending_confirm';
+      const uses = Array.isArray(it.uses) ? it.uses : [];
+      const metaBits = [
+        it.consent_id,
+        it.source_message_id ? `原消息 ${it.source_message_id}` : '',
+        it.source_timestamp ? clock(it.source_timestamp) : '',
+        it.project ? `项目 ${it.project}` : '',
+      ].filter(Boolean);
+
+      const useNodes = uses.length
+        ? el('ul', { class: 'sp-set-rc-uses' }, ...uses.map((u) => {
+          const actLabel = u.action_label || RC_ACTION_LABELS[u.action_kind] || u.action_kind || '执行';
+          const parts = [
+            u.matter || '',
+            u.target_ref || '',
+            u.created_at ? clock(u.created_at) : '',
+          ].filter(Boolean);
+          return el('li', { class: 'sp-set-rc-use' },
+            el('span', { class: 'sp-set-tag' }, actLabel),
+            el('span', { class: 'sp-set-rc-use-text num' }, parts.join(' · ')));
+        }))
+        : null;
+
+      return el('li', { class: `sp-set-item${inactive ? ' is-revoked' : ''}` },
+        el('div', { class: `sp-set-row${inactive ? ' is-revoked' : ''}` },
+          el('div', { class: 'sp-set-row-copy' },
+            el('span', { class: 'sp-set-row-title' },
+              it.matter || '转达授权',
+              el('span', { class: 'sp-set-tag is-accent' }, it.relayer || it.relayer_name || '具名转达'),
+              el('span', { class: `sp-set-tag${stMeta.cls ? ' ' + stMeta.cls : ''}` }, stMeta.label)),
+            it.user_quote
+              ? el('span', { class: 'sp-set-row-sub sp-set-rc-quote' }, `原话：「${it.user_quote}」`)
+              : null,
+            el('span', { class: 'sp-set-row-sub num' }, metaBits.join(' · '))),
+          canRevoke ? el('div', { class: 'sp-set-row-acts' },
+            el('button', {
+              type: 'button', class: 'sp-set-pill-btn is-danger',
+              onclick: async (e) => {
+                const btn = e.currentTarget;
+                if (!await confirmDialog(`撤销「${it.matter || it.consent_id}」的转达授权？`, {
+                  detail: '撤销后立即失效，未开工的回合将不能凭这条授权继续推进。',
+                  confirm: '撤销',
+                  destructive: true,
+                })) return;
+                btn.disabled = true;
+                try {
+                  await post(`/api/relayed-consents/${encodeURIComponent(it.consent_id)}/revoke`);
+                  toast('已撤销转达授权');
+                  reload();
+                } catch (err) {
+                  btn.disabled = false;
+                  toast(err?.message || '撤销失败', 'error');
+                }
+              },
+            }, '撤销')) : null),
+        useNodes);
+    }))
+    : el('p', { class: 'hint' }, '还没有转达授权记录。以后经 GrokBot 或顾问具名转达并核验通过的授权与每次开工留痕都会显示在这里。');
+
+  return el('section', { class: 'sp-set-sec' },
+    el('div', { class: 'sp-set-sec-head' },
+      el('h2', {}, '转达授权与开工留痕'),
+      el('span', { class: 'sp-set-count num' }, activeCount ? `${activeCount} 条生效 · 共 ${items.length} 条` : `${items.length} 条`)),
+    el('p', { class: 'hint' }, '只认已锁定访问钥匙、具名且能对上原消息的转达授权；每次开工都会自动留痕，随时可在此一键撤销。'),
+    list);
+}
+
 export function createSecurityPanel() {
   const host = el('div', { class: 'sp-set-stack' }, el('p', { class: 'sp-set-loading' }, '读取设备与密钥…'));
   const secretState = { key: '' };
 
   const load = async () => {
     try {
-      const [j, kdata, vdata] = await Promise.all([
+      const [j, kdata, vdata, rcState] = await Promise.all([
         api('/api/auth/passkeys'),
         api('/api/keys').catch(() => ({ keys: [], audit: [] })),
         api('/api/secrets/vault').catch(() => ({ items: [] })),
+        api('/api/relayed-consents').catch((err) => ({ error: err?.message || '网络异常' })),
       ]);
       host.replaceChildren(
+        renderRelayedConsentsSection(rcState, load),
         renderPasskeysSection(j, load),
         renderVaultSection(vdata, load),
         renderKeysSection(kdata, load, secretState),

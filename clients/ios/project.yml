@@ -1,0 +1,255 @@
+name: Hibi
+options:
+  bundleIdPrefix: org.hakoniwa
+  deploymentTarget:
+    iOS: "18.0"
+    watchOS: "11.0"
+  developmentLanguage: zh-Hans
+# Optional local overrides: copy Config/Secrets.example.xcconfig to Config/Secrets.xcconfig
+settings:
+  base:
+    DEVELOPMENT_TEAM: ""CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.3.0"
+    CURRENT_PROJECT_VERSION: "3"
+targets:
+  Hibi:
+    type: application
+    platform: iOS
+    sources:
+      - path: ../mac-shared/HakoniwaSharedSession.swift
+      - iOS
+      - Shared
+    dependencies:
+      - target: HibiWatch
+      - target: HibiShare
+      - target: HibiWidget
+    entitlements:
+      path: iOS/Hibi.entitlements
+      properties:
+        com.apple.developer.healthkit: true
+        com.apple.developer.healthkit.access: []
+        com.apple.developer.healthkit.background-delivery: true
+        com.apple.developer.associated-domains:
+          - webcredentials:hakoniwa.example.com
+        com.apple.security.application-groups:
+          - group.org.hakoniwa.hibi
+        aps-environment: development
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)
+          - $(AppIdentifierPrefix)org.hakoniwa.shared-session
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.hakoniwa.hibi
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: iOS/Info.plist
+    info:
+      path: iOS/Info.plist
+      properties:
+        CFBundleDisplayName: 箱庭
+        CFBundleName: 箱庭
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: org.hakoniwa.hibi
+            CFBundleURLSchemes:
+              - hakoniwa
+        UILaunchScreen: {}
+        NSSupportsLiveActivities: true
+        UIBackgroundModes: [audio, location, fetch, remote-notification]
+        BGTaskSchedulerPermittedIdentifiers: [org.hakoniwa.hibi.sync]
+        NSMicrophoneUsageDescription: 录下日常对话，滤除纯静音后加密传回你自己的「箱庭」并自动归档谷歌网盘，供声纹与每日复盘使用。
+        NSSpeechRecognitionUsageDescription: 在箱庭台面按住说话时将语音实时转成文字用于对话。
+        NSCameraUsageDescription: 拍下眼前的照片发送到箱庭。
+        NSHealthShareUsageDescription: 读取心率、睡眠、步数、运动、血氧、体温、训练记录、心情和健康提醒等，同步到你自己的「箱庭」。
+        NSLocationAlwaysAndWhenInUseUsageDescription: 在后台记录你的日常足迹与地铁站台信号点，同步到你自己的「箱庭」。
+        NSLocationWhenInUseUsageDescription: 记录你的日常足迹与到访地点，同步到你自己的「箱庭」。
+        NSMotionUsageDescription: 读取步行、骑行或乘车等运动状态，配合足迹自动识别交通方式。
+        NSPhotoLibraryUsageDescription: 读取新增照片与视频的拍摄时间与地点摘要（不上传原图），同步到你自己的「箱庭」。
+        NSPhotoLibraryAddUsageDescription: 将对话或画桌里的画作与壁纸保存到系统相册。
+        NSCalendarsFullAccessUsageDescription: 读取近期系统日历日程，同步到你自己的「箱庭」供每日安排核对。
+        NSRemindersFullAccessUsageDescription: 读取未完成与近期完成的提醒事项，同步到你自己的「箱庭」。
+        HibiServer: $(HIBI_SERVER)
+        HibiAPIKey: $(HIBI_API_KEY)
+  HibiShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - ShareExtension
+      - path: Shared
+    entitlements:
+      path: ShareExtension/HibiShare.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.org.hakoniwa.hibi
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.hakoniwa.hibi.share
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: ShareExtension/Info.plist
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+    info:
+      path: ShareExtension/Info.plist
+      properties:
+        CFBundleDisplayName: 箱庭
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsWebURLWithMaxCount: 4
+              NSExtensionActivationSupportsWebPageWithMaxCount: 2
+              NSExtensionActivationSupportsText: true
+              NSExtensionActivationSupportsImageWithMaxCount: 4
+              NSExtensionActivationSupportsFileWithMaxCount: 5
+  HibiWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - WidgetExtension
+      - path: Shared
+    entitlements:
+      path: WidgetExtension/HibiWidget.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.org.hakoniwa.hibi
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.hakoniwa.hibi.widget
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: WidgetExtension/Info.plist
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+    info:
+      path: WidgetExtension/Info.plist
+      properties:
+        CFBundleDisplayName: 箱庭
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+  HibiWatch:
+    type: application
+    platform: watchOS
+    sources:
+      - Watch
+      - path: Shared
+      - WatchWidget/HibiWatchComplicationViews.swift
+    dependencies:
+      - target: HibiWatchWidget
+    entitlements:
+      path: Watch/HibiWatch.entitlements
+      properties:
+        com.apple.developer.healthkit: true
+        com.apple.developer.healthkit.access: []
+        com.apple.developer.healthkit.background-delivery: true
+        com.apple.security.application-groups:
+          - group.org.hakoniwa.hibi
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.hakoniwa.hibi.watchkitapp
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: Watch/Info.plist
+        SKIP_INSTALL: YES
+    info:
+      path: Watch/Info.plist
+      properties:
+        CFBundleDisplayName: 箱庭
+        ITSAppUsesNonExemptEncryption: false
+        WKApplication: true
+        WKCompanionAppBundleIdentifier: org.hakoniwa.hibi
+        UIBackgroundModes:
+          - audio
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: org.hakoniwa.hibi.watchkitapp
+            CFBundleURLSchemes:
+              - hakoniwa-watch
+        NSMicrophoneUsageDescription: 录下日常对话，并在抬腕说话时截取短句直发虹夏；全天录音经手机加密归档供复盘使用。
+        NSHealthShareUsageDescription: 在手表端读取心率、HRV、血氧、睡眠、步数与健康预警，在后台及时直传到你自己的「箱庭」。
+        NSMotionUsageDescription: 检测抬腕靠近嘴边的说话姿态与步行/静坐状态，用于免按键抬腕对讲与看眼色提醒。
+  HibiWatchWidget:
+    type: app-extension
+    platform: watchOS
+    sources:
+      - WatchWidget
+      - Shared/WatchComplicationState.swift
+      - Shared/DeskSchedule.swift
+      - Shared/HakoniwaMarks.swift
+      - Shared/WatchActionIntents.swift
+    entitlements:
+      path: WatchWidget/HibiWatchWidget.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.org.hakoniwa.hibi
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.hakoniwa.hibi.watchkitapp.widget
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: WatchWidget/Info.plist
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        MARKETING_VERSION: "0.3.0"
+        CURRENT_PROJECT_VERSION: "3"
+    info:
+      path: WatchWidget/Info.plist
+      properties:
+        CFBundleDisplayName: 箱庭
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+  HibiTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Tests
+      - Watch/WatchRaiseToSpeakEngine.swift
+      - Watch/WatchDialComponents.swift
+      - Watch/WatchFaces.swift
+      - Watch/WatchDesignShot.swift
+      - WatchWidget/HibiWatchComplicationViews.swift
+      - ShareExtension/ShareSheetView.swift
+      - ShareExtension/ShareViewController.swift
+      - WidgetExtension/HibiWidget.swift
+      - WidgetExtension/HakoniwaLiveActivityWidget.swift
+    dependencies:
+      - target: Hibi
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) HIBI_UNIT_TESTS
+        BUNDLE_LOADER: $(TEST_HOST)
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/Hibi.app/Hibi
+schemes:
+  Hibi:
+    build:
+      targets:
+        Hibi: all
+        HibiShare: all
+        HibiWidget: all
+        HibiWatchWidget: all
+        HibiTests: [test]
+    test:
+      targets:
+        - HibiTests
+  HibiWatch:
+    build:
+      targets:
+        HibiWatch: all
+        HibiWatchWidget: all

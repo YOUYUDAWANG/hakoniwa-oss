@@ -1,6 +1,13 @@
 {
   "id": "terminal",
-  "name": "精密终端工作台",
+  "name": "终末地 · 3D 双翼战术终端",
   "defaultParadigm": "tactical-terminal",
-  "persona": "terminal"
+  "persona": "terminal",
+  "medals": [
+    "/static/skins/terminal/unpacked/medal_core.webp",
+    "/static/skins/terminal/unpacked/medal_scan.webp",
+    "/static/skins/terminal/unpacked/medal_star.webp",
+    "/static/skins/terminal/unpacked/medal_comm.webp",
+    "/static/skins/terminal/unpacked/medal_archive.webp"
+  ]
 }

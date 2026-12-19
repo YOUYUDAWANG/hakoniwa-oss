@@ -24,9 +24,9 @@ Resolver = Callable[[str], Awaitable[list[str]]]
 
 
 def probe_url(value: str) -> str | None:
-    """登记的对外地址能不能从公网探：要像域名，不能是本机或内网地址。"""
+    """登记的对外地址能不能从公网探：要像域名，不能是本机、内网或带模板占位符（<...>/<...>/{id}）的文档示例。"""
     v = (value or "").strip().split()[0] if (value or "").strip() else ""
-    if not v:
+    if not v or any(ch in v for ch in "<>{}"):
         return None
     if not re.match(r"(?i)^https?://", v):
         v = "https://" + v

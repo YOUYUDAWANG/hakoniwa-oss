@@ -59,9 +59,9 @@ async def test_keys_carry_their_scopes_and_can_be_revoked(pool, clean, settings)
         with pytest.raises(ValueError):
             await create_key(c, "bad", ["admin"])
     a = auth_with(settings, pool)
-    who = await a.principal({"authorization": f"Bearer {k}"}, "203.0.113.10")
+    who = await a.principal({"authorization": f"Bearer {k}"}, "203.0.113.1")
     assert who.kind == "key" and who.can("write") and not who.can("sealed")
     async with pool.acquire() as c:
         await c.execute("UPDATE api_keys SET revoked_at=now() WHERE name='butler'")
     with pytest.raises(AuthError):
-        await a.principal({"authorization": f"Bearer {k}"}, "203.0.113.10")
+        await a.principal({"authorization": f"Bearer {k}"}, "203.0.113.1")

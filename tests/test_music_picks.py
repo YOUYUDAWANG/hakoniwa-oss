@@ -1,4 +1,4 @@
-"""助手接着排歌（2026-11-10，方案「助手音乐与选项」第 2 步）。
+"""虹夏接着排歌（2026-11-10，方案「虹夏音乐与选项」第 2 步）。
 挑哪几首、说什么由模型定（用户 2026-11-10：「调歌还有说话肯定要调用模型」）；程序备材料、把关、守边界。"""
 
 from __future__ import annotations
@@ -14,8 +14,9 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 
-from hakoniwa import music_picks, offers, server
+from hakoniwa import music_online, music_picks, offers, server
 from hakoniwa.auth import create_key
+from hakoniwa.chat_bridge_runtime import PERSONA
 from hakoniwa.brain.llm import Config
 
 from test_music import PASSWORD, client  # noqa: F401
@@ -91,7 +92,8 @@ async def test_model_picks_and_speaks_from_prepared_material():
                             "options": [{"label": "换一批", "action": "music.repick"}, {"label": "不要了", "action": "music.undo_picks"}]}   # 话和按钮上的字都是她写的
     assert out["usage"] == {"model": "m-deep", "tokens_in": 900, "tokens_out": 80, "candidates": 15}
     req = model.requests[0]
-    assert req["model"] == "m-deep" and "箱庭助手" in req["messages"][0]["content"]                    # 用她自己的人设、深度模型
+    assert req["model"] == "m-deep"
+    assert PERSONA and "\n".join(PERSONA) in req["messages"][0]["content"]
     prompt = req["messages"][-1]["content"]
     for must in ("2026-11-10 21:30（二）", "正在放：《正在放的》 甲", "最近在赶论文", '"top_artists"', "- 11-10 21:20 《切掉的那首》 某乐队：切掉，听了 8 秒，你排的",   # 库里的 UTC 换成当地时间
                  "丙 40 次", "music.undo_picks：撤掉她排的", "没听过", "很久没听"):
@@ -140,6 +142,53 @@ async def test_she_is_told_what_is_still_queued_ahead():
     assert "后面还排着" not in steered.requests[0]["messages"][-1]["content"]
 
 
+class FakeRadio:
+    """网关的 YouTube Music 电台：每次给同一页。"""
+    def __init__(self, tracks):
+        self.tracks, self.calls, self.closed = tracks, [], False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        self.closed = True
+
+    async def browse(self, kind, params):
+        self.calls.append((kind, dict(params)))
+        return {"tracks": [{"id": f"online:youtube:{v}", "title": t, "artist": a, "duration": d, "provider": "youtube"} for v, t, a, d in self.tracks]}
+
+    async def aclose(self):
+        self.closed = True
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_continue_uses_ytm_radio_from_the_queue_end_without_the_model(client, pool, monkeypatch):
+    """回归（2026-12-06）：自动续播让虹夏用模型挑 5 首要几十秒到一分多钟，切得快就断粮。
+    现在从队列最后一首起 YouTube Music 电台接一批，不调模型；队列最后一首不是 YouTube 的，按歌名起电台。"""
+    model = Model(pick_by_title("随机1", line="不该用到"))
+    monkeypatch.setattr(server.state, "llm_transport", httpx.MockTransport(model.handler), raising=False)
+    client.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers=client.h)
+    page = [("v0", "排着的歌", "甲", 200), ("live1", "【24時間】作業用ライブ", "乙", 86400), ("v2", "新的歌", "丙", 210), ("v3", "又一首", "丁", 190)]
+    made: list[FakeRadio] = []
+    users: list[str] = []
+    monkeypatch.setattr(music_online.OnlineClient, "from_settings",
+                        classmethod(lambda cls, settings, user="", *a, **k: users.append(user) or made.append(FakeRadio(page)) or made[-1]))
+    r = client.post("/api/music/continue", json={"queue": ["so9", "online:youtube:v0"], "ahead": [{"title": "排着的歌", "artist": "甲"}]}, headers=client.h).json()
+    assert [s["id"] for s in r["songs"]] == ["online:youtube:v2", "online:youtube:v3"] and r["offer"] is None and model.requests == []
+    assert all("radioStation" not in s and s["recSurface"] == "pick" for s in r["songs"])
+    assert made[-1].calls[0] == ("ytm-radio", {"id": "v0"}) and made[-1].closed
+    r = client.post("/api/music/continue", json={"queue": ["so9"], "now": {"title": "青春コンプレックス", "artist": "結束バンド"}}, headers=client.h).json()
+    assert len(r["songs"]) == 3 and made[-1].calls[0] == ("ytm-radio", {"q": "青春コンプレックス 結束バンド"}) and model.requests == []
+    # 回归（2026-12-06 线上）：队列最后一首是曲库/网易云的，电台头一首就是它在 YTM 上的同一首，不能再接一遍
+    r = client.post("/api/music/continue", json={"queue": ["so9"], "now": {"title": "又一首", "artist": "丁"}}, headers=client.h).json()
+    assert "online:youtube:v3" not in [s["id"] for s in r["songs"]] and len(r["songs"]) == 2
+    async with pool.acquire() as c:
+        last = await c.fetchval("SELECT result FROM audit_log WHERE action='music_continue' ORDER BY id DESC LIMIT 1")
+    assert last["mode"] == "ytm"
+    # 回归（2026-12-06 线上）：这里建网关客户端没带音乐库用户名，歌记在「owner」名下，放的时候按「demo_user」查不到，报「请重新搜索」
+    assert users and set(users) == {"demo_user"}
+
+
 def test_offer_drops_options_she_cannot_do():
     o = offers.offer("x", "一句话", [{"label": "撤掉", "action": "music.undo_picks"}, {"label": "暂停", "action": "music.pause"},
                                     {"label": "", "action": "music.repick"}, {"label": "再撤", "action": "music.undo_picks"}, {"action": "music.repick", "label": "换"}])
@@ -152,16 +201,15 @@ async def test_continue_endpoint_calls_the_model_and_respects_switch(client, poo
     model = Model(pick_by_title("随机1", "随机3", line="先接两首你没怎么听过的。"))
     monkeypatch.setattr(server.state, "llm_transport", httpx.MockTransport(model.handler), raising=False)
     assert client.post("/api/music/continue", json={"queue": []}, headers=client.h).status_code == 409        # 没连曲库
-    client.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers=client.h)
+    client.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers=client.h)
     client.post("/api/music/plays", json=play("so9"), headers=client.h)
     # 管家的模型没开：这一次不接，说明原因，不拿程序挑的歌冒充
     r = client.post("/api/music/continue", json={"queue": ["so9"]}, headers=client.h).json()
     assert r["on"] is True and r["songs"] == [] and r["offer"] is None and "还没开" in r["reason"] and model.requests == []
     assert client.post("/api/butler/config", json={"api_key": "sk-1", "model_deep": "m-deep", "model_fast": "m-fast", "enabled": True}, headers=client.h).status_code == 200
-    r = client.post("/api/music/continue", json={"queue": ["so9", "bad id", 3], "exclude": ["rnd0"], "now": {"title": "青春コンプレックス", "artist": "示例乐队"},
+    r = client.post("/api/music/continue", json={"queue": ["so9", "bad id", 3], "exclude": ["rnd0"], "now": {"title": "青春コンプレックス", "artist": "結束バンド"},
                                                  "rejected": [{"title": "随机0", "artist": "别的歌手"}]}, headers=client.h).json()
-    assert [s["id"] for s in r["songs"]] == ["rnd1", "rnd3"] and r["offer"]["line"] == "先接两首你没怎么听过的。"
-    assert [o["action"] for o in r["offer"]["options"]] == ["music.repick", "music.undo_picks"]
+    assert [s["id"] for s in r["songs"]] == ["rnd1", "rnd3"] and r["offer"] is None
     prompt = model.requests[-1]["messages"][-1]["content"]
     assert "正在放：《青春コンプレックス》" in prompt and "《随机0》" in prompt.split("候选（只能从这里挑）")[0] and "| 《随机0》 |" not in prompt and "：听完" in prompt
     assert "/secret/" not in str(r) + prompt and PASSWORD not in str(r) + prompt
@@ -225,10 +273,10 @@ async def test_candidates_give_every_source_a_share_and_tell_her_about_other_dev
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_avoided_songs_are_left_out_and_start_ignores_the_switch(client, pool, monkeypatch):
-    """2026-11-12：「以后少放这首」的歌从候选里拿掉，并告诉她；没放歌时点「让助手挑着放」是用户自己要的，接着放关着也照样挑。"""
+    """2026-11-12：「以后少放这首」的歌从候选里拿掉，并告诉她；没放歌时点「让虹夏挑着放」是用户自己要的，接着放关着也照样挑。"""
     model = Model(pick_by_title("随机1", "随机5", line="开场先来两首。"))
     monkeypatch.setattr(server.state, "llm_transport", httpx.MockTransport(model.handler), raising=False)
-    client.post("/api/music/config", json={"user": "chaoyi", "password": PASSWORD}, headers=client.h)
+    client.post("/api/music/config", json={"user": "demo_user", "password": PASSWORD}, headers=client.h)
     client.post("/api/butler/config", json={"api_key": "sk-1", "model_deep": "m-deep", "model_fast": "m-fast", "enabled": True}, headers=client.h)
     assert client.post("/api/music/avoid", json={"song_id": "bad id"}, headers=client.h).status_code == 400
     assert client.post("/api/music/avoid", json={"song_id": "rnd3", "title": "随机3", "artist": "别的歌手"}, headers=client.h).json() == {"ok": True, "on": True}
@@ -236,10 +284,10 @@ async def test_avoided_songs_are_left_out_and_start_ignores_the_switch(client, p
     client.post("/api/music/autocontinue", json={"on": False}, headers=client.h)
     assert client.post("/api/music/continue", json={"queue": []}, headers=client.h).json()["on"] is False       # 自动接歌：关着就不接
     r = client.post("/api/music/continue", json={"queue": [], "start": True}, headers=client.h).json()
-    assert [s["id"] for s in r["songs"]] == ["rnd1", "rnd5"] and r["offer"]["line"] == "开场先来两首。"
+    assert [s["id"] for s in r["songs"]] == ["rnd1", "rnd5"] and r["offer"] is None
     prompt = model.requests[-1]["messages"][-1]["content"]
     head, pool_text = prompt.split("候选（只能从这里挑）")
-    assert "他还没在放歌，点了「让助手挑着放」" in head and "他说过以后少放这些歌" in head and "《随机3》别的歌手" in head
+    assert "他还没在放歌，点了「让虹夏挑着放」" in head and "他说过以后少放这些歌" in head and "《随机3》别的歌手" in head
     assert "| 《随机3》 |" not in pool_text and "| 《随机1》 |" in pool_text
     assert client.post("/api/music/avoid", json={"song_id": "rnd3", "on": False}, headers=client.h).json()["on"] is False
     assert client.get("/api/music/avoid").json()["songs"] == []
@@ -276,6 +324,21 @@ async def test_daily_prompt_respects_style_and_omits_continue_actions():
     exp_pool = await music_picks.candidates(BigExplore(), taste, None, avoid=set(), heard=set(), rng=random.Random(1), limit=48, style="explore")
     assert sum(s["route"] == "lib_artist" for s in exp_pool) <= 4
     assert sum(s["route"] == "lib_random" for s in exp_pool) >= 30
+
+
+def test_parse_preserves_library_audio_metadata_including_zero_gain():
+    pool = [{
+        "id": "lib-1", "title": "サンクチュアリ", "artist": "鹿乃", "artistId": "ar-1",
+        "album": "nowhere", "albumId": "al-1", "coverArt": "al-al-1", "duration": 236,
+        "starred": True, "suffix": "flac", "bitRate": 1072, "size": 31648163,
+        "trackGain": 0.0, "trackPeak": 0.99, "albumGain": -2.5, "albumPeak": 1.0,
+        "path": "/secret/path.flac",
+    }]
+    parsed = music_picks.parse(json.dumps({"picks": [{"n": "c1", "why": "顺"}], "line": "来一首"}), pool)
+    song = parsed["songs"][0]
+    assert song["suffix"] == "flac" and song["bitRate"] == 1072 and song["size"] == 31648163
+    assert song["artistId"] == "ar-1" and song["trackGain"] == 0.0 and song["albumGain"] == -2.5
+    assert "path" not in song
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="要本机的 node")

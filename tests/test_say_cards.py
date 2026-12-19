@@ -100,7 +100,7 @@ async def test_old_rows_still_show_and_side_effect_cards_always_get_a_no(pool, c
         old = await items.create(c, env.sealer, run_id=None, key="old:goal", mode="suggested", kind="目标", title="建目标：日语 N1", why="说过想考",
                                  action={"type": "add", "collection": "goals", "data": {"title": "日语 N1"}}, status="open", detail="原来的依据是一段话")
         note = await items.create(c, env.sealer, run_id=None, key="old:sleep", mode="suggested", kind="提醒", title="早点睡", why="", action={"type": "none"}, status="open")
-        oldq = await items.create(c, env.sealer, run_id=None, key="ask:old", mode="suggested", kind="叩问", title="示例联系人负责什么？", why="",
+        oldq = await items.create(c, env.sealer, run_id=None, key="ask:old", mode="suggested", kind="叩问", title="华维负责什么？", why="",
                                   action={"type": "inquire", "options": ["进货", "客服", "财务", "仓库"]}, status="open")
         a, b, q = [await items.get(c, env.sealer, i, env.today) for i in (old, note, oldq)]
     assert a["did"] == "" and a["evidence"] == [] and a["due"] is None and a["detail"] == "原来的依据是一段话"
@@ -108,8 +108,8 @@ async def test_old_rows_still_show_and_side_effect_cards_always_get_a_no(pool, c
     assert b["options"] == [{"label": "知道了", "does": "accept", "recommended": False}]
     assert [o["label"] for o in q["options"]] == ["进货", "客服", "财务", "仓库"]          # 旧提问的四个选项原样留着
     st = _st(pool, brain, settings)
-    out = await nijika_mcp._mcp_suggest(st, **{**CARD, "key": "person:huawei", "kind": "联系", "title": "把示例联系人记成一个联系人",
-                                                "action": {"type": "add", "collection": "people", "data": {"name": "示例联系人"}}})
+    out = await nijika_mcp._mcp_suggest(st, **{**CARD, "key": "person:huawei", "kind": "联系", "title": "把华维记成一个联系人",
+                                                "action": {"type": "add", "collection": "people", "data": {"name": "华维"}}})
     assert out["ok"], out
     async with pool.acquire() as c:
         it = await items.get(c, env.sealer, out["item"], env.today)
@@ -188,7 +188,7 @@ def test_remind_card_is_valid_and_falls_back_on_ugly_input():
     assert ok["title"] == "Anthropic 2026-11-10 续费" and len(ok["choices"]) == 3 and ok["evidence"][0]["label"] == "来信"
     # 含英文/下划线商家名或编号时保留真实标题，不再被抹成通用废话
     kept = mail._remind_card("学校：请确认 hk_pulse 提交了吗", "读了这组邮件。", "首页点「替我办」。",
-                              [("来信", "请确认 hk_pulse 有没有提交？")], "有一封重要邮件要处理")
+                              [("来信", "请确认 hk_pulse 有没有提交？ref")], "有一封重要邮件要处理")
     assert kept["title"] == "学校：请确认 hk_pulse 提交了吗" and "hk_pulse" in kept["evidence"][0]["text"] and "？" not in kept["evidence"][0]["text"]
 
 
@@ -217,7 +217,7 @@ async def test_mail_post_extract_events_stores_say_cards(pool, clean, settings):
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_her_line_is_not_silenced_by_offers_quiet_or_held(pool, clean, settings):
-    """W1-7：助手主动发来的未读消息不再被 offers.held 静音 7 天或 3 小时冷却封口。"""
+    """W1-7：虹夏主动发来的未读消息不再被 offers.held 静音 7 天或 3 小时冷却封口。"""
     from datetime import datetime, timedelta, timezone
     from hakoniwa import offers, plain_chat, say
     from hakoniwa.seal import Sealer
@@ -225,7 +225,7 @@ async def test_her_line_is_not_silenced_by_offers_quiet_or_held(pool, clean, set
     sealer = Sealer(settings.seal_key.get_secret_value())
     now = datetime(2026, 11, 23, 9, 0, tzinfo=timezone.utc)
     async with pool.acquire() as c:
-        # 即使显式 mute 让 offers.held 非空，助手主动发来的未读消息依然正常显示
+        # 即使显式 mute 让 offers.held 非空，虹夏主动发来的未读消息依然正常显示
         await offers.mute(c, offers.SAY, True, "owner:test")
         assert await offers.held(c, "owner:test", offers.SAY, now) != ""
         await plain_chat.post_from_her(

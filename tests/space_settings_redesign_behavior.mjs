@@ -3,27 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { launchChromium } from './_playwright_helper.mjs';
 
-const require = createRequire(import.meta.url);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const STATIC = path.join(ROOT, 'hakoniwa', 'static');
 const SHOTS = process.env.SETTINGS_REDESIGN_SHOTS || '';
-
-function loadChromium() {
-  const tries = ['playwright-core', 'playwright'];
-  const cache = path.join(process.env.HOME || '', '.bun/install/cache');
-  if (fs.existsSync(cache)) {
-    for (const d of fs.readdirSync(cache).filter((x) => /^playwright(-core)?@/.test(x)).sort().reverse()) {
-      tries.push(path.join(cache, d));
-    }
-  }
-  for (const t of tries) {
-    try { return require(t).chromium; } catch { /* next */ }
-  }
-  throw new Error('找不到 playwright-core');
-}
 
 const HTML = `<!doctype html>
 <meta charset="utf-8">
@@ -69,13 +54,13 @@ const sources28 = [
 ];
 
 const accounts8 = [
-  { email: 'cy.liu.ryu@example.com', provider: 'Gmail', kind: 'gmail', primary: true, can_send: true, can_modify: true, calendar: true, needs_reauth: true, last_sync: ago(300), messages: 265, last_error: 'Token expired' },
-  { email: 'hajimi.cat@example.com', provider: 'Gmail', kind: 'gmail', primary: false, can_send: true, can_modify: false, calendar: true, needs_reauth: false, last_sync: ago(2), messages: 416 },
-  { email: 'chaoyi.blue@example.com', provider: 'Gmail', kind: 'gmail', primary: false, can_send: true, can_modify: true, calendar: true, needs_reauth: false, last_sync: ago(2), messages: 116 },
-  { email: 'devuser@example.com', provider: 'Gmail', kind: 'gmail', primary: false, can_send: true, can_modify: true, calendar: true, needs_reauth: false, last_sync: ago(2), messages: 558 },
-  { email: 'snzw.hiro@example.com', provider: 'Gmail', kind: 'gmail', primary: false, can_send: true, can_modify: false, calendar: true, needs_reauth: false, last_sync: ago(2), messages: 32 },
-  { email: 'example_org@example.com', provider: 'QQ 邮箱', kind: 'imap', primary: false, can_send: true, can_modify: false, calendar: false, needs_reauth: false, last_sync: ago(2), messages: 413 },
-  { email: 'liuchaoyi98@example.com', provider: 'iCloud 邮件', kind: 'imap', primary: false, can_send: true, can_modify: false, calendar: false, needs_reauth: false, last_sync: ago(2), messages: 403 },
+  { email: 'user@example.com', provider: 'Gmail', kind: 'gmail', primary: true, can_send: true, can_modify: true, calendar: true, needs_reauth: true, last_sync: ago(300), messages: 265, last_error: 'Token expired' },
+  { email: 'user@example.com', provider: 'Gmail', kind: 'gmail', primary: false, can_send: true, can_modify: false, calendar: true, needs_reauth: false, last_sync: ago(2), messages: 416 },
+  { email: 'user@example.com', provider: 'Gmail', kind: 'gmail', primary: false, can_send: true, can_modify: true, calendar: true, needs_reauth: false, last_sync: ago(2), messages: 116 },
+  { email: 'user@example.com', provider: 'Gmail', kind: 'gmail', primary: false, can_send: true, can_modify: true, calendar: true, needs_reauth: false, last_sync: ago(2), messages: 558 },
+  { email: 'user@example.com', provider: 'Gmail', kind: 'gmail', primary: false, can_send: true, can_modify: false, calendar: true, needs_reauth: false, last_sync: ago(2), messages: 32 },
+  { email: 'user@example.com', provider: 'QQ 邮箱', kind: 'imap', primary: false, can_send: true, can_modify: false, calendar: false, needs_reauth: false, last_sync: ago(2), messages: 413 },
+  { email: 'liudemo_user98@example.com', provider: 'iCloud 邮件', kind: 'imap', primary: false, can_send: true, can_modify: false, calendar: false, needs_reauth: false, last_sync: ago(2), messages: 403 },
   { email: 'wo0yun@163.com', provider: '163 邮箱', kind: 'imap', primary: false, can_send: true, can_modify: false, calendar: false, needs_reauth: false, last_sync: ago(2), messages: 49 },
 ];
 
@@ -90,7 +75,7 @@ const keys15 = Array.from({ length: 15 }, (_, i) => ({
 
 const mockApi = {
   '/api/butler/config': {
-    config: { kind: 'openai', base_url: 'https://cpa.example.com/v1', has_key: true, key_tail: '8755', model_deep: 'gpt-6.2-sol', model_fast: '', model_chat: 'gpt-6-sol', model_image: 'gpt-image-2.6', enabled: true, ready: true },
+    config: { kind: 'openai', base_url: 'https://service.example.com/v1', has_key: true, key_tail: '8755', model_deep: 'gpt-6.2-sol', model_fast: '', model_chat: 'gpt-6-sol', model_image: 'gpt-image-2.6', enabled: true, ready: true },
     prefs: { schedule: true, tell_morning: true, daily_tokens: null },
     loop: true,
     schedule_plan: [{ label: '早报', when: '08:00' }, { label: '周回顾', when: '周日 20:00' }],
@@ -98,9 +83,25 @@ const mockApi = {
   '/api/butler/models': { models: ['gpt-6-sol', 'gpt-6.2-sol', 'claude-opus-5', 'gpt-image-2.6'] },
   '/api/butler/ops': {
     ready: true,
+    sampled_at: ago(1),
     missed: [],
+    jobs: {
+      ok: false,
+      stale: ['voice'],
+      failed: ['hg_quota'],
+      waiting: [],
+      mail_reauth: 0,
+      jobs: [
+        { name: 'voice', label: '声纹与异步转写', trigger: 'timer', schedule: '每 2 分钟', state: 'stale', age: 7200, age_label: '2 小时前', stale_after: 960, deep: true, error: '' },
+        { name: 'hg_quota', label: 'HG 额度同步', trigger: 'push', schedule: '每 5 分钟推一次', state: 'failed', age: 180, age_label: '3 分钟前', stale_after: 1200, deep: false, error: 'HG 登录态已过期' },
+        { name: 'backup', label: '每夜备份', trigger: 'timer', schedule: '每天 04:50', state: 'ok', age: 1800, age_label: '30 分钟前', stale_after: 93600, deep: true, error: '' },
+        { name: 'review-auto', label: '复盘自动整理与剖析', trigger: 'timer', schedule: '每 5 分钟', state: 'ok', age: 120, age_label: '2 分钟前', stale_after: 2100, deep: true, error: '' },
+        { name: 'channel', label: '中台卡片通道', trigger: 'loop', schedule: '常驻', state: 'off', age: null, age_label: '', stale_after: 450, deep: true, error: '' },
+      ],
+    },
     usage: {
       daily_tokens: null,
+      scope_note: '含收信抽取、复盘、起标题等箱庭这边每一次调模型；不含虹夏在家里那台机器上的对话（她那边不经箱庭的模型网关记账）',
       today: { tokens: 6300000, runs: 1016, by_job: { song_art: { tokens: 5300000, runs: 800 } } },
       week: { tokens: 38000000, runs: 4967, by_job: { song_art: { tokens: 19000000, runs: 1798 }, asr_clean: { tokens: 13000000, runs: 1051 }, ask: { tokens: 1400000, runs: 120 }, morning: { tokens: 320000, runs: 7 } } },
     },
@@ -128,11 +129,11 @@ const mockApi = {
   '/api/attention/rules': {
     rules: [
       { id: 1, kind: 'mute', sender_domain: 'github.com', keyword: 'workflow|actions', note: 'CI 自动通知静音', active: true, shadow: false },
-      { id: 2, kind: 'allow', sender_domain: 'example.edu', note: '学校来信强制放行', active: true, shadow: false },
+      { id: 2, kind: 'allow', sender_domain: 'example.com', note: '学校来信强制放行', active: true, shadow: false },
     ],
   },
   '/api/mail': {
-    client_id: 'cid.apps.googleusercontent.com', has_secret: true, redirect_uri: 'https://alife.example.com/api/connect/gmail/callback',
+    client_id: 'cid.apps.googleusercontent.com', has_secret: true, redirect_uri: 'https://hakoniwa.example.com/api/connect/gmail/callback',
     accounts: accounts8, imap_providers: [{ id: 'qq', label: 'QQ 邮箱', how: '去 QQ 邮箱拿授权码' }],
     messages: { done: 3500, skip: 33, new: 0, failed: 0 }, charges: 606,
   },
@@ -190,8 +191,7 @@ const server = http.createServer((req, res) => {
 if (SHOTS) fs.mkdirSync(SHOTS, { recursive: true });
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const port = server.address().port;
-const chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-const browser = await loadChromium().launch({ executablePath: fs.existsSync(chrome) ? chrome : undefined, headless: true });
+const browser = await launchChromium();
 
 try {
   // 1. 桌面端完整验证
@@ -211,9 +211,9 @@ try {
   await page.waitForSelector('dialog.sp-settings[open]', { timeout: 10000 });
   await page.waitForTimeout(200);
 
-  // 严格 6 分页 + 打开「通用」零重接口请求 + 无假深浅色与空更多
+  // 严格 7 分页（含角色）+ 打开「通用」零重接口请求 + 无假深浅色与空更多
   const tabLabels = await page.locator('dialog.sp-settings .subtabs > button').allTextContents();
-  assert.deepEqual(tabLabels, ['通用', '模型与定时', '理解与规则', '数据与连接', '快捷键', '设备与安全']);
+  assert.deepEqual(tabLabels, ['通用', '模型与定时', '角色', '理解与规则', '数据与连接', '快捷键', '设备与安全']);
   assert.equal(hitLog.filter((h) => h.includes('/api/butler') || h.includes('/api/mail') || h.includes('/api/sources') || h.includes('/api/understanding') || h.includes('/api/auth/passkeys')).length, 0, `打开通用分页不应提前发重请求: ${JSON.stringify(hitLog)}`);
   const genText = await page.locator('dialog.sp-settings .subtab-panel:not([hidden])').textContent();
   assert.ok(!genText.includes('深浅色'), '深浅色假开关应已删除');
@@ -241,11 +241,12 @@ try {
   await page.locator('dialog.sp-settings .subtabs > button', { hasText: '理解与规则' }).click();
   const activePanel = () => page.locator('dialog.sp-settings .subtab-panel:not([hidden])');
   await activePanel().locator('.sp-set-search').waitFor({ timeout: 5000 });
-  const initialNotes = await activePanel().locator('.sp-set-sec:nth-child(2) .sp-set-item').count();
+  const notesSec = activePanel().locator('.sp-set-sec', { has: page.locator('.sp-set-search') });
+  const initialNotes = await notesSec.locator('.sp-set-item').count();
   assert.equal(initialNotes, 8, '30 条观察笔记默认应折叠成前 8 条');
   if (SHOTS) await page.screenshot({ path: path.join(SHOTS, 'desktop-03-understanding.png') });
   await activePanel().locator('.sp-set-search').fill('手冲咖啡');
-  assert.equal(await activePanel().locator('.sp-set-sec:nth-child(2) .sp-set-item').count(), 1);
+  assert.equal(await notesSec.locator('.sp-set-item').count(), 1);
 
   // Tab 4: 数据与连接（8 邮箱不折行 + 28 数据源折叠 + 不复读 + 额度采集折叠）
   await page.locator('dialog.sp-settings .subtabs > button', { hasText: '数据与连接' }).click();
@@ -274,13 +275,21 @@ try {
   assert.equal(keyBadge.trim(), '15 把有效');
   if (SHOTS) await page.screenshot({ path: path.join(SHOTS, 'desktop-06-security.png') });
 
-  // 关闭设置，按快捷键 7 进入「机器」页验证「运行与维护」模块
+  // 关闭设置，从启动台进入「机器」页验证「运行与维护」模块
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => !document.querySelector('dialog.sp-settings[open]'), null, { timeout: 5000 });
-  await page.keyboard.press('7');
+  await page.locator('.sp-more-nav-btn').click();
+  await page.locator('[data-launch="fleet"]').click();
+  await page.getByRole('tab', { name: '维护', exact: true }).click();
   await page.waitForSelector('.sp-fleet-ops-card .sp-fops-kpi-val', { timeout: 10000 });
   const opsText = await page.locator('.sp-fleet-ops-card').textContent();
   assert.ok(opsText.includes('6.3M') && opsText.includes('38M') && opsText.includes('早报') && opsText.includes('自动跟进') && opsText.includes('历史数据回填'));
+  assert.ok(opsText.includes('更新于'), `运行与维护卡片应显示采样时间: ${opsText}`);
+  assert.ok(opsText.includes('周期任务') && opsText.includes('1 项停了 · 1 项没采到') && opsText.includes('声纹与异步转写') && opsText.includes('上次 2 小时前'), `周期任务异常状态应自动展开可见: ${opsText}`);
+  assert.ok(opsText.includes('HG 额度同步') && opsText.includes('没采到') && opsText.includes('3 分钟前那次没采到') && opsText.includes('HG 登录态已过期'), `HG 推来失败应在周期任务中照实展示原因: ${opsText}`);
+  assert.ok(opsText.includes('1016 次调用') && opsText.includes('4967 次调用') && opsText.includes('不含虹夏'), `模型用量应按次调用并展示 scope_note: ${opsText}`);
+  const jobsFoldOpen = await page.locator('.sp-fleet-ops-card details.sp-fops-fold', { hasText: '周期任务' }).evaluate((d) => d.open);
+  assert.equal(jobsFoldOpen, true, '存在停摆任务时周期任务折叠区应默认展开');
   assert.ok(!opsText.includes('butler_run'), '历史回填空壳脏来源应已过滤');
   assert.ok(!/\bnull\b/.test(opsText), `机器页运维区不应渲染字面 null: ${opsText}`);
   if (SHOTS) {
@@ -310,8 +319,8 @@ try {
       count: sub.querySelectorAll('button').length,
     };
   });
-  assert.ok(mobTabs.count === 6 && mobTabs.scrollW <= mobTabs.clientW + 1, `手机分页出现横向滚动或溢出: ${JSON.stringify(mobTabs)}`);
-  assert.ok(Math.abs(mobTabs.dlgW - mobTabs.subW) <= 2, `手机 3×2 分页栏应铺满弹层整宽: ${JSON.stringify(mobTabs)}`);
+  assert.ok(mobTabs.count === 7 && mobTabs.scrollW <= mobTabs.clientW + 1, `手机分页出现横向滚动或溢出: ${JSON.stringify(mobTabs)}`);
+  assert.ok(Math.abs(mobTabs.dlgW - mobTabs.subW) <= 2, `手机分页栏应铺满弹层整宽: ${JSON.stringify(mobTabs)}`);
   if (SHOTS) {
     await mob.screenshot({ path: path.join(SHOTS, 'mobile-01-general.png') });
     await mob.locator('dialog.sp-settings .subtabs > button', { hasText: '模型与定时' }).click();
@@ -361,6 +370,8 @@ try {
       model_deep: 'slot/hakoniwa-deep',
       model_fast: 'slot/hakoniwa-fast',
       model_image: 'slot/hakoniwa-image',
+      model_review: 'slot/hakoniwa-review',
+      model_song_art: 'slot/hakoniwa-song-art',
     },
     faults: [],
     insight: { enabled: true, env_managed: true, in_sync: true, drifted: [] },
@@ -369,10 +380,12 @@ try {
       'slot/hakoniwa-deep': { id: 'slot/hakoniwa-deep', model: 'grok-4.7', fallbacks: ['claude-sonnet-5-5'] },
       'slot/hakoniwa-fast': { id: 'slot/hakoniwa-fast', model: 'grok-4.7', fallbacks: [] },
       'slot/hakoniwa-image': { id: 'slot/hakoniwa-image', model: 'gpt-image-2.6', fallbacks: [] },
+      'slot/hakoniwa-review': { id: 'slot/hakoniwa-review', model: 'grok-4.7', fallbacks: ['claude-sonnet-5-5'] },
+      'slot/hakoniwa-song-art': { id: 'slot/hakoniwa-song-art', model: 'claude-sonnet-5-5', fallbacks: ['gpt-6.3-astra'] },
     },
-    hg_console_url: 'https://hg.example.com/#slots',
+    hg_console_url: 'https://gateway.example.com/#slots',
   };
-  mockApi['/api/butler/models'] = { models: ['slot/hakoniwa-chat', 'slot/hakoniwa-deep', 'slot/hakoniwa-fast', 'slot/hakoniwa-image'] };
+  mockApi['/api/butler/models'] = { models: ['slot/hakoniwa-chat', 'slot/hakoniwa-deep', 'slot/hakoniwa-fast', 'slot/hakoniwa-image', 'slot/hakoniwa-review', 'slot/hakoniwa-song-art'] };
   const hgPage = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
   hgPage.on('pageerror', (e) => errors.push(String(e)));
   await hgPage.addInitScript(() => sessionStorage.setItem('hk-tab-space-settings', 'models'));
@@ -382,9 +395,61 @@ try {
   await hgPage.waitForSelector('dialog.sp-settings .sp-set-hg-slots', { timeout: 5000 });
   const hgText = await hgPage.locator('dialog.sp-settings .sp-set-hg-slots').textContent();
   assert.ok(hgText.includes('已由 HG 统一托管') && hgText.includes('claude-sonnet-5-5') && hgText.includes('slot/hakoniwa-chat'), `HG 托管展示缺失: ${hgText}`);
+  assert.ok(hgText.includes('录音清洗与整理') && hgText.includes('slot/hakoniwa-review') && hgText.includes('曲绘分镜') && hgText.includes('slot/hakoniwa-song-art'), `HG 托管未统一收编 6 槽位: ${hgText}`);
+  assert.equal(await hgPage.locator('dialog.sp-settings .sp-set-form > .sp-set-grid-2').count(), 0, 'HG 托管模式下外部不应再残留孤立模型输入框');
   const hgHref = await hgPage.locator('dialog.sp-settings .sp-set-hg-head a').getAttribute('href');
-  assert.equal(hgHref, 'https://hg.example.com/#slots');
+  assert.equal(hgHref, 'https://gateway.example.com/#slots');
   await hgPage.close();
+
+  // 4b. 三合一槽位（model_chat / model_deep / model_fast 均绑 slot/hakoniwa-chat）应合并为单行展示
+  mockApi['/api/butler/config'] = {
+    ...mockApi['/api/butler/config'],
+    config: {
+      ...mockApi['/api/butler/config'].config,
+      model_chat: 'slot/hakoniwa-chat',
+      model_deep: 'slot/hakoniwa-chat',
+      model_fast: 'slot/hakoniwa-chat',
+      model_image: 'slot/hakoniwa-image',
+      model_review: 'slot/hakoniwa-review',
+      model_song_art: 'slot/hakoniwa-song-art',
+    },
+    hg_slots: {
+      'slot/hakoniwa-chat': { id: 'slot/hakoniwa-chat', model: 'gpt-6.2-sol', fallbacks: ['claude-sonnet-5-5', 'grok-4.7'] },
+      'slot/hakoniwa-image': { id: 'slot/hakoniwa-image', model: 'gpt-image-2.6', fallbacks: [] },
+      'slot/hakoniwa-review': { id: 'slot/hakoniwa-review', model: 'grok-4.7', fallbacks: [] },
+      'slot/hakoniwa-song-art': { id: 'slot/hakoniwa-song-art', model: 'claude-sonnet-5-5', fallbacks: [] },
+    },
+  };
+  const mergedPage = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
+  mergedPage.on('pageerror', (e) => errors.push(String(e)));
+  await mergedPage.addInitScript(() => sessionStorage.setItem('hk-tab-space-settings', 'models'));
+  await mergedPage.goto(`http://127.0.0.1:${port}/hk-harness.html?fixture=1#/space`, { waitUntil: 'domcontentloaded' });
+  await mergedPage.waitForFunction(() => document.documentElement.dataset.spaceReady, null, { timeout: 20000 });
+  await mergedPage.locator('.sp-settings-link').click();
+  await mergedPage.waitForSelector('dialog.sp-settings .sp-set-hg-slots', { timeout: 5000 });
+  const mergedText = await mergedPage.locator('dialog.sp-settings .sp-set-hg-slots').textContent();
+  assert.ok(mergedText.includes('主对话 / 深想 / 快任务（三合一）') && mergedText.includes('gpt-6.2-sol'), `三合一展示异常: ${mergedText}`);
+  assert.equal(await mergedPage.locator('dialog.sp-settings .sp-set-hg-row').count(), 4, '三合一后应只展示 4 行槽位（三合一 + 生图 + 录音 + 曲绘）');
+  await mergedPage.close();
+
+  // 5. 设置深链与 Gmail OAuth 回调：直达指定分页 + 回调提示 + 不掉回空白台面
+  const deepPage = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
+  deepPage.on('pageerror', (e) => errors.push(String(e)));
+  await deepPage.addInitScript(() => sessionStorage.removeItem('hk-tab-space-settings'));
+  await deepPage.goto(`http://127.0.0.1:${port}/hk-harness.html?fixture=1#/space/settings?mail=ok`, { waitUntil: 'domcontentloaded' });
+  await deepPage.waitForSelector('dialog.sp-settings[open]', { timeout: 10000 });
+  assert.equal(await deepPage.locator('dialog.sp-settings button[data-tab="connections"]').getAttribute('aria-selected'), 'true', 'Gmail OAuth 回调应自动打开「数据与连接」分页');
+  const toastText = await deepPage.locator('#toast-host').textContent();
+  assert.ok(toastText.includes('Gmail 已连接'), `Gmail OAuth 回调应弹出连接成功提示: ${toastText}`);
+  await deepPage.keyboard.press('Escape');
+  await deepPage.waitForFunction(() => !document.querySelector('dialog.sp-settings[open]'), null, { timeout: 5000 });
+  await deepPage.evaluate(() => { location.hash = '#/space/fleet'; });
+  await deepPage.waitForSelector('.sp-fleet-tabs', { timeout: 10000 });
+  await deepPage.evaluate(() => { location.hash = '#/settings?tab=models'; });
+  await deepPage.waitForSelector('dialog.sp-settings[open]', { timeout: 5000 });
+  assert.equal(await deepPage.locator('dialog.sp-settings button[data-tab="models"]').getAttribute('aria-selected'), 'true', '在机器页跳 #/settings?tab=models 应切到模型分页');
+  assert.equal(await deepPage.evaluate(() => location.hash), '#/space/fleet', '打开设置弹层应保留原页面不退回台面');
+  await deepPage.close();
 
   assert.deepEqual(errors, [], `页面报错: ${JSON.stringify(errors)}`);
   console.log('ok settings redesign behavior');

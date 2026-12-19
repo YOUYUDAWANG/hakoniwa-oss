@@ -1,7 +1,6 @@
-// 箱庭新空间 · 复盘姿态（review-view.js，2026-11-15 v3）
-// 四维一体结构：
+// 箱庭新空间 · 复盘姿态（2026-11-15 v3）
 // 1. 顶栏统一日期控制器（04:00–次日 04:00 切日 + 原生选日跳转）+ 近 14 天信号速览条（跨子页点选任意一天联动刷新）；
-// 2. 「一日总览」：24h 实况光谱 + 5 项体征 KPI + 紧凑实景轨迹预览 + 全天实况时间线 + 助手清醒导师与 30 秒可撤销收口；
+// 2. 「一日总览」：24h 实况光谱 + 5 项体征 KPI + 紧凑实景轨迹预览 + 全天实况时间线 + 虹夏清醒导师与 30 秒可撤销收口；
 // 3. 「足迹轨迹」：Web Mercator 街道瓦片与发光矢量轨迹全画幅交互地图（步行/乘车/断续弧线、单日/7d/14d 叠印、时间轴彗星回放、停留点与录音锚点联动）+ 右栏停留与移动明细；
 // 4. 「身心节律」：选中日三同心环与 Mac/手机 24h 分时柱 + 近 7/14/30 天可交互历史趋势 SVG + Apple Health 全量分类矩阵；
 // 5. 「录音复盘」：渐进式左栏（初筛展示对话速览与发言占比，剖析后展开四维博弈参谋与日语先提示后展开 #974）+ 右栏音栖歌词流与 15 分钟切片章节锚点。
@@ -9,9 +8,12 @@
 import { el, toast } from '../lib.js';
 import { spIcon } from './space-icons.js';
 import { openCellarSheet } from './cellar-dialog.js';
-import { createFootprintMap } from './footprint-map.js';
+import { createFootprintMap, openPlaceAnchorDialog, renderSavedPlaceAnchorsBlock } from './footprint-map.js';
 import { createReviewBriefsView } from './review-briefs.js';
-import { slideIndicator } from './motion.js';
+import { renderAudioTrendsDrawerView } from './review-trends-drawer.js';
+import { buildThatDaySection } from './review-that-day.js';
+import { reduced as reduceMotion, slideIndicator } from './motion.js';
+import { isFullscreenEscape } from './space-back.js';
 import {
   fetchDailyReview,
   fetchDayPage,
@@ -42,9 +44,19 @@ import {
   renderSpeakerQuickHints,
   turnNodeMatchesIdx,
 } from './review-dialogue.js';
+import { createReviewDayReadFeedback, readReviewDay } from './review-day-read-feedback.js';
 import { renderAudioAnalysisBody } from './review-analysis-pane.js';
-
-const SVG_NS = 'http://www.w3.org/2000/svg';
+import {
+  buildConcentricRingsSvg,
+  computePanelSig,
+  createReviewDraftGuard,
+  highlightTurnText,
+  renderDateHeading,
+  shiftIsoDate,
+  shortWeekday,
+  svgEl,
+  syncReviewPanel,
+} from './review-dom-sync.js';
 
 // 界面上的字说人话：不写「正事场」「初筛就绪」这类内部说法（2026-11-15）
 const SESSION_KIND_LABELS = {
@@ -68,122 +80,6 @@ const RHYTHM_METRICS = [
   { id: 'heart', label: '心率与 HRV', unit: 'bpm', sub: '静息心率与心率变异性（HRV ms）恢复波动' },
   { id: 'audio', label: '听觉音量', unit: 'dB', sub: '耳机音量与环境噪声暴露分贝' },
 ];
-
-function svgEl(tag, attrs = {}, ...children) {
-  const node = document.createElementNS(SVG_NS, tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (v != null && v !== false) node.setAttribute(k, String(v));
-  }
-  for (const ch of children) {
-    if (ch == null || ch === false) continue;
-    node.append(typeof ch === 'string' ? document.createTextNode(ch) : ch);
-  }
-  return node;
-}
-
-function shiftIsoDate(isoStr, deltaDays) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoStr || '');
-  const base = m
-    ? new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0))
-    : new Date();
-  base.setUTCDate(base.getUTCDate() + deltaDays);
-  const y = base.getUTCFullYear();
-  const mo = String(base.getUTCMonth() + 1).padStart(2, '0');
-  const d = String(base.getUTCDate()).padStart(2, '0');
-  return `${y}-${mo}-${d}`;
-}
-
-function formatDateHeading(isoStr, todayStr, weekdayHint = '') {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoStr || '');
-  if (!m) return isoStr || '今日';
-  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0));
-  const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-  const wk = weekdayHint || weekdays[dt.getUTCDay()];
-  const base = `${Number(m[2])}月${Number(m[3])}日 ${wk}`;
-  if (isoStr === todayStr) return `${base} · 今天`;
-  if (todayStr && isoStr === shiftIsoDate(todayStr, -1)) return `${base} · 昨天`;
-  return base;
-}
-
-function shortWeekday(wk = '') {
-  return String(wk || '').replace(/^周/, '') || '日';
-}
-
-function highlightTurnText(fullText, anchorText) {
-  const text = String(fullText || '');
-  const anchor = String(anchorText || '').trim();
-  if (!anchor || anchor.length < 3) return [text];
-  const directIdx = text.indexOf(anchor);
-  if (directIdx >= 0) {
-    return [
-      text.slice(0, directIdx),
-      el('mark', { class: 'sp-rev-quote-mark' }, text.slice(directIdx, directIdx + anchor.length)),
-      text.slice(directIdx + anchor.length),
-    ];
-  }
-  const probe = anchor.slice(0, Math.min(anchor.length, 16));
-  const pIdx = probe.length >= 4 ? text.indexOf(probe) : -1;
-  if (pIdx >= 0) {
-    const end = Math.min(text.length, pIdx + anchor.length);
-    return [
-      text.slice(0, pIdx),
-      el('mark', { class: 'sp-rev-quote-mark' }, text.slice(pIdx, end)),
-      text.slice(end),
-    ];
-  }
-  return [text];
-}
-
-function buildConcentricRingsSvg(rings = {}, scorePct = null) {
-  const specs = [
-    { key: 'focus', r: 62, cls: 'is-focus' },
-    { key: 'sleep', r: 49, cls: 'is-sleep' },
-    { key: 'walk', r: 36, cls: 'is-walk' },
-  ];
-  const svg = svgEl('svg', {
-    class: 'sp-rev-rings-svg',
-    viewBox: '0 0 148 148',
-    role: 'img',
-    'aria-label': scorePct != null ? `当日节律综合达成 ${scorePct}%` : '当日节律环',
-  });
-  for (const sp of specs) {
-    const info = rings?.[sp.key] || {};
-    const c = 2 * Math.PI * sp.r;
-    const pct = info.measured ? Math.max(3, Math.min(100, Number(info.pct) || 0)) : 0;
-    const offset = c * (1 - pct / 100);
-    svg.append(
-      svgEl('circle', { class: 'sp-rev-ring-track', cx: 74, cy: 74, r: sp.r }),
-      info.measured ? svgEl('circle', {
-        class: `sp-rev-ring-arc ${sp.cls}`,
-        cx: 74,
-        cy: 74,
-        r: sp.r,
-        'stroke-dasharray': c.toFixed(1),
-        'stroke-dashoffset': offset.toFixed(1),
-      })  : '',
-    );
-  }
-  // 有一项没测时不写「100% 达成」：只写测到的几项里达标了几项（哪项没测，旁边那一栏写着「未测」）。
-  // 2026-11-15：11-14 睡眠没测却显示 100%
-  const measured = specs.filter((sp) => rings?.[sp.key]?.measured);
-  const missingCount = specs.length - measured.length;
-  const met = measured.filter((sp) => (Number(rings[sp.key].pct) || 0) >= 100).length;
-  let big = '—';
-  let small = '待同步';
-  if (measured.length && missingCount) {
-    big = `${met}/${measured.length}`;
-    small = '达标';
-  } else if (measured.length) {
-    big = scorePct != null ? `${scorePct}%` : `${met}/${measured.length}`;
-    small = '节律达成';
-  }
-  svg.setAttribute('aria-label', `${big} ${small}`);
-  const centerWrap = el('div', { class: 'sp-rev-rings-center' },
-    el('strong', { class: 'num' }, big),
-    el('span', {}, small),
-  );
-  return el('div', { class: 'sp-rev-rings-figure' }, svg, centerWrap);
-}
 
 function normalizeReviewTab(rawTab) {
   const t = String(rawTab || '').trim().toLowerCase();
@@ -229,7 +125,7 @@ export function createReviewView({
   let activeAnchorTurnIdx = null;
   let activeAnchorQuote = '';
   let activeSpeakerPopover = null;
-  // 行内认人 / 改名 / 认声音开着时她想切日/场次：先记着，合上后再开，别冲正在填的名字（ ）
+  // 行内认人 / 改名 / 认声音开着时她想切日/场次：先记着，合上后再开，别冲正在填的名字（ref ref）
   let pendingOpenTarget = null;
   let loadingSeq = 0;
   let disposed = false;
@@ -273,10 +169,24 @@ export function createReviewView({
     class: 'sp-rev-posture',
     'aria-label': '复盘',
   });
+  let sessionsListSeq = 0;
+  let renderedSigs = { daily: '', map: '', rhythm: '', audio: '' };
+  const resetRenderedSigs = () => { renderedSigs = { daily: '', map: '', rhythm: '', audio: '' }; };
+  const draftGuard = createReviewDraftGuard(root, {
+    isHoldingExtra: () => Boolean(activeSpeakerPopover) || renamingTitle || voicesOpen,
+    onIdleFlush: () => {
+      if (disposed) return;
+      if (pendingOpenTarget && !activeSpeakerPopover && !renamingTitle && !voicesOpen) {
+        flushPendingOpenTarget();
+        return;
+      }
+      void refreshCurrentTab({ preserveAnchor: true, background: true });
+    },
+  });
 
   // ---- 顶栏：统一日期控制器 + 无障碍四页签（一日总览 · 足迹轨迹 · 身心节律 · 录音复盘） ----
   const dateHeading = el('h1', { class: 'sp-rev-date-title' }, '正在调取复盘底片…');
-  const cutoffHint = el('span', { class: 'sp-rev-cutoff-note' }, '00:00 – 24:00');
+  const cutoffHint = el('span', { class: 'sp-rev-cutoff-note', hidden: true });
 
   const prevDayBtn = el('button', {
     type: 'button',
@@ -403,8 +313,8 @@ export function createReviewView({
     const active = ALL_TABS.find(([k]) => k === activeTab)?.[1];
     if (active) slideIndicator(revGlider, active, { instant, underline: true, underlineGap: 13 });
   };
-  const onRevResize = () => placeRevGlider({ instant: true });
-  window.addEventListener('resize', onRevResize);
+  const onRevResize = () => placeRevGlider({ instant: true }), revTabRo = typeof ResizeObserver === 'function' ? new ResizeObserver(onRevResize) : null;
+  revTabRo?.observe(tabList); window.addEventListener('resize', onRevResize);
 
   const headerBar = el('header', { class: 'sp-rev-header' },
     el('div', { class: 'sp-rev-date-cluster' },
@@ -422,28 +332,31 @@ export function createReviewView({
 
   // modern-web-guidance (tabs): tabpanel 自身不设 padding/border/margin/background，由内部 inner 承载
   const dailyInner = el('div', { class: 'sp-rev-panel-inner sp-rev-daily-inner' });
+  const dayRead = createReviewDayReadFeedback(dailyInner);
   const dailyPanel = el('div', {
     role: 'tabpanel',
     id: 'sp-rev-panel-daily',
     'aria-labelledby': 'sp-rev-tab-daily',
     tabindex: '0',
-  }, dailyInner);
+  }, dailyInner, dayRead.root);
 
   const mapInner = el('div', { class: 'sp-rev-panel-inner sp-rev-map-inner' });
+  const mapRead = createReviewDayReadFeedback(mapInner);
   const mapPanel = el('div', {
     role: 'tabpanel',
     id: 'sp-rev-panel-map',
     'aria-labelledby': 'sp-rev-tab-map',
     tabindex: '0',
-  }, mapInner);
+  }, mapInner, mapRead.root);
 
   const rhythmInner = el('div', { class: 'sp-rev-panel-inner sp-rev-rhythm-inner' });
+  const rhythmRead = createReviewDayReadFeedback(rhythmInner);
   const rhythmPanel = el('div', {
     role: 'tabpanel',
     id: 'sp-rev-panel-rhythm',
     'aria-labelledby': 'sp-rev-tab-rhythm',
     tabindex: '0',
-  }, rhythmInner);
+  }, rhythmInner, rhythmRead.root);
 
   const audioInner = el('div', { class: 'sp-rev-panel-inner sp-rev-audio-inner' });
   const audioPanel = el('div', {
@@ -495,7 +408,10 @@ export function createReviewView({
     }
     // 身心节律自带多日趋势与多日色带，阶段回顾是跨日长文库，二者隐藏顶部 14 天条避免时间轴重复打架
     ribbonBar.hidden = activeTab === 'rhythm' || activeTab === 'briefs' || !ribbonItems.length;
-    cutoffHint.textContent = dailyData?.cutoff_label || '00:00 – 24:00';
+    const rawCutoff = String(dailyData?.cutoff_label || '').trim();
+    const isDefaultFullDay = !rawCutoff || /^00:00\s*[-–—~]\s*24:00$/.test(rawCutoff);
+    cutoffHint.textContent = isDefaultFullDay ? '' : rawCutoff;
+    cutoffHint.hidden = isDefaultFullDay;
     placeRevGlider();
   }
 
@@ -526,7 +442,7 @@ export function createReviewView({
       : (footprintsData?.date === cur
         ? footprintsData.weekday
         : (rhythmData?.date === cur ? rhythmData.weekday : ''));
-    dateHeading.textContent = formatDateHeading(cur, todayDate, wk);
+    renderDateHeading(dateHeading, cur, todayDate, wk);
     todayBtn.disabled = Boolean(todayDate && cur === todayDate);
     nextDayBtn.disabled = Boolean(todayDate && cur >= todayDate);
     if (cur) datePicker.value = cur;
@@ -792,7 +708,19 @@ export function createReviewView({
       anchors.length ? el('span', { class: 'sp-rev-leg is-beacon' }, `录音 (${anchors.length})`) : null,
     );
 
-    const spectrumSection = el('section', { class: 'sp-rev-spectrum-wrap' },
+    const NON_REAL_TRACKS = new Set(['rest', 'untracked', 'unknown', 'future', 'pending', 'idle']);
+    const hasSpectrumData = Boolean(
+      sleepSpans.length
+      || (kpis?.sleep?.synced && Number(kpis?.sleep?.hours) > 0)
+      || kpis?.mac_screen?.synced
+      || kpis?.phone_screen?.synced
+      || placeSpans.length
+      || anchors.length
+      || (segments && segments.some((s) => s.track && !NON_REAL_TRACKS.has(s.track) && !s.future))
+      || (slots && slots.some((s) => s.track && !NON_REAL_TRACKS.has(s.track))),
+    );
+
+    const spectrumSection = hasSpectrumData ? el('section', { class: 'sp-rev-spectrum-wrap' },
       el('div', { class: 'sp-rev-spec-head' },
         el('span', { class: 'sp-rev-spec-kicker' }, '24h 全景复原'),
         specReadout,
@@ -801,9 +729,9 @@ export function createReviewView({
       axisRow,
       placeRail,
       legendRow,
-    );
+    ) : null;
 
-    // 5 项核心 KPI（诚实空态：睡眠无记录直写「当日无睡眠记录」；手机显示待续传截止时刻）
+    // 只把真正采到数据的指标排成卡片；未同步项收成安静的一行说明，绝不用四个「未同步」大空框占满首屏（2026-11-27）
     const convKpi = kpis?.conversations || {
       session_count: anchors.length,
       display: `${anchors.length} 场`,
@@ -830,16 +758,36 @@ export function createReviewView({
           focusInput: true,
         }) : null],
     ];
-    const kpiStrip = el('div', { class: 'sp-rev-kpi-strip' },
-      ...kpiDefs.map(([lbl, val, sub, unsynced, jumpFn]) => el(jumpFn ? 'button' : 'div', {
-        ...(jumpFn ? { type: 'button', onclick: jumpFn } : {}),
-        class: `sp-rev-kpi${unsynced ? ' is-unsynced' : ''}${jumpFn ? ' is-interactive' : ''}`,
-      },
-        el('span', { class: 'sp-rev-kpi-label' }, lbl),
-        el('strong', { class: 'sp-rev-kpi-val num' }, val),
-        el('span', { class: 'sp-rev-kpi-sub' }, sub),
-      )),
-    );
+    const activeKpis = kpiDefs.filter(([, , , unsynced]) => !unsynced);
+    const unsyncedNames = kpiDefs.filter(([lbl, , , unsynced]) => unsynced && lbl !== '对话与小结' && lbl !== '个人生活支出').map(([lbl]) => lbl.replace('身体与', '').replace(' 深度创作', ''));
+    const addSpendNoteBtn = (kpis?.personal_spend?.recorded === false && onAskNijika)
+      ? el('button', {
+          type: 'button',
+          class: 'sp-rev-quiet-act',
+          onclick: () => onAskNijika({
+            area: '一日复盘',
+            title: `${selectedDate} 的花销`,
+            prompt: `${selectedDate} 我花了：`,
+            focusInput: true,
+          }),
+        }, '+ 补记花销')
+      : null;
+    const kpiStrip = activeKpis.length
+      ? el('div', { class: 'sp-rev-kpi-strip' },
+          ...activeKpis.map(([lbl, val, sub, , jumpFn]) => el(jumpFn ? 'button' : 'div', {
+            ...(jumpFn ? { type: 'button', onclick: jumpFn } : {}),
+            class: `sp-rev-kpi${jumpFn ? ' is-interactive' : ''}`,
+          },
+            el('span', { class: 'sp-rev-kpi-label' }, lbl),
+            el('strong', { class: 'sp-rev-kpi-val num' }, val),
+            el('span', { class: 'sp-rev-kpi-sub' }, sub),
+          )),
+        )
+      : el('div', { class: 'sp-rev-kpi-strip is-compact-note' },
+          el('span', { class: 'sp-rev-unsynced-inline' },
+            unsyncedNames.length ? `${unsyncedNames.join(' · ')} 暂未同步` : '当日暂无设备体征采样'),
+          addSpendNoteBtn,
+        );
 
     // 轻量当日足迹摘要条（替代重复的 204px 缩略双 Canvas 地图，保留 data-fp-expand="1" 一键直达全画幅足迹）
     let footprintSummaryBlock = null;
@@ -868,7 +816,6 @@ export function createReviewView({
       );
     }
 
-    const carryovers = Array.isArray(reconcile?.carryovers) ? reconcile.carryovers : [];
     const txItems = Array.isArray(finance?.items) ? finance.items : [];
 
     const renderCompanionItem = (comp) => {
@@ -1024,67 +971,28 @@ export function createReviewView({
         )
         : el('p', { class: 'sp-rev-quiet-line' }, '这一天没有记录。'));
 
-    // 分离日记正文与原话依据（兼容新版「正文 + ---原话依据---」与历史「原话：… 整理：…」）
-    const splitDiaryBodyAndQuotes = (raw) => {
-      const txt = String(raw || '').trim();
-      if (!txt) return { prose: '', quotes: [] };
-      const marker = '\n\n---原话依据---\n';
-      if (txt.includes(marker)) {
-        const [prose, qPart] = txt.split(marker);
-        const quotes = qPart.split('\n').map((s) => s.trim()).filter(Boolean);
-        return { prose: prose.trim(), quotes };
-      }
-      if (txt.startsWith('原话：\n') && txt.includes('\n\n整理：\n')) {
-        const [qHead, prose] = txt.split('\n\n整理：\n');
-        const quotes = qHead.replace(/^原话：\n/, '').split('\n').map((s) => s.trim()).filter(Boolean);
-        return { prose: prose.trim(), quotes };
-      }
-      return { prose: txt, quotes: [] };
-    };
+    const hasInsight = mentor?.source !== 'deterministic' && Boolean(mentor?.headline || mentor?.body || mentor?.calibration);
+    const diaryInterview = wrapups.find(w => w.payload?.kind === 'diary_interview');
+    const diaryBtn = diaryInterview && onAskNijika ? el('button', {
+      type: 'button',
+      class: 'sp-rev-act-btn',
+      onclick: () => onAskNijika({
+        area: '日记采访',
+        title: diaryInterview.payload.title || `${selectedDate} 日记采访`,
+        prompt: diaryInterview.payload.prompt || `帮我做一下 ${selectedDate} 的日记采访，聊完再帮我整理成一篇日记。`,
+        autoSend: true,
+      }),
+    }, '聊聊写日记') : null;
+    const thatDaySection = buildThatDaySection(dayPage, {
+      date: selectedDate, isToday: Boolean(dailyData.is_today), llmReady: dailyData.llm_ready !== false, onAskNijika,
+      diaryAction: hasInsight ? null : diaryBtn,
+      onDayPageUpdated: (nextDp, nextTecho) => {
+        dayPage = (nextDp && nextDp.page) ? nextDp : (nextTecho ? { ...(dayPage || { frozen: false, date: selectedDate }), page: { ...(dayPage?.page || {}), techo: nextTecho } } : dayPage);
+        renderDailyPanel();
+      },
+    });
 
-    // 定稿的日页
-    const keptWords = Array.isArray(dayPage?.page?.words) ? dayPage.page.words : [];
-    const keptDiary = Array.isArray(dayPage?.page?.journal) ? dayPage.page.journal.filter((j) => j && j.body) : [];
-    const keptSongs = Array.isArray(dayPage?.page?.music?.top) ? dayPage.page.music.top.slice(0, 5) : [];
-    const keptPhotos = Number(dayPage?.page?.photos?.count) || 0;
-    const keptAt = dayPage?.frozen_at ? new Date(dayPage.frozen_at) : null;
-    const keptLabel = keptAt && !Number.isNaN(keptAt.getTime())
-      ? `${keptAt.getMonth() + 1}月${keptAt.getDate()}日留存${Number(dayPage.versions) > 1 ? ` · 第 ${dayPage.version} 版` : ''}`
-      : '已留存';
-    const keptAside = [
-      keptSongs.length ? `在听 ${keptSongs.map((sg) => `《${sg.title}》`).join('')}` : '',
-      keptPhotos ? `拍了 ${keptPhotos} 张` : '',
-    ].filter(Boolean).join(' · ');
-    const keptBlocks = dayPage ? [
-      keptDiary.length ? el('section', { class: 'sp-rev-block', 'data-day-page': 'journal' },
-        el('h2', { class: 'sp-rev-h2' }, '日记'),
-        ...keptDiary.map((j) => {
-          const { prose, quotes } = splitDiaryBodyAndQuotes(j.body);
-          return el('div', { class: 'sp-rev-diary-entry' },
-            prose ? el('p', { class: 'sp-rev-kept-text' }, prose) : null,
-            quotes.length ? el('details', { class: 'sp-rev-noise-fold sp-rev-diary-quotes' },
-              el('summary', {}, `原话依据（${quotes.length} 句）`),
-              el('ul', { class: 'sp-rev-noise-list' }, ...quotes.map((q) => el('li', {}, q))),
-            ) : null,
-          );
-        }),
-      ) : null,
-      (keptWords.length || keptAside) ? el('section', { class: 'sp-rev-block', 'data-day-page': 'words' },
-        keptWords.length ? el('details', { class: 'sp-rev-noise-fold sp-rev-words-fold' },
-          el('summary', {}, `原始对话留痕（${keptWords.length} 条 · ${keptLabel}）`),
-          el('ul', { class: 'sp-rev-line-list' },
-            ...keptWords.map((w) => el('li', { class: 'sp-rev-line-item' },
-              el('span', { class: 'sp-rev-line-sub num' }, w.at || ''),
-              el('span', { class: 'sp-rev-line-main sp-rev-kept-text' }, w.text || ''),
-              w.where ? el('span', { class: 'sp-rev-line-sub' }, w.where) : null,
-            )),
-          ),
-        ) : null,
-        keptAside ? el('p', { class: 'sp-rev-quiet-line' }, keptAside) : null,
-      ) : null,
-    ] : [];
-
-    // 助手核心反差与收口胶囊（首屏置顶，结论先于细账）
+    // 虹夏核心反差与收口胶囊（首屏置顶，结论先于细账）
     const refreshMentorBtn = el('button', {
       type: 'button',
       class: 'sp-rev-ghost-btn',
@@ -1100,7 +1008,8 @@ export function createReviewView({
           dailyData = fresh;
           ingestRibbon(dailyData);
           renderDailyPanel();
-          toast('已重新生成复盘洞察');
+          if (fresh?.mentor_refresh_status === 'failed') toast('模型暂时不可用，当前仍显示基础汇总', 'error');
+          else toast('已重新生成复盘洞察');
         } catch (err) {
           if (!disposed && err?.name !== 'AbortError') toast(err?.message || '刷新失败', 'error');
         } finally {
@@ -1123,48 +1032,40 @@ export function createReviewView({
       }),
     }, spIcon('speak'), el('span', {}, '深聊复盘')) : null;
 
-    const mentorLead = el('section', { class: 'sp-rev-mentor-lead' },
-      el('div', { class: 'sp-rev-mentor-copy' },
-        el('div', { class: 'sp-rev-mentor-head' },
-          el('div', { class: 'sp-rev-mentor-kicker' },
-            el('span', { class: 'sp-rev-nijika-dot', 'aria-hidden': 'true' }),
-            el('span', {}, '复盘洞察'),
-          ),
-          el('div', { class: 'sp-rev-mentor-tools' }, refreshMentorBtn, chatDailyBtn),
+    const mentorCopy = hasInsight ? el('div', { class: 'sp-rev-mentor-copy' },
+      el('div', { class: 'sp-rev-mentor-head' },
+        el('div', { class: 'sp-rev-mentor-kicker' },
+          el('span', { class: 'sp-rev-nijika-dot', 'aria-hidden': 'true' }),
+          el('span', {}, '复盘洞察'),
         ),
-        el('p', { class: 'sp-rev-mentor-headline' }, mentor?.headline || ''),
-        mentor?.body ? el('p', { class: 'sp-rev-mentor-body' }, mentor.body) : null,
-        mentor?.calibration ? el('div', { class: 'sp-rev-calibration' },
-          el('span', { class: 'sp-rev-cal-label' }, '明日校准'),
-          el('p', {}, mentor.calibration),
-        ) : null,
+        el('div', { class: 'sp-rev-mentor-tools' }, refreshMentorBtn, chatDailyBtn),
       ),
-      wrapups.length ? el('div', { class: 'sp-rev-wrapups' },
-        el('span', { class: 'sp-rev-wrapups-title' }, '顺手做完'),
-        ...wrapups.map((w) => {
-          const isInterview = w.payload?.kind === 'diary_interview';
-          const actBtn = isInterview
-            ? (onAskNijika ? el('button', {
-              type: 'button',
-              class: 'sp-rev-act-btn',
-              onclick: () => onAskNijika({
-                area: '日记采访',
-                title: w.payload.title || `${selectedDate} 日记采访`,
-                prompt: w.payload.prompt || `帮我做一下 ${selectedDate} 的日记采访，聊完再帮我整理成一篇日记。`,
-                autoSend: true,
-              }),
-            }, '聊聊写日记') : null)
-            : renderActionToggleButton(w.payload, w.applied, { label: '记下', doneLabel: '已记下 · 撤销' });
-          return el('div', { class: 'sp-rev-wrapup-row' },
-            el('div', { class: 'sp-rev-wrapup-copy' },
-              el('strong', {}, w.label),
-              w.sub ? el('span', {}, w.sub) : null,
-            ),
-            actBtn,
-          );
-        }),
+      el('p', { class: 'sp-rev-mentor-headline' }, mentor?.headline || ''),
+      mentor?.body ? el('p', { class: 'sp-rev-mentor-body' }, mentor.body) : null,
+      mentor?.calibration ? el('div', { class: 'sp-rev-calibration' },
+        el('span', { class: 'sp-rev-cal-label' }, '明日校准'),
+        el('p', {}, mentor.calibration),
       ) : null,
-    );
+    ) : null;
+    const remainingWrapups = !hasInsight && (thatDaySection || !diaryBtn)
+      ? wrapups.filter(w => w !== diaryInterview) : wrapups;
+    const wrapupPanel = remainingWrapups.length ? el('div', { class: `sp-rev-wrapups${hasInsight ? '' : ' is-standalone'}` },
+      hasInsight ? el('span', { class: 'sp-rev-wrapups-title' }, '顺手做完') : null,
+      ...remainingWrapups.map((w) => {
+        const isInterview = w === diaryInterview;
+        const actBtn = isInterview
+          ? diaryBtn
+          : renderActionToggleButton(w.payload, w.applied, { label: '记下', doneLabel: '已记下 · 撤销' });
+        if (isInterview && !hasInsight) return actBtn;
+        return el('div', { class: 'sp-rev-wrapup-row' },
+          el('div', { class: 'sp-rev-wrapup-copy' },
+            el('strong', {}, w.label),
+            w.sub ? el('span', {}, w.sub) : null,
+          ),
+          actBtn,
+        );
+      }),
+    ) : null;
 
     const factsMain = el('div', { class: 'sp-rev-daily-facts' },
       el('section', { class: 'sp-rev-block' },
@@ -1177,43 +1078,32 @@ export function createReviewView({
     );
 
     const factsAside = el('aside', { class: 'sp-rev-daily-aside' },
-      carryovers.length ? el('section', { class: 'sp-rev-block' },
-        el('h2', { class: 'sp-rev-h2' }, `待兑现挂账 (${carryovers.length})`),
-        el('ul', { class: 'sp-rev-line-list' },
-          ...carryovers.slice(0, 6).map((co) => el('li', { class: 'sp-rev-line-item' },
-            el('span', { class: `sp-rev-tag ${co.overdue_days >= 2 ? 'is-danger' : 'is-warn'} num` },
-              co.overdue_days > 0 ? `顺延 ${co.overdue_days} 天` : '今日到期'),
-            el('span', { class: 'sp-rev-line-main' }, co.title),
-            co.person_name ? el('span', { class: 'sp-rev-line-sub' }, co.person_name) : null,
-          )),
-        ),
-      ) : null,
-
       el('section', { class: 'sp-rev-block' },
         el('div', { class: 'sp-rev-block-head' },
           el('h2', { class: 'sp-rev-h2' }, '个人花销明细'),
           finance?.income_text ? el('span', { class: 'sp-rev-income-pill num' }, `个人入账 ${finance.income_text}`) : null,
         ),
         txItems.length
-          ? el('ul', { class: 'sp-rev-line-list' },
-            ...txItems.slice(0, 8).map((tx) => el('li', { class: 'sp-rev-line-item' },
-              el('span', { class: 'sp-rev-line-sub' }, tx.category),
-              el('span', { class: 'sp-rev-line-main' }, tx.title, tx.note ? el('em', { class: 'sp-rev-tx-note' }, ` · ${tx.note}`) : null),
-              el('strong', { class: `sp-rev-tx-amt num ${tx.direction === '收入' ? 'is-in' : ''}` }, tx.amount_text),
-            )),
-          )
+          ? el('div', {},
+            el('ul', { class: 'sp-rev-line-list' },
+              ...txItems.slice(0, 8).map((tx) => el('li', { class: 'sp-rev-line-item' },
+                el('span', { class: 'sp-rev-line-sub' }, tx.category),
+                el('span', { class: 'sp-rev-line-main' }, tx.title, tx.note ? el('em', { class: 'sp-rev-tx-note' }, ` · ${tx.note}`) : null),
+                el('strong', { class: `sp-rev-tx-amt num ${tx.direction === '收入' ? 'is-in' : ''}` }, tx.amount_text),
+              ))),
+            txItems.length > 8 ? el('p', { class: 'sp-rev-quiet-line num' }, `共 ${txItems.length} 笔，仅展示前 8 笔`) : null)
           : el('p', { class: 'sp-rev-quiet-line' }, '当日无个人支出记录。'),
       ),
-
-      ...keptBlocks,
     );
 
-    dailyInner.replaceChildren(
-      mentorLead,
+    syncReviewPanel(dailyInner, [
+      thatDaySection,
+      mentorCopy ? el('section', { class: 'sp-rev-mentor-lead' }, mentorCopy, wrapupPanel) : wrapupPanel,
       kpiStrip,
       spectrumSection,
       el('div', { class: 'sp-rev-daily-grid' }, factsMain, factsAside),
-    );
+    ], { contextKey: `daily:${selectedDate || ''}` });
+    renderedSigs.daily = computePanelSig({ dailyData, dayPage });
   }
 
   // =========================================================================
@@ -1226,7 +1116,7 @@ export function createReviewView({
       btn.classList.toggle('is-active', isHit);
       btn.setAttribute('aria-current', isHit ? 'step' : 'false');
       if (isHit && !panMap) {
-        btn.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        btn.scrollIntoView({ behavior: reduceMotion() ? 'auto' : 'smooth', block: 'nearest' });
       }
     });
     if (panMap && activeMapCtrl && selectedStopIndex != null) {
@@ -1315,52 +1205,54 @@ export function createReviewView({
       });
     }
 
+    const savedAnchors = Array.isArray(footprintsData.place_anchors) ? footprintsData.place_anchors : [];
+    const anchorById = new Map(savedAnchors.map((a) => [a.id, a]));
+    const reloadAfterAnchor = async () => { footprintsData = null; dailyData = null; await loadFootprintsData(); };
+
     const itineraryNode = itinerary.length
       ? el('ol', { class: 'sp-rev-fp-itinerary', role: 'list', 'aria-label': '当日停留与移动顺序明细' },
         ...itinerary.map((item) => {
           if (item.kind === 'move') {
             return el('li', { class: `sp-rev-fp-move-li is-${item.mode || 'walking'}` },
               el('span', { class: 'sp-rev-fp-move-line', 'aria-hidden': 'true' }),
-              el('span', { class: 'sp-rev-fp-move-text num' },
-                `${item.mode_label || '移动'} ${item.distance_display} · ${item.duration_minutes}m`,
-              ),
-            );
+              el('span', { class: 'sp-rev-fp-move-text num' }, `${item.mode_label || '移动'} ${item.distance_display} · ${item.duration_minutes}m`));
           }
           const isSelStop = selectedStopIndex != null && Number(selectedStopIndex) === Number(item.index);
           const stopSessions = Array.isArray(item.sessions) ? item.sessions : [];
+          const pinnedAnchor = item.anchor_id ? anchorById.get(item.anchor_id) : null;
           return el('li', { class: 'sp-rev-fp-stop-li', 'data-stop-li': String(item.index) },
-            el('button', {
-              type: 'button',
-              class: `sp-rev-fp-stop-btn${isSelStop ? ' is-active' : ''}`,
-              'data-fp-stop': String(item.index),
-              'aria-current': isSelStop ? 'step' : 'false',
-              onclick: () => highlightItineraryStop(item.index, { panMap: true }),
-            },
-              el('span', { class: 'sp-rev-fp-pin-num num' }, String(item.index)),
-              el('div', { class: 'sp-rev-fp-stop-body' },
-                el('div', { class: 'sp-rev-fp-stop-top' },
-                  el('strong', { class: 'sp-rev-fp-stop-name' }, item.name),
-                  item.area ? el('span', { class: 'sp-rev-fp-area' }, item.area) : null,
-                  item.duration_display ? el('span', { class: 'sp-rev-fp-dur num' }, item.duration_display) : null,
-                ),
-                el('div', { class: 'sp-rev-fp-stop-sub num' },
-                  el('span', {}, `${item.start_time}${item.end_time ? `–${item.end_time}` : ''}`),
-                  item.event ? el('span', { class: 'sp-rev-fp-event' }, item.event) : null,
-                  item.photo_count > 0 ? el('span', { class: 'sp-rev-fp-meta-tag' }, `照片 ${item.photo_count}`) : null,
-                ),
-              ),
-            ),
+            el('div', { class: 'sp-rev-fp-stop-row' },
+              el('button', {
+                type: 'button',
+                class: `sp-rev-fp-stop-btn${isSelStop ? ' is-active' : ''}`,
+                'data-fp-stop': String(item.index),
+                'aria-current': isSelStop ? 'step' : 'false',
+                onclick: () => highlightItineraryStop(item.index, { panMap: true }),
+              },
+                el('span', { class: 'sp-rev-fp-pin-num num' }, String(item.index)),
+                el('div', { class: 'sp-rev-fp-stop-body' },
+                  el('div', { class: 'sp-rev-fp-stop-top' },
+                    el('strong', { class: 'sp-rev-fp-stop-name' }, item.name),
+                    item.area ? el('span', { class: 'sp-rev-fp-area' }, item.area) : null,
+                    item.duration_display ? el('span', { class: 'sp-rev-fp-dur num' }, item.duration_display) : null),
+                  el('div', { class: 'sp-rev-fp-stop-sub num' },
+                    el('span', {}, `${item.start_time}${item.end_time ? `–${item.end_time}` : ''}`),
+                    item.event ? el('span', { class: 'sp-rev-fp-event' }, item.event) : null,
+                    item.photo_count > 0 ? el('span', { class: 'sp-rev-fp-meta-tag' }, `照片 ${item.photo_count}`) : null))),
+              el('button', {
+                type: 'button',
+                class: `sp-rev-fp-pin-btn${pinnedAnchor ? ' is-pinned' : ''}`,
+                'data-fp-pin-stop': String(item.index),
+                onclick: () => openPlaceAnchorDialog({ stop: item, anchor: pinnedAnchor, onChanged: reloadAfterAnchor }),
+              }, pinnedAnchor ? '调整' : '固定')),
             stopSessions.length ? el('div', { class: 'sp-rev-fp-stop-sessions' },
               ...stopSessions.map((ss) => el('button', {
                 type: 'button',
                 class: 'sp-rev-fp-sess-chip',
                 'data-fp-session-id': String(ss.id),
                 onclick: () => openAudioSession(ss.id),
-              }, `🎙 ${ss.start_time} ${ss.title}`)),
-            ) : null,
-          );
-        }),
-      )
+              }, `🎙 ${ss.start_time} ${ss.title}`))) : null);
+        }))
       : (sel.has_gps
         ? el('p', { class: 'sp-rev-quiet-line' }, `这天一直在移动，没有停留超过 12 分钟的地方。`)
         : el('p', { class: 'sp-rev-quiet-line' }, '当日暂无带坐标的停留点明细。'));
@@ -1415,6 +1307,7 @@ export function createReviewView({
         itineraryNode,
       ),
       overlayListBlock,
+      renderSavedPlaceAnchorsBlock(savedAnchors, (anc) => openPlaceAnchorDialog({ anchor: anc, onChanged: reloadAfterAnchor })),
       unlocatedBlock,
     );
 
@@ -1462,7 +1355,7 @@ export function createReviewView({
       if (rhythmMetric === 'steps') return row.steps;
       if (rhythmMetric === 'sleep') return row.sleep_hours;
       if (rhythmMetric === 'heart') return row.resting_hr;
-      if (rhythmMetric === 'audio') return row.headphone_db ?? row.env_db;
+      if (rhythmMetric === 'audio') return row.headphone_db != null && row.env_db != null ? Math.max(row.headphone_db, row.env_db) : (row.headphone_db ?? row.env_db);
       return null;
     };
 
@@ -1617,7 +1510,17 @@ export function createReviewView({
             rx: 3,
           }));
         }
-      } else if ((rhythmMetric === 'steps' || rhythmMetric === 'sleep' || rhythmMetric === 'audio') && v != null) {
+      } else if (rhythmMetric === 'audio' && (row.headphone_db != null || row.env_db != null)) {
+        const halfW = Math.max(4, barW * 0.46);
+        if (row.headphone_db != null) {
+          const yy = yOf(row.headphone_db);
+          svg.append(svgEl('rect', { class: `sp-rev-bar-metric is-audio${isSel ? ' is-selected' : ''}`, x: (cx - halfW - 1).toFixed(1), y: yy.toFixed(1), width: halfW.toFixed(1), height: Math.max(3, padT + plotH - yy).toFixed(1), rx: 2 }));
+        }
+        if (row.env_db != null) {
+          const yy = yOf(row.env_db);
+          svg.append(svgEl('rect', { class: `sp-rev-bar-phone${isSel ? ' is-selected' : ''}`, x: (cx + 1).toFixed(1), y: yy.toFixed(1), width: halfW.toFixed(1), height: Math.max(3, padT + plotH - yy).toFixed(1), rx: 2 }));
+        }
+      } else if ((rhythmMetric === 'steps' || rhythmMetric === 'sleep') && v != null) {
         const yy = yOf(v);
         const hBar = Math.max(3, padT + plotH - yy);
         svg.append(svgEl('rect', {
@@ -1667,21 +1570,17 @@ export function createReviewView({
 
     if (rhythmMetric === 'heart') {
       for (const seg of lineSegments) {
-        if (seg.length >= 2) {
-          svg.append(svgEl('polyline', {
-            class: 'sp-rev-heart-line',
-            fill: 'none',
-            points: seg.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' '),
-          }));
-        }
-        for (const [x, y, , isSel] of seg) {
-          svg.append(svgEl('circle', {
-            class: `sp-rev-heart-dot${isSel ? ' is-selected' : ''}`,
-            cx: x.toFixed(1),
-            cy: y.toFixed(1),
-            r: isSel ? 5 : 3.2,
-          }));
-        }
+        if (seg.length >= 2) svg.append(svgEl('polyline', { class: 'sp-rev-heart-line', fill: 'none', points: seg.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ') }));
+        for (const [x, y, , isSel] of seg) svg.append(svgEl('circle', { class: `sp-rev-heart-dot${isSel ? ' is-selected' : ''}`, cx: x.toFixed(1), cy: y.toFixed(1), r: isSel ? 5 : 3.2 }));
+      }
+      const hrvVals = series.map((r) => r.hrv_ms).filter((x) => x != null && Number.isFinite(x));
+      if (hrvVals.length) {
+        const hMin = Math.max(10, Math.min(...hrvVals) - 8);
+        const hMax = Math.max(hMin + 20, Math.max(...hrvVals) + 8);
+        const yHrv = (hv) => padT + plotH - ((hv - hMin) / Math.max(1e-6, hMax - hMin)) * plotH;
+        const hPts = series.map((r, idx) => (r.hrv_ms != null ? [padL + stepX * (idx + 0.5), yHrv(r.hrv_ms), r.date === selectedDate] : null)).filter(Boolean);
+        if (hPts.length >= 2) svg.append(svgEl('polyline', { class: 'sp-rev-ma-line', fill: 'none', 'stroke-dasharray': '4 3', points: hPts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ') }));
+        for (const [x, y, isSel] of hPts) svg.append(svgEl('circle', { class: `sp-rev-heart-dot is-hrv${isSel ? ' is-selected' : ''}`, cx: x.toFixed(1), cy: y.toFixed(1), r: isSel ? 4.2 : 2.6, opacity: '0.8' }));
       }
     }
 
@@ -1818,6 +1717,22 @@ export function createReviewView({
     );
   }
 
+  function sleepAccountLine(rings) {
+    const b = rings?.sleep?.breakdown;
+    if (!b) return null;
+    const night = b.night_hours == null ? null : Number(b.night_hours);
+    const nap = Number(b.nap_hours) || 0;
+    const bed = Number(b.in_bed_hours) || 0;
+    const bits = [];
+    if (night != null) bits.push(`夜间 ${night.toFixed(1)}h`);
+    if (nap > 0) bits.push(`午睡 ${nap.toFixed(1)}h`);
+    if (bed > 0) bits.push(`卧床 ${bed.toFixed(1)}h`);
+    const columns = [night != null, nap > 0, bed > 0].filter(Boolean).length;
+    if (columns < 2 && b.completeness !== 'in_bed_only') return null;
+    if (!bits.length) return null;
+    return el('p', { class: 'sp-rev-rhythm-note' }, bits.join(' · '));
+  }
+
   function renderRhythmPanel() {
     if (!rhythmData) {
       rhythmInner.replaceChildren(el('p', { class: 'sp-rev-empty-hint' }, '正在调取身心节律与历史趋势…'));
@@ -1845,6 +1760,7 @@ export function createReviewView({
           }),
         ),
       ),
+      sleepAccountLine(rings),
       // 有数据时这句只是把旁边的数字再念一遍，不放；一项都没测到时才说明
       ['focus', 'sleep', 'walk'].some((rk) => rings[rk]?.measured) ? null : el('p', { class: 'sp-rev-rhythm-note' }, sel.nijika_note || ''),
       vitals.length
@@ -1931,7 +1847,8 @@ export function createReviewView({
         : el('p', { class: 'sp-rev-quiet-line' }, '当前时间窗口暂无 Apple Health 体征数据同步。'),
     );
 
-    rhythmInner.replaceChildren(upperGrid, trendSection, matrixSection);
+    syncReviewPanel(rhythmInner, [upperGrid, trendSection, matrixSection]);
+    renderedSigs.rhythm = computePanelSig({ rhythmData, rhythmMetric });
   }
 
   // =========================================================================
@@ -1961,7 +1878,7 @@ export function createReviewView({
           : (isHit && activeAnchorQuote ? node._rawUtter : (node._shownUtter ?? node._rawUtter));
         textHost.replaceChildren(...(isHit ? highlightTurnText(base, activeAnchorQuote) : [base]));
       }
-      if (isHit && !scrolled) { scrolled = true; node.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
+      if (isHit && !scrolled) { scrolled = true; node.scrollIntoView({ behavior: reduceMotion() ? 'auto' : 'smooth', block: 'center' }); }
     });
   }
 
@@ -2207,7 +2124,7 @@ export function createReviewView({
     } else {
       renderAudioPanel();
     }
-    // 合上认声音：放开她寄存的切日/场次（）
+    // 合上认声音：放开她寄存的切日/场次（ref）
     flushPendingOpenTarget();
   }
 
@@ -2263,7 +2180,7 @@ export function createReviewView({
       answerVoice(v, hit ? { as: 'person', person_id: hit.id } : { as: 'person', new_person_name: typed }, `记下了，${v.code} 是${typed}`);
     };
     nameInput.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Enter') {
+      if (ev.key === 'Enter' && !ev.isComposing && ev.keyCode !== 229) {
         ev.preventDefault();
         sayPerson();
       }
@@ -2373,37 +2290,20 @@ export function createReviewView({
   }
 
   function renderAudioTrendsDrawer() {
-    if (!audioTrendsOpen) return null;
-    if (audioTrendsLoading) {
-      return el('section', { class: 'sp-rev-trends-drawer' },
-        el('p', { class: 'sp-rev-quiet-line' }, '正在整理近 30 天跨场趋势…'));
-    }
-    const gaps = Array.isArray(audioTrendsData?.recurring_gaps) ? audioTrendsData.recurring_gaps : [];
-    const recents = Array.isArray(audioTrendsData?.recent_sessions) ? audioTrendsData.recent_sessions : [];
-    const summary = audioTrendsData?.summary || {};
-    return el('section', { class: 'sp-rev-trends-drawer', 'aria-label': '近 30 天跨场趋势' },
-      el('div', { class: 'sp-rev-block-head' },
-        el('h3', { class: 'sp-rev-h3' }, `近 ${audioTrendsData?.days || 30} 天跨场趋势`),
-        el('span', { class: 'sp-rev-sub-meta num' }, `已剖析 ${summary.sessions_analyzed || 0} 场 · 沉淀 ${summary.total_items || 0} 条`),
-      ),
-      gaps.length
-        ? el('ul', { class: 'sp-rev-line-list' },
-          ...gaps.slice(0, 6).map((g) => el('li', { class: 'sp-rev-line-item' },
-            el('span', { class: 'sp-rev-tag is-warn num' }, `${g.count} 次`),
-            el('span', { class: 'sp-rev-line-main' }, g.topic || g.item_kind,
-              Array.isArray(g.samples) && g.samples[0] ? el('em', { class: 'sp-rev-tx-note' }, ` · ${g.samples[0]}`) : null),
-            g.last_date ? el('span', { class: 'sp-rev-line-sub num' }, g.last_date) : null,
-          )))
-        : el('p', { class: 'sp-rev-quiet-line' }, '近 30 天暂无重复出现的短板记录。'),
-      recents.length
-        ? el('div', { class: 'sp-rev-trends-sessions' },
-          ...recents.slice(0, 5).map((rs) => el('button', {
-            type: 'button',
-            class: 'sp-rev-chip-btn',
-            onclick: () => openTarget({ date: rs.on_date, tab: 'audio', sessionId: rs.session_id }),
-          }, `${rs.on_date} · ${rs.title || '对话'} (${rs.item_count})`)))
-        : null,
-    );
+    return renderAudioTrendsDrawerView({
+      el,
+      open: audioTrendsOpen,
+      loading: audioTrendsLoading,
+      data: audioTrendsData,
+      onOpenSession: ({ date, sessionId }) => openTarget({ date, tab: 'audio', sessionId }),
+    });
+  }
+
+  function getTalkContext() {
+    const shown = activeTab === 'audio' && audioInner.querySelector('[data-review-session]')?.dataset;
+    const sessionTag = shown?.reviewDate === selectedDate ? shown.reviewSession : '';
+    const tag = [selectedDate, activeTab, sessionTag ? `录音#${sessionTag}` : ''].filter(Boolean).join(' · ');
+    return { area: '复盘', title: tag ? `复盘 · ${tag}` : '复盘', scope: { area: 'review', object: tag } };
   }
 
   function renderAudioPanel() {
@@ -2461,14 +2361,15 @@ export function createReviewView({
     );
 
     if (voicesOpen) {
-      audioInner.replaceChildren(sessionPills, renderVoicePanel());
+      renderedSigs.audio = '';
+      syncReviewPanel(audioInner, [sessionPills, renderVoicePanel()], { contextKey: `voices:${selectedDate || ''}` });
       return;
     }
 
     const trendsDrawer = renderAudioTrendsDrawer();
 
     if (!activeSessions.length && !sessionDetail) {
-      audioInner.replaceChildren(
+      syncReviewPanel(audioInner, [
         sessionPills,
         ...(pipelineStrip ? [pipelineStrip] : []),
         ...(trendsDrawer ? [trendsDrawer] : []),
@@ -2479,17 +2380,17 @@ export function createReviewView({
               ? `仅检测到 ${noiseSessions.length} 段零碎的环境声，点上方折叠条可预览或捞回。`
               : '手表或手机的录音传上来后，会自动分成一场一场。'),
         ),
-      );
+      ], { contextKey: `empty:${selectedDate || ''}` });
       return;
     }
 
     if (!sessionDetail) {
-      audioInner.replaceChildren(
+      syncReviewPanel(audioInner, [
         sessionPills,
         ...(pipelineStrip ? [pipelineStrip] : []),
         ...(trendsDrawer ? [trendsDrawer] : []),
         el('p', { class: 'sp-rev-empty-hint' }, '正在打开…'),
-      );
+      ], { contextKey: `loading:${selectedDate || ''}:${selectedSessionId || ''}` });
       return;
     }
 
@@ -2571,7 +2472,8 @@ export function createReviewView({
         }
         if (out?.session) sessionDetail = out.session;
         peopleList = out?.people || peopleList;
-        transcriptFilter = 'usable';
+        // 尊重用户手动选中的「全部原话」视角，后台整理完成后不强行切回「整理后」
+        if (transcriptFilter !== 'all') transcriptFilter = 'usable';
         cleanNoteOpen = false;
         await refreshSessionsListOnly();
         if (disposed || Number(selectedSessionId) !== Number(targetSid)) return;
@@ -2597,10 +2499,8 @@ export function createReviewView({
       type: 'button',
       class: 'sp-rev-ghost-btn',
       onclick: () => onAskNijika({
-        area: '录音复盘',
-        title: s.title,
+        ...getTalkContext(), area: '录音复盘', title: s.title, focusInput: true,
         prompt: `关于「${s.title}」（${s.start_time}–${s.end_time}）这场对话，帮我推演下一步怎么跟进最稳妥？`,
-        focusInput: true,
       }),
     }, spIcon('speak'), el('span', {}, '聊聊这场')) : null;
 
@@ -2639,8 +2539,8 @@ export function createReviewView({
           placeholder: '输入新标题，留空恢复自动标题',
           oninput: (ev) => { renameDraft = ev.target.value; },
           onkeydown: (ev) => {
-            if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); commitRename(renameDraft); }
-            if (ev.key === 'Escape') { renamingTitle = false; renderAudioPanel(); flushPendingOpenTarget(); }
+            if (ev.key === 'Enter' && !ev.isComposing && ev.keyCode !== 229) { ev.preventDefault(); commitRename(renameDraft); }
+            if (ev.key === 'Escape') { if (isFullscreenEscape(ev)) ev.preventDefault(); renamingTitle = false; renderAudioPanel(); flushPendingOpenTarget(); }
           },
         }),
         el('button', { type: 'button', class: 'sp-rev-act-btn is-compact', onclick: () => commitRename(renameDraft) }, '保存'),
@@ -2654,6 +2554,8 @@ export function createReviewView({
         }, s.title),
       );
 
+    titleEl.dataset.reviewSession = String(s.id);
+    titleEl.dataset.reviewDate = s.on_date || selectedDate;
     const leftBodyNodes = renderAudioAnalysisBody({
       el,
       toast,
@@ -2755,6 +2657,14 @@ export function createReviewView({
           class: `sp-rev-clean-chip${transcriptFilter === 'all' ? ' is-active' : ''}`,
           onclick: () => switchTranscriptFilter('all'),
         }, '全部原话') : null,
+        (isNoise && activeSessions.length > 0) || (cleanReady && transcriptFilter === 'all') ? el('button', {
+          type: 'button',
+          class: 'sp-rev-clean-chip',
+          onclick: () => {
+            if (cleanReady && transcriptFilter !== 'usable') switchTranscriptFilter('usable');
+            if (isNoise && activeSessions[0]) void selectSession(activeSessions[0].id, activeSessions[0].session_key);
+          },
+        }, '回到默认') : null,
       ),
       el('div', { class: 'sp-rev-clean-toggles' },
         noteToggleBtn,
@@ -2953,19 +2863,23 @@ export function createReviewView({
       ),
     );
 
-    audioInner.replaceChildren(
+    syncReviewPanel(audioInner, [
       sessionPills,
       ...(pipelineStrip ? [pipelineStrip] : []),
       ...(trendsDrawer ? [trendsDrawer] : []),
       el('div', { class: 'sp-rev-audio-split' }, leftPane, rightPane),
-    );
+    ], { contextKey: `sess:${selectedSessionId || s.id || ''}` });
+    renderedSigs.audio = computePanelSig({ sessionsPack, selectedSessionId, sessionDetail, transcriptFilter, cleanNoteOpen, splitMergeOpen, audioTrendsOpen, activeSpeakerPopover });
   }
 
   // ---- 数据加载编排 ----
   async function refreshSessionsListOnly() {
     if (disposed) return;
-    sessionsPack = await fetchReviewSessions({ date: selectedDate });
-    if (disposed) return;
+    const reqDate = selectedDate;
+    const seq = ++sessionsListSeq;
+    const pack = await fetchReviewSessions({ date: reqDate });
+    if (disposed || seq !== sessionsListSeq || selectedDate !== reqDate) return;
+    sessionsPack = pack;
     peopleList = sessionsPack?.people || peopleList;
     ingestRibbon(sessionsPack);
     syncHeaderChrome();
@@ -2980,7 +2894,7 @@ export function createReviewView({
       if (voicesDirty) {            // 刚认过声音：场次的标题和名字都可能变了，整页重新取
         voicesDirty = false;
         loadAudioData(sessionId);
-        // 放弃认声音：放开她寄存的切日/场次（）
+        // 放弃认声音：放开她寄存的切日/场次（ref）
         flushPendingOpenTarget();
         return;
       }
@@ -2995,20 +2909,21 @@ export function createReviewView({
     renameDraft = '';
     const heldCalibrate = Boolean(activeSpeakerPopover);
     activeSpeakerPopover = null;
+    const reqDate = selectedDate;
     const seq = ++loadingSeq;
     const signal = nextFetchSignal();
     try {
       const detailOut = await fetchReviewSessionDetail(selectedSessionId, {
-        date: selectedDate,
+        date: reqDate,
         sessionKey,
         signal,
       });
-      if (disposed || seq !== loadingSeq) return;
+      if (disposed || seq !== loadingSeq || (reqDate && selectedDate && selectedDate !== reqDate)) return;
       sessionDetail = detailOut.session;
       peopleList = detailOut.people || peopleList;
       renderAudioPanel();
       emitPresence();
-      // 用户自己换场次等于放弃校准 / 认声音：放开她寄存的切日/场次（ ）
+      // 用户自己换场次等于放弃校准 / 认声音：放开她寄存的切日/场次（ref ref）
       if (heldCalibrate || heldVoices) flushPendingOpenTarget();
     } catch (err) {
       if (disposed || err?.name === 'AbortError' || seq !== loadingSeq) return;
@@ -3017,75 +2932,114 @@ export function createReviewView({
     }
   }
 
-  async function loadDailyData() {
+  async function loadDailyData({ background = false } = {}) {
+    const reqDate = selectedDate;
     const seq = ++loadingSeq;
     const signal = nextFetchSignal();
+    if (dayRead.prepare(reqDate, dailyData?.date, destroyMiniMap)) { dailyData = null; dayPage = null; }
     try {
-      const [dOut, pOut] = await Promise.all([
-        fetchDailyReview({ date: selectedDate, signal }),
-        fetchDayPage({ date: selectedDate, signal }).catch(() => null),
-      ]);
-      if (disposed || seq !== loadingSeq) return;
+      const [dOut, pOut] = await readReviewDay(
+        fetchDailyReview({ date: reqDate, signal }), fetchDayPage({ date: reqDate, signal }),
+      );
+      if (disposed || seq !== loadingSeq || (reqDate && selectedDate && selectedDate !== reqDate)) return;
+      if (reqDate && dOut.date && reqDate !== dOut.date) throw new Error('返回的日期不匹配，请重试。');
+      dayRead.clear();
       dailyData = dOut;
-      dayPage = pOut && pOut.frozen && pOut.page && pOut.date === (dOut.date || selectedDate) ? pOut : null;
+      dayPage = pOut && pOut.page && (!pOut.date || pOut.date === (dOut.date || selectedDate)) ? pOut : null;
       selectedDate = dOut.date || selectedDate;
       todayDate = dOut.today || todayDate;
       ingestRibbon(dOut);
       syncHeaderChrome();
+      if (background && holdingReviewDraft()) {
+        draftGuard.deferRefresh();
+        return;
+      }
+      const nextSig = computePanelSig({ dailyData, dayPage });
+      if (background && nextSig && nextSig === renderedSigs.daily && dailyInner.firstElementChild) {
+        emitPresence();
+        return;
+      }
       renderDailyPanel();
       emitPresence();
     } catch (err) {
       if (disposed || err?.name === 'AbortError' || seq !== loadingSeq) return;
+      if (dayRead.retain({ background, requested: reqDate, displayed: dailyData?.date, error: err, onRetry: () => void loadDailyData({ background: true }) })) return;
+      dayRead.clear();
+      dailyData = null; dayPage = null; renderedSigs.daily = '';
+      if (err?.status === 401 || err?.status === 403) { ingestRibbon(null); syncHeaderChrome(); }
       destroyMiniMap();
-      dailyInner.replaceChildren(el('p', { class: 'sp-rev-empty-hint' }, `读取失败：${err?.message || '请稍后重试'}`));
+      if (dateHeading.textContent === '正在调取复盘底片…') dateHeading.textContent = selectedDate || '复盘';
+      dailyInner.replaceChildren(el('div', { class: 'sp-inline-error', role: 'alert' },
+        el('p', { class: 'sp-rev-empty-hint' }, `读取失败：${err?.message || '请稍后重试'}`),
+        el('button', { type: 'button', class: 'sp-inline-retry-btn', onclick: () => { void loadDailyData(); } }, '重试')));
     }
   }
 
-  async function loadFootprintsData() {
+  const loadFootprintsData = (opts) => loadDatedPanel('map', opts);
+  const loadRhythmData = (opts) => loadDatedPanel('rhythm', opts);
+
+  // 两个分项和总览共用同一日期边界：跨日先撤掉旧面板，同日只有暂时失败才保留。
+  async function loadDatedPanel(key, { background = false } = {}) {
+    const map = key === 'map';
+    const inner = map ? mapInner : rhythmInner;
+    const read = map ? mapRead : rhythmRead;
+    const previous = map ? footprintsData : rhythmData;
+    const fetchPanel = map ? fetchReviewFootprints : fetchReviewRhythm;
+    const reqDate = selectedDate;
     const seq = ++loadingSeq;
     const signal = nextFetchSignal();
+    const invalidate = () => {
+      if (map) footprintsData = null;
+      else rhythmData = null;
+      renderedSigs[key] = '';
+    };
+    if (read.prepare(reqDate, previous?.date, map ? destroyFullMap : () => {})) invalidate();
     try {
-      const fpOut = await fetchReviewFootprints({ date: selectedDate, days: footprintsDays, signal });
-      if (disposed || seq !== loadingSeq) return;
-      footprintsData = fpOut;
-      selectedDate = fpOut.date || selectedDate;
-      todayDate = fpOut.today || todayDate;
-      ingestRibbon(fpOut);
+      const out = await fetchPanel({ date: reqDate, days: map ? footprintsDays : rhythmDays, signal });
+      if (disposed || seq !== loadingSeq || (reqDate && selectedDate && selectedDate !== reqDate)) return;
+      if (reqDate && out.date !== reqDate) throw new Error('返回的日期不匹配，请重试。');
+      read.clear();
+      if (map) footprintsData = out;
+      else rhythmData = out;
+      selectedDate = out.date || selectedDate;
+      todayDate = out.today || todayDate;
+      ingestRibbon(out);
       syncHeaderChrome();
-      renderFootprintsPanel();
+      if (background && holdingReviewDraft()) {
+        draftGuard.deferRefresh();
+        return;
+      }
+      const nextSig = computePanelSig(map ? { footprintsData, footprintsDays } : { rhythmData, rhythmMetric });
+      if (!background || !nextSig || nextSig !== renderedSigs[key] || !inner.firstElementChild) {
+        if (map) renderFootprintsPanel();
+        else renderRhythmPanel();
+        renderedSigs[key] = nextSig;
+      }
       emitPresence();
     } catch (err) {
       if (disposed || err?.name === 'AbortError' || seq !== loadingSeq) return;
-      destroyFullMap();
-      mapInner.replaceChildren(el('p', { class: 'sp-rev-empty-hint' }, `读取足迹轨迹失败：${err?.message || '请稍后重试'}`));
+      if (read.retain({ background, requested: reqDate, displayed: previous?.date, error: err, onRetry: () => void loadDatedPanel(key, { background: true }) })) return;
+      read.clear();
+      invalidate();
+      if (map) destroyFullMap();
+      if (err?.status === 401 || err?.status === 403) {
+        if (ribbonItems === previous?.ribbon_14d) { ribbonItems = []; renderSignalRibbon(); }
+        syncHeaderChrome();
+      }
+      inner.replaceChildren(el('div', { class: 'sp-inline-error', role: 'alert' },
+        el('p', { class: 'sp-rev-empty-hint' }, `读取${map ? '足迹轨迹' : '身心节律'}失败：${err?.message || '请稍后重试'}`),
+        el('button', { type: 'button', class: 'sp-inline-retry-btn', onclick: () => { void loadDatedPanel(key); } }, '重试')));
     }
   }
 
-  async function loadRhythmData() {
+  async function loadAudioData(preferSessionId = null, { background = false } = {}) {
+    const reqDate = selectedDate;
     const seq = ++loadingSeq;
+    sessionsListSeq += 1;
     const signal = nextFetchSignal();
     try {
-      const rOut = await fetchReviewRhythm({ date: selectedDate, days: rhythmDays, signal });
-      if (disposed || seq !== loadingSeq) return;
-      rhythmData = rOut;
-      selectedDate = rOut.date || selectedDate;
-      todayDate = rOut.today || todayDate;
-      ingestRibbon(rOut);
-      syncHeaderChrome();
-      renderRhythmPanel();
-      emitPresence();
-    } catch (err) {
-      if (disposed || err?.name === 'AbortError' || seq !== loadingSeq) return;
-      rhythmInner.replaceChildren(el('p', { class: 'sp-rev-empty-hint' }, `读取身心节律失败：${err?.message || '请稍后重试'}`));
-    }
-  }
-
-  async function loadAudioData(preferSessionId = null) {
-    const seq = ++loadingSeq;
-    const signal = nextFetchSignal();
-    try {
-      const sPack = await fetchReviewSessions({ date: selectedDate, signal });
-      if (disposed || seq !== loadingSeq) return;
+      const sPack = await fetchReviewSessions({ date: reqDate, signal });
+      if (disposed || seq !== loadingSeq || (reqDate && selectedDate && selectedDate !== reqDate)) return;
       sessionsPack = sPack;
       selectedDate = sPack.date || selectedDate;
       todayDate = sPack.today || todayDate;
@@ -3094,25 +3048,38 @@ export function createReviewView({
       syncHeaderChrome();
 
       const active = Array.isArray(sPack.sessions) ? sPack.sessions : [];
-      if (!active.length) {
+      const noiseList = Array.isArray(sPack.noise_sessions) ? sPack.noise_sessions : [];
+      const allSessions = [...active, ...noiseList];
+      const preservedMeta = (preferSessionId && allSessions.find((x) => Number(x.id) === Number(preferSessionId)))
+        || (selectedSessionId && allSessions.find((x) => Number(x.id) === Number(selectedSessionId)))
+        || null;
+      if (!active.length && !preservedMeta) {
         sessionDetail = null;
         selectedSessionId = null;
+        if (background && holdingReviewDraft()) { draftGuard.deferRefresh(); return; }
         renderAudioPanel();
         emitPresence();
         return;
       }
-      const targetMeta = (preferSessionId && active.find((x) => Number(x.id) === Number(preferSessionId)))
-        || (selectedSessionId && active.find((x) => Number(x.id) === Number(selectedSessionId)))
-        || active[0];
+      const targetMeta = preservedMeta || active[0];
       selectedSessionId = Number(targetMeta.id);
       const detailOut = await fetchReviewSessionDetail(selectedSessionId, {
         date: selectedDate,
         sessionKey: targetMeta.session_key || '',
         signal,
       });
-      if (disposed || seq !== loadingSeq) return;
+      if (disposed || seq !== loadingSeq || (reqDate && selectedDate && selectedDate !== reqDate)) return;
       sessionDetail = detailOut.session;
       peopleList = detailOut.people || peopleList;
+      if (background && holdingReviewDraft()) {
+        draftGuard.deferRefresh();
+        return;
+      }
+      const nextSig = computePanelSig({ sessionsPack, selectedSessionId, sessionDetail, transcriptFilter, cleanNoteOpen, splitMergeOpen, audioTrendsOpen, activeSpeakerPopover });
+      if (background && nextSig && nextSig === renderedSigs.audio && audioInner.firstElementChild) {
+        emitPresence();
+        return;
+      }
       renderAudioPanel();
       emitPresence();
     } catch (err) {
@@ -3121,23 +3088,23 @@ export function createReviewView({
     }
   }
 
-  async function refreshCurrentTab({ preserveAnchor = false } = {}) {
+  async function refreshCurrentTab({ preserveAnchor = false, background = false } = {}) {
     if (disposed) return;
     if (!preserveAnchor) {
       activeAnchorTurnIdx = null;
       activeAnchorQuote = '';
     }
     if (activeTab === 'daily') {
-      await loadDailyData();
+      await loadDailyData({ background });
     } else if (activeTab === 'map') {
-      await loadFootprintsData();
+      await loadFootprintsData({ background });
     } else if (activeTab === 'rhythm') {
-      await loadRhythmData();
+      await loadRhythmData({ background });
     } else if (activeTab === 'briefs') {
       briefsCtrl.refresh();
       emitPresence();
     } else {
-      await loadAudioData(selectedSessionId);
+      await loadAudioData(selectedSessionId, { background });
     }
   }
 
@@ -3148,6 +3115,9 @@ export function createReviewView({
     activeSpeakerPopover = null;
     renamingTitle = false;
     splitMergeOpen = false;
+    sessionsListSeq += 1;
+    draftGuard.clearPending();
+    resetRenderedSigs();
     if (voicesOpen) {
       stopVoiceClip();
       voicesOpen = false;
@@ -3266,6 +3236,9 @@ export function createReviewView({
       activeSpeakerPopover = null;
       renamingTitle = false;
       splitMergeOpen = false;
+      sessionsListSeq += 1;
+      draftGuard.clearPending();
+      resetRenderedSigs();
     }
     if (sessionId) selectedSessionId = Number(sessionId);
     activeTab = wantTab;
@@ -3285,10 +3258,10 @@ export function createReviewView({
   }
 
   function holdingReviewDraft() {
-    return Boolean(activeSpeakerPopover) || renamingTitle || voicesOpen;
+    return draftGuard.isHolding();
   }
 
-  /** 她 / 外壳要切日或场次：校准 / 认声音中则寄存，别冲正在填的名字（ ） */
+  /** 她 / 外壳要切日或场次：校准 / 认声音中则寄存，别冲正在填的名字（ref ref） */
   function openTargetGuarded(opts = {}) {
     const date = opts.date || '';
     const tab = opts.tab || '';
@@ -3313,7 +3286,7 @@ export function createReviewView({
         return openTargetGuarded(extra);
       }
       if (!dailyData && !footprintsData && !rhythmData && !sessionsPack) {
-        // 校准 / 认声音中别整页重拉：会冲掉正在填的名字（ ）
+        // 校准 / 认声音中别整页重拉：会冲掉正在填的名字（ref ref）
         if (holdingReviewDraft()) return true;
         refreshCurrentTab();
         return true;
@@ -3322,17 +3295,22 @@ export function createReviewView({
       return true;
     },
     openTarget: openTargetGuarded,
+    getTalkContext,
     refresh: () => {
-      // 校准 / 认声音中：只静默刷新场次列表元数据，不重绘面板冲草稿（ ）
+      // 校准 / 认声音 / 输入草稿 / CJK IME 组字中：挂起主面板重绘，仅静默刷新列表元数据，退出输入后自动无闪补刷
       if (holdingReviewDraft()) {
+        draftGuard.deferRefresh();
         void refreshSessionsListOnly().catch(() => {});
         return;
       }
-      refreshCurrentTab({ preserveAnchor: true });
+      draftGuard.clearPending();
+      void refreshCurrentTab({ preserveAnchor: true, background: true });
     },
     dispose() {
       disposed = true;
       loadingSeq += 1;
+      sessionsListSeq += 1;
+      draftGuard.dispose();
       if (activeFetchCtrl) {
         activeFetchCtrl.abort();
         activeFetchCtrl = null;
@@ -3341,7 +3319,7 @@ export function createReviewView({
       stopVoiceClip();
       destroyMiniMap();
       destroyFullMap();
-      window.removeEventListener('resize', onRevResize);
+      revTabRo?.disconnect(); window.removeEventListener('resize', onRevResize);
     },
   };
 }

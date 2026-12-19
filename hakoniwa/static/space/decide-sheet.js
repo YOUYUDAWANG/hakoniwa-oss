@@ -1,9 +1,9 @@
 // 新空间「等你定」（2026-11-15）。
-// 设计说明：「我感觉老版的桌面里面的今天 那种卡片式的提案 请求确认之类的做的还挺好的看看 怎么给他重写一下放进新版界面」。
+// 设计约定：「我感觉老版的桌面里面的今天 那种卡片式的提案 请求确认之类的做的还挺好的看看 怎么给他重写一下放进新版界面」。
 // 原话只说了想放进来；放在哪、长什么样是 agent 定的（可以改）：
 // - 顶栏右上一颗「等你定 N」，把原来的「待验收」并进来，只留这一个入口（用户 2026-11-11：「合流到「今天」一个总入口」）。
-//   台面归助手摆，这里不往台面上塞；也不自动弹出（：主页不自动弹窗口）。
-// - 点开是新空间统一的二级浮层（sp-dialog：一整块薄暗纱和字影，没有毛玻璃， ），里面一列没有底的卡片，卡与卡之间一条细线。
+//   台面归虹夏摆，这里不往台面上塞；也不自动弹出（ref：主页不自动弹窗口）。
+// - 点开是新空间统一的二级浮层（sp-dialog：一整块薄暗纱和字影，没有毛玻璃，ref ref），里面一列没有底的卡片，卡与卡之间一条细线。
 // - 提案和提问就是旧「今天」那张定事卡（views/say-card.js：来源和缓急 → 一句结论 → 她做了什么 → 依据 → 写明结果的选项 → 别的动作），
 //   逻辑原样复用：点了先等服务器回话，成了收成一行「✓ 已定」（能撤销的带撤销），没成卡片原样留着并写明原因。只换了样式。
 // - 别的 agent 来问的、等你点发送的信、来信要办的、答应别人快到期的、等你验收的改动，用同一个样子排在一起，轻重顺序照旧「今天」。
@@ -20,6 +20,168 @@ import { isFixtureMode, nameThen, formatRelativeSyncTime } from './space-api.js'
 export const SHOWN = 3;            // 一次摆开几张；和旧「今天」、定事卡板一样
 const LINGER_MS = 8000;            // 定完那一行留多久（能撤销），然后重新取数
 const POLL_MS = 90 * 1000;         // 顶栏件数多久刷新一次（只在页面看得见时）
+export const DECIDE_SEEN_KEY = 'hk.space.decidePopup.seen.v1';
+const DECIDE_SEEN_MAX = 200;
+const AUTO_OPEN_KINDS = new Set(['say', 'ask', 'draft', 'dev']);
+const MAIL_TRANSACTIONAL_KINDS = new Set([
+  'order', 'receipt', 'shipping', 'bill', 'travel', 'appointment', 'promo', 'newsletter', 'social',
+]);
+const MAIL_RESEND_MARKER_RE = /(?:再送|再通知|再掲|リマインド|リマインダー|再度のご案内|再度のお知らせ|重发|再次提醒|提醒重发|\b(?:re-?send|reminder|follow[- ]?up\s+reminder)\b)/i;
+const MAIL_REPLY_PREFIX_RE = /^\s*(?:(?:re|fw|fwd|aw|sv|reminder|re-?send|回复|回覆|转发|轉發|再送|再通知|提醒)\s*[:：]\s*)+/i;
+const MAIL_LEAD_META_RE = /^\s*(?:【([^】]{1,40})】|\[([^\]]{1,40})\]|〔([^〕]{1,40})〕|《([^》]{1,40})》)\s*/;
+const MAIL_META_TAG_RE = /^(?:再送|再通知|再掲|リマインド|リマインダー|再度のご案内|再度のお知らせ|重发|再次提醒|提醒重发|re-?send|reminder|follow[- ]?up|重要|至急|緊急|必読|お知らせ|ご案内|連絡|通知|重要なお知らせ|important|urgent|notice|info|(?:\d{1,4}年)?\d{1,2}[月/.-]\d{1,2}日?(?:まで|締切|〆切|期限|必着|截止)?|(?:締切|〆切|期限|截止)(?:間近|直前|迫る|のご案内|のお知らせ|[:：\s]*(?:\d{1,4}年)?\d{1,2}[月/.-]\d{1,2}日?(?:まで|必着)?)?|due|deadline)[\s!！?？・:：\-]*$/i;
+const MAIL_TRAIL_RESEND_RE = /\s*[（(【\[][^）)】\]]{0,24}(?:再送|再通知|再掲|リマインド|リマインダー|re-?send|reminder)[^）)】\]]{0,24}[）)】\]]\s*$/i;
+const MAIL_CORE_STRIP_RE = /[\s\-_|·・:：,，.。!！?？~～"'`「」『』()（）\[\]【】]+/g;
+
+function normalizeDecideMailCore(text) {
+  let s = String(text || '').normalize('NFKC').trim();
+  if (!s) return '';
+  for (let i = 0; i < 6; i += 1) {
+    const prev = s;
+    s = s.replace(MAIL_REPLY_PREFIX_RE, '').trim();
+    const m = s.match(MAIL_LEAD_META_RE);
+    if (m) {
+      const inner = (m[1] || m[2] || m[3] || m[4] || '').trim();
+      const rest = s.slice(m[0].length).trim();
+      if (rest && inner && MAIL_META_TAG_RE.test(inner)) s = rest;
+    }
+    if (s === prev) break;
+  }
+  s = s.replace(MAIL_TRAIL_RESEND_RE, '').trim();
+  return s.replace(MAIL_CORE_STRIP_RE, '').toLowerCase();
+}
+
+function mailEntryParts(entry) {
+  const d = entry?.data && typeof entry.data === 'object' ? entry.data : {};
+  const headId = String(d.id ?? (Array.isArray(d.ids) ? d.ids[0] : '') ?? '').trim();
+  const memberIds = [];
+  if (headId) memberIds.push(headId);
+  if (Array.isArray(d.ids)) {
+    for (const raw of d.ids) {
+      const mid = String(raw ?? '').trim();
+      if (mid && !memberIds.includes(mid)) memberIds.push(mid);
+    }
+  }
+  const dom = String(d.domain || '').trim().toLowerCase();
+  const ref = String(d.order_ref || '').trim().toLowerCase();
+  const th = String(d.thread_key || '').trim();
+  const mailKind = String(d.kind || '').trim().toLowerCase();
+  const due = /^\d{4}-\d{2}-\d{2}/.test(String(d.due || '')) ? String(d.due).slice(0, 10) : '';
+  const rawSubject = String(d.subject || '').normalize('NFKC');
+  const core = normalizeDecideMailCore(rawSubject || d.action || '');
+  const isResend = MAIL_RESEND_MARKER_RE.test(rawSubject);
+  const stableMatch = [];
+  const push = (arr, k) => { if (k && !arr.includes(k)) arr.push(k); };
+  const isJmtyPostRef = ref.startsWith('jmty:');
+  if (ref) push(stableMatch, `mail:order:${dom}:${ref}`);
+  // ジモティー不同帖子共享同一 Gmail thread_id，有了帖子级 ref 时不得按泛用 thread_key 误吞另一帖子
+  if (th && !isJmtyPostRef) push(stableMatch, `mail:thread:${th}`);
+  if (due && dom && !MAIL_TRANSACTIONAL_KINDS.has(mailKind) && core.length >= 6) {
+    push(stableMatch, `mail:matter:${dom}:${due}:${core.slice(0, 64)}`);
+  }
+  const coreKey = dom && core.length >= 6 ? `mail:core:${dom}:${due || 'nodue'}:${core.slice(0, 64)}` : '';
+  // 显式带「再送/Reminder」标的邮件才按 coreKey 匹配历史原信，避免把无单号的两笔真实新订单误折叠
+  if (isResend && coreKey) push(stableMatch, coreKey);
+  return { headId, memberIds, stableMatch, coreKey };
+}
+
+/** 每条「等你定」事项写入已看过集合的稳定身份键：用于客户端自动提示/关窗去重，不改变服务端待办状态。 */
+export function decideItemKeys(entry) {
+  if (!entry || typeof entry !== 'object') return [];
+  const kind = String(entry.kind || '').trim();
+  const d = entry.data && typeof entry.data === 'object' ? entry.data : {};
+  const keys = [];
+  const push = (k) => { if (k && !keys.includes(k)) keys.push(k); };
+  if (kind === 'mail') {
+    const { memberIds, stableMatch, coreKey } = mailEntryParts(entry);
+    for (const mid of memberIds) push(`mail:id:${mid}`);
+    for (const k of stableMatch) push(k);
+    if (coreKey) push(coreKey);
+    if (!keys.length && entry.id != null) push(`mail:${String(entry.id)}`);
+    return keys;
+  }
+  if (kind === 'dev') {
+    const rawId = d.deliverableId ?? d.deliverable_id ?? d.id ?? entry.id;
+    if (rawId != null && String(rawId).trim()) push(`dev:${String(rawId).trim()}`);
+    return keys;
+  }
+  const rawId = d.id ?? entry.id;
+  if (rawId != null && String(rawId).trim()) push(`${kind || 'item'}:${String(rawId).trim()}`);
+  return keys;
+}
+
+/** 仅交互式待定项（提案/提问/待发草稿/待验收改动）允许在用户刚开口后自动弹全屏层；后台来信/续费扣费提醒/约定/画像只更新角标与轻提示。 */
+export function shouldAutoOpenDecideEntry(entry) {
+  if (!entry || !AUTO_OPEN_KINDS.has(String(entry.kind || ''))) return false;
+  if (entry.kind === 'say') {
+    const d = entry.data && typeof entry.data === 'object' ? entry.data : {};
+    const key = String(d.key || '');
+    if (isReminder(d) || isMailTodoReminder(d) || key.startsWith('renew:') || key.startsWith('charge-big:')) return false;
+  }
+  return true;
+}
+
+function defaultDecideStorages() {
+  return [
+    typeof localStorage !== 'undefined' ? localStorage : null,
+    typeof sessionStorage !== 'undefined' ? sessionStorage : null,
+  ].filter(Boolean);
+}
+
+export function readDecideSeen(storages = defaultDecideStorages()) {
+  const merged = new Set();
+  for (const store of storages) {
+    if (!store) continue;
+    try {
+      const raw = JSON.parse(store.getItem(DECIDE_SEEN_KEY) || '[]');
+      if (Array.isArray(raw)) {
+        for (const k of raw) {
+          const s = String(k || '').trim();
+          if (s) merged.add(s);
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  return merged;
+}
+
+export function writeDecideSeen(keys, storages = defaultDecideStorages()) {
+  const merged = readDecideSeen(storages);
+  for (const k of keys || []) {
+    const s = String(k || '').trim();
+    if (s) {
+      merged.delete(s);
+      merged.add(s);
+    }
+  }
+  const payload = JSON.stringify([...merged].slice(-DECIDE_SEEN_MAX));
+  for (const store of storages) {
+    if (!store) continue;
+    try { store.setItem(DECIDE_SEEN_KEY, payload); } catch { /* ignore */ }
+  }
+  return merged;
+}
+
+export function filterUnseenDecideEntries(queue, seenSet) {
+  const list = Array.isArray(queue) ? queue : [];
+  const seen = seenSet instanceof Set ? seenSet : new Set(seenSet || []);
+  return list.filter((entry) => {
+    if (!entry || typeof entry !== 'object') return false;
+    if (entry.kind === 'mail') {
+      const { headId, memberIds, stableMatch } = mailEntryParts(entry);
+      if (!memberIds.length) {
+        const keys = decideItemKeys(entry);
+        return keys.length > 0 && !keys.some((k) => seen.has(k));
+      }
+      const headSeen = (headId && seen.has(`mail:id:${headId}`)) || stableMatch.some((k) => seen.has(k));
+      if (!headSeen) return true;
+      // 组头已看过或命中同单/同线程/再送去重：仅当同组并入了尚未见过的新成员（如补同步的旧单）时仍视作有新事项
+      return memberIds.some((mid) => mid !== headId && !seen.has(`mail:id:${mid}`));
+    }
+    const keys = decideItemKeys(entry);
+    return keys.length > 0 && !keys.some((k) => seen.has(k));
+  });
+}
 
 const post = (path, body) => api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
 
@@ -144,7 +306,10 @@ export function decideChromeText(queue, { failed = false, unavailable = false, c
   const ago = arrived && Number.isFinite(Date.parse(arrived)) ? formatRelativeSyncTime(arrived, now) : '';
   let tip = '等你定的事';
   if (unavailable) tip = '等你定的事读不到，稍后再试';
-  else if (n === 1) tip = `有 1 件等你定：${cleanPreview(first?.data?.taskTitle || first?.data?.title || first?.data?.subject || first?.data?.what || first?.data?.action || '')}`;
+  else if (n === 1) {
+    const headline = cleanPreview(first?.data?.taskTitle || first?.data?.title || first?.data?.subject || first?.data?.what || first?.data?.action || '');
+    tip = headline ? `有 1 件等你定：${headline}` : '有 1 件等你定';
+  }
   else if (n) tip = `有 ${n} 件等你定`;
   if (!unavailable) {
     if (failed && n) tip += ' · 刚才没取到最新的';
@@ -176,9 +341,9 @@ const FIXTURE = {
   ],
   cards: [{ id: 134, kind: 'ask', state: 'open', title: '画图服务还没开，这张壁纸仍停着', text: '你刚才说会把本机画图服务打开。我这边再查过，服务仍没在运行。', options: ['我已经打开了，继续画', '这张先不做'], recommend: 0 }],
   drafts: [{ id: 77, subject: '周四面谈的时间', to: ['老师 <sensei@example.com>'], cc: [], account: 'me@example.com', created_by: 'butler:', why: '老师上周问过面谈时间，你说周四下午有空', body: '先生\n\n木曜日の15時からはいかがでしょうか。', created_at: new Date().toISOString() }],
-  mail_todo: [{ id: 'm-fixture', ids: ['m-fixture'], domain: 'city.example.jp', action: '国民健康保险缴费单 11/20 截止', summary: '区役所寄来本月缴费单，金额 4,200 日元。', in_days: 5, count: 1, account: 'me@example.com' }],
-  promises: [{ id: 5, person: '示例联系人', what: '把上次拍的照片发过去', direction: '我答应的', in_days: 1, person_id: 3 }],
-  // 她对你的理解：夹具里要能点「我改一句」护草稿（）
+  mail_todo: [{ id: 'oikawa-1108', ids: ['oikawa-1108'], thread_key: 'th-oikawa', domain: 'example.com', subject: '【及川研】11月19日ゼミ発表順・プロジェクター確認', action: '周四前确认ゼミ发表题目与投影转接头', summary: '及川研 11/19 ゼミ安排，需确认发表题目与连接线需求。', in_days: 5, count: 1, account: 'me@example.com' }],
+  promises: [{ id: 5, person: '华维', what: '把上次拍的照片发过去', direction: '我答应的', in_days: 1, person_id: 3 }],
+  // 她对你的理解：夹具里要能点「我改一句」护草稿（ref）
   portrait: [{ id: 55, text: '你周四下午通常有空', facet_label: '时间习惯', quotes: [{ quote: '周四下午见' }] }],
   sampled_at: new Date().toISOString(),
 };
@@ -229,7 +394,7 @@ const btn = (label, onclick, solid) => el('button', { type: 'button', class: sol
 const link = (label, onclick) => el('button', { type: 'button', class: 'say-link', onclick }, label);
 const errorLine = () => el('p', { class: 'say-error', role: 'alert', hidden: true });
 
-// 谁拟的信：她拟的写她（新空间里她就是助手），你自己存的写「你」，别的 agent 写它的名字
+// 谁拟的信：她拟的写她（新空间里她就是虹夏），你自己存的写「你」，别的 agent 写它的名字
 function drafter(s) {
   const str = String(s || 'butler:');
   return str.startsWith('owner:') ? '你' : str.startsWith('butler:') ? '箱庭' : str.replace(/^key:/, '');
@@ -263,7 +428,12 @@ function draftCard(p, primary, ctx) {
         el('p', { class: 'say-note' }, `${p.account ? `从 ${p.account} 发，` : ''}给 ${shownAddrs(p.to)}${(p.cc || []).length ? `，抄送 ${shownAddrs(p.cc)}` : ''}`),
         bodyText(p.body || ''))),
     el('div', { class: 'say-opts' }, btn('发送', (e) => send(e.currentTarget), primary), btn('不发', (e) => drop(e.currentTarget), false)),
-    el('div', { class: 'say-more' }, ctx.onOpenMail ? link('去邮箱改一下', () => ctx.onOpenMail()) : null),
+    el('div', { class: 'say-more' }, ctx.onOpenMail ? link('去邮箱改一下', () => ctx.onOpenMail({
+      kind: 'draft',
+      draftId: p.id,
+      account: String(p.account || '').trim(),
+      draft: p,
+    })) : null),
     error,
   );
   return card;
@@ -309,19 +479,41 @@ function mailCard(g, primary, ctx) {
   const days = g.in_days ?? null;
   const title = cleanPreview(g.action || g.subject || g.summary || '来信要你办的事');
   const summary = cleanPreview(g.summary || '');
+  const ids = Array.isArray(g.ids) && g.ids.length ? [...g.ids] : [g.id];
+  const grouped = ids.length > 1;
   const done = (b) => run(b, async () => {
-    if (!isFixtureMode()) await post('/api/mail/info/done', { ids: g.ids || [g.id] });
-    settleWith(card, sayDone(`记为处理了：${title}`), ctx, 'done');
+    let receipt;
+    try {
+      receipt = isFixtureMode() ? { done: ids.length }
+        : await post('/api/mail/info/done', grouped ? { ids, scope: 'group' } : { ids });
+    } catch (err) {
+      if (err.code !== 'mail_no_change') throw err;
+      settleWith(card, el('p', { class: 'say-note', role: 'status' }, err.message), ctx, 'unchanged');
+      return;
+    }
+    const message = receipt.detail || (Number.isInteger(receipt.done) ? '本次标记 ' + receipt.done + ' 封' : '请刷新核对处理结果');
+    const row = receipt.unavailable > 0 ? el('p', { class: 'say-note', role: 'status' }, message) : sayDone(message);
+    settleWith(card, row, ctx, 'done');
   });
+  const mailTarget = {
+    kind: 'mail',
+    messageId: String(g.id || (Array.isArray(g.ids) ? g.ids[0] : '') || '').trim(),
+    threadKey: String(g.thread_key || '').trim(),
+    account: String(g.account || '').trim(),
+    subject: cleanPreview(g.subject || g.action || ''),
+    ids: Array.isArray(g.ids) ? g.ids.map((x) => String(x || '').trim()).filter(Boolean) : [],
+  };
   add(card,
     eyebrow(el('span', {}, g.domain ? `来信 · ${g.domain}` : '来信'),
-      days != null ? (days <= 1 ? el('b', {}, dueWords(days, '截止')) : el('span', {}, dueWords(days, '截止'))) : el('span', {}, '不急'),
-      (g.count || 1) > 1 ? el('span', { class: 'num' }, `${g.count} 封`) : null),
+      days != null
+        ? el(days <= 1 ? 'b' : 'span', {}, grouped ? '组内最早：' : '', dueWords(days, '截止'))
+        : el('span', {}, '不急'),
+      grouped ? el('span', { class: 'num' }, `${ids.length} 封`) : null),
     el('h3', { class: 'say-title' }, title),
     summary && summary !== title ? el('p', { class: 'say-did' }, summary) : null,
-    el('div', { class: 'say-opts' }, btn('处理了', (e) => done(e.currentTarget), primary)),
+    el('div', { class: 'say-opts' }, btn(grouped ? `这 ${ids.length} 封都处理了` : '处理了', (e) => done(e.currentTarget), primary)),
     el('div', { class: 'say-more' },
-      ctx.onOpenMail ? link('去邮箱看原信', () => ctx.onOpenMail()) : null,
+      ctx.onOpenMail ? link('去邮箱看原信', () => ctx.onOpenMail(mailTarget)) : null,
       ctx.onAskNijika && g.can_draft_reply ? link('起草回信', () => ctx.onAskNijika({ area: '来信', title, prompt: `帮我拟这封信的回信草稿：${title}`, focusInput: true })) : null),
     error,
   );
@@ -416,7 +608,7 @@ export function createDecideBoard({ getQueue, refresh = () => {}, onCount = null
   const ctxRefs = new Map();   // id → 收起那一行的函数（她办完以后再收）
   const followFor = (e) => (runId, row) => {
     following.add(e.id);
-    return followInto(row, runId).finally(() => {
+    return followInto(row, runId, { itemId: e.data.id, onApproval: refresh }).finally(() => {
       following.delete(e.id);
       setTimeout(() => ctxRefs.get(e.id)?.(), linger);
     });
@@ -431,7 +623,7 @@ export function createDecideBoard({ getQueue, refresh = () => {}, onCount = null
         primary,
         openIds,
         onReply: actions.onAskNijika ? (i) => actions.onAskNijika({ area: i.kind || '等你定', title: cleanPreview(i.title), focusInput: true }) : null,
-        onOpenChat: actions.onOpenChat ? (_item, _run, thread) => actions.onOpenChat(thread) : null,
+        onOpenChat: actions.onOpenChat ? (_item, _run, thread, card) => actions.onOpenChat(thread, card) : null,
         onBusy: ctx.onBusy,
         onSettled: (node, _item, how) => ctx.onSettled(node, how),
         onReopened: ctx.onReopened,
@@ -491,34 +683,65 @@ export function firstLine(text, max = 140) {
  * 回答以后她接着办的那一轮：等它跑完，把结果写回「已回答」那一行（2026-11-15）。
  * 原来只写「她接着办，结果在聊天里」，看结果还得去聊天里找。返回的 Promise 在写好以后结束。
  */
-export function followInto(row, runId, { wait = waitRun } = {}) {
+export function followInto(row, runId, { wait = waitRun, itemId, onApproval } = {}) {
   const host = row?.querySelector?.('.say-done-text') || row;
   const line = el('small', { class: 'say-follow', role: 'status' }, '她在办……');
   host?.append(line);
-  return wait(runId)
-    .then((run) => {
-      const { text, tone } = finalText(run);
-      const said = firstLine(text);
-      if (tone === 'failed') line.textContent = `没办成：${said || '这一轮没跑通'}`;
-      else if (tone === 'empty' || !said) line.textContent = '她办完了，没留话，去对话里看';
-      else line.textContent = `办好了：${said}`;
-      line.classList.add(tone === 'failed' ? 'is-bad' : 'is-done');
-    })
-    .catch((err) => {
-      line.textContent = err?.message ? `没取到她办完的结果：${err.message}` : '还没等到她办完的结果，晚点去聊天看';
-      line.classList.add('is-bad');
-    });
+  let generation = 0;
+  const show = (run, returning = false) => {
+    if (run?.id !== runId) throw new Error('回执不匹配');
+    const { text, tone } = finalText(run);
+    const said = firstLine(text);
+    const receipt = run.card_followup;
+    const progress = receipt?.item_id === itemId && receipt?.line;
+    if (returning && !progress) throw new Error('暂时无法核实');
+    // Only an actual open approval from this turn can ask for a decision.
+    const approval = run.items?.find(i => i.run_id === runId && i.status === 'open' &&
+      run.inline_cards?.some(c => c.type === 'approval' && c.item_id === i.id));
+    const decision = approval ? '这轮还有一项等你确认：' + cleanPreview(approval.title) : '';
+    if (progress || decision) line.textContent = [progress, decision].filter(Boolean).join(' ');
+    else if (tone === 'cancelled') line.textContent = '这轮回复已停止，已执行的操作不会自动撤销。';
+    else if (tone === 'failed' || tone === 'blocked' || tone === 'empty' || !said) {
+      line.textContent = '回答已保存，这轮没收到可核实的结果。';
+    } else line.textContent = (tone === 'cut' ? '回复不完整：' : '小夏回复：') + said;
+    if (approval && !returning) onApproval?.();  // 新的待定项可能晚于刚答完时那次取数
+    line.classList.add(!progress && !decision && tone !== 'ok' ? 'is-bad' : 'is-done');
+    if (!returning && progress) {
+      const plan = host.querySelector('small:not(.say-follow)');
+      if (plan) plan.textContent = plan.textContent.replace(/^接下来：/, '原计划：');
+      rechecks.set(line, async () => {
+        const current = ++generation;
+        line.textContent = '正在核对进展……';
+        line.classList.remove('is-done', 'is-bad');
+        try {
+          const updated = await api(`/api/butler/runs/${runId}`);
+          if (current === generation) show(updated, true);
+        } catch { if (current === generation) unavailable(); }
+      });
+    }
+  };
+  const unavailable = () => {
+    line.textContent = '回答已保存，暂时查不到进展。';
+    line.classList.add('is-bad');
+  };
+  return wait(runId).then(run => show(run)).catch(unavailable);
+}
+
+// Returning to the desk: only recheck still-mounted, previously verified replies.
+const rechecks = new WeakMap();
+export function recheckDeskReplies(root) {
+  for (const line of root.querySelectorAll('.say-follow')) void rechecks.get(line)?.();
 }
 
 // ---------- 嵌在台面卡片里 ----------
 
 /**
  * 台面主卡片关联了一件还在等你定的提案时，把那张定事卡的「做了什么 + 选项」嵌进去（2026-11-15）。
- * 设计说明：「点击拍板是去是留竟然是对话 我觉得这种就完全没有智能」。所以二选一的事就地给选项，点了就算定了，
+ * 设计约定：「点击拍板是去是留竟然是对话 我觉得这种就完全没有智能」。所以二选一的事就地给选项，点了就算定了，
  * 和顶栏「等你定」里是同一张卡、同一套逻辑；她问你一句话的，就地回一句，不跳对话。
- * 来源行和标题不画（台面卡片自己有她起的标题）；她做了什么、两种选法的后果收进「助手先做了的」。
+ * 来源行和标题不画（台面卡片自己有她起的标题）；她做了什么、两种选法的后果收进「虹夏先做了的」。
  */
-export function embedDecision(item, { primary = false, foldTitle = '已提前准备', openIds = null, onOpenChat = null, onSettled = null, onReopened = null, onFollow = null } = {}) {
+export function embedDecision(item, { primary = false, foldTitle = '已提前准备', openIds = null, onOpenChat = null, onSettled = null, onReopened = null, onFollow = null, onApproval = null } = {}) {
   return el('div', { class: 'say-board sp-decide-board sp-decide-embed' },
     sayCard(item, {
       primary,
@@ -529,7 +752,7 @@ export function embedDecision(item, { primary = false, foldTitle = '已提前准
       onSettled: (node, it, how) => onSettled?.(node, it, how),
       onReopened: (it) => onReopened?.(it),
       // 她接着办的结果写回这张卡；台面据此先不收这张卡，等他看过结果自己点「做完了」
-      followRun: (runId, row) => { const p = followInto(row, runId); onFollow?.(p); return p; },
+      followRun: (runId, row) => { const p = followInto(row, runId, { itemId: item.id, onApproval }); onFollow?.(p); return p; },
     }));
 }
 
@@ -539,17 +762,56 @@ export function embedDecision(item, { primary = false, foldTitle = '已提前准
  * 顶栏「等你定 N」和点开的那一层。
  * getHandoffs()：台面数据里等你验收的改动；actions：onAskNijika、onOpenChat、onOpenMail、onOpenHandoff（都会先关掉这一层）。
  */
-export function createDecideCenter({ getHandoffs = () => [], actions = {}, poll = POLL_MS, onChange = null } = {}) {
+export function createDecideCenter({ getHandoffs = () => [], refreshHandoffs = null, actions = {}, poll = POLL_MS, onChange = null } = {}) {
   let data = null;
   let loading = null;
   let failed = false;          // 最近一次取数失败（规范 1：读不到就说读不到，不把件数假装刚刷新）
   let dialog = null;
   let board = null;
   let timer = null;
+  let shownWhileOpen = [];
+  const seen = readDecideSeen();
 
   const queue = () => buildDecideQueue(data || {}, getHandoffs() || []);
+  const syncSeenFromStorage = () => {
+    for (const k of readDecideSeen()) seen.add(k);
+  };
+  const acknowledgeKeys = (keys) => {
+    const added = [];
+    for (const raw of keys || []) {
+      const k = String(raw || '').trim();
+      if (k && !seen.has(k)) {
+        seen.add(k);
+        added.push(k);
+      }
+    }
+    if (added.length) writeDecideSeen(added);
+    return added;
+  };
+  const acknowledge = (entries = queue()) => {
+    const list = Array.isArray(entries) ? entries : [];
+    const keys = [];
+    for (const e of list) {
+      for (const k of decideItemKeys(e)) keys.push(k);
+    }
+    return acknowledgeKeys(keys);
+  };
+  const unseenEntries = (entries = queue()) => {
+    syncSeenFromStorage();
+    const list = Array.isArray(entries) ? entries : [];
+    const unseen = filterUnseenDecideEntries(list, seen);
+    // 命中同单/同线程/再送去重而被拦下的邮件组头，把其新 message_id 同步写入已看过，防止后续再进新信时沦为未见成员
+    const suppressedHeadIds = [];
+    for (const e of list) {
+      if (e?.kind !== 'mail' || unseen.includes(e)) continue;
+      const { headId } = mailEntryParts(e);
+      if (headId && !seen.has(`mail:id:${headId}`)) suppressedHeadIds.push(`mail:id:${headId}`);
+    }
+    if (suppressedHeadIds.length) acknowledgeKeys(suppressedHeadIds);
+    return unseen;
+  };
 
-  // api.open 可被外壳包装（说话中点开后清寄存）；顶栏也走同一入口（）
+  // api.open 可被外壳包装（说话中点开后清寄存）；顶栏也走同一入口（ref）
   const api = {
     pill: null,
     refresh: null,
@@ -559,6 +821,10 @@ export function createDecideCenter({ getHandoffs = () => [], actions = {}, poll 
     stop: null,
     queue,
     findPending: null,
+    acknowledge,
+    acknowledgeKeys,
+    unseenEntries,
+    isInitialized: () => Boolean(data),
     isOpen: () => Boolean(dialog),
   };
   const badge = el('sup', { class: 'sp-top-badge num' }, '');
@@ -566,7 +832,6 @@ export function createDecideCenter({ getHandoffs = () => [], actions = {}, poll 
     type: 'button',
     class: 'sp-top-pill is-quiet sp-decide-pill',
     style: 'display: none',
-    title: '等你定的事',
     'aria-label': '等你定的事',
     onclick: () => api.open?.(),
   }, spIcon('layers'), badge, el('span', {}, '等你定'));
@@ -582,7 +847,7 @@ export function createDecideCenter({ getHandoffs = () => [], actions = {}, poll 
     pill.classList.toggle('is-hot', q.some((e) => e.hot));
     pill.classList.toggle('is-stale', failed);
     const { tip, kicker } = decideChromeText(q, { failed, unavailable: showUnavailable, count: n });
-    pill.title = tip;
+    pill.dataset.tip = tip;
     pill.setAttribute('aria-label', tip);
     const kickerEl = dialog?.dialog?.querySelector('.sp-dialog-titles .sp-pill-tag');
     if (kickerEl) kickerEl.textContent = kicker;
@@ -593,19 +858,31 @@ export function createDecideCenter({ getHandoffs = () => [], actions = {}, poll 
     // 正在取的那一趟可能是点确认之前发出去的：记一笔，取完再取一趟，免得「已定」那行消失后旧数据把卡画回来
     if (loading) { again = true; return loading; }
     loading = (async () => {
+      let lastOk = false;
       do {
         again = false;
         try {
-          data = await fetchDecide();
+          const [nextData] = await Promise.all([
+            fetchDecide(),
+            typeof refreshHandoffs === 'function' ? Promise.resolve(refreshHandoffs()).catch(() => {}) : null,
+          ]);
+          data = nextData;
           failed = false;
+          lastOk = true;
         } catch {
           failed = true;   // 读不到就留着上一次的；第一次就读不到，入口照旧按待验收的改动算，并标明 unavailable
+          lastOk = false;
         }
       } while (again);
       loading = null;
+      if (dialog) {
+        shownWhileOpen = queue();
+        acknowledge(shownWhileOpen);
+      }
       board?.render();
       syncPill();
-      onChange?.();   // 台面主卡片关联的提案也跟着变（在这里定了，台面那张就收起来）
+      const count = board ? board.count() : queue().length;
+      onChange?.({ ok: lastOk, initialized: Boolean(data), dialogOpen: Boolean(dialog), count });   // 台面主卡片关联的提案也跟着变（在这里定了，台面那张就收起来）
     })();
     return loading;
   }
@@ -625,13 +902,17 @@ export function createDecideCenter({ getHandoffs = () => [], actions = {}, poll 
   };
 
   function open() {
-    // 已开着：只刷新板子，别叠第二层（她又提一件时要立刻看见）（）
+    // 已开着：只刷新板子，别叠第二层（她又提一件时要立刻看见）（ref）
     if (dialog) {
+      shownWhileOpen = queue();
+      acknowledge(shownWhileOpen);
       board?.render();
       syncPill();
       refresh();
       return dialog;
     }
+    shownWhileOpen = queue();
+    acknowledge(shownWhileOpen);
     board = createDecideBoard({ getQueue: queue, refresh, onCount: () => syncPill(), actions: boardActions, isStale: () => failed });
     board.render();
     const n = board.count();
@@ -640,7 +921,15 @@ export function createDecideCenter({ getHandoffs = () => [], actions = {}, poll 
       title: '等你定',
       kicker,
       bodyNode: board.root,
-      onClose: () => { dialog = null; board = null; syncPill(); refresh(); },
+      onClose: () => {
+        // 关闭只收弹层并记为本地已看过（不标服务端处理），防止关窗后 refresh / 重连把同一事项再次弹出
+        if (shownWhileOpen.length) acknowledge(shownWhileOpen);
+        shownWhileOpen = [];
+        dialog = null;
+        board = null;
+        syncPill();
+        refresh();
+      },
     });
     dialog.dialog.classList.add('sp-decide-dialog');
     refresh();
@@ -666,4 +955,92 @@ export function createDecideCenter({ getHandoffs = () => [], actions = {}, poll 
   api.findPending = findPending;
 
   return api;
+}
+
+/**
+ * 「等你定」新增事项到达策略：按事项身份键去重，首轮成功拉取只记基线不误报；失败态不污染基线；
+ * 后台来信/约定/画像只更新角标并轻提示一次，不强弹全屏层；对话中寄存带过期时间且仅对仍未看过的项生效。
+ */
+export function createDecideArrivalPolicy({
+  decide,
+  askedRecently,
+  isConversing,
+  onPresence = null,
+  onToast = null,
+  onPendingChange = null,
+  pendingMs = 90_000,
+  now = () => Date.now(),
+} = {}) {
+  let baselineReady = false;
+  let pending = null; // { at, keys: Set<string> }
+
+  const clearPending = ({ acknowledge = true } = {}) => {
+    const cur = pending;
+    pending = null;
+    onPendingChange?.(false);
+    // 切去别处、收起气泡、手动打开设置/搜索或超时放弃寄存时，一并记为已看过，防止下一次刷新在别页补弹全屏层（ref）
+    if (acknowledge && cur?.keys?.size) decide?.acknowledgeKeys?.(cur.keys);
+  };
+
+  function handleChange(meta = {}) {
+    if (meta && meta.ok === false) return;
+    if (!decide?.isInitialized?.()) return;
+    const currentQueue = decide.queue();
+    if (!baselineReady) {
+      baselineReady = true;
+      decide.acknowledge(currentQueue);
+      return;
+    }
+    const unseen = decide.unseenEntries(currentQueue);
+    if (!unseen.length) return;
+    if (meta?.dialogOpen || decide.isOpen()) {
+      decide.acknowledge(unseen);
+      return;
+    }
+    const autoOpenable = unseen.filter(shouldAutoOpenDecideEntry);
+    const passiveOnly = unseen.filter((e) => !shouldAutoOpenDecideEntry(e));
+    if (askedRecently?.() && autoOpenable.length && isConversing?.()) {
+      if (passiveOnly.length) decide.acknowledge(passiveOnly);
+      const prevKeys = pending?.keys || new Set();
+      const freshAuto = autoOpenable.filter((e) => !decideItemKeys(e).some((k) => prevKeys.has(k)));
+      if (!freshAuto.length) return;
+      const mergedKeys = new Set(prevKeys);
+      for (const e of freshAuto) {
+        for (const k of decideItemKeys(e)) mergedKeys.add(k);
+      }
+      pending = { at: now(), keys: mergedKeys };
+      onPendingChange?.(true);
+      onPresence?.();
+      return;
+    }
+    decide.acknowledge(unseen);
+    onPresence?.();
+    if (!askedRecently?.() || !autoOpenable.length) {
+      onToast?.('有新的事等你定，在右上角');
+    } else {
+      try { decide.open(); } catch { /* ignore */ }
+      onToast?.('有新的待确认事项');
+    }
+  }
+
+  function flushPending() {
+    const cur = pending;
+    if (!cur) return;
+    if (isConversing?.()) return;
+    clearPending({ acknowledge: false });
+    if (now() - cur.at > pendingMs) {
+      decide?.acknowledgeKeys?.(cur.keys);
+      return;
+    }
+    const stillUnseen = decide.unseenEntries().filter(
+      (e) => shouldAutoOpenDecideEntry(e) && decideItemKeys(e).some((k) => cur.keys.has(k)),
+    );
+    decide?.acknowledgeKeys?.(cur.keys);
+    if (!stillUnseen.length) return;
+    decide.acknowledge(stillUnseen);
+    try { decide.open(); } catch { /* ignore */ }
+    onToast?.('你说话时她提了等你定的事');
+  }
+
+  return { handleChange, flushPending, clearPending, hasPending: () => Boolean(pending) };
 }

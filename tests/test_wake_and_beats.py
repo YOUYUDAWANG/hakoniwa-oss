@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -86,8 +89,8 @@ def test_untrusted_wake_guard_blocks_side_effects_per_thread():
         # 只读查看与提交待拍板建议卡仍允许
         assert eg.check_tool_call("hakoniwa_nijika_context", {}) is None
         assert eg.check_tool_call("hakoniwa_nijika_action", {"op": "suggest", "title": "请确认"}) is None
-        # 经动态元工具包装同样被拦截
-        v_dyn = eg.check_tool_call("hakoniwa_call_tool", {"name": "mail_draft", "arguments": {"to": "a@example.com"}})
+        # 经延迟连接器 tool_call 包装同样被拦截
+        v_dyn = eg.check_tool_call("tool_call", {"name": "mail_draft", "arguments": {"to": "a@example.com"}})
         assert v_dyn and v_dyn["action"] == "block"
 
     # 退出上下文后恢复
@@ -264,10 +267,8 @@ def test_dual_lane_concurrency_does_not_leak_untrusted_bg_to_chat_worker_thread(
                 v_bg = bg_term.result()
                 assert v_bg and v_bg["action"] == "block" and "防注入" in v_bg["message"]
                 assert chat_mcp.result() is None
-
-                # 双车道并发下，pop_pending_mcp_meta 仍能精准取回 chat 车道的元信息
-                meta = eg.pop_pending_mcp_meta("hakoniwa_nijika_context", {"sections": "waiting"})
-                assert meta == {"task_id": 986, "run_id": 698, "lane": "chat"}
+                # 已彻底移除 pop_pending_mcp_meta / _PENDING_MCP_METAS（Wave 2 改为确定性 copy_context 穿透）
+                assert not hasattr(eg, "pop_pending_mcp_meta") and not hasattr(eg, "_PENDING_MCP_METAS")
 
                 # 未带任何身份信息的匿名跨线程调用仍保持 fail-closed 拦截
                 anon_term = pool.submit(eg.check_tool_call, "terminal", {"command": "echo hi"})
@@ -275,8 +276,8 @@ def test_dual_lane_concurrency_does_not_leak_untrusted_bg_to_chat_worker_thread(
                 assert v_anon and v_anon["action"] == "block" and "防注入" in v_anon["message"]
 
 
-def test_bg_lane_browser_preemption_blocked_while_chat_active_and_fires_on_block():
-    """主聊车道活跃时，后台车道调 browser_exec 不得抢占共享浏览器，并触发 on_block 可观测回调；主聊自身放行。"""
+def test_bg_lane_browser_runs_in_clean_pool_while_computer_use_blocks_with_on_block():
+    """Wave 2：主聊活跃时后台默认浏览器改走洁净无头隔离池直接放行（零阻塞），共享桌面 computer_use 仍即时拦住并触发 on_block。"""
     eg = _load_exit_gate()
     blocked_events: list[tuple[str, str]] = []
     bg_wake = {"source": "note", "trusted_input": True}
@@ -289,11 +290,62 @@ def test_bg_lane_browser_preemption_blocked_while_chat_active_and_fires_on_block
         bg_wake, task_id=990, run_id=None, lane="bg",
         session_id="local-bg-2", turn_task_id="bg-990", on_block=_on_block,
     ):
-        # 主聊空闲时，后台可信回合允许用浏览器
         assert eg.check_tool_call("browser_exec", {"code": "page_info()"}, task_id="bg-990", session_id="local-bg-2") is None
         with eg.wake_guard_context(chat_wake, task_id=991, run_id=700, lane="chat", session_id="sid-2", turn_task_id="sid-2"):
-            # 主聊活跃时：主聊放行，后台被双车道隔离拦住且记录回调
             assert eg.check_tool_call("browser_exec", {"code": "page_info()"}, task_id="sid-2", session_id="sid-2") is None
-            v = eg.check_tool_call("browser_exec", {"code": "page_info()"}, task_id="bg-990", session_id="local-bg-2")
-            assert v and v["action"] == "block" and "双车道防撞" in v["message"]
-            assert len(blocked_events) == 1 and blocked_events[0][0] == "browser_exec"
+            assert eg.check_tool_call("browser_exec", {"code": "page_info()"}, task_id="bg-990", session_id="local-bg-2") is None
+            v_desk = eg.check_tool_call("computer_use", {"action": "click"}, task_id="bg-990", session_id="local-bg-2")
+            assert v_desk and v_desk["action"] == "block" and "双车道防撞" in v_desk["message"]
+            assert len(blocked_events) == 1 and blocked_events[0][0] == "computer_use"
+
+
+def _bg_browser(eg: Any, box: list, started: threading.Event, *, task_id: int = 990) -> None:
+    with eg.wake_guard_context(
+        {"source": "note", "trusted_input": True}, task_id=task_id, lane="bg",
+        session_id=f"local-bg-{task_id}", turn_task_id=f"bg-{task_id}",
+    ):
+        started.set()
+        box.append(eg.check_tool_call("browser_exec", {"code": "page_info()"}, task_id=f"bg-{task_id}", session_id=f"local-bg-{task_id}"))
+
+
+def test_withdrawn_bg_browser_stops_immediately_without_waiting_for_chat():
+    """Wave 2：撤回标记与撤销后，后台 browser_exec 立即在起浏览器前按撤回拦截，绝不复活。"""
+    eg = _load_exit_gate()
+    sys.modules["exit_gate_under_test"] = eg
+    wsl = Path(__file__).resolve().parents[1] / "deploy" / "runtime"
+    if str(wsl) not in sys.path:
+        sys.path.insert(0, str(wsl))
+    try:
+        with eg.wake_guard_context({"source": "user", "trusted_input": True}, task_id=991, lane="chat", session_id="sid-2", turn_task_id="sid-2"):
+            with eg.wake_guard_context({"source": "note", "trusted_input": True}, task_id=993, lane="bg", session_id="local-bg-993", turn_task_id="bg-993"):
+                import nijika_turn_blocks as turn_blocks
+                turn_blocks.note_browser_defer_withdrawn(993)
+                verdict = eg.check_tool_call("browser_exec", {"code": "page_info()"}, task_id="bg-993", session_id="local-bg-993")
+                assert verdict and verdict["action"] == "block" and "撤回" in verdict["message"]
+    finally:
+        sys.modules.pop("exit_gate_under_test", None)
+
+
+def test_computer_use_stays_an_immediate_block_and_untrusted_shell_is_unchanged():
+    """共享桌面 computer_use 仍即时拦住，不可信回合命令行仍拦住。"""
+    eg = _load_exit_gate()
+    box: list = []
+    started = threading.Event()
+
+    def other() -> None:
+        with eg.wake_guard_context({"source": "note", "trusted_input": True}, task_id=994, lane="bg", session_id="local-bg-994", turn_task_id="bg-994"):
+            started.set()
+            box.append(eg.check_tool_call("computer_use", {"action": "click"}, task_id="bg-994", session_id="local-bg-994"))
+
+    worker = threading.Thread(target=other)
+    with eg.wake_guard_context({"source": "user", "trusted_input": True}, task_id=991, lane="chat", session_id="sid-2", turn_task_id="sid-2"):
+        worker.start()
+        assert started.wait(1)
+        worker.join(0.4)
+        assert not worker.is_alive()
+        assert box and box[0] and box[0]["action"] == "block" and "双车道防撞" in box[0]["message"]
+        with eg.wake_guard_context({"source": "inbound", "trusted_input": False}, task_id=995, lane="bg", session_id="local-bg-995", turn_task_id="bg-995"):
+            began = time.monotonic()
+            denied = eg.check_tool_call("terminal", {"command": "echo hi"}, task_id="bg-995", session_id="local-bg-995")
+            assert time.monotonic() - began < 0.3
+            assert denied and denied["action"] == "block" and "防注入" in denied["message"]

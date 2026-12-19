@@ -88,6 +88,12 @@
     <clipPath id="faviconRound">
       <rect width="1024" height="1024" rx="224"/>
     </clipPath>
+    <style>
+      .light-rim { opacity: 0; }
+      @media (prefers-color-scheme: light) {
+        .light-rim { opacity: 1; }
+      }
+    </style>
   </defs>
 
   <g clip-path="url(#faviconRound)">
@@ -121,5 +127,6 @@
     <circle cx="618" cy="575" r="110" fill="#FDE68A" opacity="0.22" filter="url(#glowBlur)"/>
   </g>
   <use href="#frontStonePath" fill="none" stroke="url(#frontGlassRim)" stroke-width="3"/>
+  <rect class="light-rim" x="14" y="14" width="996" height="996" rx="212" fill="none" stroke="#1C1B19" stroke-opacity="0.18" stroke-width="28"/>
   </g>
 </svg>

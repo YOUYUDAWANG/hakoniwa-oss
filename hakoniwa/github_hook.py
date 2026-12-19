@@ -2,7 +2,8 @@
 
 GitHub 往 POST /api/connectors/github 送 webhook，用 X-Hub-Signature-256（HMAC-SHA256，密钥 HAKONIWA_GITHUB_WEBHOOK_SECRET）验身份，
 不走 key。这里只把庞大的原始载荷压成几行要点（仓库、谁、做了什么、链接、提交摘要），进料口按 X-GitHub-Delivery 去重，
-规则（events.py 的 github 规则）再决定：CI 红了紧急；别人开的 PR、issue、评论、review 进收件箱并推手机；自己的提交和操作只记流水，不打扰。
+规则（events.py 的 github 规则）再决定：安全告警紧急；别人开的 PR、issue、评论、review 进收件箱并推手机；
+自己的提交和操作、常规 CI（workflow_run，含失败，2026-11-11 用户决定年轮 ref）只记流水与失败计数，不打扰。
 登记 webhook 用 deploy/github-webhooks.sh。
 """
 
@@ -78,7 +79,8 @@ def summarize(event: str, data: dict[str, Any], self_login: str = "") -> dict[st
         p["bad"] = action == "completed" and conclusion in BAD_CONCLUSIONS
         kind = f"workflow_run.{conclusion or action}"
         if p["bad"]:
-            title, urgency = f"CI 红了 · {repo} · {p['name']} · {p['branch']}", "urgent"
+            # 2026-11-11 用户决定（年轮 ref）：常规 CI 工作流失败只记流水与失败计数，不标 urgent、不打扰；真正安全漏洞走 SECURITY_EVENTS
+            title, urgency = f"CI 红了 · {repo} · {p['name']} · {p['branch']}", "quiet"
         elif action == "completed":
             title = f"CI {conclusion} · {repo} · {p['name']} · {p['branch']}"
         else:

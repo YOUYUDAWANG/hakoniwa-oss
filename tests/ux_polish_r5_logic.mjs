@@ -33,11 +33,6 @@ assert.match(mailSpace, /信搜不到：\$\{trouble\}/);
 assert.match(mailSpace, /没搜到和「\$\{query\}」有关的信/);
 assert.doesNotMatch(mailSpace, /query\s*\?\s*'没搜到。'/);
 
-const mailClassic = read('hakoniwa/static/views/mailbox.js');
-assert.match(mailClassic, /信搜不到：\$\{box\.error\}/);
-assert.match(mailClassic, /box\.error \|\| box\.needs_reauth \? null/);
-assert.match(mailClassic, /没搜到和「\$\{q\}」有关的信/);
-
 // 听歌搜框角标跟快捷键设置
 const musicLib = read('hakoniwa/static/space/music-library.js');
 assert.match(musicLib, /spm-search-kbd/);

@@ -1,4 +1,4 @@
-"""复盘的数据处理三项修复（2026-11-15 需求说明：「先修这三项」）：
+"""复盘的数据处理三项修复（2026-11-15 需求：「先修这三项」）：
 逐句转写拼成对话行；清洗整场分批、不再抽样；清洗和剖析的结果带指纹、留档、不被程序初筛盖掉。模型是假的。"""
 
 from __future__ import annotations
@@ -30,19 +30,19 @@ def test_turns_from_sentences_break_on_pause_and_length_and_keep_real_time():
     long_piece = "这段话很长" * 20            # 100 字
     chunk = {"client_id": "c1", "started_at": T0, "ended_at": T0 + timedelta(minutes=15), "flagged": False, "plain_transcript": "压扁的旧文字",
              "sentences": [
-                 _sent(0, 0, "下周把合同发你，", speaker="示例联系人"),
-                 _sent(1, 2, "你看一下。", speaker="示例联系人"),                # 接着说：并进上一行
+                 _sent(0, 0, "下周把合同发你，", speaker="华哥"),
+                 _sent(1, 2, "你看一下。", speaker="华哥"),                # 接着说：并进上一行
                  _sent(2, 5, "好的。", me=True),
                  _sent(3, 8, "嗯。"),                                      # 没标说话人
-                 _sent(4, 70, long_piece, speaker="示例联系人"),
-                 _sent(5, 72, long_piece, speaker="示例联系人"),                 # 并上去就超过 180 字：另起一行
-                 _sent(6, 74, "还有一件事。", speaker="示例联系人"),
-                 _sent(7, 200, "隔了两分钟才说的。", speaker="示例联系人"),      # 停顿超过 5 秒：另起一行
+                 _sent(4, 70, long_piece, speaker="华哥"),
+                 _sent(5, 72, long_piece, speaker="华哥"),                 # 并上去就超过 180 字：另起一行
+                 _sent(6, 74, "还有一件事。", speaker="华哥"),
+                 _sent(7, 200, "隔了两分钟才说的。", speaker="华哥"),      # 停顿超过 5 秒：另起一行
              ]}
     turns, full = review_hub.parse_transcript_turns([chunk], JST)
     assert [(t["raw_speaker"], t["text"]) for t in turns] == [
-        ("示例联系人", "下周把合同发你，你看一下。"), ("我", "好的。"), ("说话人", "嗯。"),
-        ("示例联系人", long_piece), ("示例联系人", long_piece + "还有一件事。"), ("示例联系人", "隔了两分钟才说的。")]
+        ("华哥", "下周把合同发你，你看一下。"), ("我", "好的。"), ("说话人", "嗯。"),
+        ("华哥", long_piece), ("华哥", long_piece + "还有一件事。"), ("华哥", "隔了两分钟才说的。")]
     assert turns[1]["is_self"] is True
     assert [t["time_label"] for t in turns] == ["15:00", "15:00", "15:00", "15:01", "15:01", "15:03"]   # 每行是它自己的时刻，不是这一块的开头
     assert (turns[0]["sentence_from"], turns[0]["sentence_to"]) == (0, 1) and turns[4]["sentence_to"] == 6
@@ -51,8 +51,8 @@ def test_turns_from_sentences_break_on_pause_and_length_and_keep_real_time():
 
     # 没有逐句转写的块（日々 Hibi 推的）：照旧从整段文字按「说话人：」拆行
     legacy, _ = review_hub.parse_transcript_turns(
-        [{"client_id": "c2", "started_at": T0, "ended_at": T0, "flagged": False, "sentences": [], "plain_transcript": "示例联系人：你好\n没有说话人的一行"}], JST)
-    assert [(t["raw_speaker"], t["has_explicit_speaker"], t["sentence_from"]) for t in legacy] == [("示例联系人", True, None), ("原声记录", False, None)]
+        [{"client_id": "c2", "started_at": T0, "ended_at": T0, "flagged": False, "sentences": [], "plain_transcript": "陈老师：你好\n没有说话人的一行"}], JST)
+    assert [(t["raw_speaker"], t["has_explicit_speaker"], t["sentence_from"]) for t in legacy] == [("陈老师", True, None), ("原声记录", False, None)]
 
 
 def test_clean_result_stops_counting_when_lines_change():
@@ -76,14 +76,14 @@ def test_reanchor_finds_each_quote_on_its_new_line():
 
 
 def test_item_key_follows_the_quote_not_the_model_wording():
-    turns = [{"idx": 0, "text": PROMISE, "is_self": False, "speaker_label": "示例联系人", "person_id": None}]
+    turns = [{"idx": 0, "text": PROMISE, "is_self": False, "speaker_label": "陈老师", "person_id": None}]
     def keys(what: str) -> list[str]:
         raw = {"promises": [{"direction": "对方答应的", "what": what, "quote_anchor": PROMISE},
                             {"direction": "对方答应的", "what": what + "（第二条）", "quote_anchor": PROMISE}]}
         out = review_hub.validate_and_anchor_analysis(raw, turns=turns, full_text=PROMISE, session_kind="substantive",
                                                       ja_active=False, history_catalog={})
         return [p["item_key"] for p in out["promises"]]
-    first, again = keys("下周三前发报价单"), keys("示例联系人会在下周三之前把报价单发过来")
+    first, again = keys("下周三前发报价单"), keys("陈老师会在下周三之前把报价单发过来")
     assert first == again and len(set(first)) == 2       # 重新剖析、模型换了说法：键不变；同一句原话下的两条各有各的键
 
 
@@ -126,7 +126,7 @@ async def test_clean_shows_the_model_every_line_of_a_long_session(pool, clean, s
 async def test_session_lines_come_from_stored_sentences(pool, clean, settings) -> None:
     sealer = Sealer(settings.seal_key.get_secret_value())
     sentences = [{"id": f"S@{i}", "start": (T0 + timedelta(seconds=i * 400)).isoformat(), "end": (T0 + timedelta(seconds=i * 400 + 30)).isoformat(),
-                  "isMe": i % 2 == 1, "speakerName": None if i % 2 else "示例联系人",
+                  "isMe": i % 2 == 1, "speakerName": None if i % 2 else "陈老师",
                   "text": f"第{i}句：下周三之前把报价单和合同的预算都确认一下，交付时间也要定下来。"} for i in range(4)]
     push = {"event": "transcript", "action": "created", "id": "p1", "day": "2026-11-14", "timeZone": "Asia/Tokyo", "schema_version": 1,
             "data": {"chunkID": "S", "start": T0.isoformat(), "end": (T0 + timedelta(minutes=30)).isoformat(), "sentences": sentences}}
@@ -215,4 +215,4 @@ async def test_llm_analysis_follows_when_sessions_merge(pool, clean, settings) -
         assert len(rows) == 1 and rows[0]["chunk_count"] == 4
         merged = json.loads(sealer.open(await conn.fetchval("SELECT analysis_sealed FROM recording_sessions WHERE id = $1", rows[0]["id"])))
         assert merged["source"] == "llm_verified" and merged["stale_llm"] is True and merged["promises"][0]["quote_anchor"] in PROMISE
-        assert rows[0]["title"] == "和示例联系人谈报价"
+        assert rows[0]["title"] == "和陈老师谈报价"

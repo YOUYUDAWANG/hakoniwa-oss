@@ -53,15 +53,11 @@ FACT_ID = re.compile(r"(?<![&\w])#\d{4,5}(?![\w])|(?:年轮|事实|产物|待办
 
 # 保留给文档和测试的域名（RFC 2606 / 6761，以及各国注册局保留的 example 标签）
 _RESERVED_TLDS = {"test", "example", "invalid", "localhost", "local"}
-# 公共平台固定系统地址（并非个人邮箱）
-_PUBLIC_SYSTEM_EMAILS = {"notifications@github.com"}
 # 像邮箱、其实是文件名或包版本的（icon@2x.png、pkg@1.2.3）
 _FILE_SUFFIXES = {"png", "jpg", "jpeg", "webp", "gif", "svg", "avif", "js", "mjs", "css", "json", "py", "ts", "map", "woff", "woff2"}
 
 
-def _email_is_real(domain: str, full: str = "") -> bool:
-    if full.lower() in _PUBLIC_SYSTEM_EMAILS:
-        return False
+def _email_is_real(domain: str) -> bool:
     labels = domain.lower().split(".")
     if labels[-1] in _FILE_SUFFIXES or labels[-1] in _RESERVED_TLDS:
         return False
@@ -81,7 +77,7 @@ def _ip_is_public(text: str) -> bool:
 def _count_generic(text: str) -> dict[str, int]:
     out = {
         "home_path": len(HOME_PATH.findall(text)),
-        "email": sum(1 for m in EMAIL.finditer(text) if _email_is_real(m.group(1), m.group(0))) if "@" in text else 0,
+        "email": sum(1 for m in EMAIL.finditer(text) if _email_is_real(m.group(1))) if "@" in text else 0,
         "public_ip": sum(1 for m in IPV4.finditer(text) if _ip_is_public(m.group(1))),
         "user_quote": len(USER_QUOTE.findall(text)),
         "fact_id": len(FACT_ID.findall(text)) if "#" in text else 0,

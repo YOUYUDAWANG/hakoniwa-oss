@@ -23,7 +23,7 @@ VERIFY_PHASES = (
     "unknown",
 )
 
-EVIDENCE_CLASSES = ("tool_ok", "external_state", "user_goal")
+EVIDENCE_CLASSES = ("self_report", "tool_ok", "external_state", "user_goal")
 
 # 核验进行中租约：超时后可重新排队，避免进程重启/断线后永远卡在 verifying
 VERIFY_LEASE_MINUTES = 20
@@ -98,13 +98,20 @@ def new_attempt_id() -> str:
     return uuid.uuid4().hex[:16]
 
 
-def infer_evidence_class(evidence: str, explicit: str | None = None) -> str:
-    """证据分层标记：优先尊重显式传入，否则有依据即为 external_state（不再用关键词正则猜测拦人）。"""
+def infer_evidence_class(
+    evidence: str,
+    explicit: str | None = None,
+    *,
+    has_external_proof: bool = False,
+) -> str:
+    """证据分层标记：优先尊重显式传入；无真实回执且无外部凭据 refs 时如实记为 self_report。"""
     if explicit:
         cls = str(explicit).strip().lower()
         if cls in EVIDENCE_CLASSES:
             return cls
-    return "external_state" if (evidence or "").strip() else "tool_ok"
+    if not (evidence or "").strip():
+        return "tool_ok"
+    return "external_state" if has_external_proof else "self_report"
 
 
 def refuse_done_without_world_evidence(outcome: str, evidence_class: str) -> str | None:
@@ -210,6 +217,8 @@ def can_auto_retry(execution: dict[str, Any]) -> tuple[bool, str]:
         return False, "结果未知：先核对真实状态，不可盲目重做"
     if state == "submitted":
         return False, "已提交未确认：先查外部状态，不可换新幂等键重发"
+    if state in ("applied", "compensated"):
+        return False, f"副作用已终态（{state}），禁止重复自动重试"
     tries = int(ex.get("auto_retry_count") or 0)
     if tries >= MAX_AUTO_RETRY:
         return False, f"已自动重试 {tries} 次，停止以免循环"

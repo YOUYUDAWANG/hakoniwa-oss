@@ -1,4 +1,4 @@
-"""Wave D 回归测试：画桌入队统一收口、曲绘与助手画廊零拷贝引用 atelier_image_id（不再双份存图）。"""
+"""Wave D 回归测试：画桌入队统一收口、曲绘与虹夏画廊零拷贝引用 atelier_image_id（不再双份存图）。"""
 from __future__ import annotations
 
 import io
@@ -66,7 +66,7 @@ async def test_song_art_and_nijika_drawings_zero_copy_from_atelier_images(pool, 
         await conn.execute(
             """INSERT INTO music_song_art
                (song_id, variant, album_id, title, artist, album, content_type, prompt, source, origin_song_id, status, error, atelier_work_id)
-               VALUES ('s-zero-1', 'song-auto', 'alb-1', '青春', '示例乐队', '专辑', '', '', 'generated', '', 'pending', '', $1)""",
+               VALUES ('s-zero-1', 'song-auto', 'alb-1', '青春', '結束バンド', '专辑', '', '', 'generated', '', 'pending', '', $1)""",
             w_id,
         )
 

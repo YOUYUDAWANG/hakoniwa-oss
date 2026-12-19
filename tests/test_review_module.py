@@ -1,4 +1,4 @@
-"""箱庭复盘模块测试（MVP：一日复盘 + 录音复盘，2026-11-14 年轮  / ）：
+"""箱庭复盘模块测试（MVP：一日复盘 + 录音复盘，2026-11-14 年轮 ref / ref）：
 1. 04:00 切日窗口、确定性聚块成场（<=12m 直连合并 / 同停留点 <=30m 说话人重叠合并）、场型分级与杂音碎块禁调模型；
 2. 原话锚点硬校验（>=0.88 滑窗相似度防幻觉门禁）、四维参谋剖析、日语先提示后展开（#974）、跨期前后矛盾核验与 mail 权限隔离；
 3. 一日复盘 24h 光谱、未同步指标诚实态、个人账（owner='个人'）与煤炉公司账物理隔离、清醒导师零鸡汤过滤；
@@ -105,14 +105,14 @@ async def test_session_merging_0400_cutoff_sealer_and_noise_gate(pool, clean, se
         assert "review" in presence.VALID_POSTURES
         assert presence.POSTURE_LABELS["review"] == "复盘"
 
-        # 停留点：14:55 - 17:00 在早大示例校区 A 号楼
+        # 停留点：14:55 - 17:00 在早大西早稻田 63 号馆
         await conn.execute(
             """INSERT INTO place_visits (client_id, arrived_at, departed_at, on_date, name, area, created_by)
-               VALUES ('pv-example_univ-63', $1, $2, $3, $4, $5, 'owner')""",
+               VALUES ('pv-waseda-63', $1, $2, $3, $4, $5, 'owner')""",
             datetime(2026, 11, 14, 14, 55, tzinfo=JST),
             datetime(2026, 11, 14, 17, 0, tzinfo=JST),
             review_day,
-            sealer.seal("早大示例校区 A 号楼"),
+            sealer.seal("早大西早稻田 63 号馆"),
             sealer.seal("新宿区"),
         )
 
@@ -130,7 +130,7 @@ async def test_session_merging_0400_cutoff_sealer_and_noise_gate(pool, clean, se
 
         # 2) 三段同场正事对话：
         #    - chunk 1 (15:10-15:25) 与 chunk 2 (15:33-15:45) 间隔 8 分钟 (<=12m) 直连合并；
-        #    - chunk 2 (15:45) 与 chunk 3 (16:07-16:18) 间隔 22 分钟 (>12m, <=30m)，但同在 A 号楼且共享「说话人A」-> 继续合并为同一场！
+        #    - chunk 2 (15:45) 与 chunk 3 (16:07-16:18) 间隔 22 分钟 (>12m, <=30m)，但同在 63 号馆且共享「说话人A」-> 继续合并为同一场！
         await _insert_recording_chunk(
             conn,
             sealer,
@@ -206,7 +206,7 @@ async def test_session_merging_0400_cutoff_sealer_and_noise_gate(pool, clean, se
         assert zemi["chunk_count"] == 3
         assert zemi["start_time"] == "15:10"
         assert zemi["end_time"] == "16:18"
-        assert zemi["place"] == "早大示例校区 A 号楼"
+        assert zemi["place"] == "早大西早稻田 63 号馆"
         assert zemi["flagged"] is True
         assert zemi["ja_active"] is True
 
@@ -263,7 +263,7 @@ async def test_session_merging_0400_cutoff_sealer_and_noise_gate(pool, clean, se
                    review_state = 'reviewed'
                WHERE id = $1""",
             b_sid,
-            {"说话人B": {"name": "示例成员C", "person_id": None, "is_self": False}},
+            {"说话人B": {"name": "喜多郁代", "person_id": None, "is_self": False}},
             {"promise:keep": {"butler_item_id": keep_bid, "applied_at": "2026-11-12T10:30:00Z"}},
         )
         await _insert_recording_chunk(
@@ -282,7 +282,7 @@ async def test_session_merging_0400_cutoff_sealer_and_noise_gate(pool, clean, se
         assert remerged_12[0]["id"] == b_sid
         assert remerged_12[0]["chunk_count"] == 2
         assert remerged_12[0]["session_key"] == "2026-11-12:rec-early-a"
-        assert remerged_12[0]["speaker_map"]["说话人B"]["name"] == "示例成员C"
+        assert remerged_12[0]["speaker_map"]["说话人B"]["name"] == "喜多郁代"
         assert remerged_12[0]["review_state"] == "reviewed"
 
 
@@ -311,10 +311,10 @@ async def test_anti_hallucination_anchor_gate_4d_critique_ja_hint_and_mail_scope
             conn,
             domains.COLLECTIONS["people"],
             {
-                "name": "导师",
-                "aka": "Seminar",
+                "name": "及川先生",
+                "aka": "Oikawa",
                 "relation": "老师",
-                "contact": "seminar@example.com",
+                "contact": "oikawa@example.com",
                 "note": "声学研究室指导教授",
             },
             sealer,
@@ -338,7 +338,7 @@ async def test_anti_hallucination_anchor_gate_4d_critique_ja_hint_and_mail_scope
         )
         inter_ref = f"interaction:{inter['id']}"
 
-        # 种入一封导师来信，验证 can_mail=False 与 can_mail=True 的权限边界隔离
+        # 种入一封及川先生来信，验证 can_mail=False 与 can_mail=True 的权限边界隔离
         await conn.execute(
             """INSERT INTO mail_accounts (email, refresh_token, scope, connected_by)
                VALUES ('me@example.com', $1, 'gmail.readonly', 'owner')""",
@@ -346,16 +346,16 @@ async def test_anti_hallucination_anchor_gate_4d_critique_ja_hint_and_mail_scope
         )
         await conn.execute(
             """INSERT INTO mail_messages (id, account, received_at, sender_domain, subject, sender, status)
-               VALUES ('msg-seminar-01', 'me@example.com', $1, 'example.edu', $2, $3, 'done')""",
+               VALUES ('msg-oikawa-01', 'me@example.com', $1, 'example.com', $2, $3, 'done')""",
             datetime(2026, 11, 10, 10, 0, tzinfo=JST),
             sealer.seal("ゼミ資料確認"),
-            sealer.seal("导师 <seminar@example.com>"),
+            sealer.seal("及川先生 <oikawa@example.com>"),
         )
         await conn.execute(
             """INSERT INTO mail_info (message_id, account, received_at, sender, sender_domain, kind, summary, action, needs_action)
-               VALUES ('msg-seminar-01', 'me@example.com', $1, $2, 'example.edu', 'work', $3, $4, true)""",
+               VALUES ('msg-oikawa-01', 'me@example.com', $1, $2, 'example.com', 'work', $3, $4, true)""",
             datetime(2026, 11, 10, 10, 0, tzinfo=JST),
-            sealer.seal("导师 <seminar@example.com>"),
+            sealer.seal("及川先生 <oikawa@example.com>"),
             sealer.seal("确认下周发表只需提交 16kHz 对照表"),
             sealer.seal("周三前发邮件"),
         )
@@ -364,8 +364,8 @@ async def test_anti_hallucination_anchor_gate_4d_critique_ja_hint_and_mail_scope
         ctx_no_mail = await review_hub.load_counterparty_context(conn, sealer, [prof_id], people_by_id, can_mail=False)
         ctx_with_mail = await review_hub.load_counterparty_context(conn, sealer, [prof_id], people_by_id, can_mail=True)
         assert inter_ref in ctx_no_mail
-        assert "mail:msg-seminar-01" not in ctx_no_mail
-        assert "mail:msg-seminar-01" in ctx_with_mail
+        assert "mail:msg-oikawa-01" not in ctx_no_mail
+        assert "mail:msg-oikawa-01" in ctx_with_mail
 
         await _insert_recording_chunk(
             conn,
@@ -383,7 +383,7 @@ async def test_anti_hallucination_anchor_gate_4d_critique_ja_hint_and_mail_scope
                 "我：わかりました、私が水曜の夜までに48kHzで再測定して結果を送ります。"
             ),
         )
-        # 第二场用非通用称呼「导师」，验证跨场记忆 speaker_aliases
+        # 第二场用非通用称呼「及川教授」，验证跨场记忆 speaker_aliases
         await _insert_recording_chunk(
             conn,
             sealer,
@@ -394,7 +394,7 @@ async def test_anti_hallucination_anchor_gate_4d_critique_ja_hint_and_mail_scope
             lang="zh",
             flagged=True,
             transcript=(
-                "导师：下周五之前把补充附录也发到研究室群里吧。\n"
+                "及川教授：下周五之前把补充附录也发到研究室群里吧。\n"
                 "我：好的，我周四晚上核对完格式就发。"
             ),
         )
@@ -414,7 +414,7 @@ async def test_anti_hallucination_anchor_gate_4d_critique_ja_hint_and_mail_scope
 
     # 模拟模型返回：故意混入多条编造原话（幻觉锚点）与不存在的 history_ref，验证 >=0.88 门禁精准剔除幻觉
     mock_llm_payload = {
-        "title": "A号楼组会：48kHz重测与结论前置",
+        "title": "63号馆组会：48kHz重测与结论前置",
         "conclusions": [
             {
                 "text": "发表需把实验对比图提至首页结论页，并在周三晚前补交 48kHz 立体声重测结果。",
@@ -460,7 +460,7 @@ async def test_anti_hallucination_anchor_gate_4d_critique_ja_hint_and_mail_scope
                         "category": "漏追问",
                         "point": "对方临时将采样标准拔高到 48kHz 立体声，我方直接全盘接下重测，未当场核对旧基线是否作废。",
                         "remedy": "补发消息确认仅主实验重采 48kHz、消融实验沿用 16kHz。",
-                        "followup_draft": "导师、念のため確認させてください。48kHzステレオでの再測定はメイン実験のみでよろしいでしょうか？",
+                        "followup_draft": "及川先生、念のため確認させてください。48kHzステレオでの再測定はメイン実験のみでよろしいでしょうか？",
                         "quote_anchor": "わかりました、私が水曜の夜までに48kHzで再測定して結果を送ります。",
                     },
                     {
@@ -476,28 +476,28 @@ async def test_anti_hallucination_anchor_gate_4d_critique_ja_hint_and_mail_scope
                 "items": [
                     {
                         "category": "跨期前后矛盾",
-                        "speaker": "导师",
+                        "speaker": "及川先生",
                         "point": "今天声称『从一开始就要求 48kHz 立体声』，但 10-28 组会明确说过 16kHz 单声道即可。",
                         "history_ref": inter_ref,
                         "quote_anchor": "サンプリング周波数は最初からずっと48kHzステレオ必須って言ってたよね。",
                     },
                     {
                         "category": "跨期前后矛盾",
-                        "speaker": "导师",
+                        "speaker": "及川先生",
                         "point": "引用了编造的旧记录编号，应剥离假 history_ref 但保留真实原话指摘",
                         "history_ref": "interaction:999999",
                         "quote_anchor": "実験データの比較グラフを先に結論スライドへ入れた方がいいよ。",
                     },
                     {
                         "category": "跨期前后矛盾",
-                        "speaker": "导师",
+                        "speaker": "及川先生",
                         "point": "与 11-10 邮件里说的 16kHz 对照表口径不一致",
-                        "history_ref": "mail:msg-seminar-01",
+                        "history_ref": "mail:msg-oikawa-01",
                         "quote_anchor": "サンプリング周波数は最初からずっと48kHzステレオ必須って言ってたよね。",
                     },
                     {
                         "category": "说话人张冠李戴",
-                        "speaker": "导师",
+                        "speaker": "及川先生",
                         "point": "【幻觉归属】把本人的台词塞进对方的漏洞里，必须拦截丢弃",
                         "quote_anchor": "わかりました、私が水曜の夜までに48kHzで再測定して結果を送ります。",
                     },
@@ -541,13 +541,13 @@ async def test_anti_hallucination_anchor_gate_4d_critique_ja_hint_and_mail_scope
                 "direction": "对方答应的",
                 "what": "【幻觉承诺】答应给一百万日元研究奖金",
                 "due": "2026-11-20",
-                "speaker": "导师",
+                "speaker": "及川先生",
                 "quote_anchor": "百万円の研究ボーナスを来週振り込みます。",
             },
         ],
         "people_increments": [
             {
-                "person_name": "导师",
+                "person_name": "及川先生",
                 "kind": "见面",
                 "summary": "讨论下周发表结构，要求补测 48kHz 立体声对比图",
                 "note_append": "关注结论先行与 48kHz 采样规格",
@@ -561,7 +561,7 @@ async def test_anti_hallucination_anchor_gate_4d_critique_ja_hint_and_mail_scope
         req_body = json.loads(req.content.decode("utf-8"))
         all_msgs = "\n".join(str(m.get("content") or "") for m in req_body.get("messages") or [])
         assert inter_ref in all_msgs
-        assert "mail:msg-seminar-01" in all_msgs
+        assert "mail:msg-oikawa-01" in all_msgs
         return httpx.Response(
             200,
             json={
@@ -588,7 +588,7 @@ async def test_anti_hallucination_anchor_gate_4d_critique_ja_hint_and_mail_scope
         main_sess = sessions[0]
         second_sess = sessions[1]
 
-        # 1) 通用代号「说话人A」绑定到导师 -> 本场生效、立即刷新左栏人物增量 person_id，且不污染全局 speaker_aliases
+        # 1) 通用代号「说话人A」绑定到及川先生 -> 本场生效、立即刷新左栏人物增量 person_id，且不污染全局 speaker_aliases
         r_bind_generic = tc.post(
             "/api/space/review/bind-speaker",
             headers=hdrs,
@@ -597,16 +597,16 @@ async def test_anti_hallucination_anchor_gate_4d_critique_ja_hint_and_mail_scope
         assert r_bind_generic.status_code == 200
         bound_sess = r_bind_generic.json()["session"]
         bound_turns = bound_sess["turns"]
-        assert bound_turns[0]["speaker_label"] == "导师"
+        assert bound_turns[0]["speaker_label"] == "及川先生"
         assert bound_turns[0]["person_id"] == prof_id
         assert bound_sess["analysis"]["people_increments"][0]["person_id"] == prof_id
-        assert bound_sess["analysis"]["people_increments"][0]["person_name"] == "导师"
+        assert bound_sess["analysis"]["people_increments"][0]["person_name"] == "及川先生"
 
-        # 2) 非通用称呼「导师」绑定到导师 -> 写入 speaker_aliases 供后续场次自动对号入座
+        # 2) 非通用称呼「及川教授」绑定到及川先生 -> 写入 speaker_aliases 供后续场次自动对号入座
         r_bind_alias = tc.post(
             "/api/space/review/bind-speaker",
             headers=hdrs,
-            json={"session_id": second_sess["id"], "raw_speaker": "导师", "person_id": prof_id},
+            json={"session_id": second_sess["id"], "raw_speaker": "及川教授", "person_id": prof_id},
         )
         assert r_bind_alias.status_code == 200
 
@@ -614,7 +614,7 @@ async def test_anti_hallucination_anchor_gate_4d_critique_ja_hint_and_mail_scope
         r_an = tc.post(f"/api/space/review/sessions/{main_sess['id']}/analyze", headers=hdrs, json={})
         assert r_an.status_code == 200
         an_sess = r_an.json()["session"]
-        assert an_sess["title"] == "A号楼组会：48kHz重测与结论前置"
+        assert an_sess["title"] == "63号馆组会：48kHz重测与结论前置"
         assert an_sess["review_state"] == "ready"
 
         analysis = an_sess["analysis"]
@@ -644,8 +644,8 @@ async def test_anti_hallucination_anchor_gate_4d_critique_ja_hint_and_mail_scope
         # 假造的 interaction:999999 被剥离为空串，绝不冒充已核实历史
         assert cp_gaps[1]["history_ref"] == ""
         assert cp_gaps[1]["history_excerpt"] == ""
-        # Owner 具备 mail 作用域时可见 mail:msg-seminar-01 对照
-        assert cp_gaps[2]["history_ref"] == "mail:msg-seminar-01"
+        # Owner 具备 mail 作用域时可见 mail:msg-oikawa-01 对照
+        assert cp_gaps[2]["history_ref"] == "mail:msg-oikawa-01"
         assert "16kHz" in cp_gaps[2]["history_excerpt"]
 
         # 4) 不具备 mail 作用域的 API Key 读取同一场详情 -> mail:* 引用摘要必须被干净剥除
@@ -666,13 +666,13 @@ async def test_anti_hallucination_anchor_gate_4d_critique_ja_hint_and_mail_scope
         # W2-3 & W2-4 回归：修正 ASR 错字 + 原生 turn_idx 直接精准回锚，且 casual 场次不再静默清空 my_gaps / counterparty_gaps
         w2_turns = [
             {"idx": 0, "is_self": True, "speaker_label": "我", "person_id": None, "text": "克劳德考德把接口改完之后我们再跑一次"},
-            {"idx": 1, "is_self": False, "speaker_label": "导师", "person_id": prof_id, "text": "阿帕奇那边的日志下周一确认一下"},
+            {"idx": 1, "is_self": False, "speaker_label": "及川教授", "person_id": prof_id, "text": "阿帕奇那边的日志下周一确认一下"},
         ]
         w2_raw = {
             "conclusions": [{"text": "确认先用 Claude Code 改接口", "turn_idx": 0, "quote_anchor": "Claude Code 把接口改完之后再跑一次"}],
             "four_dimensions": {
                 "my_gaps": {"items": [{"category": "逻辑断层", "point": "没约定回归验收标准", "remedy": "补一句测试范围", "turn_idx": 0, "quote_anchor": "Claude Code 把接口改完"}]},
-                "counterparty_gaps": {"items": [{"category": "回避焦点", "speaker": "导师", "point": "Apache 日志具体负责人未明", "turn_idx": 1, "quote_anchor": "Apache 那边日志下周一确认"}]},
+                "counterparty_gaps": {"items": [{"category": "回避焦点", "speaker": "及川教授", "point": "Apache 日志具体负责人未明", "turn_idx": 1, "quote_anchor": "Apache 那边日志下周一确认"}]},
                 "info_analysis": {"facts": [], "verify": [], "subtext": [], "delta": {"score": "high", "summary": "有推进"}},
             },
             "promises": [],
@@ -693,7 +693,7 @@ async def test_anti_hallucination_anchor_gate_4d_critique_ja_hint_and_mail_scope
         alias_rows = await conn.fetch("SELECT alias_name, person_id FROM speaker_aliases")
         alias_map = {r["alias_name"]: int(r["person_id"]) for r in alias_rows}
         assert "说话人A" not in alias_map
-        assert alias_map.get("导师") == prof_id
+        assert alias_map.get("及川教授") == prof_id
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -719,7 +719,7 @@ async def test_daily_review_personal_finance_isolation_honest_kpis_and_sober_men
         await gcal.write_local(
             conn,
             sealer,
-            {"title": "声学论文实验复核", "date": "2026-11-14", "time": "14:00", "end": "16:00", "location": "A号楼"},
+            {"title": "声学论文实验复核", "date": "2026-11-14", "time": "14:00", "end": "16:00", "location": "63号馆"},
         )
 
         # 挂账 3 天未兑现的约定（due = 2026-11-11）
@@ -831,9 +831,9 @@ async def test_daily_review_personal_finance_isolation_honest_kpis_and_sober_men
         assert {it["title"] for it in snap["finance"]["items"]} == {"松屋", "稿费分账"}
         assert "駿河屋" not in json.dumps(snap, ensure_ascii=False)
 
-        carryovers = snap["reconcile"]["carryovers"]
-        matched_co = next(c for c in carryovers if c["id"] == int(overdue_p["id"]))
-        assert matched_co["overdue_days"] == 3
+        # 2026-11-26：用户明确要求去掉自动提取的「顺延」挂账（多为不重要琐事）
+        assert snap["reconcile"]["carryovers"] == []
+        assert not any(a["payload"]["kind"] == "postpone_promise" for a in snap["wrapup_actions"])
 
         mentor_blob = " ".join(str(snap["mentor"].get(k) or "") for k in ("headline", "body", "calibration"))
         for pw in _PLATITUDE_WORDS:
@@ -847,8 +847,8 @@ async def test_daily_review_personal_finance_isolation_honest_kpis_and_sober_men
             seen_mentor_req["model"] = body_json.get("model")
             seen_mentor_req["facts"] = json.loads(body_json["messages"][-1]["content"])
             payload = {
-                "headline": "「补交声学实验误差分析表」已连续挂账 3 天未动，今天在 A 号楼讨论后仍未把最终版本发出，需要立刻收口避免继续拖延到下周组会。",
-                "body": "下午虽按计划进了 A 号楼讨论，个人餐饮支出 ¥1,580，但误差分析表依然没有闭环；Mac 活跃与手机使用节奏也偏碎片化。",
+                "headline": "「补交声学实验误差分析表」已连续挂账 3 天未动，今天在 63 号馆讨论后仍未把最终版本发出，需要立刻收口避免继续拖延到下周组会。",
+                "body": "下午虽按计划进了 63 号馆讨论，个人餐饮支出 ¥1,580，但误差分析表依然没有闭环；Mac 活跃与手机使用节奏也偏碎片化。",
                 "calibration": "明天 10:00 先锁死 45 分钟把误差分析表发掉，再开别的窗口。",
             }
             return httpx.Response(
@@ -887,7 +887,7 @@ async def test_atomic_apply_idempotency_undo_and_viewer_readonly(pool, clean, se
         prof = await domains.create(
             conn,
             domains.COLLECTIONS["people"],
-            {"name": "示例成员B", "relation": "伙伴", "note": "原本备注：喜欢逛示例街区古董贝斯店"},
+            {"name": "山田凉", "relation": "伙伴", "note": "原本备注：喜欢逛下北泽古董贝斯店"},
             sealer,
             "owner",
             "test",
@@ -915,7 +915,7 @@ async def test_atomic_apply_idempotency_undo_and_viewer_readonly(pool, clean, se
             lang="ja",
             flagged=True,
             transcript=(
-                "示例成员B：新曲のベースライン、明日の夜までに送ってもらえると助かるんだけど。\n"
+                "山田凉：新曲のベースライン、明日の夜までに送ってもらえると助かるんだけど。\n"
                 "我：わかった、明日の21時までにミックスして送るよ。"
             ),
         )
@@ -929,7 +929,7 @@ async def test_atomic_apply_idempotency_undo_and_viewer_readonly(pool, clean, se
             on_date=date(2026, 11, 13),
             lang="zh",
             flagged=True,
-            transcript="示例成员B：排练室定在下周二晚上八点，记得带效果器电源线。\n我：好，我已经放进包里了。",
+            transcript="山田凉：排练室定在下周二晚上八点，记得带效果器电源线。\n我：好，我已经放进包里了。",
         )
 
         view_token = await viewer.create(conn, "nijika-review-readonly")
@@ -1083,7 +1083,7 @@ async def test_atomic_apply_idempotency_undo_and_viewer_readonly(pool, clean, se
         assert "明晚九点前必须完成新曲贝斯分轨混音交付" in sealer.open(c_rows[0]["body"])
 
         updated_prof = await domains.get(conn, domains.COLLECTIONS["people"], prof_id, sealer)
-        assert "原本备注：喜欢逛示例街区古董贝斯店" in updated_prof["note"]
+        assert "原本备注：喜欢逛下北泽古董贝斯店" in updated_prof["note"]
         assert "[2026-11-14 复盘] 催收新曲贝斯分轨" in updated_prof["note"]
 
         updated_prom = await conn.fetchval("SELECT due FROM promises WHERE id = $1", prom_id)
@@ -1110,7 +1110,7 @@ async def test_atomic_apply_idempotency_undo_and_viewer_readonly(pool, clean, se
         assert await conn.fetchval("SELECT count(*) FROM journal WHERE tags = '日语表达'") == 0
         assert await conn.fetchval("SELECT count(*) FROM conclusions") == 0
         reverted_prof = await domains.get(conn, domains.COLLECTIONS["people"], prof_id, sealer)
-        assert reverted_prof["note"] == "原本备注：喜欢逛示例街区古董贝斯店"
+        assert reverted_prof["note"] == "原本备注：喜欢逛下北泽古董贝斯店"
         reverted_due = await conn.fetchval("SELECT due FROM promises WHERE id = $1", prom_id)
         assert reverted_due == date(2026, 11, 12)
 
@@ -1337,19 +1337,19 @@ async def test_v3_gps_footprints_trajectory_fusion_and_permissions(pool, clean, 
             "distanceMeters": 6130.7,
             "movingSeconds": 1710,
             "route": [
-                {"latitude": 35.6540, "longitude": 139.7750, "speed": 1.3, "accuracyMeters": 8.0, "time": "2026-11-14T14:15:00+09:00"},
+                {"latitude": 35.7089, "longitude": 139.7191, "speed": 1.3, "accuracyMeters": 8.0, "time": "2026-11-14T14:15:00+09:00"},
                 {"latitude": 35.7075, "longitude": 139.7132, "speed": 1.4, "accuracyMeters": 7.5, "time": "2026-11-14T14:22:00+09:00"},
-                {"latitude": 35.6510, "longitude": 139.7710, "speed": 1.1, "accuracyMeters": 6.0, "time": "2026-11-14T14:30:00+09:00"},
-                # 16:20 从 A 号楼出发进入地下地铁（间隔 9 分钟 > 300s，距离 ~800m > 450m -> 识别为 gap 段）
-                {"latitude": 35.6510, "longitude": 139.7710, "speed": 0.2, "accuracyMeters": 10.0, "time": "2026-11-14T16:20:00+09:00"},
+                {"latitude": 35.7061, "longitude": 139.7068, "speed": 1.1, "accuracyMeters": 6.0, "time": "2026-11-14T14:30:00+09:00"},
+                # 16:20 从 63 号馆出发进入地下地铁（间隔 9 分钟 > 300s，距离 ~800m > 450m -> 识别为 gap 段）
+                {"latitude": 35.7061, "longitude": 139.7068, "speed": 0.2, "accuracyMeters": 10.0, "time": "2026-11-14T16:20:00+09:00"},
                 {"latitude": 35.7128, "longitude": 139.7039, "speed": 7.8, "accuracyMeters": 12.0, "time": "2026-11-14T16:29:00+09:00"},
                 # 出站后乘车段（automotive）
                 {"latitude": 35.7148, "longitude": 139.7088, "speed": 8.2, "accuracyMeters": 9.0, "time": "2026-11-14T16:33:00+09:00"},
             ],
             "stops": [
                 {
-                    "latitude": 35.6510,
-                    "longitude": 139.7710,
+                    "latitude": 35.7061,
+                    "longitude": 139.7068,
                     "arrival": "2026-11-14T14:30:00+09:00",
                     "departure": "2026-11-14T16:20:00+09:00",
                     "name": "",
@@ -1397,7 +1397,7 @@ async def test_v3_gps_footprints_trajectory_fusion_and_permissions(pool, clean, 
             datetime(2026, 11, 14, 14, 32, tzinfo=JST),
             datetime(2026, 11, 14, 16, 18, tzinfo=JST),
             review_day,
-            sealer.seal("示例校区 A 号楼研究室"),
+            sealer.seal("西早稻田 63 号馆研究室"),
             sealer.seal("新宿区"),
             datetime(2026, 11, 14, 22, 10, tzinfo=JST),
             datetime(2026, 11, 14, 22, 40, tzinfo=JST),
@@ -1410,10 +1410,10 @@ async def test_v3_gps_footprints_trajectory_fusion_and_permissions(pool, clean, 
                VALUES ('ph-gps-01', 'macbook', 'photo', $1, $2, $3, $4, $5, $6, true)""",
             datetime(2026, 11, 14, 15, 5, tzinfo=JST),
             review_day,
-            sealer.seal("35.65105"),
-            sealer.seal("139.77105"),
+            sealer.seal("35.70615"),
+            sealer.seal("139.70685"),
             sealer.seal("新宿区"),
-            sealer.seal("A 号楼实验台"),
+            sealer.seal("63 号馆实验台"),
         )
         await _insert_recording_chunk(
             conn,
@@ -1454,7 +1454,7 @@ async def test_v3_gps_footprints_trajectory_fusion_and_permissions(pool, clean, 
         assert any(seg["is_gap"] is True for seg in sel["segments"])
 
         assert len(sel["stops"]) == 1
-        assert sel["stops"][0]["name"] == "示例校区 A 号楼研究室"
+        assert sel["stops"][0]["name"] == "西早稻田 63 号馆研究室"
         assert sel["stops"][0]["area"] == "新宿区"
         assert sel["stops"][0]["photo_count"] == 1
         assert len(sel["session_pins"]) == 1
@@ -1481,6 +1481,24 @@ async def test_v3_gps_footprints_trajectory_fusion_and_permissions(pool, clean, 
         assert d_fp["has_gps"] is True
         assert d_fp["distance_display"] == "6.13 km"
         assert "replay_points" not in d_fp
+
+        # 验证常用地点锚点接口权限边界（只读旁观拒绝写、缺 sealed 拒绝读）与保存/生效/删除闭环
+        assert tc.get("/api/space/review/place-anchors", headers={"Authorization": f"Bearer {read_only_key}"}).status_code == 403
+        assert tc.post("/api/space/review/place-anchors", headers=view_hdrs, json={"name": "实验室", "lat": 35.70615, "lon": 139.70685}).status_code == 403
+        r_save = tc.post(
+            "/api/space/review/place-anchors",
+            headers=OWNER_HEADERS,
+            json={"name": "63号馆锚点", "lat": 35.70615, "lon": 139.70685, "radius_m": 65, "is_home": False},
+        )
+        assert r_save.status_code == 200 and r_save.json()["ok"] is True
+        aid = r_save.json()["anchor"]["id"]
+        r_fp_after = tc.get("/api/space/review/footprints?date=2026-11-14", headers=OWNER_HEADERS)
+        assert r_fp_after.status_code == 200
+        assert r_fp_after.json()["selected_day"]["stops"][0]["name"] == "63号馆锚点"
+        assert r_fp_after.json()["selected_day"]["stops"][0]["anchor_id"] == aid
+        assert len(r_fp_after.json()["place_anchors"]) == 1
+        r_del = tc.delete(f"/api/space/review/place-anchors/{aid}", headers=OWNER_HEADERS)
+        assert r_del.status_code == 200 and r_del.json()["deleted"] is True and r_del.json()["anchors"] == []
 
 
 def test_review_headless_browser_behavior_suite():

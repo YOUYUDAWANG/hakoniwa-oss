@@ -196,7 +196,7 @@ async def test_manual_entry_marks_mail_dup_and_not_dup_sticks(pool, clean, setti
         assert dig["period"]["expense"] == {"JPY": 4000.0}  # 只算一次
         assert dig["budgets"][0]["spent"] == 4000.0
 
-        # 需求说明「不是重复」：标记清掉，两笔都算，再导入、再同步也不再标
+        # 预期「不是重复」：标记清掉，两笔都算，再导入、再同步也不再标
         row = await domains.update(c, tx, mail_id, {"not_dup": True}, sealer, actor="test")
         assert row["dup_of"] is None and row["not_dup"] is True
         await finance.import_csv(c, sealer, PAYPAY.format(rows="2026/11/02 08:00:00,4000,,支払い,Amazon,PP9\n"), "owner:me")
@@ -204,6 +204,155 @@ async def test_manual_entry_marks_mail_dup_and_not_dup_sticks(pool, clean, setti
         assert await c.fetchval("SELECT dup_of FROM transactions WHERE id = $1", mail_id) is None
         dig = await domains.finance_digest(c, sealer, TODAY)
         assert dig["period"]["expense"] == {"JPY": 12000.0}
+
+
+def test_merchant_compat_rejects_unrelated_shops_with_equal_amounts():
+    """回归（2026-12-05，真实账本回放实证 + R2 口径统一）：
+    同一天在两家不同的店花了同样的钱，不能因为「一边是英文、一边不是」、两个英文名碰巧有 2 字母相同，
+    或 2-3 字母短英文嵌在另一个长名字里，就被当成同一家店。`_merchants_compatible_for_dup` 直接对齐 `_same_merchant_name`。"""
+    compat = finance._merchants_compatible_for_dup
+    strict = finance._same_merchant_name
+    for a, b in (
+        ("Cursor Pro", "全く別の店"),
+        ("Cursor Pro", "Some Other Shop"),
+        ("Steam", "SEAGM"),
+        ("Cursor Pro", "アドビ"),
+        ("EA", "Steam"),
+        ("AI", "OpenAI"),
+        ("Pro", "Cursor Pro"),
+    ):
+        assert compat(a, b, "csv") is False, (a, b)
+        assert strict(a, b) is False, (a, b)
+    # 同一家店的几种写法两端保持一致：品牌别名、精确相等、英文简称、长英文前缀截断、日文分店后缀、全角横线
+    for a, b, src in (
+        ("EA", "EA", "csv"),
+        ("Lawson", "ローソン", "paypay"),
+        ("Amazon", "アマゾン", "paypay"),
+        ("Amazon.co.jp", "アマゾン", "paypay"),
+        ("McDonald's", "マクドナルド", "csv"),
+        ("McDonald's Japan", "マクドナルド", "csv"),
+        ("Apple", "アップル", "paypay"),
+        ("Amazon", "AMAZON.CO.JP", "paypay"),
+        ("SEAGM", "SEA GAMER MALL", "mail"),
+        ("SEAGM", "SEA GAMER MALL SDN BHD", "mail"),
+        ("BABYMONSTER ONLINE SHOP", "BABYMONSTER ONLINE S", "csv"),
+        ("ローソン渋谷店", "ローソン", "paypay"),
+        ("松屋", "松屋渋谷店", "paypay"),
+        ("セブン－イレブン", "セブン-イレブン", "connector:apple-pay"),
+    ):
+        assert compat(a, b, src) is True, (a, b, src)
+        assert strict(a, b) is True, (a, b)
+    # 两边都认得出品牌、但不是同一个品牌，仍然拒绝
+    assert compat("ローソン", "スターバックス", "paypay") is False
+
+
+def test_order_conflict_needs_both_sides():
+    conflict = finance._dup_order_conflict
+    keep_toks = finance._keep_order_tokens
+    assert conflict({"100002"}, {"100002"}) is False              # 共用订单号
+    assert conflict({"100002"}, set()) is False                   # 只有一边有订单号，不算冲突
+    assert conflict(set(), set()) is False
+    assert conflict({"100001"}, {"100002"}) is True               # 都有、对不上
+    # 无单号列通用 CSV 生成的 16 位十六进制指纹（含重复序号 #n）与非 csv 来源都不算商户订单号
+    assert keep_toks("csv", "a1b2c3d4e5f60718") == set()
+    assert keep_toks("csv", "a1b2c3d4e5f60718#1") == set()
+    assert keep_toks("ebay", "12-345:Order:2026-11-01") == set()
+    assert keep_toks("paypay", "PP-20261126-0009") == set()
+    assert "100002" in keep_toks("csv", "ORD-100002")
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_dup_first_pass_follows_order_number_not_insert_order(pool, clean, settings):
+    """回归（2026-12-05）：同一家店同一天两张同额收据，账单上的那笔带着后一张的订单号。
+    原来第一段不看订单号，只按日期差和入库顺序贪心，把账单并到了先写入的那张收据上。"""
+    sealer = _sealer(settings)
+    async with pool.acquire() as c:
+        await _add_charge(c, "OpenAI", 7340, "2026-11-20", mid="r1")
+        await _add_charge(c, "OpenAI", 7340, "2026-11-20", mid="r2")
+        await c.execute("UPDATE charges SET order_ref='ORD-100001' WHERE message_id='r1'")
+        await c.execute("UPDATE charges SET order_ref='ORD-100002' WHERE message_id='r2'")
+        await finance.sync_charges(c, sealer, "mail")
+        # 账单（通用 CSV 的单号列）记的是后一张的订单号
+        await finance.import_csv(c, sealer, "date,amount,merchant,单号\n2026-11-21,7340,OpenAI,ORD-100002\n", "owner:me")
+        await finance.mark_dups(c)
+        by = {r["message_id"]: r for r in await c.fetch(
+            """SELECT c.message_id, t.dup_of FROM transactions t
+               JOIN charges c ON t.ext_id = 'charge:' || c.id::text WHERE t.source = 'mail'""")}
+        csv_id = await c.fetchval("SELECT id FROM transactions WHERE source = 'csv'")
+        assert len(by) == 2
+        assert by["r2"]["dup_of"] == csv_id      # 订单号对得上的那张收据
+        assert by["r1"]["dup_of"] is None        # 先写入的那张不能被顺手带走
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_dup_first_pass_keeps_csv_without_order_column_and_ebay_rows(pool, clean, settings):
+    """回归（R2）：通用 CSV 没带单号列时生成的 16 位十六进制指纹（及同文件重复后缀 #1）、
+    以及 eBay 含 Transaction ID / Order number / 无单号指纹，都不会被当成商户订单号去冲突拆单；
+    同时短英文店名（EA vs Steam）即使同日同额也不会被误并。"""
+    sealer = _sealer(settings)
+    async with pool.acquire() as c:
+        await _add_charge(c, "Steam", 1500, "2026-11-20", mid="st1")
+        await _add_charge(c, "Steam", 1500, "2026-11-20", mid="st2")
+        await _add_charge(c, "EA", 1800, "2026-11-20", mid="ea_mail")
+        await c.execute("UPDATE charges SET order_ref='ORD-100001' WHERE message_id='st1'")
+        await c.execute("UPDATE charges SET order_ref='ORD-100002' WHERE message_id='st2'")
+        await finance.sync_charges(c, sealer, "mail")
+        # 通用 CSV 没有单号列（weak 与 weak#1），EA 与 Steam 同日同额各一笔不互通
+        await finance.import_csv(
+            c, sealer,
+            "date,amount,merchant\n"
+            "2026-11-20,1500,Steam\n"
+            "2026-11-20,1500,Steam\n"
+            "2026-11-20,1800,Steam\n",
+            "owner:me",
+        )
+        # eBay（带 Transaction ID / 仅 Order number / 无单号指纹）均不参与第一段订单号冲突
+        await _add_charge(c, "eBay：Card", 100, "2026-11-01", currency="USD", mid="eb1")
+        await c.execute("UPDATE charges SET order_ref='EBAY-ORD-998877' WHERE message_id='eb1'")
+        await _add_charge(c, "eBay：Sleeve", 35, "2026-11-02", currency="USD", mid="eb2")
+        await c.execute("UPDATE charges SET order_ref='EBAY-ORD-445566' WHERE message_id='eb2'")
+        await finance.sync_charges(c, sealer, "mail")
+        await finance.import_csv(
+            c, sealer,
+            EBAY_HEAD + ",Transaction ID\n"
+            "2026-11-01,Order,12-345678,-100.00,USD,Card,99112233\n"
+            "2026-11-02,Order,88-990011,-35.00,USD,Sleeve,\n",
+            "owner:me",
+        )
+        await finance.mark_dups(c)
+        steam_dups = await c.fetchval(
+            """SELECT count(*) FROM transactions t JOIN charges c ON t.ext_id='charge:'||c.id::text
+               WHERE c.message_id IN ('st1','st2') AND t.dup_of IS NOT NULL"""
+        )
+        assert steam_dups == 2
+        ea_dup = await c.fetchval(
+            """SELECT t.dup_of FROM transactions t JOIN charges c ON t.ext_id='charge:'||c.id::text
+               WHERE c.message_id = 'ea_mail'"""
+        )
+        assert ea_dup is None
+        eb_dups = await c.fetchval(
+            """SELECT count(*) FROM transactions t JOIN charges c ON t.ext_id='charge:'||c.id::text
+               WHERE c.message_id IN ('eb1','eb2') AND t.dup_of IS NOT NULL"""
+        )
+        assert eb_dups == 2
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_dup_first_pass_keeps_issuer_reference_pairs(pool, clean, settings):
+    """年轮 ref：发卡行/钱包的流水号和商户订单号是两套编号，天然对不上。账单来源自己的流水号不参与订单号比对，
+    同店、日期相近、金额相同的邮件收据和账单仍然判为同一笔。"""
+    sealer = _sealer(settings)
+    async with pool.acquire() as c:
+        await _add_charge(c, "セブン-イレブン", 580, "2026-11-26", mid="sv")
+        await c.execute("UPDATE charges SET order_ref='SV-777001' WHERE message_id='sv'")
+        await finance.sync_charges(c, sealer, "mail")
+        # PayPay 的取引番号和商户订单号不是一套编号，不能当成「订单号冲突」
+        await finance.import_csv(
+            c, sealer,
+            PAYPAY.format(rows="2026/11/26 13:00:00,580,,支払い,セブン-イレブン,PP-20261126-0009\n"),
+            "owner:me",
+        )
+        assert await c.fetchval("SELECT count(*) FROM transactions WHERE dup_of IS NOT NULL") == 1
 
 
 # ---------- 4. 时间口径 ----------
@@ -329,7 +478,7 @@ def test_food_paid_with_the_mercari_card_counts_as_personal() -> None:
     原来会被卡牌/フリマ进货规则判成公司经营。"""
     from hakoniwa import finance
 
-    blob = "メルカード ローソン 天然水 来自 no-reply@example.com メルカリ"
+    blob = "メルカード ローソン 天然水 来自 user@example.com メルカリ"
     cat = finance.guess_category("ローソン", "天然水")
     assert cat == "餐饮"
     assert finance.money_owner(source="mail", blob=blob, category=cat) == "个人"
@@ -382,8 +531,8 @@ async def test_mercari_mailbox_charges_book_right(pool, clean, settings):
         rows = await c.fetch("SELECT merchant, amount, owner, category, dup_of FROM transactions WHERE source='mail'")
     by = {(r["merchant"], int(r["amount"])): r for r in rows}
     assert by[("マクドナルド", 600)]["dup_of"] is not None and by[("McDonald's Japan", 600)]["dup_of"] is None
-    assert (by[("Mercari（メルペイ）", 8470)]["owner"], by[("Mercari（メルペイ）", 8470)]["category"]) == ("个人", "通讯订阅")
-    assert (by[("Mercari（メルペイ）", 282)]["owner"], by[("Mercari（メルペイ）", 282)]["category"]) == ("个人", "数码")
+    assert (by[("So-net", 8470)]["owner"], by[("So-net", 8470)]["category"]) == ("个人", "通讯订阅")
+    assert (by[("ヨドバシカメラ パーソナルストア", 282)]["owner"], by[("ヨドバシカメラ パーソナルストア", 282)]["category"]) == ("个人", "数码")
     assert not any(r["merchant"] == "Amazon" for r in rows)       # ¥1 验证不入账
 
 
@@ -499,7 +648,7 @@ async def test_kpop_shop_purchases_book_as_proxy_buying(pool, clean, settings):
 @pytest.mark.asyncio(loop_scope="session")
 async def test_payment_processor_receipt_is_not_a_second_purchase(pool, clean, settings):
     """2026-11-15：Weverse 的「お支払いが完了しました」发到下单的邮箱，KOMOJU 的「Weverse Shop JAPAN へのお支払い」
-    几秒后发到付款时填的示例大学邮箱，两封信里都没写付款渠道，同一笔钱记了两次（25 笔 ¥1,178,300）。
+    几秒后发到付款时填的早稻田邮箱，两封信里都没写付款渠道，同一笔钱记了两次（25 笔 ¥1,178,300）。
     同一天有好几笔同额的单子，KOMOJU 只给其中一部分发回执；只有代收方单独发来、没有店家那封的照常记。"""
     sealer = _sealer(settings)
     async with pool.acquire() as c:
@@ -522,3 +671,317 @@ async def test_payment_processor_receipt_is_not_a_second_purchase(pool, clean, s
     assert sorted(m for m in by if by[m]["dup_of"] is None and by[m]["amount"] == 47000) == ["wv0", "wv1", "wv2"]
     assert (by["km0"]["keep_mid"], by["km1"]["keep_mid"]) == ("wv0", "wv1")       # 配收信时间最近的那封
     assert by["sq1"]["dup_of"] is None                                              # 只有代收方回执的照常记
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_payment_processor_fee_markup_keeps_actual_charge_and_marks_merchant_dup(pool, clean, settings):
+    """2026-11-28 [word:951]：SEAGM 买礼品卡时，支付网关 Fiuu（fiuu.com）发来支付宝含手续费实扣回执
+    （285.93 CNY，单号 S-95956126-70164018，商家 SEA GAMER MALL），94 秒后 SEAGM（mail.seagm.com）
+    又发来不含约 3.09% 通道费的订单确认信（277.35 CNY，单号 P95956126）。
+    两封信都是同一笔付款：必须保留实扣更高的 Fiuu 那笔，把未含手续费的 SEAGM 确认单标成 dup_of，
+    并防止不同单号、不同商家或超大差额被误标。"""
+    sealer = _sealer(settings)
+    async with pool.acquire() as c:
+        await c.execute("INSERT INTO settings(key, value, updated_by) VALUES ('finance.mail_since', '2026-11-01', 'test') ON CONFLICT (key) DO NOTHING")
+        await c.execute("INSERT INTO mail_accounts(email, refresh_token, scope, connected_by) VALUES ('cy@example.com', 'tok', 's', 'owner') ON CONFLICT DO NOTHING")
+        # 场景 A：共享核心单号 95956126（S-95956126-70164018 vs P95956126），实扣 6855 JPY vs 净额 6650 JPY
+        await c.execute(
+            """INSERT INTO mail_messages(id, account, received_at, sender_domain, subject, body, status) VALUES
+               ('fiuu_1', 'cy@example.com', '2026-11-28T03:41:28+00:00', 'fiuu.com', '', '', 'done'),
+               ('seagm_1', 'cy@example.com', '2026-11-28T03:43:02+00:00', 'mail.seagm.com', '', '', 'done'),
+               ('fiuu_2', 'cy@example.com', '2026-11-28T05:00:00+00:00', 'fiuu.com', '', '', 'done'),
+               ('seagm_2', 'cy@example.com', '2026-11-28T05:01:20+00:00', 'mail.seagm.com', '', '', 'done'),
+               ('fiuu_diff_ord', 'cy@example.com', '2026-11-28T07:00:00+00:00', 'fiuu.com', '', '', 'done'),
+               ('seagm_diff_ord', 'cy@example.com', '2026-11-28T07:01:00+00:00', 'mail.seagm.com', '', '', 'done'),
+               ('fiuu_other_shop', 'cy@example.com', '2026-11-28T08:00:00+00:00', 'fiuu.com', '', '', 'done'),
+               ('steam_other_shop', 'cy@example.com', '2026-11-28T08:01:00+00:00', 'steampowered.com', '', '', 'done')"""
+        )
+        await c.execute(
+            """INSERT INTO charges(message_id, account, merchant, product, kind, amount, currency, period, charged_on, next_renewal, note, order_ref) VALUES
+               ('fiuu_1', 'cy@example.com', 'SEA GAMER MALL', '', 'one_time', 6855, 'JPY', 'none', '2026-11-28', NULL, '支付宝', 'S-95956126-70164018'),
+               ('seagm_1', 'cy@example.com', 'SEAGM', '', 'one_time', 6650, 'JPY', 'none', '2026-11-28', NULL, '支付宝', 'P95956126'),
+               -- 场景 B：无 order_ref，靠支付网关域名 + 英文缩写 SEA GAMER MALL <-> SEAGM + 15 分钟内收信匹配
+               ('fiuu_2', 'cy@example.com', 'SEA GAMER MALL SDN BHD', '', 'one_time', 10303, 'JPY', 'none', '2026-11-28', NULL, '支付宝', ''),
+               ('seagm_2', 'cy@example.com', 'SEAGM', '', 'one_time', 9994, 'JPY', 'none', '2026-11-28', NULL, '支付宝', ''),
+               -- 反例 1：两边都有明确单号且互不相同，绝不误判为同一笔
+               ('fiuu_diff_ord', 'cy@example.com', 'SEA GAMER MALL', '', 'one_time', 5150, 'JPY', 'none', '2026-11-28', NULL, '支付宝', 'S-11111111-22222222'),
+               ('seagm_diff_ord', 'cy@example.com', 'SEAGM', '', 'one_time', 5000, 'JPY', 'none', '2026-11-28', NULL, '支付宝', 'P99999999'),
+               -- 反例 2：不同商家且无共享单号，即使金额差 3% 且收信差 1 分钟也不误杀
+               ('fiuu_other_shop', 'cy@example.com', 'SEA GAMER MALL', '', 'one_time', 3090, 'JPY', 'none', '2026-11-28', NULL, '支付宝', ''),
+               ('steam_other_shop', 'cy@example.com', 'Steam', '', 'one_time', 3000, 'JPY', 'none', '2026-11-28', NULL, '', '')"""
+        )
+        out = await finance.sync_charges(c, sealer, "mail", today=date(2026, 11, 28))
+        assert out["dups"] == 2
+        # 幂等：再同步一次不再新增标记
+        assert (await finance.sync_charges(c, sealer, "mail", today=date(2026, 11, 28)))["dups"] == 0
+
+        rows = await c.fetch(
+            """SELECT t.id, t.amount, t.dup_of, c.message_id, k.message_id AS keep_mid
+               FROM transactions t
+               JOIN charges c ON t.ext_id = 'charge:' || c.id::text
+               LEFT JOIN transactions kt ON kt.id = t.dup_of
+               LEFT JOIN charges k ON kt.ext_id = 'charge:' || k.id::text
+               WHERE t.source = 'mail'"""
+        )
+        by = {r["message_id"]: r for r in rows}
+        # 场景 A 与 B：保留支付网关实扣，标商家净额为 dup_of
+        assert by["fiuu_1"]["dup_of"] is None
+        assert by["seagm_1"]["keep_mid"] == "fiuu_1"
+        assert by["fiuu_2"]["dup_of"] is None
+        assert by["seagm_2"]["keep_mid"] == "fiuu_2"
+        # 两个反例都保持独立流水，不被误杀
+        assert by["fiuu_diff_ord"]["dup_of"] is None and by["seagm_diff_ord"]["dup_of"] is None
+        assert by["fiuu_other_shop"]["dup_of"] is None and by["steam_other_shop"]["dup_of"] is None
+
+        # 用户对商家单勾选「不是重复」后，再次同步也不再重新标 dup_of
+        tx_col = domains.COLLECTIONS["transactions"]
+        await domains.update(c, tx_col, by["seagm_1"]["id"], {"not_dup": True}, sealer, actor="owner:me")
+        assert (await finance.sync_charges(c, sealer, "mail", today=date(2026, 11, 28)))["dups"] == 0
+        assert await c.fetchval("SELECT dup_of FROM transactions WHERE id = $1", by["seagm_1"]["id"]) is None
+
+
+def test_effective_charge_amount_discount_variants_and_points() -> None:
+    """回归：发卡行立减/値引き在各种中日语序下均按实付入账，已扣减实付不二次扣减，1:1 积分抵扣仍照算支出。"""
+    from decimal import Decimal
+
+    assert finance.effective_charge_amount(Decimal("3000"), "", "取引番号 12026110911513944B11；含 ¥10 值引き，信用卡支付 ¥2,990。") == Decimal("2990")
+    assert finance.effective_charge_amount(Decimal("149"), "", "合计 149 日元，其中信用卡 134 日元、折扣 15 日元") == Decimal("134")
+    assert finance.effective_charge_amount(Decimal("614"), "", "含信用卡604円，值引10円") == Decimal("604")
+    assert finance.effective_charge_amount(Decimal("65"), "", "含 10 円値引き，クレジット 55 円") == Decimal("55")
+    assert finance.effective_charge_amount(Decimal("2727"), "", "这是信用卡授权通知，优惠10日元后信用卡部分为2717日元") == Decimal("2717")
+    # 邮件抽取已填立减后实付时，不能二次扣减
+    assert finance.effective_charge_amount(Decimal("590"), "モバイルオーダー", "Apple Pay，立减10日元") == Decimal("590")
+    assert finance.effective_charge_amount(Decimal("2790"), "", "含10日元优惠，信用卡实付2790日元；P27积点待发放") == Decimal("2790")
+    # 1:1 积分抵扣视同花钱，不扣减
+    assert finance.effective_charge_amount(Decimal("600"), "", "メルペイポイント 100 ポイント利用，クレジット 500 円") == Decimal("600")
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_apple_pay_card_discount_and_independent_order_refs_dedup(pool, clean, settings):
+    """2026-11-29 [words_batch:985]：Apple Pay（メルカード）在麦当劳立减 ¥10 实付 ¥590，与 3 秒后麦当劳原价 ¥600 收据记成两笔；
+    以及跨文字体系商家名（マクドナルド ↔ McDonald's Japan）、发卡行自有流水号 vs 商户订单号（同额或立减）、
+    小额隐式 ¥10 立减、Apple Pay 快捷指令直入即去重，均应自动去重且不误杀不同店铺/远时段/大差额消费。"""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from hakoniwa import connectors
+
+    sealer = _sealer(settings)
+    async with pool.acquire() as c:
+        await c.execute("INSERT INTO settings(key, value, updated_by) VALUES ('finance.mail_since', '2026-11-01', 'test') ON CONFLICT (key) DO NOTHING")
+        await c.execute(
+            """INSERT INTO mail_accounts(email, refresh_token, scope, connected_by) VALUES
+               ('h@example.com', 'tok', 's', 'owner'),
+               ('w@163.com', 'tok', 's', 'owner')
+               ON CONFLICT DO NOTHING"""
+        )
+        await c.execute(
+            """INSERT INTO mail_messages(id, account, received_at, sender_domain, subject, body, status) VALUES
+               -- 场景 A：2026-11-29 线上真实案发：メルカード Apple Pay 立减 10 日元实付 590 vs 麦当劳收据 600（差 3 秒）
+               ('mc_card_1', 'h@example.com', '2026-11-29T10:09:02+00:00', 'mercari.jp', '', '', 'done'),
+               ('mc_shop_1', 'w@163.com',   '2026-11-29T10:09:05+00:00', 'nsp.mdj.jp', '', '', 'done'),
+               -- 场景 B：跨文字体系（マクドナルド vs McDonald's Japan）+ 两边各有 6 位以上独立单号 + 立减 10 日元
+               ('mc_card_2', 'h@example.com', '2026-11-29T03:00:02+00:00', 'mercari.jp', '', '', 'done'),
+               ('mc_shop_2', 'w@163.com',   '2026-11-29T03:00:05+00:00', 'nsp.mdj.jp', '', '', 'done'),
+               -- 场景 C：同额 ¥1,500 但发卡行流水号（12026...B11）与商家订单号（W1550315397）互不相同，不得误拒
+               ('ap_card',   'h@example.com', '2026-11-29T06:00:00+00:00', 'mercari.jp', '', '', 'done'),
+               ('ap_shop',   'w@163.com',   '2026-11-29T06:00:10+00:00', 'email.apple.com', '', '', 'done'),
+               -- 场景 D：小额便利店隐式 ¥10 立减（备注未写立减额，65 → 55）
+               ('lw_card',   'h@example.com', '2026-11-29T01:00:00+00:00', 'mercari.jp', '', '', 'done'),
+               ('lw_shop',   'w@163.com',   '2026-11-29T01:00:08+00:00', 'lawson.co.jp', '', '', 'done'),
+               -- 反例 1：不同店铺差 1 分钟、差 ¥10，绝不误杀
+               ('daiso_card', 'h@example.com', '2026-11-29T04:00:00+00:00', 'mercari.jp', '', '', 'done'),
+               ('sbux_shop',  'w@163.com',   '2026-11-29T04:01:00+00:00', 'starbucks.co.jp', '', '', 'done'),
+               -- 反例 2：同店但相隔 3 小时且无立减备注，视为两顿饭
+               ('far_card',  'h@example.com', '2026-11-28T03:00:00+00:00', 'mercari.jp', '', '', 'done'),
+               ('far_shop',  'w@163.com',   '2026-11-28T06:00:00+00:00', 'nsp.mdj.jp', '', '', 'done'),
+               -- 反例 3：同店差 1 分钟但无立减备注且差额 > 10%（400 vs 600）
+               ('big_card',  'h@example.com', '2026-11-27T08:00:00+00:00', 'mercari.jp', '', '', 'done'),
+               ('big_shop',  'w@163.com',   '2026-11-27T08:01:00+00:00', 'nsp.mdj.jp', '', '', 'done'),
+               -- 场景 F：先有便利店邮件收据，再由 Apple Pay 快捷指令直入
+               ('sv_mail',   'h@example.com', '2026-11-26T05:00:00+00:00', 'sej.co.jp', '', '', 'done')"""
+        )
+        await c.execute(
+            """INSERT INTO charges(message_id, account, merchant, product, kind, amount, currency, period, charged_on, next_renewal, note, order_ref) VALUES
+               ('mc_card_1',  'h@example.com', 'マクドナルド',     'モバイルオーダー', 'one_time', 590,  'JPY', 'none', '2026-11-29', NULL, 'Apple Pay，立减10日元', '12026112919090071B11'),
+               ('mc_shop_1',  'w@163.com',   'マクドナルド',     'ポテナゲ大',       'one_time', 600,  'JPY', 'none', '2026-11-29', NULL, '中野坂上店，信用卡支付', 'f4575'),
+               ('mc_card_2',  'h@example.com', 'マクドナルド',     'モバイルオーダー', 'one_time', 590,  'JPY', 'none', '2026-11-29', NULL, 'Apple Pay，立减10日元', '12026112912000001B11'),
+               ('mc_shop_2',  'w@163.com',   'McDonald''s Japan','PoteNage DAI',     'one_time', 600,  'JPY', 'none', '2026-11-29', NULL, '信用卡支付',            'MD2026112901'),
+               ('ap_card',    'h@example.com', 'Apple',            'APPLE.COM/JP',     'one_time', 1500, 'JPY', 'none', '2026-11-29', NULL, 'Apple Pay',             '12026112915000001B11'),
+               ('ap_shop',    'w@163.com',   'Apple',            'iCloud+',          'one_time', 1500, 'JPY', 'none', '2026-11-29', NULL, '',                      'W1550315397'),
+               ('lw_card',    'h@example.com', 'ローソン',         '店舗決済',         'one_time', 55,   'JPY', 'none', '2026-11-29', NULL, 'Mastercard',            '12026112908000001B11'),
+               ('lw_shop',    'w@163.com',   'Lawson',           'おにぎり',         'one_time', 65,   'JPY', 'none', '2026-11-29', NULL, '',                      'LW998877'),
+               ('daiso_card', 'h@example.com', 'ダイソー',         '店铺消费',         'one_time', 590,  'JPY', 'none', '2026-11-29', NULL, 'Mastercard',            '12026112913000001B11'),
+               ('sbux_shop',  'w@163.com',   'スターバックス',   'ラテ',             'one_time', 600,  'JPY', 'none', '2026-11-29', NULL, '',                      'SB887766'),
+               ('far_card',   'h@example.com', 'マクドナルド',     'モバイルオーダー', 'one_time', 590,  'JPY', 'none', '2026-11-28', NULL, 'Apple Pay',             '12026112812000001B11'),
+               ('far_shop',   'w@163.com',   'マクドナルド',     'ハンバーガー',     'one_time', 600,  'JPY', 'none', '2026-11-28', NULL, '',                      'f1111'),
+               ('big_card',   'h@example.com', 'マクドナルド',     'モバイルオーダー', 'one_time', 400,  'JPY', 'none', '2026-11-27', NULL, 'Apple Pay',             '12026112717000001B11'),
+               ('big_shop',   'w@163.com',   'マクドナルド',     'セット',           'one_time', 600,  'JPY', 'none', '2026-11-27', NULL, '',                      'f2222'),
+               ('sv_mail',    'h@example.com', 'セブン－イレブン', 'お弁当',           'one_time', 580,  'JPY', 'none', '2026-11-26', NULL, '',                      '')"""
+        )
+        out = await finance.sync_charges(c, sealer, "mail", today=date(2026, 11, 29))
+        assert out["dups"] == 4
+        # 幂等
+        assert (await finance.sync_charges(c, sealer, "mail", today=date(2026, 11, 29)))["dups"] == 0
+
+        rows = await c.fetch(
+            """SELECT t.id, t.amount, t.dup_of, c.message_id, k.message_id AS keep_mid
+               FROM transactions t
+               JOIN charges c ON t.ext_id = 'charge:' || c.id::text
+               LEFT JOIN transactions kt ON kt.id = t.dup_of
+               LEFT JOIN charges k ON kt.ext_id = 'charge:' || k.id::text
+               WHERE t.source = 'mail'"""
+        )
+        by = {r["message_id"]: r for r in rows}
+        # 场景 A、B、D：保留实付更低的发卡行记录，标原价商家收据为 dup_of
+        assert by["mc_card_1"]["dup_of"] is None and by["mc_shop_1"]["keep_mid"] == "mc_card_1"
+        assert by["mc_card_2"]["dup_of"] is None and by["mc_shop_2"]["keep_mid"] == "mc_card_2"
+        assert by["lw_card"]["dup_of"] is None and by["lw_shop"]["keep_mid"] == "lw_card"
+        # 场景 C：同额保留商家收据，标发卡行记录为 dup_of
+        assert by["ap_shop"]["dup_of"] is None and by["ap_card"]["keep_mid"] == "ap_shop"
+        # 三个反例均不被误杀
+        for mid in ("daiso_card", "sbux_shop", "far_card", "far_shop", "big_card", "big_shop"):
+            assert by[mid]["dup_of"] is None, mid
+
+        # 用户对商家单勾选「不是重复」后，再次同步也不再重新标 dup_of
+        tx_col = domains.COLLECTIONS["transactions"]
+        await domains.update(c, tx_col, by["mc_shop_1"]["id"], {"not_dup": True}, sealer, actor="owner:me")
+        assert (await finance.sync_charges(c, sealer, "mail", today=date(2026, 11, 29)))["dups"] == 0
+        assert await c.fetchval("SELECT dup_of FROM transactions WHERE id = $1", by["mc_shop_1"]["id"]) is None
+
+        # 场景 F：Apple Pay 快捷指令直入后即时触发 mark_dups，无需等到下一轮收信
+        ap_res = await connectors.ingest_apple_pay(
+            c,
+            sealer,
+            {"occurred_at": "2026-11-26T14:00:00+09:00", "card": "Mercard", "merchant": "セブン-イレブン", "amount": 580},
+            "key:hibi",
+            datetime(2026, 11, 26, 14, 1, tzinfo=ZoneInfo("Asia/Tokyo")),
+        )
+        assert ap_res["imported"] == 1
+        ap_tx_id = await c.fetchval("SELECT id FROM transactions WHERE source = 'connector:apple-pay'")
+        assert await c.fetchval("SELECT dup_of FROM transactions WHERE id = $1", by["sv_mail"]["id"]) == ap_tx_id
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_generic_csv_neutral_direction_and_daily_views_exclude_transfers(pool, clean, settings):
+    """回归（#13-5 / #14-D4 / #15-S6 后半）：
+    1. 通用 CSV 兜底将非收入/支出的中性收支词（如「不计收支」「neutral」）归为「转账」，无收支列时保持默认「支出」；
+    2. 台面记账笔数、日历当日收支与复盘个人花销明细统一只计真实收入/支出，排除余额宝转入、花呗还款等内部转账。"""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from hakoniwa import calendar_hub, living_desk, review_hub
+
+    _, gen_rows = finance.parse_csv(
+        "date,amount,merchant,direction\n"
+        "2026-12-04,5000,余额宝转入,不计收支\n"
+        "2026-12-04,1200,花呗自动还款,neutral\n"
+        "2026-12-04,880,松屋,支出\n"
+        "2026-12-04,300,退款,收入\n"
+    )
+    assert [r["direction"] for r in gen_rows] == ["转账", "转账", "支出", "收入"]
+
+    day = date(2026, 12, 4)
+    tz = ZoneInfo("Asia/Tokyo")
+    now_dt = datetime(2026, 12, 4, 20, 0, tzinfo=tz)
+    sealer = _sealer(settings)
+    alipay_csv = (
+        "交易时间,交易分类,交易对方,商品说明,收/支,金额,交易状态,交易订单号\n"
+        "2026-12-04 09:00:00,投资理财,余额宝,余额宝-自动转入,不计收支,5000.00,交易成功,TR_YEB\n"
+        "2026-12-04 10:00:00,信用借还,花呗,花呗自动还款,不计收支,1200.00,交易成功,TR_HB\n"
+        "2026-12-04 11:00:00,退款,淘宝商家,退货退款,不计收支,299.00,交易成功,TR_REF\n"
+    )
+    async with pool.acquire() as c:
+        await finance.import_csv(c, sealer, alipay_csv, "owner:me")
+        await domains.create(
+            c,
+            domains.COLLECTIONS["transactions"],
+            {
+                "on_date": day.isoformat(),
+                "direction": "支出",
+                "amount": 1280,
+                "currency": "JPY",
+                "category": "餐饮",
+                "merchant": "大户屋",
+                "owner": "个人",
+                "book": "个人收支",
+            },
+            sealer,
+            "owner:me",
+            "web",
+        )
+
+        whisper = await living_desk.build_shield_whisper(c, day)
+        assert whisper["ledger_today_count"] == 1
+        assert "今天记了 1 笔个人账" in whisper["text"]
+
+        cal = await calendar_hub.build_panoramic_calendar(
+            c, sealer, settings, today_d=day, month_param="2026-12", selected_param="2026-12-04", now=now_dt,
+        )
+        cell_1204 = next(cl for cl in cal["cells"] if cl["date"] == "2026-12-04")
+        assert cell_1204["tx_count"] == 1
+        assert [it["merchant"] for it in cal["selected_detail"]["finance"]["items"]] == ["大户屋"]
+
+        rev = await review_hub.build_daily_review(
+            c, sealer, settings, on_d=day, today_d=day, now_dt=now_dt, refresh_mentor=False,
+        )
+        assert rev["kpis"]["personal_spend"]["tx_count"] == 1
+        assert "个人账 1 笔" in rev["kpis"]["personal_spend"]["sub"]
+        assert [it["title"] for it in rev["finance"]["items"]] == ["大户屋"]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_card_notice_dedups_square_invoice_and_keeps_distinct_brands(pool, clean, settings):
+    """2026-12-11 真实案发回归：Apple Pay/メルペイ收单简称（trime）与 3 秒后 Square 发票门店名（GOODLIFE GYM）
+    属于同一笔付款，应保留信息更完整的门店发票并把卡通知标成 dup_of；同时不误伤互异知名品牌、超时窗或两封发卡行通知。"""
+    sealer = _sealer(settings)
+    async with pool.acquire() as c:
+        await c.execute("INSERT INTO settings(key, value, updated_by) VALUES ('finance.mail_since', '2026-12-01', 'test') ON CONFLICT (key) DO NOTHING")
+        await c.execute(
+            """INSERT INTO mail_accounts(email, refresh_token, scope, connected_by) VALUES
+               ('card@example.com', 'tok', 's', 'owner'),
+               ('shop@example.com', 'tok', 's', 'owner')
+               ON CONFLICT DO NOTHING"""
+        )
+        await c.execute(
+            """INSERT INTO mail_messages(id, account, received_at, sender_domain, subject, body, status) VALUES
+               -- 正例：发卡行 Apple Pay（trime）与 3 秒后 Square 发票（GOODLIFE GYM），同日同额 ¥3,300
+               ('gym_card', 'card@example.com', '2026-12-10T09:36:29+00:00', 'mercari.jp', '', '', 'done'),
+               ('gym_sq',   'shop@example.com', '2026-12-10T09:36:32+00:00', 'messaging.squareup.com', '', '', 'done'),
+               -- 反例 1：两个互异知名品牌同秒同额 ¥500，绝不误标
+               ('lw_card',   'card@example.com', '2026-12-10T03:00:00+00:00', 'mercari.jp', '', '', 'done'),
+               ('sbux_shop', 'shop@example.com', '2026-12-10T03:00:05+00:00', 'starbucks.co.jp', '', '', 'done'),
+               -- 反例 2：不同店名相隔 10 分钟（超 180 秒窗口）同日同额 ¥2,000，绝不误标
+               ('far_card', 'card@example.com', '2026-12-10T04:00:00+00:00', 'mercari.jp', '', '', 'done'),
+               ('far_sq',   'shop@example.com', '2026-12-10T04:10:00+00:00', 'messaging.squareup.com', '', '', 'done'),
+               -- 反例 3：两封同秒同额发卡行通知（连刷两笔 ¥360），绝不互相标重
+               ('c2_a', 'card@example.com', '2026-12-10T05:00:00+00:00', 'mercari.jp', '', '', 'done'),
+               ('c2_b', 'card@example.com', '2026-12-10T05:00:05+00:00', 'mercari.jp', '', '', 'done')"""
+        )
+        await c.execute(
+            """INSERT INTO charges(message_id, account, merchant, product, kind, amount, currency, period, charged_on, next_renewal, note, order_ref) VALUES
+               ('gym_card',  'card@example.com', 'trime',          '',                'one_time', 3300, 'JPY', 'none', '2026-12-10', NULL, 'Apple Pay经メルペイ支付', '12026121018362769B12'),
+               ('gym_sq',    'shop@example.com', 'GOODLIFE GYM',   '請求書 No.001823', 'one_time', 3300, 'JPY', 'none', '2026-12-10', NULL, '',                        '001823'),
+               ('lw_card',   'card@example.com', 'ローソン',       '',                'one_time', 500,  'JPY', 'none', '2026-12-10', NULL, 'Apple Pay',               '12026121012000001B11'),
+               ('sbux_shop', 'shop@example.com', 'スターバックス', 'ラテ',            'one_time', 500,  'JPY', 'none', '2026-12-10', NULL, '',                        'SB1001'),
+               ('far_card',  'card@example.com', 'alpha_pos',      '',                'one_time', 2000, 'JPY', 'none', '2026-12-10', NULL, 'Apple Pay',               '12026121013000001B11'),
+               ('far_sq',    'shop@example.com', 'BETA STUDIO',    '請求書 No.0001',   'one_time', 2000, 'JPY', 'none', '2026-12-10', NULL, '',                        '0001'),
+               ('c2_a',      'card@example.com', 'セブン',         '',                'one_time', 360,  'JPY', 'none', '2026-12-10', NULL, 'Mastercard',              '12026121014000001B11'),
+               ('c2_b',      'card@example.com', 'ファミリーマート', '',               'one_time', 360,  'JPY', 'none', '2026-12-10', NULL, 'Mastercard',              '12026121014000002B11')"""
+        )
+        out = await finance.sync_charges(c, sealer, "mail", today=date(2026, 12, 10))
+        assert out["dups"] == 1
+        assert (await finance.sync_charges(c, sealer, "mail", today=date(2026, 12, 10)))["dups"] == 0
+
+        rows = await c.fetch(
+            """SELECT t.id, t.dup_of, c.message_id, k.message_id AS keep_mid
+               FROM transactions t
+               JOIN charges c ON t.ext_id = 'charge:' || c.id::text
+               LEFT JOIN transactions kt ON kt.id = t.dup_of
+               LEFT JOIN charges k ON kt.ext_id = 'charge:' || k.id::text
+               WHERE t.source = 'mail'"""
+        )
+        by = {r["message_id"]: r for r in rows}
+        assert by["gym_sq"]["dup_of"] is None
+        assert by["gym_card"]["keep_mid"] == "gym_sq"
+        for mid in ("lw_card", "sbux_shop", "far_card", "far_sq", "c2_a", "c2_b"):
+            assert by[mid]["dup_of"] is None, mid

@@ -33,11 +33,11 @@ def test_map_match_defaults_off(monkeypatch):
 @pytest.mark.asyncio
 async def test_active_caller_scopes_bg_lane_queries_claimed_status():
     conn = AsyncMock()
-    conn.fetchrow.return_value = None
+    conn.fetch.return_value = []
     res = await nijika_bridge.active_caller_scopes(conn, None, lane="bg")
     assert res is None
-    sql = conn.fetchrow.call_args.args[0]
-    assert "bridge_status = 'claimed'" in sql
+    sql = conn.fetch.call_args.args[0]
+    assert "bridge_status='claimed'" in sql.replace(" ", "")
     assert "'running'" not in sql
 
 

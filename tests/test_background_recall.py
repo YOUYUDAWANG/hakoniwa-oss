@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 def test_background_recall_is_read_only_and_separate(monkeypatch, tmp_path):
     spec = importlib.util.spec_from_file_location(
-        "daemon_recall_test", Path(__file__).parents[1] / "deploy/agent_host_15/nijika_hermes_daemon.py"
+        "daemon_recall_test", Path(__file__).parents[1] / "deploy/runtime/nijika_hermes_daemon.py"
     )
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

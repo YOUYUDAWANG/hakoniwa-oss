@@ -1,21 +1,12 @@
 // 新空间听歌页带曲库点一遍（由 tests/test_space_music_ui.py 起一个接了假 Navidrome 的真服务后调用）。
-// 2026-11-12 听歌页重做成两种待法：清爽（歌词 + 唱机舱）和曲库（左栏 + 内容 + 播放条），右栏歌词 / 接下来 / 助手。
+// 2026-11-12 听歌页重做成两种待法：清爽（歌词 + 唱机舱）和曲库（左栏 + 内容 + 播放条），右栏歌词 / 接下来 / 虹夏。
 // 用法：node tests/space_music_sweep.mjs <base> [截图目录]   最后一行输出 JSON：{errors, checks}
-import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
+import { launchChromium } from './_playwright_helper.mjs';
 
-const require = createRequire(import.meta.url);
-function loadChromium() {
-  const tries = ['playwright-core', 'playwright'];
-  const cache = path.join(process.env.HOME || '', '.bun/install/cache');
-  if (fs.existsSync(cache)) for (const d of fs.readdirSync(cache).filter((x) => /^playwright(-core)?@/.test(x)).sort().reverse()) tries.push(path.join(cache, d));
-  for (const t of tries) { try { return require(t).chromium; } catch { /* 下一个 */ } }
-  throw new Error('找不到 playwright-core');
-}
 const [, , BASE, SHOTS] = process.argv;
-const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-const b = await loadChromium().launch({ executablePath: fs.existsSync(CHROME) ? CHROME : undefined });
+const b = await launchChromium();
 const errors = []; const checks = {};
 const ctx = await b.newContext({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
 const p = await ctx.newPage();
@@ -39,27 +30,47 @@ checks.cleanFirst = (await mode()) === 'clean';                                 
 checks.podComplete = await p.evaluate(() => {
   const pod = document.querySelector('.sp-vinyl-pod'); if (!pod) return false;
   const labels = [...pod.querySelectorAll('button')].map((x) => x.getAttribute('aria-label') || x.textContent.trim());
-  return ['喜欢', '把接下来的打乱一次', '上一首', '播放', '下一首', '说说这首', '接下来', '曲库'].every((l) => labels.includes(l)) && Boolean(pod.querySelector('input[aria-label="音量"]'));
+  return ['喜欢', '随机播放：关', '上一首', '播放', '下一首', '说说这首', '播放列表', '曲库'].every((l) => labels.includes(l)) && Boolean(pod.querySelector('input[aria-label="音量"]'));
 });
 checks.spaceMarked = await p.evaluate(() => document.querySelector('.hk-space-root')?.getAttribute('data-music-mode') === 'clean');
 await shot('1-clean-empty');
 
 await clickText('.sp-vinyl-pod .sp-chip-btn', '^曲库$'); await p.waitForTimeout(1500);
 checks.library = (await mode()) === 'library' && /现在听/.test(await text('.spm-page')) && /最近在听/.test(await text('.spm-page'));
-checks.sidebar = /喜欢的歌/.test(await text('.spm-side')) && /每日推荐/.test(await text('.spm-side')) && /自动续播/.test(await text('.spm-side'));
-checks.barVisible = await visible('.spm-bar');
+checks.sidebar = /喜欢的歌/.test(await text('.spm-side')) && /库外新歌/.test(await text('.spm-side')) && /电台/.test(await text('.spm-side'));
+checks.barVisible = await visible('.sp-vinyl-pod');
 await shot('2-library-home');
 
 // 只点专辑卡片：首页「为你」里也有同名歌手的歌曲卡片（title 是「播放《…》」），按字找会先点到它
-await clickText('.spm-card[title="示例乐队"]', '示例乐队'); await p.waitForTimeout(1200);
+await clickText('.spm-card[title="結束バンド"]', '結束バンド'); await p.waitForTimeout(1200);
 checks.album = /专辑/.test(await text('.spm-hero')) && /青春コンプレックス/.test(await text('.spm-tracks'));
 await clickText('.spm-tr[data-song-id]', '青春コンプレックス'); await p.waitForTimeout(1200);
-checks.playing = /青春コンプレックス/.test(await text('.spm-np')) && await p.evaluate(() => Boolean(document.querySelector('.spm-tr.is-now')));
+checks.playing = /青春コンプレックス/.test(await text('.sp-vinyl-info')) && await p.evaluate(() => Boolean(document.querySelector('.spm-tr.is-now')));
 await shot('3-album-playing');
+// 播放条第二行：每位歌手、专辑各是一个入口（原来整行只去第一位歌手，多位歌手时点谁都去第一位）
+checks.barMetaLinks = await p.evaluate(() => {
+  const links = [...document.querySelectorAll('.sp-vinyl-pod .sp-vinyl-meta .spm-artist-link')];
+  return links.length >= 2 && links.some((b) => /^去「/.test(b.title)) && links.some((b) => /^去专辑「/.test(b.title));
+});
 
-await p.evaluate(() => document.querySelector('.spm-tools button[aria-label^="接下来"]')?.click()); await p.waitForTimeout(500);
-checks.queueTab = (await visible('.spm-right')) && /自动续播/.test(await text('.spm-right'));
-await clickText('.spm-tabs button', '^推荐$'); await p.waitForTimeout(400);
+await p.evaluate(() => document.querySelector('.sp-vinyl-pod button[aria-label^="播放列表"]')?.click()); await p.waitForTimeout(500);
+checks.queueTab = (await visible('.spm-right')) && /自动续播/.test(await text('.spm-right')) && /播放列表/.test(await text('.spm-right'));
+// 切到下一首后，上一首必须保留在播放列表原序里，不被踢出列表，且当前曲原地高亮
+checks.playlistRetainsPlayed = await p.evaluate(async () => {
+  const beforeTitles = [...document.querySelectorAll('.spm-right .spm-q strong')].map((n) => n.textContent.replace(/^♪\s*/, '').trim());
+  if (beforeTitles.length < 2) return false;
+  document.querySelector('.sp-vinyl-pod button[aria-label="下一首"]')?.click();
+  await new Promise((r) => setTimeout(r, 350));
+  const afterRows = [...document.querySelectorAll('.spm-right .spm-q')];
+  const afterTitles = afterRows.map((r) => r.querySelector('strong')?.textContent.replace(/^♪\s*/, '').trim());
+  const okKeep = afterTitles.slice(0, beforeTitles.length).join('|') === beforeTitles.join('|')
+    && afterRows[0]?.classList.contains('is-played')
+    && afterRows[1]?.classList.contains('is-now');
+  document.querySelector('.sp-vinyl-pod button[aria-label="上一首"]')?.click();
+  await new Promise((r) => setTimeout(r, 350));
+  return okKeep && document.querySelectorAll('.spm-right .spm-q')[0]?.classList.contains('is-now');
+});
+await clickText('.spm-tabs button', '^伴听$'); await p.waitForTimeout(400);
 checks.herTab = /说说这首/.test(await text('.spm-right')) && /这首是你自己点的/.test(await text('.spm-right'));
 await clickText('.spm-tabs button', '^歌词$'); await p.waitForTimeout(600);
 checks.lyricsTab = await visible('.spm-pane-lyrics .sp-lyrics-scroller');
@@ -90,29 +101,33 @@ await p.evaluate(() => document.querySelector('.spm-recent-clear')?.click()); aw
 checks.recentSearchesCleared = await p.evaluate(() => Boolean(document.querySelector('.spm-recent-searches')?.hidden));
 await p.evaluate(() => document.querySelector('.spm-search input')?.blur()); await p.waitForTimeout(150);
 
-for (const [key, label, expect] of [['liked', '喜欢的歌', '喜欢的歌'], ['playlists', '全部歌单', '歌单'], ['radio', '自动续播', '续播与协同'], ['brought', '每日推荐', '每日推荐']]) {
+for (const [key, label, expect] of [['liked', '喜欢的歌', '喜欢的歌'], ['playlists', '全部歌单', '歌单'], ['radio', '电台', '电台'], ['brought', '库外新歌', '库外新歌']]) {
   await clickText('.spm-nav', label); await p.waitForTimeout(900);
-  checks[`page_${key}`] = new RegExp(expect).test(await text('.spm-page'));
+  checks[`page_${key}`] = key === 'liked'
+    ? (await text('.spm-library-head strong')).trim() === expect && /\d+ 首/.test(await text('.spm-page'))
+    : new RegExp(expect).test(await text('.spm-page'));
 }
 // 睡眠定时：点开选一个，按钮亮起来；再点开能取消
-await p.evaluate(() => document.querySelector('.spm-tools button[aria-label="睡眠定时"]')?.click()); await p.waitForTimeout(300);
+await p.evaluate(() => document.querySelector('.sp-vinyl-pod button[aria-label="睡眠定时"]')?.click()); await p.waitForTimeout(300);
 checks.sleepMenu = /15 分钟后停/.test(await text('.spm-menu')) && /放完这首就停/.test(await text('.spm-menu'));
 await clickText('.spm-menu button', '^30 分钟后停$'); await p.waitForTimeout(400);
-checks.sleepSet = await p.evaluate(() => { const b = document.querySelector('.spm-tools button[aria-label*="分钟后停"]'); return Boolean(b && b.classList.contains('is-active')); });
-await p.evaluate(() => document.querySelector('.spm-tools button[aria-label*="分钟后停"]')?.click()); await p.waitForTimeout(300);
+checks.sleepSet = await p.evaluate(() => { const b = document.querySelector('.sp-vinyl-pod button[aria-label*="分钟后停"]'); return Boolean(b && b.classList.contains('is-active')); });
+await p.evaluate(() => document.querySelector('.sp-vinyl-pod button[aria-label*="分钟后停"]')?.click()); await p.waitForTimeout(300);
 await clickText('.spm-menu button', '^取消定时$'); await p.waitForTimeout(400);
-checks.sleepCleared = await p.evaluate(() => Boolean(document.querySelector('.spm-tools button[aria-label="睡眠定时"]')));
+checks.sleepCleared = await p.evaluate(() => Boolean(document.querySelector('.sp-vinyl-pod button[aria-label="睡眠定时"]')));
 
-// 听歌足迹页；歌曲菜单里的「以后少放这首」记到「助手接着放」页，可以取消
+// 听歌足迹页；歌曲菜单里的「以后少放这首」记到「虹夏接着放」页，可以取消
 await clickText('.spm-nav', '^听歌足迹$'); await p.waitForTimeout(1200);
 checks.historyPage = /听歌足迹/.test(await text('.spm-head'));
 await clickText('.spm-nav', '^喜欢的歌'); await p.waitForTimeout(900);
 await p.evaluate(() => document.querySelector('.spm-tr[data-song-id] button[aria-label="更多操作"]')?.click()); await p.waitForTimeout(300);
 checks.menuNewItems = /从此首起自动续播/.test(await text('.spm-menu')) && /以后少放这首/.test(await text('.spm-menu'));
 await clickText('.spm-menu button', '以后少放这首'); await p.waitForTimeout(900);
-await clickText('.spm-nav', '^自动续播$'); await p.waitForTimeout(1200);
+await clickText('.spm-nav', '^电台$'); await p.waitForTimeout(1200);
+await p.evaluate(() => { const d = document.querySelector('details.spm-radio-settings'); if (d) d.open = true; }); await p.waitForTimeout(150);
 checks.avoidListed = /少放的歌/.test(await text('.spm-page')) && /青春コンプレックス/.test(await text('.spm-avoid'));
-await clickText('.spm-avoid .spm-link', '^取消$'); await p.waitForTimeout(1200);
+await clickText('.spm-avoid .spm-link', '^(取消|恢复)$'); await p.waitForTimeout(1200);
+await p.evaluate(() => { const d = document.querySelector('details.spm-radio-settings'); if (d) d.open = true; }); await p.waitForTimeout(100);
 checks.toastHasNoNull = !/null/.test(await text('#toast-host'));        // 提示条末尾曾经多出「null」
 checks.avoidCleared = /还没有/.test(await text('.spm-page')) && !(await p.evaluate(() => Boolean(document.querySelector('.spm-avoid'))));
 
@@ -135,7 +150,7 @@ checks.topLyric = await p.evaluate(() => {
   const x = document.querySelector('.spm-topline');
   if (!x || x.hidden || !x.getClientRects().length) return false;
   const r = x.getBoundingClientRect();
-  return /青春コンプレックス · 示例乐队/.test(x.querySelector('.spm-tl-title').textContent) && x.classList.contains('has-line')
+  return /青春コンプレックス · 結束バンド/.test(x.querySelector('.spm-tl-title').textContent) && x.classList.contains('has-line')
     && x.querySelector('.spm-tl-line').textContent === '一行' && r.left < 120 && r.top < 60 && !document.querySelector('.spm-capsule img');
 });
 await p.evaluate(() => document.querySelector('.spm-topline')?.click()); await p.waitForTimeout(400);
@@ -163,17 +178,17 @@ checks.capsuleOpensMusic = await p.evaluate(() => document.querySelector('.hk-sp
 
 // 整个曲库：专辑（换排序）、歌手（筛名字）、歌曲
 await clickText('.spm-nav', '^专辑$'); await p.waitForTimeout(1200);
-checks.albumsPage = /按名字/.test(await text('.spm-page')) && /示例乐队/.test(await text('.spm-shelf')) && /就这些，1 张/.test(await text('.spm-more'));
+checks.albumsPage = /按名字/.test(await text('.spm-page')) && /結束バンド/.test(await text('.spm-shelf')) && /就这些，1 张/.test(await text('.spm-more'));
 await clickText('.spm-page .sp-chip-btn', '^按名字$'); await p.waitForTimeout(900);
 checks.albumsSort = await p.evaluate(() => [...document.querySelectorAll('.spm-page .sp-chip-btn.is-active')].some((x) => x.textContent.trim() === '按名字'));
 await clickText('.spm-nav', '^歌手$'); await p.waitForTimeout(1000);
-checks.artistsPage = /1 位/.test(await text('.spm-head')) && /示例乐队/.test(await text('.spm-shelf'));
+checks.artistsPage = /1 位/.test(await text('.spm-head')) && /結束バンド/.test(await text('.spm-shelf'));
 await p.fill('.spm-page input[aria-label="筛歌手名"]', '没有这个人'); await p.waitForTimeout(300);
 checks.artistsFilter = /没有这个名字的歌手/.test(await text('.spm-page'));
 // 音乐人页（2026-11-18）：大照片 + 名字 + 播放；「歌曲 / 专辑」两栏；曲库里他的歌一首一行
 await p.fill('.spm-page input[aria-label="筛歌手名"]', ''); await p.waitForTimeout(300);
 await p.click('.spm-shelf .spm-card.is-round'); await p.waitForTimeout(1500);
-checks.artistHero = /示例乐队/.test(await text('.spa-hero h1')) && /播放/.test(await text('.spa-hero')) && /曲库里 2 首/.test(await text('.spa-meta'))
+checks.artistHero = /結束バンド/.test(await text('.spa-hero h1')) && /播放/.test(await text('.spa-hero')) && /曲库里 2 首/.test(await text('.spa-meta'))
   && !/null/.test(await text('.spa-page'));
 checks.artistSongs = /歌曲\s*2/.test(await text('.spa-tabs')) && await p.evaluate(() => document.querySelectorAll('.spa-body .spm-tr[data-song-id]').length) === 2
   && /青春コンプレックス/.test(await text('.spa-body'));
@@ -193,11 +208,20 @@ checks.songsReshuffle = (await text('.spm-tracks')) !== shuffled && /洗牌/.tes
 await clickText('.spm-page .sp-chip-btn', '^按名称$'); await p.waitForTimeout(900);
 checks.songsName = (await rowCount()) >= 100 && /曲库共 250 首/.test(await text('.spm-head')) && /按歌名排/.test(await text('.spm-head'))
   && /ギターと孤独と蒼い惑星/.test(await text('.spm-tracks')) && (await activeSort()).includes('按名称');
-for (let i = 0; i < 8 && (await rowCount()) < 250; i++) {
+// 曲库按视口挂载歌曲行。分段翻到末页，按 ID 验证所有曲目都出现过，返回后第一首仍可用。
+const mountedIds = () => p.locator('.spm-page .spm-tr[data-song-id]').evaluateAll(rows => rows.map(r => r.dataset.songId));
+const initialIds = await mountedIds();
+const seenIds = new Set(initialIds);
+for (let i = 0; i < 8; i++) {
   await p.evaluate(() => document.querySelector('.spm-more')?.scrollIntoView({ block: 'end' }));
   await p.waitForTimeout(450);
+  for (const id of await mountedIds()) seenIds.add(id);
+  if (seenIds.size === 250 && /就这些，250 首/.test(await text('.spm-more'))) break;
 }
-checks.songsAll = (await rowCount()) === 250 && /就这些，250 首/.test(await text('.spm-more'));
+checks.songsAll = seenIds.size === 250 && /就这些，250 首/.test(await text('.spm-more'));
+await p.locator('.spm-page').evaluate(page => { page.scrollTop = 0; });
+await p.waitForFunction(id => document.querySelector('.spm-page .spm-tr[data-song-id]')?.dataset.songId === id, initialIds[0]);
+checks.songsReturn = (await mountedIds()).length < seenIds.size;
 await clickText('.spm-page .sp-chip-btn', '^最近加入$'); await p.waitForTimeout(800);
 checks.songsNewest = (await firstTitle()) === '新来的一首' && /最近加入的在前/.test(await text('.spm-head'));
 await clickText('.spm-page .sp-chip-btn', '^常听$'); await p.waitForTimeout(800);
@@ -217,7 +241,7 @@ await p.waitForTimeout(400);
 
 // ---------- 操作顺手（2026-11-12 晚，用户同意改的九条） ----------
 const player = () => p.evaluate(async () => { const v = performance.getEntriesByType('resource').map((e) => e.name).find((n) => /os-music\.js/.test(n)); const s = (await import(v)).musicPlayer.snapshot(); return { index: s.index, ids: s.queue.map((x) => x.id), volume: s.volume, id: s.song?.id }; });
-// 曲目行有「下一首播放」：单击一行照旧是马上放（需求说明这没问题），不想打断的点这个，排在正在放的后面
+// 曲目行有「下一首播放」：单击一行照旧是马上放（预期这没问题），不想打断的点这个，排在正在放的后面
 {
   const before = await player();
   await p.evaluate(() => [...document.querySelectorAll('.spm-tr[data-song-id]')].find((r) => /ギターと孤独/.test(r.textContent))?.querySelector('.spm-next-btn')?.click());
@@ -228,10 +252,10 @@ const player = () => p.evaluate(async () => { const v = performance.getEntriesBy
 // 点过按钮以后空格还是播放/暂停，不会把那个按钮再按一次；顶栏的按钮不受影响
 checks.spaceAlwaysToggles = await p.evaluate(() => {
   const fire = (node) => { const ev = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }); node.dispatchEvent(ev); return ev.defaultPrevented; };
-  const next = document.querySelector('.spm-bar button[aria-label="下一首"]'); next.focus();
+  const next = document.querySelector('.sp-vinyl-pod button[aria-label="下一首"]'); next.focus();
   const onButton = fire(next);
   const up = new KeyboardEvent('keyup', { key: ' ', bubbles: true, cancelable: true }); next.dispatchEvent(up);
-  const onSlider = fire(document.querySelector('.spm-bar .spm-prog input'));
+  const onSlider = fire(document.querySelector('.sp-vinyl-pod .sp-seek-row input'));
   const onTopBar = fire(document.querySelector('.sp-chat-toggle'));
   const typing = fire(document.querySelector('.spm-search input'));
   return onButton && up.defaultPrevented && onSlider && !onTopBar && !typing;
@@ -239,14 +263,14 @@ checks.spaceAlwaysToggles = await p.evaluate(() => {
 await p.waitForTimeout(300);
 // 喇叭能点：静音，再点恢复
 {
-  await p.evaluate(() => document.querySelector('.spm-bar .spm-vol-btn')?.click()); await p.waitForTimeout(200);
-  const muted = (await player()).volume === 0 && await p.evaluate(() => document.querySelector('.spm-bar .spm-vol-btn').getAttribute('aria-label') === '取消静音');
-  await p.evaluate(() => document.querySelector('.spm-bar .spm-vol-btn')?.click()); await p.waitForTimeout(200);
+  await p.evaluate(() => document.querySelector('.sp-vinyl-pod .spm-vol-btn')?.click()); await p.waitForTimeout(200);
+  const muted = (await player()).volume === 0 && await p.evaluate(() => document.querySelector('.sp-vinyl-pod .spm-vol-btn').getAttribute('aria-label') === '取消静音');
+  await p.evaluate(() => document.querySelector('.sp-vinyl-pod .spm-vol-btn')?.click()); await p.waitForTimeout(200);
   checks.muteToggle = muted && (await player()).volume > 0;
 }
 // 拖进度条：拖的时候只是预览（时间跟着变），松手才跳
 checks.seekPreview = await p.evaluate(() => {
-  const s = document.querySelector('.spm-bar .spm-prog input'); const cur = document.querySelector('.spm-bar .spm-prog .num');
+  const s = document.querySelector('.sp-vinyl-pod .sp-seek-row input'); const cur = document.querySelector('.sp-vinyl-pod .sp-seek-row .num');
   s.value = '500'; s.dispatchEvent(new Event('input', { bubbles: true }));
   const shown = cur.textContent;
   s.dispatchEvent(new Event('change', { bubbles: true }));
@@ -255,26 +279,26 @@ checks.seekPreview = await p.evaluate(() => {
 // 浏览器后退：曲库里往里翻了几页就能退几页，再退回到清爽界面；页面上的「返回」走的是同一条路
 {
   await clickText('.spm-nav', '^专辑$'); await p.waitForTimeout(900);
-  await clickText('.spm-card', '示例乐队'); await p.waitForTimeout(900);
+  await clickText('.spm-card', '結束バンド'); await p.waitForTimeout(900);
   const inAlbum = /专辑/.test(await text('.spm-hero'));
   await p.goBack(); await p.waitForTimeout(700);
   const backToAlbums = /按名字/.test(await text('.spm-page')) && (await mode()) === 'library';
-  await clickText('.spm-card', '示例乐队'); await p.waitForTimeout(900);
+  await clickText('.spm-card', '結束バンド'); await p.waitForTimeout(900);
   await clickText('.spm-page .sp-chip-btn', '^返回$'); await p.waitForTimeout(700);
   checks.browserBack = inAlbum && backToAlbums && /按名字/.test(await text('.spm-page')) && new URL(p.url()).hash === '#/space/music';   // 11-15 起切页写进地址
 }
-// 封面、歌名能点：播放条的封面去清爽界面，清爽界面的歌名去这张专辑；清爽界面里也有「…」菜单
+// 切回歌词后，歌名仍能去这张专辑；清爽界面里也有「…」菜单
 {
-  await p.evaluate(() => document.querySelector('.spm-bar .spm-np img')?.click()); await p.waitForTimeout(800);
+  await p.evaluate(() => document.querySelector('.spm-to-clean')?.click()); await p.waitForTimeout(800);
   const toClean = (await mode()) === 'clean';
   const podMenu = await p.evaluate(() => Boolean(document.querySelector('.sp-vinyl-pod .spm-pod-more')));
   await p.evaluate(() => document.querySelector('.sp-vinyl-title .spm-linkish')?.click()); await p.waitForTimeout(1000);
-  checks.coverTitleLinks = toClean && podMenu && (await mode()) === 'library' && /专辑/.test(await text('.spm-hero')) && /示例乐队/.test(await text('.spm-hero'));
+  checks.coverTitleLinks = toClean && podMenu && (await mode()) === 'library' && /专辑/.test(await text('.spm-hero')) && /結束バンド/.test(await text('.spm-hero'));
 }
 // Esc 一层层收：右栏 → 回清爽界面；从清爽界面进曲库后，浏览器后退也回清爽
 {
   await p.evaluate(() => document.activeElement?.blur?.());
-  if (!(await visible('.spm-right'))) { await p.evaluate(() => document.querySelector('.spm-tools button[aria-label^="歌词"]')?.click()); await p.waitForTimeout(300); }      // 宽屏进曲库时右栏本来就开着
+  if (!(await visible('.spm-right'))) { await p.evaluate(() => document.querySelector('.sp-vinyl-pod .spm-act-queue')?.click()); await p.waitForTimeout(300); }
   const rightOpen = await visible('.spm-right');
   await p.keyboard.press('Escape'); await p.waitForTimeout(300);
   const rightClosed = !(await visible('.spm-right')) && (await mode()) === 'library';
@@ -290,46 +314,41 @@ checks.seekPreview = await p.evaluate(() => {
   checks.slashSearchesMusic = (await mode()) === 'library' && await p.evaluate(() => document.activeElement === document.querySelector('.spm-search input') && !document.querySelector('dialog[open]'));
   await p.evaluate(() => document.activeElement?.blur?.());
 }
-// 「跟她说话」和她在音乐里做的事用不同的图：唱机舱的「说说这首」和播放条的「助手」是星标，顶栏的「说话」不能也是它
+// 「跟她说话」和她在音乐里做的事用不同的图：唱机舱的「说说这首」是星标，顶栏的「说话」不能也是它
 // （2026-11-13 顶栏「说话」从气泡换成她的头像，是图片不是矢量图：拿图片地址比）
 checks.bubbleOnlyForChat = await p.evaluate(() => {
   const d = (node) => node?.querySelector('svg path')?.getAttribute('d') || node?.querySelector('img')?.getAttribute('src') || '';
   const chat = d(document.querySelector('.sp-chat-toggle'));
-  const her = d(document.querySelector('.spm-tools button[aria-label="推荐"]'));
   const say = d([...document.querySelectorAll('.sp-vinyl-pod .sp-chip-btn')].find((x) => /说说这首/.test(x.textContent)));
-  return Boolean(chat && her && say) && her !== chat && say !== chat && her === say;
+  return Boolean(chat && say) && say !== chat;
 });
 
-// 回归（11-16）：曲绘按钮更新文字时曾把图标那个 span 也写成了字，按钮成了「曲绘曲绘」、图标没了。
-// 按钮在设置变了以后才重画，所以先从小箭头打开设置、换一次画风再看；顺便看设置菜单的两组选项
+// 回归（11-28）：唱机舱曲绘抽屉首屏精简，主动展开才出现全部现行画风。
+const styleNames = await p.evaluate(async () => (await import('/static/space/music-song-art.js')).STYLE_CATALOG.map(([, name]) => name));
 await p.evaluate(() => document.querySelector('.sp-vinyl-pod .spm-song-art-more')?.click()); await p.waitForTimeout(300);
-checks.songArtMenu = /画什么/.test(await text('.spm-art-menu')) && /助手/.test(await text('.spm-art-menu')) && /固定一种/.test(await text('.spm-art-menu'));
-await clickText('.spm-art-menu button', '^固定一种$'); await p.waitForTimeout(800);
-checks.songArtStylePicked = await p.evaluate(() => [...document.querySelectorAll('.spm-art-menu [role="menuitemradio"]')]
-  .some((b) => /固定一种/.test(b.textContent) && b.getAttribute('aria-checked') === 'true'));
-// 回归：新加的画风原来只在选了「轮换」时才看得到，像是没上线。
-// 现在「固定一种」下面直接列出全部画风，点哪种就用哪种
-checks.songArtAllStylesListed = await p.evaluate(() => {
-  const row = [...document.querySelectorAll('.spm-art-menu .spm-art-row')].find((r) => r.querySelector('.spm-menu-label')?.textContent === '哪种');
-  const names = row ? [...row.querySelectorAll('[role="menuitemradio"]')].map((b) => b.textContent) : [];
-  return names.length === 16 && ['胶片水彩', '彩铅水粉绘本', '色粉笔手绘', '马克笔速写', 'City Pop', '孔版印刷'].every((n) => names.includes(n))
-    && row.querySelector('[aria-checked="true"]')?.textContent === '胶片水彩';
-});
-await clickText('.spm-art-menu button', '^彩铅水粉绘本$'); await p.waitForTimeout(800);
-checks.songArtFixedPicked = await p.evaluate(() => [...document.querySelectorAll('.spm-art-menu [role="menuitemradio"][aria-checked="true"]')].some((b) => b.textContent === '彩铅水粉绘本'));
+await p.locator('.spm-pop-choices [data-choice="style"]').click();
+checks.songArtMenu = /智能配歌/.test(await text('.spm-art-menu')) && /随心轮换/.test(await text('.spm-art-menu'))
+  && await p.locator('.spm-art-menu .spm-style-tray').isVisible();
+const listedStyles = (await p.locator('.spm-art-menu .spm-style-fam-row .spm-art-chips button').allTextContents()).map(s => s.trim());
+checks.songArtAllStylesListed = JSON.stringify(listedStyles.sort()) === JSON.stringify(styleNames.sort());
+await clickText('.spm-art-menu button', '^彩铅水粉绘本$'); await p.waitForTimeout(600);
+checks.songArtFixedPicked = await p.evaluate(() => [...document.querySelectorAll('.spm-art-menu [role="menuitemradio"][aria-checked="true"]')].some((b) => b.textContent.trim() === '彩铅水粉绘本'));
+checks.songArtStylePicked = checks.songArtFixedPicked;
 await shot('art-menu-fixed');
-// 设置面板整理成一行一组的胶囊：选「轮换」才露出画风范围（含三种新画风）；「自动画」「当壁纸」各是一组三选一
-await clickText('.spm-art-menu button', '^轮换$'); await p.waitForTimeout(800);
+// 切「随心轮换」时支持在展开的 22 款面板中圈选参与轮换的画风
+await clickText('.spm-art-menu button', '^随心轮换$'); await p.waitForTimeout(600);
 await shot('art-menu');
-checks.songArtRangeRow = /范围/.test(await text('.spm-art-menu')) && /马克笔速写/.test(await text('.spm-art-menu')) && /彩铅水粉绘本/.test(await text('.spm-art-menu'));
+checks.songArtRangeRow = await p.evaluate(() => [...document.querySelectorAll('.spm-art-menu [role="menuitemradio"][aria-checked="true"]')].some((b) => b.textContent.trim() === '随心轮换'))
+  && /色粉斑驳点彩/.test(await text('.spm-art-menu'));
+checks.songArtMenuFits = await p.evaluate(() => { const r = document.querySelector('.spm-art-menu').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth; });
+// 点右上角齿轮「默认规则」进入低频全局设置：自动画 / 听满 / 当壁纸 / 其他
+await p.getByRole('button', {name: '默认规则', exact: true}).click();
 checks.songArtGroups = await p.evaluate(() => {
   const rows = [...document.querySelectorAll('.spm-art-menu .spm-art-row')].map((r) => r.querySelector('.spm-menu-label')?.textContent);
   const one = (label) => [...document.querySelectorAll('.spm-art-menu .spm-art-row')].find((r) => r.querySelector('.spm-menu-label')?.textContent === label)
     ?.querySelectorAll('[role="menuitemradio"][aria-checked="true"]').length === 1;
-  return ['画什么', '画风', '范围', '自动画', '当壁纸', '其他'].every((l) => rows.includes(l)) && one('自动画') && one('当壁纸');
+  return ['自动画', '当壁纸', '其他'].every((l) => rows.includes(l)) && one('自动画') && one('当壁纸');
 });
-checks.songArtMenuFits = await p.evaluate(() => { const r = document.querySelector('.spm-art-menu').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth; });
-// 自动画开着时多一行「听满」：默认 10 秒，点别的秒数会存下来
 const afterRow = () => p.evaluate(() => {
   const row = [...document.querySelectorAll('.spm-art-menu .spm-art-row')].find((r) => r.querySelector('.spm-menu-label')?.textContent === '听满');
   const radios = row ? [...row.querySelectorAll('[role="menuitemradio"]')] : [];
@@ -342,7 +361,7 @@ await clickText('.spm-art-menu button', '^10 秒$'); await p.waitForTimeout(600)
 checks.songArtAutoAfterRow = after0.n === 5 && after0.on.join() === '10 秒' && after1.on.join() === '30 秒' && (await afterRow()).on.join() === '10 秒';
 checks.songArtMenuFitsWithAfter = await p.evaluate(() => { const r = document.querySelector('.spm-art-menu').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth; });
 await shot('art-menu-after');
-await clickText('.spm-art-menu button', '^固定一种$'); await p.waitForTimeout(600);
+await clickText('.spm-art-menu button', '返回'); await p.waitForTimeout(300);
 await clickText('.spm-art-menu button', '^胶片水彩$'); await p.waitForTimeout(600);
 await p.keyboard.press('Escape'); await p.evaluate(() => document.body.click()); await p.mouse.click(5, 5); await p.waitForTimeout(300);
 checks.songArtButtonKeepsIcon = await p.evaluate(() => {
@@ -379,21 +398,23 @@ await p.fill('.spm-search input', '青春'); await p.waitForTimeout(1300);
 checks.search = /搜「青春」/.test(await text('.spm-page'));
 await shot('5-search');
 
-checks.toCleanIsLabelled = await p.evaluate(() => document.querySelector('.spm-bar .spm-to-clean')?.textContent.trim() === '清爽');      // 和清爽界面里的「曲库」对着，都带字
-await p.evaluate(() => document.querySelector('.spm-bar .spm-to-clean')?.click()); await p.waitForTimeout(900);
-checks.backToClean = (await mode()) === 'clean' && /青春コンプレックス/.test(await text('.sp-vinyl-pod')) && !(await visible('.spm-bar'));
-await clickText('.sp-vinyl-pod .sp-chip-btn', '^接下来$'); await p.waitForTimeout(500);
+checks.toCleanIsLabelled = await p.evaluate(() => /^歌词$/.test(document.querySelector('.spm-to-clean')?.textContent.trim()));      // 和清爽界面里的「曲库」对着，都带字
+await p.evaluate(() => document.querySelector('.spm-to-clean')?.click()); await p.waitForTimeout(900);
+checks.backToClean = (await mode()) === 'clean' && /青春コンプレックス/.test(await text('.sp-vinyl-pod')) && !(await visible('.spm-main'));
+await clickText('.sp-vinyl-pod .sp-chip-btn', '^播放列表$'); await p.waitForTimeout(500);
 checks.cleanDrawer = (await visible('.spm-right')) && (await mode()) === 'clean';
 await shot('6-clean-queue');
-// 接下来里拖着调顺序
+// 播放列表里拖着调顺序
 checks.queueDrag = await p.evaluate(async () => {
   const v = performance.getEntriesByType('resource').map((e) => e.name).find((n) => /os-music\.js/.test(n));
   const m = await import(v);
   await m.musicPlayer.command('enqueue', { song: { id: 'so1', title: '青春コンプレックス' } });
   await m.musicPlayer.command('enqueue', { song: { id: 'so-x', title: '拖我' } });
   await new Promise((r) => setTimeout(r, 300));
-  const rows = [...document.querySelectorAll('.spm-right .spm-q:not(.is-old)')];
-  const from = rows.find((r) => /拖我/.test(r.textContent)), to = rows[0];
+  const rows = [...document.querySelectorAll('.spm-right .spm-q')];
+  const nowPos = rows.findIndex((r) => r.classList.contains('is-now'));
+  const from = rows.find((r) => /拖我/.test(r.textContent));
+  const to = rows[nowPos + 1];
   if (!from || !to || from === to || from.getAttribute('draggable') !== 'true') return false;
   const dt = new DataTransfer();
   from.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: dt }));
@@ -409,6 +430,12 @@ await p.route('**/api/music/lyrics/**', (route) => route.fulfill({ contentType: 
   { t: 15000, text: '九月的那一夜', d: 3000, w: [[0, 1500, '九月的'], [1500, 1500, '那一夜']] },
   { t: 19000, text: '只有行时间的一句' },
 ] }) }));
+// 从头开唱：前面拖进度条那一步把位置停在了一半（1:42），重开会接着那儿放，正在唱的是最后一句（没有逐字时间），下面等逐字就永远等不到
+await p.evaluate(async () => {
+  const v = performance.getEntriesByType('resource').map((e) => e.name).find((n) => /os-music\.js/.test(n));
+  await (await import(v)).musicPlayer.command('seek', { seconds: 0 });
+});
+await p.waitForTimeout(300);
 await p.reload();
 await p.waitForSelector('.hk-space-root', { timeout: 20000 });
 await p.keyboard.press('2');
@@ -488,7 +515,7 @@ await p.evaluate(() => clearInterval(window.__lyrTick));
 await p.unroute('**/api/music/lyrics/**');
 checks.noChatLineButton = !(await p.evaluate(() => Boolean(document.querySelector('.sp-lyric-chat-btn'))));     // 歌词行上的「聊这句」拿掉了
 
-// 外壳（2026-11-12）：没有左上标识；导航只留图标；和助手说话的那一栏平时收着，⌘K 或顶栏按钮叫出来，Esc 收起
+// 外壳（2026-11-12）：没有左上标识；导航只留图标；和虹夏说话的那一栏平时收着，⌘K 或顶栏按钮叫出来，Esc 收起
 const fx = await ctx.newPage();
 fx.on('pageerror', (e) => errors.push('fixture: ' + String(e).slice(0, 240)));
 const fxVisible = (sel) => fx.evaluate((s) => { const x = document.querySelector(s); return Boolean(x && !x.hidden && x.getClientRects().length); }, sel);
@@ -510,8 +537,16 @@ await fx.evaluate(() => document.querySelector('.sp-chat-toggle')?.click()); awa
 checks.chatSummonedByButton = (await fxVisible('.sp-omni-bar')) && await fx.evaluate(() => document.querySelector('.sp-chat-toggle')?.getAttribute('aria-pressed') === 'true');
 await fx.evaluate(() => document.querySelector('.sp-chat-toggle')?.click()); await fx.waitForTimeout(300);
 checks.chatToggledOff = !(await fxVisible('.sp-omni-bar'));
-await fx.evaluate(() => document.body.focus()); await fx.keyboard.press('4'); await fx.waitForTimeout(1500); await fxShot('10-observatory');   // 经济第 4 个，听歌第 2、对话第 3
-await fx.keyboard.press('8'); await fx.waitForTimeout(1500); await fxShot('11-sanctuary');   // 经济合一后自留地是第 8 个
-checks.otherPosturesOpen = await fx.evaluate(() => document.querySelector('.hk-space-root')?.dataset.posture === 'sanctuary');
+await fx.evaluate(() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); });
+await fx.keyboard.press('6');   // 经济
+await fx.waitForSelector('.hk-space-root[data-board="economy"] .sp-obs-column');
+await fx.waitForTimeout(1500);
+await fxShot('10-observatory');
+await fx.locator('.sp-more-nav-btn').click();
+await fx.locator('[data-launch="growth"]').click();
+await fx.waitForSelector('.hk-space-root[data-posture="growth"] .sp-growth');
+await fx.waitForTimeout(1500);
+await fxShot('11-growth');
+checks.otherPosturesOpen = await fx.evaluate(() => document.querySelector('.hk-space-root')?.dataset.posture === 'growth');
 await ctx.close(); await b.close();
 console.log(JSON.stringify({ errors, checks }));

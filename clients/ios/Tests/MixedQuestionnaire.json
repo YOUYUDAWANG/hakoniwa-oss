@@ -1,0 +1,65 @@
+{
+  "card": {
+    "type": "widget",
+    "id": "mixed-fixture",
+    "mode": "form",
+    "presentation": "modal",
+    "prompt": "本次验收",
+    "options": [
+      {
+        "label": "网页",
+        "value": "web"
+      },
+      {
+        "label": "手机",
+        "value": "ios"
+      }
+    ],
+    "questions": [
+      {
+        "id": "where",
+        "prompt": "先在哪端验证？",
+        "options": [
+          {
+            "label": "网页",
+            "value": "web"
+          },
+          {
+            "label": "手机",
+            "value": "ios"
+          }
+        ],
+        "multi": false,
+        "allow_custom": false
+      },
+      {
+        "id": "what",
+        "prompt": "要查哪两项？",
+        "options": [
+          {
+            "label": "排队",
+            "value": "queue"
+          },
+          {
+            "label": "隔离",
+            "value": "isolation"
+          }
+        ],
+        "multi": true,
+        "allow_custom": true
+      }
+    ],
+    "allow_custom": true,
+    "dismiss_on_move_on": true,
+    "state": "open"
+  },
+  "submission": {
+    "answers": {
+      "where": "ios",
+      "what": [
+        "queue",
+        "isolation"
+      ]
+    }
+  }
+}

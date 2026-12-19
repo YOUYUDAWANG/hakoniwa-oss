@@ -1,6 +1,6 @@
 """通行密钥登录（WebAuthn）。只有一个主人：谁持有登记过的通行密钥谁就是本人。
 
-- 登记：要么已经登录（给本机或新设备加一把），要么带一张没用过、没过期的邀请码。第一把只能用 cloud_server 上 `hakoniwa invite` 生成的码。
+- 登记：要么已经登录（给本机或新设备加一把），要么带一张没用过、没过期的邀请码。第一把只能用 OCI 上 `hakoniwa invite` 生成的码。
 - 登录：浏览器出示任意一把已登记的通行密钥，核对签名、来源、RP ID 和计数器，发一个 30 天的会话。
 - 会话令牌只在 HttpOnly 的 cookie 里，库里存 SHA-256；改数据的请求还要核对 Origin，挡跨站提交。
 """
@@ -26,6 +26,7 @@ from .config import Settings
 COOKIE = "hk_session"
 INVITE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # 去掉容易看错的 0 O 1 I L
 CHALLENGE_TTL = timedelta(minutes=5)
+SESSION_TOUCH_INTERVAL = 60.0  # 同一会话 60 秒内只读校验，避免并发请求在 sessions 同一行上互相抢写锁
 USER_ID = b"hakoniwa-owner"
 
 
@@ -69,17 +70,36 @@ class Passkeys:
         self.pool = pool
         self.s = settings
         self.limiter = Limiter(10, 600)
+        self._seen_at: dict[str, float] = {}
 
     # ---------- 会话 ----------
     async def session_owner(self, token: str | None) -> dict[str, Any] | None:
         if not token:
             return None
+        th = _hash(token)
+        now_m = time.monotonic()
+        need_touch = (now_m - self._seen_at.get(th, -1e9)) >= SESSION_TOUCH_INTERVAL
         async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """UPDATE sessions s SET last_seen = now() FROM passkeys p
-                   WHERE s.token_hash = $1 AND s.expires_at > now() AND p.id = s.passkey_id
-                   RETURNING p.id, p.name""", _hash(token))
-        return dict(row) if row else None
+            if need_touch:
+                row = await conn.fetchrow(
+                    """UPDATE sessions s
+                       SET last_seen = now(),
+                           expires_at = GREATEST(s.expires_at, now() + make_interval(days => $2))
+                       FROM passkeys p
+                       WHERE s.token_hash = $1 AND s.expires_at > now() AND p.id = s.passkey_id
+                       RETURNING p.id, p.name""", th, self.s.session_days)
+            else:
+                row = await conn.fetchrow(
+                    """SELECT p.id, p.name FROM sessions s JOIN passkeys p ON p.id = s.passkey_id
+                       WHERE s.token_hash = $1 AND s.expires_at > now()""", th)
+        if row is None:
+            self._seen_at.pop(th, None)
+            return None
+        if need_touch:
+            self._seen_at[th] = now_m
+            if len(self._seen_at) > 256:
+                self._seen_at = {k: v for k, v in self._seen_at.items() if now_m - v < SESSION_TOUCH_INTERVAL * 2}
+        return dict(row)
 
     async def _new_session(self, conn: asyncpg.Connection, passkey_id: int, user_agent: str) -> str:
         token = secrets.token_urlsafe(32)
@@ -90,8 +110,10 @@ class Passkeys:
 
     async def logout(self, token: str | None) -> None:
         if token:
+            th = _hash(token)
+            self._seen_at.pop(th, None)
             async with self.pool.acquire() as conn:
-                await conn.execute("DELETE FROM sessions WHERE token_hash=$1", _hash(token))
+                await conn.execute("DELETE FROM sessions WHERE token_hash=$1", th)
 
     # ---------- 登记 ----------
     async def register_options(self, *, logged_in: bool, invite: str | None, source: str) -> dict[str, Any]:
@@ -129,7 +151,8 @@ class Passkeys:
                         raise PasskeyError("这张邀请码刚被用掉或过期了")
                 try:
                     v = verify_registration_response(credential=credential, expected_challenge=bytes(ch["challenge"]),
-                                                     expected_rp_id=self.s.rp_id, expected_origin=self.s.origin)
+                                                     expected_rp_id=self.s.rp_id, expected_origin=self.s.origin,
+                                                     require_user_verification=True)
                 except Exception as exc:  # noqa: BLE001 — 库的各种校验错误都按登记失败处理
                     raise PasskeyError(f"通行密钥没通过校验：{exc}") from exc
                 pid = await conn.fetchval("INSERT INTO passkeys(credential_id, public_key, sign_count, name) VALUES ($1, $2, $3, $4) RETURNING id",
@@ -163,7 +186,7 @@ class Passkeys:
                 try:
                     v = verify_authentication_response(credential=credential, expected_challenge=bytes(ch["challenge"]), expected_rp_id=self.s.rp_id,
                                                        expected_origin=self.s.origin, credential_public_key=bytes(pk["public_key"]),
-                                                       credential_current_sign_count=pk["sign_count"])
+                                                       credential_current_sign_count=pk["sign_count"], require_user_verification=True)
                 except Exception as exc:  # noqa: BLE001
                     raise PasskeyError(f"通行密钥没通过校验：{exc}") from exc
                 await conn.execute("UPDATE passkeys SET sign_count=$2, last_used_at=now() WHERE id=$1", pk["id"], v.new_sign_count)

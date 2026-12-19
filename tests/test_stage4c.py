@@ -17,8 +17,8 @@ async def test_shared_notes_go_to_nenrin_and_supersede(pool, clean, settings):
     st = SimpleNamespace(pool=pool, sealer=brain.sealer, settings=settings, brain=brain)
     r1 = await nijika_mcp._mcp_note_write(st, "pref:早报长度", "早报控制在 250 字以内", share=True)
     r2 = await nijika_mcp._mcp_note_write(st, "pref:早报长度", "早报控制在 200 字以内", share=True)
-    r3 = await nijika_mcp._mcp_note_write(st, "obs:示例联系人关系", "和示例联系人最近少联系了", share=True)
-    r4 = await nijika_mcp._mcp_note_write(st, "obs:示例联系人关系", "和示例联系人最近少联系了")
+    r3 = await nijika_mcp._mcp_note_write(st, "obs:华维关系", "和华维最近少联系了", share=True)
+    r4 = await nijika_mcp._mcp_note_write(st, "obs:华维关系", "和华维最近少联系了")
     r5 = await nijika_mcp._mcp_note_write(st, "pref:早报长度", "")
     assert r1["ok"] and r1["nenrin"]["fact"] == 101 and r1["created"] == "pref:早报长度"
     assert r2["ok"] and r2["nenrin"]["fact"] == 102 and r2["updated"] == "pref:早报长度"
@@ -32,7 +32,7 @@ async def test_shared_notes_go_to_nenrin_and_supersede(pool, clean, settings):
     assert w[2]["supersedes"] == 102 and "已撤回" in w[2]["text"]
     async with pool.acquire() as c:
         assert await c.fetchval("SELECT count(*) FROM butler_notes") == 1   # 只剩本地那条观察
-        assert await c.fetchval("SELECT nenrin_fact FROM butler_notes WHERE key='obs:示例联系人关系'") is None
+        assert await c.fetchval("SELECT nenrin_fact FROM butler_notes WHERE key='obs:华维关系'") is None
     await brain.nenrin.aclose()
 
 

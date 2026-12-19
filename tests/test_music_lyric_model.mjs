@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildItems, activeIndex, wordProgress, gapProgress, splitWord, topLyricLines, isCreditLine,
+  lyricPhrases, wrapLyricParts, buildItems, activeIndex, activeIndices, lineEndMs, wordProgress, gapProgress, splitWord, topLyricLines, isCreditLine,
   getPosYSpringPolicy, computeStaggerDelays, wordMotion, interludeState,
 } from '../hakoniwa/static/space/music-lyric-model.js';
 
@@ -73,7 +73,7 @@ test('顶栏歌词去掉开头的歌名行和署名行（2026-11-16 线上左上
   assert.deepEqual(topLyricLines([{ t: 0, text: 'Ditto' }, { t: 1, text: 'x' }], { title: 'Ditto' }).map((l) => l.text), ['x']);
 });
 
-test('Apple Music 纵向弹簧刚度与视口顶起 50ms 波浪级联', () => {
+test('Apple Music 纵向弹簧刚度与焦点零延迟起步 + 后续行 45ms 波浪级联', () => {
   const seekPolicy = getPosYSpringPolicy({ isSeeking: true, intervalMs: 300 });
   assert.deepEqual(seekPolicy, { stiffness: 90, damping: 15, mass: 1 }, '手动点按或浏览归位使用丝绒低刚度弹簧');
 
@@ -92,10 +92,11 @@ test('Apple Music 纵向弹簧刚度与视口顶起 50ms 波浪级联', () => {
     { restY: 382, height: 50 },
   ];
   const delays = computeStaggerDelays(rowsMeta, 3, false);
-  assert.equal(delays[1], 0, '视口内第一条可见行零延迟起跳');
-  assert.equal(delays[2], 50, '往下每行递增 50ms 形成液体波浪');
-  assert.equal(delays[3], 100, '当前唱到的焦点行承接上方波浪相位');
-  assert.ok(delays[4] - delays[3] > 45 && delays[6] - delays[5] < delays[4] - delays[3], '焦点行之后步幅按 /=1.05 渐进收敛');
+  assert.equal(delays[1], 0, '焦点上方行零延迟立刻退场');
+  assert.equal(delays[2], 0, '紧邻上方行零延迟立刻退场');
+  assert.equal(delays[3], 0, '当前唱到的焦点行零延迟立刻起步，绝不拖慢跟唱');
+  assert.equal(delays[4], 45, '焦点下一行以 45ms 承接波浪相位');
+  assert.ok(delays[5] > delays[4] && delays[6] - delays[5] < delays[5] - delays[4], '焦点行之后步幅按 /=1.05 渐进收敛');
   assert.deepEqual(computeStaggerDelays(rowsMeta, 3, true), [0, 0, 0, 0, 0, 0, 0], '点按 seek 时全屏齐整零错位');
 });
 
@@ -125,4 +126,63 @@ test('逐字持续托举（>=1000ms 不回落）与间奏两段式退场', () =>
   assert.equal(body.leaving, false);
   assert.ok(swell.scale > 1.05 && !swell.leaving, '开唱前先微幅吸气膨胀');
   assert.ok(tuck.scale < 0.75 && tuck.leaving && tuck.containerOpacity < 0.35, '紧接着收拢淡出给下一句让位');
+});
+
+test('括号读音（言(い)い聞(き)かせた）整首出现多处才去掉，逐字时间跟着去', () => {
+  const items = buildItems([
+    { t: 0, text: 'そう言(い)い聞(き)かせた', w: [[0, 300, 'そう'], [300, 200, '言'], [500, 100, '(い)'], [600, 200, 'い'], [800, 200, '聞'], [1000, 100, '(き)'], [1100, 400, 'かせた']] },
+    { t: 3000, text: '強(つよ)がる私(わたし)は臆病(おくびょう)で' },
+  ]);
+  assert.equal(items[0].text, 'そう言い聞かせた');
+  assert.equal(items[0].words.map((w) => w.text).join(''), 'そう言い聞かせた', '读音那几块整块丢掉，逐字时间还在');
+  assert.equal(items[1].text, '強がる私は臆病で');
+  const once = buildItems([{ t: 0, text: '夢（ゆめ）を見た' }, { t: 2000, text: 'ただの一行' }]);
+  assert.equal(once[0].text, '夢（ゆめ）を見た', '整首只有一处时不动，可能是和声');
+});
+
+test('双人对唱 duet、背景和声 bg 逐字清洗，以及重叠并发高亮 activeIndices', () => {
+  const items = buildItems([
+    {
+      t: 1000, d: 4000, text: '窓辺に光が揺れる',
+      w: [[0, 1800, '窓辺に'], [1800, 2200, '光が揺れる']],
+      bg: [{ t: 3000, d: 2800, text: '(そっと、まだ)', w: [[0, 1200, '(そっと、'], [1200, 1600, 'まだ)']], sub: '（轻轻地）' }],
+    },
+    {
+      t: 4200, d: 3000, text: '君の声がそばにある', duet: true,
+      w: [[0, 1400, '君の声が'], [1400, 1600, 'そばにある']],
+    },
+    {
+      t: 14000, d: 2000, text: '夜を越えて',
+      w: [[0, 1000, '夜を'], [1000, 1000, '越えて']],
+    },
+  ]);
+
+  assert.equal(items[0].duet, undefined);
+  assert.equal(items[0].bg.length, 1);
+  assert.equal(items[0].bg[0].words.length, 2);
+  assert.equal(items[0].bg[0].sub, '（轻轻地）');
+  assert.equal(lineEndMs(items[0]), 5800, '行结束时间覆盖到较晚结束的背景和声');
+  assert.equal(items[1].duet, true);
+  // 第 0 行主词 5000ms、和声 5800ms，第 1 行 4200ms 接唱：两者之间绝不插入间奏，第 1 行 7200ms 到 14000ms 隔 6.8s 不达 8s 也不插间奏
+  assert.deepEqual(items.map((x) => x.kind), ['line', 'line', 'line']);
+
+  // 4500ms 时第 1 行（副唱）已抢拍接唱，第 0 行主词尾音和背景和声仍在演唱：两行并发高亮
+  assert.deepEqual(activeIndices(items, 4500, 180), { primary: 1, active: [0, 1] });
+  // 5400ms 时第 0 行主词已停但背景和声（至 5800ms）仍在唱：第 0 行保持并发活跃
+  assert.deepEqual(activeIndices(items, 5400, 180), { primary: 1, active: [0, 1] });
+  // 5900ms 时第 0 行（含背景和声）全部唱完：仅剩第 1 行活跃
+  assert.deepEqual(activeIndices(items, 5900, 180), { primary: 1, active: [1] });
+});
+
+test('日语断句不拆促音或吞并已有时间片，原文和空白逐项保留', () => {
+  const text = 'あの日言えなかったことを今なら君に伝えられるかな';
+  const phrases = lyricPhrases(text);
+  assert.equal(phrases.join(''), text);
+  assert.ok(phrases.some(t => t.includes('った')));
+  for (const parts of [[...text], [' あの', '日言えな', 'かっ', 'たことを今', 'なら', '君に', '伝えられる', 'かな '], ['不拆中文', ' ', '朝の光']]) {
+    const spans = parts.map(textContent => ({ textContent }));
+    const ordered = wrapLyricParts(spans, run => run).flat();
+    assert.equal(ordered.length, spans.length);
+    ordered.forEach((node, i) => assert.equal(node, spans[i]));
+  }
 });

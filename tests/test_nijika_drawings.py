@@ -1,4 +1,4 @@
-"""助手自己画图（2026-11-15，需求说明：「接成工具」）：画好先存，不换壁纸；能列、能看、能挂；一天有上限；钥匙不外露。"""
+"""虹夏自己画图（2026-11-15，需求：「接成工具」）：画好先存，不换壁纸；能列、能看、能挂；一天有上限；钥匙不外露。"""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ async def test_draw_stores_without_touching_wallpaper_then_mount_and_limit(pool,
     monkeypatch.setattr(server, "NenrinClient", lambda s: real(s, transport=httpx.MockTransport(fake.handler)))
     monkeypatch.setattr(server.state, "llm_transport", httpx.MockTransport(gw.handler), raising=False)
     async with pool.acquire() as conn:
-        nijika = await create_key(conn, "agent-host-15-nijika-draw", ["nijika"])
+        nijika = await create_key(conn, "wsl-nijika-draw", ["nijika"])
         writer = await create_key(conn, "only-write-draw", ["write"])
     h = {"Origin": settings.origin}
     with TestClient(server.build_app(settings.model_copy(update={"dev_owner": True})), client=("127.0.0.1", 5000)) as tc:
@@ -60,14 +60,14 @@ async def test_draw_stores_without_touching_wallpaper_then_mount_and_limit(pool,
         # 画一张：存起来，壁纸不动
         gw.mode = "plain"
         st, out = _mcp_call(tc, nijika, "hakoniwa_nijika_stage", {
-            "op": "draw", "prompt": "示例街区冬天早晨的窗边", "reason_note": "想换个早晨的壁纸",
+            "op": "draw", "prompt": "下北泽冬天早晨的窗边", "reason_note": "想换个早晨的壁纸",
         })
         assert st == "ok" and out["ok"] is True, out
         _no_secret(json.dumps(out, ensure_ascii=False))
         first = out["id"]
         assert out["model"] == "gpt-image-1" and out["size"] == "1536x1024" and out["bytes"] == len(png_a)
         assert out["url"] == f"/api/nijika/drawings/{first}/image"
-        assert out["prompt"] == "示例街区冬天早晨的窗边" and out["note"] == "想换个早晨的壁纸"
+        assert out["prompt"] == "下北泽冬天早晨的窗边" and out["note"] == "想换个早晨的壁纸"
         assert out["today"] == 1 and out["mounted_at"] is None
         gens = [s for s in gw.seen if s["path"].endswith("/images/generations")]
         assert len(gens) == 1 and gens[0]["auth_ok"] and gens[0]["body"]["size"] == "1536x1024"
@@ -76,7 +76,7 @@ async def test_draw_stores_without_touching_wallpaper_then_mount_and_limit(pool,
 
         async with pool.acquire() as conn:
             stored = await conn.fetchrow("SELECT prompt, note FROM nijika_drawings WHERE id=$1", first)
-        assert stored["prompt"].startswith("enc:") and "示例街区" not in stored["prompt"]
+        assert stored["prompt"].startswith("enc:") and "下北泽" not in stored["prompt"]
         assert stored["note"].startswith("enc:")
 
         # 第二张，tokens 里给描述
@@ -127,7 +127,7 @@ async def test_owner_http_mount_drawing(pool, clean, settings):
     """本人在看图画廊点「用作背景」：POST /mount 挂上；钥匙与只读不行。"""
     png = _image("PNG", (11, 22, 33))
     async with pool.acquire() as conn:
-        nijika = await create_key(conn, "agent-host-15-nijika-mount-http", ["nijika"])
+        nijika = await create_key(conn, "wsl-nijika-mount-http", ["nijika"])
         writer = await create_key(conn, "only-write-mount-http", ["write"])
         row = await conn.fetchrow(
             """INSERT INTO nijika_drawings (prompt, note, model, size, content_type, image, created_by)
@@ -153,3 +153,63 @@ async def test_owner_http_mount_drawing(pool, clean, settings):
 
         missing = tc.post("/api/nijika/drawings/99999/mount", headers=h)
         assert missing.status_code == 404 and missing.json()["ok"] is False
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_draw_offloads_gphotos_mirror_off_hot_path(pool, clean, settings, monkeypatch):
+    """连了谷歌相册时，draw() 在落库后立刻返回，不被 3MB 外网上传卡住对话回合；后台镜像任务照常执行完。"""
+    import asyncio
+    from types import SimpleNamespace
+    from hakoniwa import gphotos
+    from hakoniwa.brain.llm import save_config
+    from hakoniwa.seal import Sealer
+
+    seal = Sealer(settings.seal_key.get_secret_value())
+    png = _image("PNG", (100, 150, 200))
+    gw = _Gateway("sk-draw-bg", png)
+    gw.set_png(png)
+    gw.mode = "plain"
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    mirrored_ids: list[int] = []
+
+    async def _slow_mirror(conn, sealer, http, *, drawing_id, raw, mime, title, who, cache_dir="", cache_max_mb=10240):
+        started.set()
+        await release.wait()
+        mirrored_ids.append(drawing_id)
+        return {"id": 99, "url": "/api/gallery/media/99/image"}
+
+    monkeypatch.setattr(gphotos, "mirror_drawing", _slow_mirror)
+    async with pool.acquire() as conn:
+        await save_config(
+            conn, seal,
+            {
+                "api_key": "sk-draw-bg", "base_url": "https://gw.test/v1",
+                "model_deep": "gpt-4o", "model_fast": "gpt-4o", "model_image": "gpt-image-1",
+                "enabled": False,
+            },
+            "test",
+        )
+        await conn.execute(
+            "INSERT INTO settings(key, value, updated_by) VALUES ($1, $2, 'test') ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value",
+            gphotos.KEY_TOKEN, seal.seal("fake-refresh-token"),
+        )
+
+    st = SimpleNamespace(
+        pool=pool, sealer=seal, settings=settings,
+        llm_transport=httpx.MockTransport(gw.handler),
+        google_transport=httpx.MockTransport(lambda req: httpx.Response(200, json={})),
+    )
+    # 即使 mirror_drawing 永远阻塞在 release.wait()，draw() 也必须在 2 秒内返回成功
+    out = await asyncio.wait_for(
+        nijika_drawings.draw(st, prompt="窗边全身照", size="1024x1536", actor="nijika"),
+        timeout=2.0,
+    )
+    assert out["ok"] is True and out["url"] == f"/api/nijika/drawings/{out['id']}/image"
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    assert mirrored_ids == []  # 返回时外网上传尚未完成，未阻塞热路径
+    release.set()
+    if nijika_drawings._BG_MIRROR_TASKS:
+        await asyncio.wait_for(asyncio.gather(*list(nijika_drawings._BG_MIRROR_TASKS)), timeout=2.0)
+    assert mirrored_ids == [out["id"]]

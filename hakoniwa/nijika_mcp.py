@@ -1,57 +1,27 @@
-"""助手主脑受控 MCP 手脚（Step 1A）与外部 Agent 留话收口（）。
-
-所有工具要求调用方具备 `nijika` 或 `write` 作用域（或本人会话），100% 复用服务端 Python 门禁：
-1. `nijika_context_op`       — 一次性拉取 `waiting_today` Top-3、`butler_notes`、`heart_concerns`、`portrait`、项目摘要、`busy_run_id`，以及最近 48 小时录音摘录、今天和昨天的地点与足迹、手机/电脑时长和 32 项健康；`day` 另给某一天的转写原文和足迹时间线
-2. `nijika_note_op`          — `list | set | delete` 统一读写 `butler_notes`；`list` 的非空 key 只返回这一条
-3. `nijika_concern_op`       — `list | upsert | resolve` 统一读写 `concerns`（原 `heart_concerns`）
-4. `nijika_portrait_op`      — `read | propose | seen` 复用 `portrait.py`（保留每日 3 条与原话核验，解除仅晚间锁）
-5. `nijika_action_op`        — `record | suggest | inquire | resolve_item | keep_day`（遵循  眼下三件事上限，只数要拍板的提案和叩问，kind 为提醒或 charge-big:* 不占名额；解除晚间锁，自动绑定 `busy_run_id`）
-6. `nijika_dispatch_op`      — `hands_status | dispatch | hand_report | verify_dispatch`（复用 `hands.py` 门禁，支持 `parent_item_id`）
-7. `nijika_brief_op`         — `write_brief | write_project_digest | deliver_making`（`morning` 当日幂等合并，防双早报）
-8. `nijika_music_op`         — `recent | taste | bring | search | ingest | sync | pick | control | set_lyrics | lore | song_art` 复用 `music_*` 全链路；`lore` 自由查歌/作品/角色/虚拟歌手立绘/公开网页/读网页取图；`song_art` 查看、触发重画、或带查好参考图与分镜直画当前歌曲曲绘
-9. `nijika_cinema_op`        — `search | library | save | status | subscribe | subscriptions | popular | ops | routine` 复用 Alice `alice_media`（点播 + MoviePilot 订新番 + PopularSubscribe）与 `cinema_media_jobs` / `cinema_subscriptions` / `routines.action`；`ops`/`machines` 只读影音机器面；`routine` 教一次成例行到点先执行再口述；不回裸链接
-10. `nijika_space_op`         — `state | control` 看图/放映厅操纵，复用 `space_control`（对齐 music 心跳会话）；切页用 `nijika_stage_op` 的 `goto`
-11. `nijika_insight_op`       — `read | propose` 复用 `insight.py` / `portrait.py`
-12. `note_to_nijika_op`       — 外部 Agent 给助手留话，直入 `nijika_inbox(task_kind='agent_note')` 并触发内存唤醒
-"""
+"""虹夏主脑受控 MCP 手脚（Step 1A）与外部 Agent 留话收口（ref）。所有工具均复用服务端 Python 门禁与作用域收窄。"""
 
 from __future__ import annotations
 
-import hashlib
-import json
-import logging
-import os
-import re
-import uuid
+import hashlib, json, logging, os, re, uuid
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import asyncpg
 
-from pathlib import Path
-from . import cinema_ops, daytalk, domains, feedback, hands, heart, insight, loop as looping, music, music_control, music_history, music_lore, music_media, music_online, music_picks, music_recs, music_song_art, music_talk, offers, ops_health, overview, pm, portrait, quotas, space_control, t3_dispatch
-from . import card_actions as actions, chat_bridge_runtime, confirm_cards as butler_items
-from . import nijika_bridge, pack_fit, plain_chat
-from . import clock as _clk
-from . import auth as auth_gate
+from . import (
+    action_lifecycle, apns, auth as auth_gate, bg_control, bg_handoff, butler_http, card_actions as actions, chat_bridge_runtime, chatgpt_browser,
+    cinema_projection, cinema_runtime_adapter, clock as _clk, confirm_cards as butler_items, context_builder, data_sources, day_page, day_techo, daytalk, desk_pack, domain_action,
+    domains, events as _events, feedback, hands, heart, http_core, insight, intent_loop, jobs_registry, life_sense, life_state, loop as looping, mail_projection, maintain_card_bridge,
+    media_routines, music_projection, music_runtime_adapter, nijika_bridge, note_sync, observatory, ops_health, overview, pack_fit, persona_runtime, plain_chat, pm, portrait,
+    portrait_turn, project_pulse, quota_unified, quotas, relayed_consent, resources as personal_resources, routines, sanctuary, sense_sync, space_control, t3_dispatch, t3_workspace, workspaces,
+)
 from .auth import NIJIKA_SCOPE_HINT, Principal, can_nijika
+from .brain import plain
+from .brain.llm import LLM
 from .nenrin import NenrinError
 from .seal import Sealer
-from .brain import plain
-from . import desk_pack, life_sense
-from .music_picks import PickError
-from . import sanctuary
-from . import cinema as _cinema
-from .brain.llm import LLM
-from . import action_lifecycle
-from . import intent_loop
-from . import routines
-from . import data_sources
-from . import events as _events
-from . import day_page
-from . import project_pulse
-from . import sense_sync
 
 log = logging.getLogger(__name__)
 
@@ -78,8 +48,9 @@ def check_nijika_scope(who: Principal) -> None:
         raise PermissionError(f"403 {NIJIKA_SCOPE_HINT}")
 
 
-_SHARE_PREFIXES = ("pref:", "habit:", "style:")
-_SHARE_PROJECT = "用户画像与偏好"
+_SHARE_PREFIXES = note_sync.SHARE_PREFIXES
+_BLOCKED_NOTE_PREFIXES = note_sync.BLOCKED_NOTE_PREFIXES
+_SHARE_PROJECT = note_sync.SHARE_PROJECT
 _WAITING_KINDS = ("send", "approve", "decide", "verify", "hands_on")
 _MAX_DIARY, _MAX_QUOTES, _MAX_QUOTE = 2000, 6, 160
 
@@ -110,64 +81,9 @@ def _parse_recommend(value: Any, n: int) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= n else None
 
 
-async def _share_note_to_nenrin(st: Any, key: str, text: str, prev: Any) -> dict[str, Any]:
-    env = st.brain.env()
-    args: dict[str, Any] = {"project": _SHARE_PROJECT, "category": "background", "text": text[:600], "evidence_date": env.today.isoformat(), "source_kind": "agent_report"}
-    tries = [args | {"supersedes": prev["nenrin_fact"], "expected_version": prev["nenrin_version"] or 1}, args] if prev and prev["nenrin_fact"] else [args]
-    last_err = ""
-    for a in tries:
-        try:
-            res = await env.nenrin.write_fact(**a)
-        except NenrinError as exc:
-            last_err = str(exc)[:200]
-            if "duplicate_of" in last_err or "重复" in last_err:
-                return {"ok": True, "note": "年轮里已经有同样的了"}
-            continue
-        fact = res.get("fact") or {}
-        async with st.pool.acquire() as conn:
-            await conn.execute("UPDATE butler_notes SET nenrin_fact=$2, nenrin_version=$3 WHERE key=$1", key, fact.get("id"), fact.get("version"))
-        return {"ok": True, "fact": fact.get("id")}
-    return {"ok": False, "error": f"本地记了，年轮没收：{last_err}"}
-
-
-def _normalize_note_key(raw_key: str) -> str:
-    """自动规范化随身笔记 key（小写、空白换 -），不再因大小写或空格直接拒收。"""
-    cleaned = re.sub(r"\s+", "-", (raw_key or "").strip().lower())
-    cleaned = re.sub(r"[^a-z0-9:._\-\u4e00-\u9fff]+", "-", cleaned).strip("-")
-    return cleaned[:80]
-
-
-async def _mcp_note_write(st: Any, key: str, body: str, share: bool = False) -> dict[str, Any]:
-    key = _normalize_note_key(key)
-    if not chat_bridge_runtime.NOTE_KEY_RE.match(key or ""):
-        return {"ok": False, "error": "key 不能为空，至少 2 个字符，比如 pref:早报长度"}
-    if share and not key.startswith(_SHARE_PREFIXES):
-        return {"ok": False, "error": f"要共享到年轮的笔记 key 得以 {'、'.join(_SHARE_PREFIXES)} 开头"}
-    body = (body or "").strip()
-    async with st.pool.acquire() as conn:
-        prev = await conn.fetchrow("SELECT by_user, nenrin_fact, nenrin_version FROM butler_notes WHERE key=$1", key)
-        if prev and prev["by_user"]:
-            return {"ok": False, "error": "这条笔记是用户亲自写或改过的，以用户的为准，不能改也不能删"}
-        if not body:
-            n = await conn.execute("DELETE FROM butler_notes WHERE key=$1", key)
-            out: dict[str, Any] = {"ok": True, "deleted": n == "DELETE 1"}
-            if prev and prev["nenrin_fact"]:
-                out["nenrin"] = await _share_note_to_nenrin(st, key, f"管家此前的观察「{key}」已撤回，不再作数。", prev)
-            return out
-        if len(body) > chat_bridge_runtime.MAX_NOTE:
-            return {"ok": False, "error": f"一条笔记不超过 {chat_bridge_runtime.MAX_NOTE} 字"}
-        if not prev and key.startswith(chat_bridge_runtime.MIRROR_PREFIX):
-            return {"ok": False, "error": f"{chat_bridge_runtime.MIRROR_PREFIX} 开头的 key 留给年轮自动镜像"}
-        if not prev and await conn.fetchval("SELECT count(*) FROM butler_notes WHERE key NOT LIKE $1", chat_bridge_runtime.MIRROR_PREFIX + "%") >= chat_bridge_runtime.MAX_NOTES:
-            return {"ok": False, "error": f"笔记满 {chat_bridge_runtime.MAX_NOTES} 条了，先合并或删掉旧的"}
-        await conn.execute(
-            "INSERT INTO butler_notes(key, body) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET body=EXCLUDED.body, updated_at=now()",
-            key, st.sealer.seal(body),
-        )
-    out = {"ok": True, "updated" if prev else "created": key}
-    if share or (prev and prev["nenrin_fact"]):
-        out["nenrin"] = await _share_note_to_nenrin(st, key, f"管家观察（{key.split(':', 1)[1] if ':' in key else key}）：{body}", prev)
-    return out
+_share_note_to_nenrin = note_sync.share_note_to_nenrin
+_normalize_note_key = note_sync.normalize_note_key
+_mcp_note_write = note_sync.write_note
 
 
 async def _mcp_record(
@@ -194,7 +110,7 @@ async def _mcp_record(
             return {"ok": False, "error": "；".join(sorted(set(hit.values())))}
         hints = await butler_items.history_hints(conn, key, tlist, kind)
         try:
-            async with conn.transaction():
+            async with domain_action.flush_events_after_commit(), conn.transaction():
                 result, undo, ex = await actions.execute(conn, env, a, actions.BUTLER, ref=key, said=said, answered_quote=answered_quote)
                 iid = await butler_items.create(
                     conn, env.sealer, run_id=run_id, key=key, mode="done", kind=kind, title=title.strip(),
@@ -212,7 +128,7 @@ async def _mcp_record(
 async def _mcp_suggest(
     st: Any, *, key: str, kind: str, title: str, action: dict[str, Any], why: str = "", detail: str = "",
     did: str = "", evidence: list[dict[str, Any]] | None = None, options: list[dict[str, Any]] | None = None,
-    recommend: int | None = None, due: str = "", run_id: int | None = None,
+    recommend: int | None = None, due: str = "", basis: int | None = None, run_id: int | None = None,
 ) -> dict[str, Any]:
     if err := _check_item_args(key, kind, title):
         return {"ok": False, "error": err}
@@ -225,14 +141,12 @@ async def _mcp_suggest(
         a = actions.parse(effective_action, fallback_title=title)
     except (actions.ActionError, domains.Invalid) as exc:
         return {"ok": False, "error": str(exc)}
+    if a["type"] == "dispatch" and (retired := hands.wsl_retired_reason(str(a.get("to") or ""))):
+        return {"ok": False, "error": retired}
+    if a["type"] == "dispatch" and a.get("mode") in hands.ISOLATED_DEV_MODES and not str(a.get("done_when") or "").strip():
+        return {"ok": False, "error": "独立副本写代码派活必须写清 done_when（怎么算做完），供异构复查核对"}
     card: dict[str, Any] = {"did": did or "", "evidence": plain.clean_evidence(evidence) or [], "due": _parse_due(due)}
-    if a["type"] == "login_help":
-        card["choices"] = [
-            {"label": "去她的屏幕登录", "does": "accept", "then": f"登好在屏幕上点「交还」，她接着做：{a['resume']}"[:plain.OPTION_THEN_MAX], "url": f"{st.settings.origin.rstrip('/')}/#/space/screen"},
-            {"label": "先不登", "does": "reject"},
-        ]
-        card["recommend"] = 1
-    elif a["type"] != "inquire":
+    if a["type"] != "inquire":
         raw_options = options or []
         choices = butler_items.clean_choices(raw_options)
         if raw_options:
@@ -297,10 +211,10 @@ async def _mcp_suggest(
             return {"ok": False, "error": str(exc)}
         iid = await butler_items.create(
             conn, env.sealer, run_id=run_id, key=key, mode="suggested", kind=kind, title=title.strip(),
-            why=(why or "")[:1000], action=a, status="open", detail=detail or "", **card,
+            why=(why or "")[:1000], action=a, status="open", detail=detail or "", basis=basis, **card,
         )
-    extra = ("；历史参考：" + "；".join(hints)) if hints else ""
-    out = {"ok": True, "item": iid, "note": "放进「等你定」了，用户会在那里看到这张卡" + extra}
+        await apns.notify_decision_card(conn, iid, kind=kind, title=title, why=why, action_type=str(a.get("type") or ""))
+    out = {"ok": True, "item": iid, "note": "放进「等你定」了，用户会在那里看到这张卡" + (("；历史参考：" + "；".join(hints)) if hints else "")}
     if dropped:
         out["dropped"] = f"去掉了 {len(dropped)} 项：" + "；".join(sorted(set(dropped.values())))
     return out
@@ -309,7 +223,7 @@ async def _mcp_suggest(
 async def _mcp_inquire(
     st: Any, *, key: str, title: str, why: str = "", options: list[Any] | None = None, context: str = "",
     detail: str = "", did: str = "", evidence: list[dict[str, Any]] | None = None,
-    recommend: int | None = None, due: str = "", run_id: int | None = None,
+    recommend: int | None = None, due: str = "", basis: int | None = None, run_id: int | None = None,
 ) -> dict[str, Any]:
     opts: list[str] = []
     notes: list[dict[str, Any]] = []
@@ -327,16 +241,11 @@ async def _mcp_inquire(
     res = await _mcp_suggest(
         st, key=key, kind="叩问", title=clean_title, why=clean_why,
         action={"type": "inquire", "options": opts, **({"context": _plain_human_text(context)[:400]} if context else {}), **({"option_notes": notes} if notes else {})},
-        detail=detail, did=did, evidence=evidence, recommend=recommend, due=due, run_id=run_id,
+        detail=detail, did=did, evidence=evidence, recommend=recommend, due=due, basis=basis, run_id=run_id,
     )
-    env = st.brain.env()
-    if res.get("ok") and env.loop is not None and env.loop.s.loop_source_key.get_secret_value():
-        try:
-            res["outside"] = await looping.ask_once(st.pool, env.loop, f"inquire-{key}-{env.today.isoformat()}", clean_title, clean_why[:200], opts)
-        except looping.LoopError as exc:
-            log.warning("inquire outside: %s", exc)
+    # 2026-11-26 减法收口：提问卡统一只在箱庭「等你定」+ 原生推送收口，不再经中台向 QQ 爱丽丝抄送不可撤回的单向副本。
     if res.get("ok"):
-        res["note"] = "已向用户发出主动叩问（含一键候选项与输入框）"
+        res["note"] = "已放进箱庭「等你定」（含一键候选项与输入框）"
     return res
 
 
@@ -346,8 +255,8 @@ async def _mcp_resolve_item(
 ) -> dict[str, Any]:
     ctx = chat_ctx or {}
     meta = nijika_bridge.current_mcp_turn_meta() or {}
-    if meta.get("lane") == "bg":
-        return {"ok": False, "error": "后台回合不能冒充本人采纳或处理待定卡片"}
+    if meta.get("lane") == "bg" or ctx.get("agent_chat"):
+        return {"ok": False, "error": "后台回合不能冒充本人采纳或处理待定卡片" if meta.get("lane") == "bg" else "这是代理对话，不能替用户本人确认、回答或处理待定事项"}
     if decision not in ("accept", "reject", "later", "answer"):
         return {"ok": False, "error": "不支持的决定"}
     if ctx.get("external") and decision != "answer":
@@ -366,9 +275,9 @@ async def _mcp_resolve_item(
         if not current:
             return {"ok": False, "error": f"事项 #{item_id} 不存在"}
         atype = str((current.get("action") or {}).get("type") or "")
-        # 仅涉及不可逆物理红线的动作（邀请码、人工登录、开发合并/撤回、高危生产派活）必须由本人在网页卡片上亲自点击确认；
-        # 普通派活（如调研、开发单）允许本人在当面聊天中明确说同意后由助手代为放行
-        if decision == "accept" and atype in ("invite", "login_help", "dev_merge", "dev_revert"):
+        # 仅涉及不可逆物理红线的动作（邀请码、开发合并/撤回、高危生产派活）必须由本人在网页卡片上亲自点击确认；
+        # 普通派活（如调研、开发单）允许本人在当面聊天中明确说同意后由虹夏代为放行
+        if decision == "accept" and atype in ("invite", "dev_merge", "dev_revert", "cinema_maintain"):
             return {"ok": False, "error": "这类高危操作只能由本人在网页卡片上亲自点击确认"}
         if decision == "accept" and atype == "dispatch":
             act = current.get("action") or {}
@@ -376,8 +285,8 @@ async def _mcp_resolve_item(
                 return {"ok": False, "error": "派活总开关已暂停，请先在网页恢复后再确认"}
             proj_low = str(act.get("project") or "").strip().lower()
             task_low = str(act.get("task") or "").strip().lower()
-            if any(tok in f"{proj_low} {task_low}" for tok in ("production", "billing", "payment")):
-                return {"ok": False, "error": "涉及生产敏感域的高危派活只能由本人在网页卡片亲自确认"}
+            if any(tok in f"{proj_low} {task_low}" for tok in ("mercari", "煤炉", "ebay", "example.com")):
+                return {"ok": False, "error": "涉及煤炉/eBay/Buyna 生产主域的高危派活只能由本人在网页卡片亲自确认"}
         if shown and current["revision"] != shown["revision"]:
             return {"ok": False, "error": "事项内容已变化，请重新确认"}
         expected_rev = shown["revision"] if shown else current["revision"]
@@ -424,39 +333,43 @@ async def _mcp_keep_day(
 
 
 async def scoped_principal(
-    conn: asyncpg.Connection,
-    st: Any,
-    who: Principal,
-    explicit_run_id: int | None = None,
+    conn: asyncpg.Connection, st: Any, who: Principal, explicit_run_id: int | None = None,
 ) -> Principal:
-    """当桥接主脑代表外部 API key 运行当前回合时，将 Principal 作用域按该外部调用方真实权限收窄（规范 5）。"""
+    """桥接主脑代理外部 API key 时单调收窄；服务端本机白名单交接保留 nijika 作用域，其余仍按交集约束。"""
     if who.kind == "owner" or not who.can("nijika"):
         return who
-    caller = await nijika_bridge.active_caller_scopes(conn, getattr(st, "sealer", None), explicit_run_id=explicit_run_id)
+    tctx = await nijika_bridge.active_turn_context(conn, getattr(st, "sealer", None), explicit_run_id=explicit_run_id, trusted_local_key_ids=getattr(getattr(st, "settings", None), "trusted_local_key_ids", None))
+    if tctx.get("_invalid_turn"):
+        return Principal(kind=who.kind, name=who.name, scopes=frozenset(), via=who.via)
+    caller = tctx.get("caller_scopes")
     if caller is None:
         return who
-    narrowed = (who.scopes & caller) | frozenset({"nijika"})
-    return Principal(kind=who.kind, name=who.name, scopes=narrowed, via=who.via)
+    return Principal(kind=who.kind, name=who.name, scopes=auth_gate.effective_bridge_scopes(who.scopes, caller, trusted_local_handoff=(tctx.get("trusted_local_handoff") is True or tctx.get("relayed_consent_verified") is True)), via=who.via)
 
 
-async def _resolve_effective_run(
-    conn: asyncpg.Connection,
-    st: Any,
-    explicit_run_id: int | None,
-) -> tuple[int | None, str, str, dict[str, Any]]:
-    """解析动作挂接的 `run_id`（未显式传则自动取 `nijika_bridge_state.busy_run_id`；传 `<=0` 显式表示后台回合不挂接对话气泡），并还原该轮的设计说明与待确认卡片上下文。"""
+async def _subconscious_inbox_ctx(conn: asyncpg.Connection, turn_meta: dict[str, Any]) -> dict[str, Any]:
+    meta_tid = turn_meta.get("task_id")
+    trow = await conn.fetchrow("SELECT sender, payload FROM nijika_inbox WHERE id = $1", meta_tid) if isinstance(meta_tid, int) and meta_tid > 0 else None
+    p_ctx = nijika_bridge._json_dict(trow["payload"]).get("context") if trow is not None and str(trow["sender"] or "") == "subconscious" else None
+    return p_ctx if isinstance(p_ctx, dict) else {}
+
+
+async def _resolve_effective_run(conn: asyncpg.Connection, st: Any, explicit_run_id: int | None, *, allow_persona: bool = False) -> tuple[int | None, str, str, dict[str, Any]]:
+    """解析动作挂接的 `run_id`（未显式传则取 `busy_run_id` 或潜意识 `origin_run_id`；传 `<=0` 不挂气泡），并还原设计约定与待确认上下文。"""
     if explicit_run_id is not None and int(explicit_run_id) <= 0:
         return None, "", "", {}
     turn_meta = nijika_bridge.current_mcp_turn_meta() or {}
-    if explicit_run_id is None and str(turn_meta.get("lane") or "").strip().lower() == "bg":
-        meta_rid = turn_meta.get("run_id")
-        if meta_rid is None or int(meta_rid) <= 0:
-            return None, "", "", {}
     eff_explicit = explicit_run_id if explicit_run_id is not None else turn_meta.get("run_id")
+    if explicit_run_id is None and str(turn_meta.get("lane") or "").strip().lower() in ("bg", "subconscious") and (eff_explicit is None or int(eff_explicit) <= 0):
+        raw_orig = (await _subconscious_inbox_ctx(conn, turn_meta)).get("origin_run_id")
+        if not (isinstance(raw_orig, int) and not isinstance(raw_orig, bool) and raw_orig > 0):
+            return None, "", "", {}
+        eff_explicit = raw_orig
     rid = int(eff_explicit) if eff_explicit is not None else await nijika_bridge.get_busy_run_id(conn)
     if rid is None or rid <= 0:
         return None, "", "", {}
-    r = await conn.fetchrow("SELECT id, job, trigger, input, request_context FROM butler_runs WHERE id = $1", rid)
+    guard = "" if allow_persona else f" AND {daytalk._PRIMARY_RUN}"
+    r = await conn.fetchrow(f"SELECT id, job, trigger, input, request_context FROM butler_runs WHERE id = $1{guard}", rid)
     if r is None:
         return None, "", "", {}
     user_text = st.sealer.open(r["input"]) if r["input"] else ""
@@ -474,7 +387,7 @@ async def _resolve_effective_run(
         if it["id"] not in have_ids:
             shown.append({k: it.get(k) for k in ("id", "revision", "title", "why", "action", "status")})
     is_ext = str(r["trigger"] or "").startswith("key:")
-    chat_ctx: dict[str, Any] = {"items": shown, "external": is_ext}
+    chat_ctx: dict[str, Any] = {"items": shown, "external": is_ext, **({"agent_chat": True} if rc.get("agent_chat") is True else {})}
     if is_ext:
         raw_sc = rc.get("_caller_scopes")
         chat_ctx["caller_scopes"] = frozenset(str(x) for x in raw_sc if isinstance(x, str) and x) if isinstance(raw_sc, list) else frozenset()
@@ -482,7 +395,7 @@ async def _resolve_effective_run(
 
 
 NOTE_CLIP = 1000
-STANDING_PREFIXES = ("rule:", "pref:", "style:", "pattern:", "people:")   # rule: 是她立的规矩（成长回路第 3 步），排最前，永不静默丢弃
+STANDING_PREFIXES = ("profile:", "pref:", "style:", "pattern:", "people:")   # 抽象 rule:* 不再无上限灌入每轮聊天，改由 FERMI 真实正反例对照承担
 STANDING_CLIP, STANDING_TOTAL = 1200, 16000
 
 
@@ -495,10 +408,10 @@ def _note_view(sealer: Sealer, r: Any, clip: int = NOTE_CLIP) -> dict[str, Any]:
 
 
 async def standing_notes(conn: asyncpg.Connection, sealer: Sealer) -> list[dict[str, Any]]:
-    """每轮聊天都带上的短笔记：用户亲笔写的、rule:* 规矩与偏好/风格/模式/人物笔记；rule:* 与用户亲笔永不静默丢弃。"""
+    """每轮聊天都带上的短笔记：用户亲笔写的与偏好/风格/模式/人物笔记；用户亲笔永不静默丢弃。"""
     rows = await conn.fetch(
         "SELECT key, body, by_user, updated_at FROM butler_notes "
-        "WHERE by_user OR key LIKE ANY($1::text[]) ORDER BY (key LIKE 'rule:%') DESC, by_user DESC, updated_at DESC",
+        "WHERE by_user OR key LIKE ANY($1::text[]) ORDER BY by_user DESC, updated_at DESC",
         [p + "%" for p in STANDING_PREFIXES],
     )
     out: list[dict[str, Any]] = []
@@ -506,7 +419,7 @@ async def standing_notes(conn: asyncpg.Connection, sealer: Sealer) -> list[dict[
     total = 0
     for r in rows:
         v = _note_view(sealer, r, STANDING_CLIP)
-        must_keep = bool(v["by_user"]) or str(v["key"]).startswith("rule:")
+        must_keep = bool(v["by_user"])
         if not must_keep and total + len(v["body"]) > STANDING_TOTAL:
             omitted.append(str(v["key"]))
             continue
@@ -519,38 +432,45 @@ async def standing_notes(conn: asyncpg.Connection, sealer: Sealer) -> list[dict[
             "body": f"另有 {len(omitted)} 条较旧笔记超出首包容量未展开（{shown_omitted}），需要时可调 hakoniwa_nijika_note(op='list', key=...) 查阅。",
             "by_user": False,
         })
+    res_note = await personal_resources.standing_map_note(conn)
+    if res_note is not None:
+        out.append({"key": res_note["key"], "body": res_note["body"], "by_user": False})
     return out
 
 
-# ---------- 1. hakoniwa_nijika_context ----------
-
 CONTEXT_SECTIONS = frozenset({
     "waiting", "notes", "concerns", "portrait", "projects", "life", "mail", "qq", "dispatches", "insight",
+    "economy", "fleet",
 })
 
 
 def _parse_context_sections(sections: str) -> set[str] | None:
     raw = [s.strip().lower() for s in re.split(r"[,，\s]+", sections or "") if s.strip()]
-    if not raw:
-        return None
     bad = [s for s in raw if s not in CONTEXT_SECTIONS]
     if bad:
         raise ValueError(f"sections 含未知段落 {bad}，可选：{sorted(CONTEXT_SECTIONS)}")
-    return set(raw)
+    return set(raw) or None
 
 
 async def nijika_context_op(st: Any, who: Principal, day: str = "", scope: str = "full", sections: str = "") -> dict[str, Any]:
     check_nijika_scope(who)
     if scope not in ("full", "work"):
         raise ValueError("scope 只能是 full 或 work")
-    if scope == "work":
-        async with st.pool.acquire() as conn:
+    async with st.pool.acquire() as conn:
+        eff_who = await scoped_principal(conn, st, who)
+        if not eff_who.can("nijika") and not auth_gate.allows(eff_who, "sealed_data"):
+            raise PermissionError(f"403 {auth_gate.RESOURCE_HINTS['sealed_data']}")
+        if scope == "work":
             rows = await conn.fetch("SELECT key,body,updated_at FROM butler_notes WHERE key LIKE 'lesson:%' ORDER BY updated_at DESC LIMIT 20")
-        return {"ok": True, "today": st.brain.today_fn().isoformat(), "scope": "work",
-                "learning": {"lessons": [{"key": r["key"], "body": st.sealer.open(r["body"]), "updated_at": r["updated_at"].isoformat()} for r in rows]},
-                "note": "这是工作经验包（含 lesson:exec:* / lesson:ux:* / lesson:care:* / lesson:life:*）。项目现状用 brief(pm_pack, project)，执行结果用 dispatch(history, project/item_id)。没有附带日常生活明细；需要理解用户近况与真实体感时用默认 full 上下文。"}
+            return {"ok": True, "today": st.brain.today_fn().isoformat(), "scope": "work",
+                    "learning": {"topic_recall": await context_builder.get_mode(conn),
+                                 "lessons": [{"key": r["key"], "body": st.sealer.open(r["body"]), "updated_at": r["updated_at"].isoformat()} for r in rows]},
+                    "note": "这是最近的经验笔记。topic_recall 为 inject 时，本人主聊和本人委托可按话题参考相关做法。项目现状用 brief(pm_pack, project)，执行结果用 dispatch(history, project/item_id)。"}
+        if (sections or "").startswith("workspace:"):
+            return await workspaces.recent(conn, st.sealer, sections.removeprefix("workspace:").strip())
     selected = _parse_context_sections(sections)
-    want = CONTEXT_SECTIONS if selected is None else selected
+    # economy / fleet 按需点名才查，避免默认 full 首包膨胀（同源复用 observatory / jobs_registry）
+    want = (CONTEXT_SECTIONS - {"economy", "fleet"}) if selected is None else selected
     on = life_sense.parse_day(day)
     now_dt = st.brain.now_fn()
     today_d = st.brain.today_fn()
@@ -561,7 +481,6 @@ async def nijika_context_op(st: Any, who: Principal, day: str = "", scope: str =
     open_total = 0
     lessons: list[dict[str, Any]] = []
     notes: list[dict[str, Any]] = []
-    profile_mirrors: list[dict[str, Any]] = []
     concerns: list[dict[str, Any]] = []
     portrait_items: list[dict[str, Any]] = []
     portrait_summary = ""
@@ -571,6 +490,7 @@ async def nijika_context_op(st: Any, who: Principal, day: str = "", scope: str =
     github_7d: Any = None
     recordings: Any = None
     rhythm: Any = None
+    life_snap: Any = None
     his_response: Any = None
     day_full = None
     pursuing: Any = None
@@ -584,7 +504,7 @@ async def nijika_context_op(st: Any, who: Principal, day: str = "", scope: str =
         bridge = await nijika_bridge.get_status_snapshot(conn)
         if "waiting" in want:
             pending_items = await butler_items.pending(conn, st.sealer, today_d, limit=WAITING_CAP_2193)
-            open_total = await butler_items.decision_open_count(conn, today_d)
+            open_total = await butler_items.decision_open_count(conn, today_d, st.sealer)
 
         if "notes" in want:
             lesson_rows = await conn.fetch(
@@ -599,16 +519,11 @@ async def nijika_context_op(st: Any, who: Principal, day: str = "", scope: str =
                 }
                 for r in lesson_rows
             ]
-            # 年轮画像镜像（nenrin:）另算名额：2026-11-16 实测 12 个名额里 8 个被镜像占掉，偏好和人物笔记排不进
             note_rows = await conn.fetch(
                 "SELECT key, body, by_user, updated_at FROM butler_notes WHERE key NOT LIKE 'lesson:%' AND key NOT LIKE 'nenrin:%' "
                 "ORDER BY by_user DESC, updated_at DESC LIMIT 12"
             )
-            mirror_rows = await conn.fetch(
-                "SELECT key, body, by_user, updated_at FROM butler_notes WHERE key LIKE 'nenrin:%' ORDER BY updated_at DESC LIMIT 4"
-            )
             notes = [_note_view(st.sealer, r) for r in note_rows]
-            profile_mirrors = [_note_view(st.sealer, r) for r in mirror_rows]
 
         if "concerns" in want:
             raw_concerns = await heart.listing(conn, st.sealer, ("open", "waiting"))
@@ -642,12 +557,12 @@ async def nijika_context_op(st: Any, who: Principal, day: str = "", scope: str =
             proj_rows = await conn.fetch(
                 """SELECT project, status, stage_summary, recent_progress, pending_decisions, updated_at
                    FROM project_digests
-                   ORDER BY updated_at DESC LIMIT 16"""
+                   ORDER BY (status IN ('paused', 'archived')) ASC, updated_at DESC LIMIT 16"""
             )
             projects = [
                 {
                     "project": r["project"],
-                    "status": r["status"],
+                    "status": r["status"] or "active",
                     "stage_summary": r["stage_summary"],
                     "recent_progress": (list(r["recent_progress"] or []) if not isinstance(r["recent_progress"], str) else json.loads(r["recent_progress"]))[:3],
                     "pending_decisions": (list(r["pending_decisions"] or []) if not isinstance(r["pending_decisions"], str) else json.loads(r["pending_decisions"]))[:3],
@@ -684,8 +599,14 @@ async def nijika_context_op(st: Any, who: Principal, day: str = "", scope: str =
                 rhythm = await desk_pack._rhythm(conn, st.sealer, today_d, now_dt, tz_name)
             except Exception as exc:  # noqa: BLE001
                 rhythm = {"unavailable": f"{type(exc).__name__}：这次没取到"}
+            try:
+                life_snap = await life_state.read_state(
+                    conn, st.sealer, day=on or today_d, tz_id=tz_name, now_dt=now_dt,
+                    include=("now", "baseline", "momentum"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                life_snap = {"unavailable": f"{type(exc).__name__}：这次没取到"}
 
-        eff_who = await scoped_principal(conn, st, who) if (on is not None or "mail" in want) else who
         if on is not None:
             try:
                 day_full = await life_sense.day_detail(conn, st.sealer, on, ZoneInfo(tz_name))
@@ -764,11 +685,19 @@ async def nijika_context_op(st: Any, who: Principal, day: str = "", scope: str =
 
     insight_sketch = ""
     eff_settings = getattr(st, "settings", None) or getattr(getattr(st, "brain", None), "settings", None)
-    if "insight" in want and eff_settings is not None and getattr(eff_settings, "insight_url", None):
+    if "insight" in want and eff_settings is not None and insight.enabled(eff_settings):
         try:
-            insight_sketch = await insight.brief(eff_settings)
+            insight_sketch = await insight.brief(eff_settings, pool=st.pool, sealer=st.sealer)
         except Exception:  # noqa: BLE001
             insight_sketch = ""
+
+    nenrin_identity: list[dict[str, Any]] = []
+    nenrin_cli = getattr(st, "nenrin", None)
+    if nenrin_cli is not None and hasattr(nenrin_cli, "identity") and ({"portrait", "notes"} & want):
+        try:
+            nenrin_identity = await nenrin_cli.identity()
+        except Exception:  # noqa: BLE001
+            nenrin_identity = []
 
     out: dict[str, Any] = {
         "ok": True,
@@ -804,17 +733,21 @@ async def nijika_context_op(st: Any, who: Principal, day: str = "", scope: str =
         out["waiting_cap"] = WAITING_CAP_2193
     if "notes" in want:
         out["butler_notes"] = notes
-        out["nenrin_profile_mirrors"] = profile_mirrors
         out["learning"] = {
             "lessons": lessons,
             "workflow": "新经验（含正向经验与踩坑边界）可用 dispatch(op='learn') 更新。",
         }
+    if nenrin_identity:
+        out["nenrin_identity"] = nenrin_identity
     if "concerns" in want:
         out["heart_concerns"] = concerns
         out["pursuing"] = pursuing
     if "dispatches" in want:
         out["inflight_dispatches"] = inflight_slim
         out["goal_steps_open"] = goal_steps_open
+        t3_live = await t3_workspace.live_t3_digest_for_context(st)
+        if t3_live is not None:
+            out["t3_workshop"] = t3_live
     if "mail" in want:
         out["mail_todos"] = mail_todos
     if "qq" in want:
@@ -837,7 +770,54 @@ async def nijika_context_op(st: Any, who: Principal, day: str = "", scope: str =
     if "life" in want:
         out["recordings"] = recordings
         out["rhythm"] = rhythm
-    out["recall_hint"] = "查旧日记/邮件/录音/微信聊天/QQ said/健康序列用 hakoniwa_nijika_recall(query=...)。不要每轮全量灌历史。"
+        out["life_state"] = life_snap
+    if "economy" in want or "fleet" in want:
+        obs_snap: dict[str, Any] | None = None
+        try:
+            obs_snap = await observatory.get_observatory_snapshot(
+                st.pool,
+                st.sealer,
+                today_d=today_d,
+                now_dt=now_dt,
+                live_reader=getattr(st, "live", None),
+                nenrin_client=getattr(st, "nenrin", None),
+            )
+        except Exception as exc:  # noqa: BLE001
+            err_obj = {"unavailable": f"{type(exc).__name__}：这次没取到"}
+            if "economy" in want:
+                out["economy"] = err_obj
+            if "fleet" in want:
+                out["fleet"] = err_obj
+        if obs_snap is not None:
+            if "economy" in want:
+                books = obs_snap.get("books") or {}
+                out["economy"] = {
+                    "personal": obs_snap.get("personal_finance"),
+                    "company": obs_snap.get("company_finance"),
+                    "books": books,
+                    "daigou": books.get("daigou"),
+                    "mercari": obs_snap.get("mercari_studio"),
+                    "generated_at": obs_snap.get("generated_at"),
+                }
+            if "fleet" in want:
+                try:
+                    cfg = getattr(st, "settings", None)
+                    jobs_enabled = {
+                        "loop": getattr(st, "loop", None) is not None,
+                        "watch": getattr(st, "loop", None) is not None and bool(cfg and cfg.loop_source_key.get_secret_value()),
+                        "nenrin": bool(cfg and cfg.nenrin_key.get_secret_value()),
+                    }
+                    async with st.pool.acquire() as conn:
+                        jh = await jobs_registry.health(conn, jobs_enabled)
+                    out["fleet"] = {
+                        "telemetry": obs_snap.get("fleet_telemetry"),
+                        "jobs_health": {"ok": jh.get("ok"), "stale": jh.get("stale"), "waiting": jh.get("waiting")},
+                        "t3_workshop": await t3_workspace.live_t3_digest_for_context(st),
+                        "generated_at": obs_snap.get("generated_at"),
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    out["fleet"] = {"unavailable": f"{type(exc).__name__}：这次没取到"}
+    out["recall_hint"] = "查旧日记/周报（周回顾）/邮件/录音/微信聊天/QQ said/健康序列用 hakoniwa_nijika_recall(query=...)；带时间范围回忆经历可不传 domains 或包含 briefs。不要每轮全量灌历史。"
     if day_full is not None:
         out["day_full"] = day_full
     # 整份要到得了她手里（2026-11-18）：线上这一包涨到 8.8 万字，她那边只留头尾，对他的理解、速写、他的反应全被截掉。
@@ -852,7 +832,7 @@ async def nijika_context_op(st: Any, who: Principal, day: str = "", scope: str =
 async def _day_more(conn: Any, st: Any, who: Principal, on: date, tz: ZoneInfo, now_dt: datetime) -> dict[str, Any]:
     """一次问完的「这天」（计划阶段 3.4）：day_detail 给了录音、笔记、去了哪；这里补齐那天的日程、花了什么、重要的信、
     电脑和手机在用什么、听了什么、和她说过什么、QQ 上说过什么。每一块读各自的出处，读不到的那块写 unavailable，不拖垮别的。"""
-    from . import calendar_hub, domains as _domains, gcal, mail as _mail, screen_time, sense_distill
+    from . import calendar_hub, domains as _domains, gcal, screen_time, sense_distill
     out: dict[str, Any] = {}
     unavailable: dict[str, str] = {}
     start = datetime.combine(on, datetime.min.time(), tz)
@@ -889,7 +869,7 @@ async def _day_more(conn: Any, st: Any, who: Principal, on: date, tz: ZoneInfo, 
         if not auth_gate.allows(who, "mail"):
             return {"withheld": auth_gate.RESOURCE_HINTS["mail"]}
         days = max(1, min((now_dt.astimezone(tz).date() - on).days + 1, 60))
-        items = [i for i in await _mail.info(conn, st.sealer, days=days, limit=200) if str(i.get("received_at") or "")[:10] == on.isoformat()]
+        items = [i for i in await mail_projection.info(conn, st.sealer, days=days, limit=200) if str(i.get("received_at") or "")[:10] == on.isoformat()]
         items.sort(key=lambda i: (not i.get("important"), not i.get("needs_action")))
         return [{k: i.get(k) for k in ("sender", "summary", "action", "important") if i.get(k)} for i in items[:8]]
 
@@ -909,15 +889,13 @@ async def _day_more(conn: Any, st: Any, who: Principal, on: date, tz: ZoneInfo, 
                 "phone": phone}
 
     async def music_day() -> Any:
-        rows = await conn.fetch("""SELECT title, artist, count(*) AS n FROM music_plays WHERE started_at >= $1 AND started_at < $2
-                                   GROUP BY title, artist ORDER BY n DESC, max(started_at) DESC LIMIT 10""", start, end)
-        return [f"《{r['title']}》{r['artist']}" + (f" ×{r['n']}" if r["n"] > 1 else "") for r in rows]
+        return await music_projection.day_music_lines_from_events(conn, st.sealer, start, end, limit=10)
 
     async def watching_day() -> Any:
-        return await _cinema.day_watches(conn, start, end)
+        return await cinema_projection.day_watches_from_events(conn, st.sealer, start, end)
 
     async def with_her() -> Any:
-        rows = await conn.fetch("""SELECT parts FROM chat_messages WHERE role='user' AND created_at >= $1 AND created_at < $2
+        rows = await conn.fetch("""SELECT parts FROM chat_messages WHERE role='user' AND author NOT LIKE 'agent:%' AND created_at >= $1 AND created_at < $2 AND NOT EXISTS(SELECT 1 FROM persona_cards p WHERE p.thread_id=chat_messages.thread_id)
                                    ORDER BY id LIMIT 60""", start, end)
         from . import plain_chat
         lines = [plain_chat._one_line(plain_chat._plain(plain_chat._parts(st.sealer, r["parts"])))[:300] for r in rows]
@@ -982,13 +960,10 @@ def _slim_concerns(pack: dict[str, Any]) -> str | None:
 
 
 def _slim_projects(pack: dict[str, Any]) -> str | None:
-    projects, mirrors = pack.get("projects"), pack.get("nenrin_profile_mirrors")
+    projects = pack.get("projects")
     changed = False
     if isinstance(projects, list) and (len(projects) > 10 or any(isinstance(p, dict) and len(p.get("recent_progress") or []) > 1 for p in projects)):
         pack["projects"] = [{**p, "recent_progress": list(p.get("recent_progress") or [])[:1]} if isinstance(p, dict) else p for p in projects[:10]]
-        changed = True
-    if isinstance(mirrors, list) and len(mirrors) > 2:
-        pack["nenrin_profile_mirrors"] = mirrors[:2]
         changed = True
     pp = pack.get("project_pulse")
     if isinstance(pp, dict) and isinstance(pp.get("projects"), list) and len(pp["projects"]) > 8:
@@ -1026,7 +1001,6 @@ _CONTEXT_SLIM = (_slim_lessons, _slim_concerns, pack_fit.slim_footprints, pack_f
 _CONTEXT_DROPPABLE = (
     ("github_7d", "近 7 天各仓库的提交和 CI 这次没放"),
     ("project_pulse", "年轮全项目脉络这次超预算没放，可用年轮 search_facts 或下次单独查"),
-    ("nenrin_profile_mirrors", "别的 agent 记下的画像观察，用年轮 search_facts 查"),
     ("projects", "各项目现状用 hakoniwa_nijika_brief(op='pm_pack', project='…')"),
     ("learning", "经验用 hakoniwa_nijika_context(scope='work')"),
     ("butler_notes", "随身笔记用 hakoniwa_nijika_note(op='list')"),
@@ -1034,7 +1008,6 @@ _CONTEXT_DROPPABLE = (
 )
 
 
-# ---------- 2. hakoniwa_nijika_note ----------
 
 async def nijika_note_op(
     st: Any,
@@ -1067,12 +1040,16 @@ async def nijika_note_op(
         return {
             "ok": True,
             "notes": [
-                {
-                    "key": r["key"],
-                    "body": st.sealer.open(r["body"]),
-                    "by_user": bool(r["by_user"]),
-                    "updated_at": r["updated_at"].isoformat(),
-                }
+                (
+                    {
+                        "key": r["key"],
+                        "body": st.sealer.open(r["body"]),
+                        "by_user": bool(r["by_user"]),
+                        "updated_at": r["updated_at"].isoformat(),
+                    }
+                    if (raw != "" or bool(r["by_user"]) or not str(r["key"] or "").startswith("lesson:"))
+                    else _note_view(st.sealer, r, clip=280)
+                )
                 for r in rows
             ],
         }
@@ -1121,47 +1098,35 @@ def parse_next_look(raw: str, now: datetime) -> datetime | None | bool:
 
 
 async def _chat_thread_of_current_turn(conn: asyncpg.Connection) -> int | None:
-    """她这会儿在答的那句话属于哪段对话：桥上正在跑的是一轮前台对话（ask）时才有。后台车道（lane='bg'）一律返回 None，绝不串台。"""
+    """当前回复所属的对话线程：前台查运行中 ask，潜意识取入队 tell_thread，纯后台返回 None 防串台。"""
     turn_meta = nijika_bridge.current_mcp_turn_meta() or {}
-    if str(turn_meta.get("lane") or "").strip().lower() == "bg":
-        meta_rid = turn_meta.get("run_id")
-        if meta_rid is None or int(meta_rid) <= 0:
-            return None
+    lane_low = str(turn_meta.get("lane") or "").strip().lower()
     meta_rid = turn_meta.get("run_id")
+    if lane_low == "subconscious":
+        tt = (await _subconscious_inbox_ctx(conn, turn_meta)).get("tell_thread")
+        if isinstance(tt, int) and not isinstance(tt, bool) and tt > 0:
+            return tt
+    if lane_low == "bg" and (meta_rid is None or int(meta_rid) <= 0):
+        return None
     run_id = int(meta_rid) if meta_rid is not None and int(meta_rid) > 0 else await nijika_bridge.get_busy_run_id(conn)
     if run_id is None:
         return None
     return await conn.fetchval(
-        """SELECT m.thread_id FROM chat_messages m JOIN butler_runs r ON r.id = m.run_id
-           WHERE m.run_id = $1 AND r.job = 'ask' AND r.status = 'running' ORDER BY m.id DESC LIMIT 1""", run_id)
+        "SELECT m.thread_id FROM chat_messages m JOIN butler_runs r ON r.id = m.run_id WHERE m.run_id = $1 AND r.job = 'ask' AND r.status = 'running' ORDER BY m.id DESC LIMIT 1", run_id)
 
 
 async def nijika_concern_op(
-    st: Any,
-    who: Principal,
-    *,
-    op: str,
-    concern_id: int | None = None,
-    key: str = "",
-    origin: str = "self",
-    title: str = "",
-    why: str = "",
-    view: str = "",
-    confidence: str = "",
-    question: str = "",
-    to_say: str = "",
-    waiting_for: str = "",
-    weight: float | None = None,
-    status: str = "",
-    note: str = "",
-    include_closed: bool = False,
-    next_look: str = "",
-    watch_kind: str = "",
-    watch_anchor: str = "",
-    evidence: str = "",
+    st: Any, who: Principal, *, op: str, concern_id: int | None = None, key: str = "", origin: str = "self",
+    title: str = "", why: str = "", view: str = "", confidence: str = "", question: str = "",
+    to_say: str = "", waiting_for: str = "", weight: float | None = None, status: str = "",
+    note: str = "", include_closed: bool = False, next_look: str = "",
+    watch_kind: str = "", watch_anchor: str = "", evidence: str = "",
+    query: str = "", limit: int = 20, detail: bool = False,
 ) -> dict[str, Any]:
     check_nijika_scope(who)
     act = (op or "").strip().lower()
+    meta = nijika_bridge.current_mcp_turn_meta() or {}
+    follow_up_origin = (meta.get("task_id"), meta.get("run_id"))
     watching = act == "watch"
     if watching:
         if watch_kind not in ("reply", "refund", "delivery") or not all(s.strip() for s in (title, waiting_for, next_look)):
@@ -1177,16 +1142,19 @@ async def nijika_concern_op(
     if watching and not isinstance(look_at, datetime):
         return {"ok": False, "error": "要有实际回看时间，才能接下委托"}
 
+    if act == "get":
+        async with st.pool.acquire() as conn:
+            found = await heart.get_one(conn, st.sealer, concern_id=concern_id, key=key)
+        return {"ok": True, "concern": found} if found else {"ok": False, "error": "找不到指定挂念（请传 concern_id 或 key）"}
     if act == "list":
         statuses = ("open", "waiting", "closed", "dropped", "paused") if include_closed else ("open", "waiting", "paused")
         async with st.pool.acquire() as conn:
-            items = await heart.listing(conn, st.sealer, statuses)
-        return {"ok": True, "concerns": items}
+            return await heart.listing_view(conn, st.sealer, statuses, concern_id=concern_id, key=key, query=query, limit=limit, detail=detail)
 
     if act == "pause":
         async with st.pool.acquire() as conn, conn.transaction():
             try:
-                concern = await heart.set_paused(conn, st.sealer, concern_id, key, True, now_dt, note=note)
+                concern = await heart.set_paused(conn, st.sealer, concern_id, key, True, now_dt, note=note, follow_up_origin=follow_up_origin)
             except heart.HeartError as exc:
                 return {"ok": False, "error": str(exc)}
         return {"ok": True, "concern": concern, "note": "已暂停：关联未完成派活不会自动续派"}
@@ -1194,7 +1162,7 @@ async def nijika_concern_op(
     if act == "resume":
         async with st.pool.acquire() as conn, conn.transaction():
             try:
-                concern = await heart.set_paused(conn, st.sealer, concern_id, key, False, now_dt, note=note)
+                concern = await heart.set_paused(conn, st.sealer, concern_id, key, False, now_dt, note=note, follow_up_origin=follow_up_origin)
             except heart.HeartError as exc:
                 return {"ok": False, "error": str(exc)}
         return {"ok": True, "concern": concern}
@@ -1245,6 +1213,9 @@ async def nijika_concern_op(
             if watching and target["watch_kind"]:
                 return {"ok": True, "concern": heart._open(st.sealer, target), "note": "已有这笔委托；改期请用 upsert"}
             cid_int = int(target["id"])
+            origin_task, obsolete = await heart.follow_up_writer(conn, cid_int, *follow_up_origin)
+            if obsolete:
+                return {"ok": False, "error": "这轮跟进已经被改期或停止，不能修改当前挂念"}
             new_title = st.sealer.seal(" ".join(title.split())[:200]) if title.strip() else target["title"]
             new_why = st.sealer.seal(why.strip()[:1500]) if why.strip() else target["why"]
             new_view = st.sealer.seal(view.strip()[:1500]) if view.strip() else target["view"]
@@ -1261,6 +1232,8 @@ async def nijika_concern_op(
             # 回看时间：None 不改，False 清掉。设了时间就记下这会儿在答的是哪段对话，回来看完写回那一段；
             # 原来记过的不换（跟进那一轮里她再改时间，这时桥上可能是另一段对话在跑）
             new_look = target["next_look"] if look_at is None else (None if look_at is False else look_at)
+            if look_at is False or (look_at is not None and new_look != target["next_look"]):
+                await heart.invalidate_follow_ups(conn, cid_int, except_task_id=origin_task)
             tell_thread = target["tell_thread"]
             if isinstance(look_at, datetime) and tell_thread is None:
                 tell_thread = await _chat_thread_of_current_turn(conn)
@@ -1320,14 +1293,19 @@ async def nijika_concern_op(
                     return {"ok": False, "error": "不是委托跟进"}
                 receipts = await _watch_receipts(conn, st, who, target)
                 return {"ok": True, "concern": heart._open(st.sealer, target), "candidates": receipts}
+            cid_int = int(target["id"])
+            origin_task, obsolete = await heart.follow_up_writer(conn, cid_int, *follow_up_origin)
+            if obsolete:
+                return {"ok": False, "error": "这轮跟进已经被改期或停止，不能修改当前挂念"}
             if target["watch_kind"] and resolve_st == "closed":
                 if evidence.startswith("message:"):
                     verified = await _watch_owner_quote(conn, st.sealer, evidence, target, note.strip())
                 else:
-                    verified = any(r["evidence"] == evidence for r in await _watch_receipts(conn, st, who, target))
+                    verified = any(r["evidence"] == evidence for r in await _watch_receipts(conn, st, who, target, evidence=evidence))
                 if not note.strip() or not verified:
                     return {"ok": False, "error": "缺少可以核对的完成凭据。保持等待，不要把受理或预计完成当成结果。"}
                 note = f"{evidence} · {note.strip()}"
+            await heart.invalidate_follow_ups(conn, cid_int, except_task_id=origin_task)
             new_log = heart._log_add(st.sealer, target["log"], "resolve", (note or "挂念已解决").strip(), now_dt)  # noqa: SLF001
             updated = await conn.fetchrow(
                 "UPDATE concerns SET status = $2, log = $3, next_look = NULL, updated_at = now() WHERE id = $1 RETURNING *",
@@ -1335,38 +1313,59 @@ async def nijika_concern_op(
                 resolve_st,
                 new_log,
             )
-        return {"ok": True, "concern": heart._open(st.sealer, updated)}  # noqa: SLF001
+            reason = f"关联挂念已{'停止' if resolve_st == 'dropped' else '结案'}：{(note or '已解决').strip()[:120]}"
+            withdrawn_ids = await butler_items.withdraw_for_concern(conn, st.sealer, str(target["key"] or ""), reason, st.brain.today_fn())
+        out_res: dict[str, Any] = {"ok": True, "concern": heart._open(st.sealer, updated)}  # noqa: SLF001
+        if withdrawn_ids: out_res["withdrawn_items"] = withdrawn_ids
+        return out_res
 
     return {"ok": False, "error": "op 只能是 list、watch、check、upsert、resolve、pause 或 resume"}
 
 
-async def _watch_receipts(conn, st, who, target) -> list[dict[str, Any]]:
-    """Only return candidates tied to the anchor recorded when the user delegated."""
-    kind = target["watch_kind"]
+async def _watch_receipts(conn, st, who, target, *, evidence: str | None = None) -> list[dict[str, Any]]:
+    """check 只列近期候选；resolve 在同一权限、锚点和时间范围内先核对指定原件，再限量。"""
+    receipt_id = evidence.partition(":")[2] if evidence is not None else None
     anchor = st.sealer.open(target["watch_anchor"]) if target["watch_anchor"] else ""
     source, _, ref = anchor.partition(":")
     if not ref:
         return []
-    if source == "mail" and kind in ("reply", "delivery"):
+    if source == "mail" and target["watch_kind"] in ("reply", "delivery"):
         if not auth_gate.allows(await scoped_principal(conn, st, who), "mail"):
             raise PermissionError(auth_gate.RESOURCE_HINTS["mail"])
-        rows = await conn.fetch(
-            """SELECT m.id, m.subject, m.sender FROM mail_messages m JOIN mail_messages orig
-               ON m.account=orig.account AND m.thread_id=orig.thread_id
-               WHERE orig.id=$1 AND m.id<>orig.id AND m.thread_id<>''
-               AND m.received_at >= $2 AND m.received_at > orig.received_at ORDER BY m.received_at DESC LIMIT 20""",
-            ref, target["created_at"])
+        rows = await mail_projection.fetch_watch_thread_replies(conn, ref, target["created_at"], receipt_id, limit=20)
         return [{"evidence": f"mail:{r['id']}", "subject": st.sealer.open(r["subject"]) if r["subject"] else "",
                  "sender": st.sealer.open(r["sender"]) if r["sender"] else ""} for r in rows]
-    if source == "ledger" and kind == "refund":
+    if source == "ledger" and target["watch_kind"] == "refund":
         auth_gate.require(await scoped_principal(conn, st, who), "sealed_data")
-        rows = await conn.fetch(
-            """SELECT id, amount, currency, merchant FROM transactions WHERE direction='收入' AND amount>0
-               AND dup_of IS NULL AND source IN ('paypay','wechat','alipay','csv') AND ext_id=$1
-               AND on_date >= ($2::timestamptz AT TIME ZONE 'Asia/Tokyo')::date""", ref, target["created_at"])
+        # 支持 paypay / wechat / alipay / csv 与 connector:apple-pay 退款入账核验（绝不把同额支出当退款）
+        if ref.startswith("applepay:"):
+            # 格式：applepay:<merchant>|<amount>|<currency>
+            parts = ref.removeprefix("applepay:").split("|")
+            m_hint = parts[0].strip() if len(parts) >= 1 else ""
+            amt_hint = parts[1].strip() if len(parts) >= 2 else ""
+            cur_hint = (parts[2].strip().upper() if len(parts) >= 3 else "") or "JPY"
+            rows = await conn.fetch(
+                """SELECT id, amount, currency, merchant FROM transactions
+                   WHERE direction='收入' AND amount>0 AND dup_of IS NULL AND coalesce(void_reason, '') = ''
+                     AND source IN ('connector:apple-pay','paypay','wechat','alipay','csv')
+                     AND ($1 = '' OR merchant ILIKE '%' || $1 || '%')
+                     AND ($2 = '' OR amount = $2::numeric)
+                     AND upper(coalesce(currency, 'JPY')) = $3 AND ($5::text IS NULL OR id::text=$5)
+                     AND on_date >= ($4::timestamptz AT TIME ZONE 'Asia/Tokyo')::date
+                   ORDER BY id DESC LIMIT 10""",
+                m_hint, amt_hint, cur_hint, target["created_at"], receipt_id,
+            )
+        else:
+            rows = await conn.fetch(
+                """SELECT id, amount, currency, merchant FROM transactions WHERE direction='收入' AND amount>0
+                   AND dup_of IS NULL AND coalesce(void_reason, '') = ''
+                   AND source IN ('paypay','wechat','alipay','csv','connector:apple-pay') AND ext_id=$1
+                   AND on_date >= ($2::timestamptz AT TIME ZONE 'Asia/Tokyo')::date""",
+                ref, target["created_at"],
+            )
         return [{"evidence": f"transaction:{r['id']}", "amount": str(r["amount"]), "currency": r["currency"],
                  "merchant": r["merchant"]} for r in rows]
-    if source == "deliverable" and kind == "delivery" and ref.isascii() and ref.isdecimal() and len(ref) <= 18:
+    if source == "deliverable" and target["watch_kind"] == "delivery" and ref.isascii() and ref.isdecimal() and len(ref) <= 18:
         row = await conn.fetchrow(
             """SELECT project, state, head_sha FROM dev_deliverables WHERE id=$1 AND state IN ('ready','merged','deployed')
                AND updated_at >= $2""", int(ref), target["created_at"])
@@ -1398,47 +1397,56 @@ async def nijika_recall_op(
     limit: int = 8,
     use_semantic: bool = True,
     recording_id: str = "",
+    file_id: str = "",
     wechat_session_id: int | None = None,
     seg_start: int = 0,
     seg_end: int | None = None,
 ) -> dict[str, Any]:
-    """按话题检索日记/录音/邮件/微信聊天/QQ said/健康；结果带引用。nijika 或 write+sealed；邮件域另需 mail。
-
-    若传 recording_id 或 wechat_session_id，则按偏移再读转写或微信对话原文片段（核验用），不跑主题检索。
-    """
+    """按话题检索，或按稳定编号读源文字片段；两条路径共用实际回合的权限。"""
     check_nijika_scope(who)
-    from . import life_recall, sense_distill, wechat_archive
-    if (recording_id or "").strip():
-        async with st.pool.acquire() as conn:
-            return await life_recall.get_recording_segment(
-                conn, st.sealer, client_id=recording_id.strip(),
-                start=seg_start, end=seg_end,
-            )
-    if wechat_session_id is not None:
-        async with st.pool.acquire() as conn:
-            return await wechat_archive.get_session_segment(
-                conn, st.sealer, session_id=int(wechat_session_id),
-                start=seg_start, end=seg_end,
-            )
+    from . import life_recall, nijika_artifacts, sense_distill, wechat_archive
     wanted = {d.strip().lower() for d in (domains or []) if d and d.strip()}
     eff_settings = getattr(st, "settings", None) or getattr(getattr(st, "brain", None), "settings", None)
+    sealed_doms = {"journal", "briefs", "portrait", "recording", "wechat", "qq", "chat", "health", "ledger", "people", "files", "music", "cinema", "calendar"}
+    work_doms = {"projects", "nenrin"}
     async with st.pool.acquire() as conn:
+        tctx = await nijika_bridge.active_turn_context(conn, getattr(st, "sealer", None), who=who)
+        if tctx.get("_invalid_turn"):
+            raise PermissionError("403 无效或已结束的桥接回合上下文")
         eff_who = await scoped_principal(conn, st, who)
-        has_mail = auth_gate.allows(eff_who, "mail")
-        if wanted == {"mail"} and not has_mail:
-            raise PermissionError(auth_gate.RESOURCE_HINTS["mail"])
-        # 无 mail 作用域时从召回域里拿掉 mail，避免越权
-        eff_domains = list(wanted) if wanted else None
-        if not has_mail:
-            if eff_domains is not None:
-                eff_domains = [d for d in eff_domains if d != "mail"]
-            else:
-                eff_domains = [d for d in sense_distill.ALL_DOMAINS if d != "mail"]
-        return await sense_distill.recall(
+        if eff_who.kind != "owner" and not eff_who.can("read"):
+            raise PermissionError("403 需要 read 作用域")
+        turn_scope = str(tctx.get("scope") or "").strip().lower()
+        has_sealed, has_mail = auth_gate.allows(eff_who, "sealed_data"), auth_gate.allows(eff_who, "mail")
+        if file_id or (recording_id or "").strip() or wechat_session_id is not None:
+            if tctx.get("trusted_input") is False and not await nijika_artifacts.readable_in_untrusted_turn(conn, file_id):
+                raise PermissionError("403 当前回合不能读取密封原文")
+            if turn_scope == "work":
+                raise PermissionError("403 当前为工作分舱（work），禁止读取个人原文片段")
+            if not has_sealed:
+                raise PermissionError(auth_gate.RESOURCE_HINTS["sealed_data"])
+            if file_id:
+                return await sense_distill.file_segment(conn, st.sealer, file_id, seg_start, seg_end, blob_dir=getattr(eff_settings, "blob_dir", None))
+            if (recording_id or "").strip():
+                return await life_recall.get_recording_segment(conn, st.sealer, client_id=recording_id.strip(), start=seg_start, end=seg_end)
+            return await wechat_archive.get_session_segment(conn, st.sealer, session_id=int(wechat_session_id), start=seg_start, end=seg_end)
+        allowed = (work_doms if turn_scope == "work" else {d for d in sense_distill.ALL_DOMAINS if (has_mail or d != "mail") and (has_sealed or d not in sealed_doms)})
+        eff_domains = sense_distill.effective_recall_domains(wanted, allowed, has_time_range=bool((day or "").strip() or (from_day or "").strip() or (to_day or "").strip()))
+        if not eff_domains:
+            if "mail" in wanted and not has_mail:
+                raise PermissionError(auth_gate.RESOURCE_HINTS["mail"])
+            if turn_scope == "work":
+                raise PermissionError("403 当前为工作分舱（work），仅允许检索 projects / nenrin")
+            raise PermissionError(auth_gate.RESOURCE_HINTS["sealed_data"])
+        res = await sense_distill.recall(
             conn, st.sealer, query=query, domains=eff_domains, day=day,
             from_day=from_day, to_day=to_day, limit=limit,
             settings=eff_settings, use_semantic=use_semantic, nenrin=getattr(st, "nenrin", None),
         )
+        withheld = sorted((wanted or set(sense_distill.ALL_DOMAINS)) - allowed)
+        if withheld:
+            res["withheld_domains"] = withheld
+        return res
 
 
 async def related_concerns_for_task(
@@ -1503,28 +1511,23 @@ async def nijika_portrait_op(
     act = (op or "").strip().lower()
     if act in ("correct", "confirm"):
         if not who.can_any("nijika"):
-            raise PermissionError("403 只有助手的本人对话可以确认理解")
+            raise PermissionError("403 只有虹夏的本人对话可以确认理解")
         meta = nijika_bridge.current_mcp_turn_meta() or {}
         rid = meta.get("run_id")
         if meta.get("lane") != "chat" or not rid or not meta.get("task_id") or run_id not in (None, rid):
             return {"ok": False, "error": "只能在当前本人对话里确认或纠正理解"}
         if not item_id:
             return {"ok": False, "error": "需要 item_id"}
-        quote = (quotes[0].strip() if quotes and quotes[0] else "").strip()
+        if not quotes or len(quotes) != 1 or not quotes[0].strip():
+            return {"ok": False, "error": "需要 quotes=[本人这次回应这条理解的一句原话]，缺证不作确认或纠正"}
         today = daytalk.diary_date(st.brain.now_fn().astimezone(ZoneInfo(st.settings.timezone)))
         async with st.pool.acquire() as conn:
             async with conn.transaction():
-                raw = await conn.fetchval(
-                    """SELECT r.input FROM butler_runs r JOIN nijika_inbox i ON i.run_id=r.id
-                       WHERE r.id=$1 AND i.id=$2 AND r.status='running' AND r.trigger='owner'
-                       AND i.task_kind='user_chat' AND i.sender='owner' AND i.bridge_status='claimed'
-                       FOR SHARE OF r,i""",
-                    int(rid), int(meta["task_id"]),
-                )
-                if not raw:
+                quote = await portrait_turn.bound_reply(conn, st.sealer, int(rid), int(meta["task_id"]), quotes[0])
+                if quote is None:
                     return {"ok": False, "error": "只能在当前本人对话里确认或纠正理解"}
                 if not quote:
-                    quote = st.sealer.open(raw).strip()[:600]
+                    return {"ok": False, "error": "本轮最新回应里核不到这句原话，不能当作本人确认或纠正"}
                 changed = await portrait.decide(conn, st.sealer, item_id, act, quote, today, "owner:chat")
             await portrait.sync_shared(conn, st.sealer, st.nenrin, today)
         return {"ok": True, "item": item_id, "status": changed["status"]}
@@ -1575,6 +1578,7 @@ async def nijika_action_op(
     options: list[ Any] | None = None,
     recommend: int | None = None,
     due: str = "",
+    basis: int | None = None,
     context: str = "",
     item_id: int | None = None,
     decision: str = "",
@@ -1585,17 +1589,20 @@ async def nijika_action_op(
     quotes: list[str] | None = None,
     mood: int | None = None,
     on_date: str | None = None,
+    lead: str = "",
+    chapters: list[dict[str, Any]] | None = None,
+    overall_guess: str = "",
 ) -> dict[str, Any]:
     check_nijika_scope(who)
     act = (op or "").strip().lower()
 
     open_cnt = 0
     async with st.pool.acquire() as conn:
-        eff_run_id, user_text, answered_quote, chat_ctx = await _resolve_effective_run(conn, st, run_id)
+        eff_run_id, user_text, answered_quote, chat_ctx = await _resolve_effective_run(conn, st, run_id, allow_persona=(act in ("suggest", "inquire")))
         if act in ("suggest", "inquire"):
             open_cnt = await butler_items.decision_open_count(conn, st.brain.today_fn())
 
-    # 2026-11-23 解绑（年轮 ）：表单字段宽容兜底，不再因为少填内部 key 或随口写个分类名就报错打回
+    # 2026-11-23 解绑（年轮 ref）：表单字段宽容兜底，不再因为少填内部 key 或随口写个分类名就报错打回
     eff_title = (title or "").strip()
     eff_key = (key or "").strip()
     if not eff_key and eff_title and act in ("record", "suggest", "inquire"):
@@ -1622,7 +1629,7 @@ async def nijika_action_op(
     if act == "suggest":
         res = await _mcp_suggest(
             st, key=eff_key, kind=eff_kind, title=eff_title, action=action or {}, why=why, detail=detail,
-            did=did, evidence=evidence, options=options, recommend=recommend, due=due, run_id=eff_run_id,
+            did=did, evidence=evidence, options=options, recommend=recommend, due=due, basis=basis, run_id=eff_run_id,
         )
         if res.get("ok") and eff_run_id is not None:
             res["run_id"] = eff_run_id
@@ -1632,7 +1639,7 @@ async def nijika_action_op(
         raw_opts = [x for x in (options or []) if (isinstance(x, dict) and str(x.get("label") or "").strip()) or (not isinstance(x, dict) and str(x).strip())] if options else None
         res = await _mcp_inquire(
             st, key=eff_key, title=eff_title, why=why, options=raw_opts, context=context, detail=detail,
-            did=did, evidence=evidence, recommend=recommend, due=due, run_id=eff_run_id,
+            did=did, evidence=evidence, recommend=recommend, due=due, basis=basis, run_id=eff_run_id,
         )
         if res.get("ok") and eff_run_id is not None:
             res["run_id"] = eff_run_id
@@ -1660,13 +1667,51 @@ async def nijika_action_op(
             res["run_id"] = eff_run_id
         return res
 
+    if act == "write_techo":
+        env = st.brain.env()
+        try:
+            d = date.fromisoformat(on_date[:10]) if on_date else env.today
+        except ValueError:
+            return {"ok": False, "error": "on_date 写成 YYYY-MM-DD"}
+        payload_techo: dict[str, Any] = {}
+        if isinstance(action, dict) and action.get("chapters"):
+            payload_techo = dict(action)
+        elif not chapters and body.strip().startswith("{"):
+            try:
+                payload_techo = json.loads(body)
+            except ValueError:
+                payload_techo = {}
+        if chapters:
+            payload_techo["chapters"] = chapters
+        if lead or eff_title:
+            payload_techo["lead"] = lead or eff_title
+        if overall_guess or (body and not body.strip().startswith("{")):
+            payload_techo["overall_guess"] = overall_guess or body
+        async with st.pool.acquire() as conn:
+            try:
+                saved = await day_techo.save_techo(
+                    conn, env.sealer, st.settings, d, payload_techo,
+                    now=st.brain.now_fn(), by="nijika", nenrin=getattr(st, "nenrin", None),
+                )
+            except day_techo.TechoError as exc:
+                return {"ok": False, "error": str(exc)}
+        out_t: dict[str, Any] = {
+            "ok": True,
+            "date": d.isoformat(),
+            "chapters": len(saved.get("chapters") or []),
+            "note": "已写进那一天手账，用户打开复盘就能看到每一段的还原与你的猜测，并能就地指出哪里猜对了或想歪了",
+        }
+        if eff_run_id is not None:
+            out_t["run_id"] = eff_run_id
+        return out_t
+
     if act == "keep_day":
         res = await _mcp_keep_day(st, body=body, quotes=list(quotes or []), mood=mood, on_date=on_date, run_id=eff_run_id)
         if res.get("ok") and eff_run_id is not None:
             res["run_id"] = eff_run_id
         return res
 
-    return {"ok": False, "error": "op 只能是 record、suggest、inquire、resolve_item、withdraw_item 或 keep_day"}
+    return {"ok": False, "error": "op 只能是 record、suggest、inquire、resolve_item、withdraw_item、write_techo 或 keep_day"}
 
 
 # ---------- 6. hakoniwa_nijika_dispatch ----------
@@ -1698,8 +1743,7 @@ async def nijika_dispatch_op(
     summary: str = "",
     evidence: str = "",
     evidence_class: str = "",
-    concern_key: str = "",
-    lesson_key: str = "",
+    concern_key: str = "", lesson_key: str = "", relayed_consent_ctx: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     check_nijika_scope(who)
     act = (op or "").strip().lower()
@@ -1735,7 +1779,7 @@ async def nijika_dispatch_op(
         }
 
     if act == "intent_next":
-        """返回挂念/派单的原始状态与意图快照，由助手自行决定下一步。"""
+        """返回挂念/派单的原始状态与意图快照，由虹夏自行决定下一步。"""
         ck = (concern_key or "").strip()
         if not ck and item_id is None:
             return {"ok": False, "error": "intent_next 需要 concern_key 或 item_id"}
@@ -1796,11 +1840,10 @@ async def nijika_dispatch_op(
                             "failed": bool(fail), "timed_out": fail.get("kind") == "stalled",
                             "reason": fail.get("reason") or "派出后一直没有任何进度回报", "attempt": fail.get("attempt")})
         by_service: dict[str, list[dict[str, Any]]] = {}
+        now_utc, runs = datetime.now(timezone.utc), q.get("runs") or {}
         for i in q["items"]:
             if i["status"] != "archived":
-                by_service.setdefault(str(i["service"]).lower(), []).append(
-                    {k: i[k] for k in ("name", "remaining", "total", "unit", "resets_on", "status") if i.get(k) not in (None, "")}
-                )
+                by_service.setdefault(str(i["service"]).lower(), []).append(quota_unified.hands_quota_row(i, runs, now_utc))
         for h in hs:
             if h["quota"]:
                 h["quota_now"] = by_service.get(h["quota"].lower(), [])
@@ -1877,12 +1920,13 @@ async def nijika_dispatch_op(
         eff_lkey = raw_k if raw_k.startswith("lesson:") else (
             f"lesson:{raw_k}" if raw_k else f"lesson:{hashlib.sha1(main_txt.encode('utf-8')).hexdigest()[:10]}"
         )
-        parts = [f"经验假设（不是用户决定）：{summary.strip() or main_txt}"]
-        if evidence.strip():
-            parts.append(f"来源与结果：{evidence.strip()}")
-        if detail.strip():
-            parts.append(f"适用条件与下次改法：{detail.strip()}")
-        return await _mcp_note_write(st, key=eff_lkey, body="\n".join(parts), share=False)
+        body = feedback.lesson_body(summary.strip(), evidence.strip(), detail.strip(), title.strip())
+        result = await _mcp_note_write(st, key=eff_lkey, body=body, share=False)
+        if result.get("ok"):
+            result["reusable"] = feedback.lesson_method(body) is not None
+            if title and not result["reusable"]:
+                result["note"] = "已存为复盘笔记。按话题复用需单行 title 和 summary（做法不超过 180 字），另附 evidence。"
+        return result
 
     if act == "hand_report":
         if item_id is None:
@@ -1900,7 +1944,6 @@ async def nijika_dispatch_op(
                 revision = None
             deployment.update(current_revision=revision, observed_at=datetime.now().astimezone().isoformat())
         return {"ok": True, "reports": rs, "deployment": deployment}
-
     if act == "verify_dispatch":
         if item_id is None:
             return {"ok": False, "error": "verify_dispatch 需要提供 item_id"}
@@ -1910,6 +1953,7 @@ async def nijika_dispatch_op(
                 it = await butler_items.butler_verify_dispatch(
                     conn, st.brain.env(), int(item_id), str(norm_outcome), str(summary), str(evidence),
                     evidence_class=(str(evidence_class).strip() or None),
+                    model_origin=None if who.kind == "owner" else (nijika_bridge.current_mcp_turn_meta() or {}),
                 )
         except butler_items.ItemError as exc:
             return {"ok": False, "error": str(exc)}
@@ -1923,28 +1967,16 @@ async def nijika_dispatch_op(
             out = await t3_dispatch.list_deliverables(conn, project=project or None, limit=20)
         return {"ok": True, **out}
 
-    if act in ("merge", "revise", "revert", "discard"):
+    if act in ("merge", "revise", "revert", "discard", "review"):
         if item_id is None:
             return {"ok": False, "error": f"{act} 需要提供 deliverable 的 item_id"}
         try:
             async with st.pool.acquire() as conn:
-                target_did = int(item_id)
-                exists_direct = await conn.fetchval("SELECT 1 FROM dev_deliverables WHERE id = $1", target_did)
-                if not exists_direct:
-                    by_dispatch = await conn.fetchval(
-                        "SELECT id FROM dev_deliverables WHERE dispatch_item_id = $1 ORDER BY id DESC LIMIT 1",
-                        target_did,
-                    )
-                    if by_dispatch is not None:
-                        target_did = int(by_dispatch)
-                if act == "merge":
-                    res_item = await t3_dispatch.merge_deliverable(conn, target_did, actor=who.actor, loop_client=st.loop)
-                elif act == "revise":
-                    res_item = await t3_dispatch.revise_deliverable(conn, target_did, feedback=summary or task or detail, actor=who.actor, loop_client=st.loop)
-                elif act == "revert":
-                    res_item = await t3_dispatch.revert_deliverable(conn, target_did, actor=who.actor, reason=summary or detail, loop_client=st.loop)
-                else:
-                    res_item = await t3_dispatch.discard_deliverable(conn, target_did, actor=who.actor, reason=summary or detail, loop_client=st.loop)
+                res_item = await t3_dispatch.dispatch_deliverable_action(
+                    conn, action=act, item_id=int(item_id), actor=who.actor, loop_client=st.loop, sealer=st.sealer,
+                    summary=summary, task=task, detail=detail, to=to, outcome=outcome, verify_spec=verify_spec,
+                    trusted_coordinator=can_nijika(who),
+                )
             return {"ok": True, "item": res_item}
         except (t3_dispatch.DeliverableError, t3_dispatch.DeliverableConflictError, t3_dispatch.DeliverableNotFoundError) as exc:
             return {"ok": False, "error": str(exc)}
@@ -1964,9 +1996,15 @@ async def nijika_dispatch_op(
             t3_conflicts = await t3_dispatch.find_conflicting_t3_threads(conn, project=project)
 
         eff_to = (to or "").strip().lower()
-        if not eff_to or eff_to in ("t3", "codex"):
-            eff_to = "t3-agent_host_15"
-        eff_mode = (mode or "worktree_dev").strip().lower()
+        retired = hands.wsl_retired_reason(eff_to or "t3-wsl")
+        if not eff_to or retired:
+            return {"ok": False, "error": retired or hands.wsl_retired_reason("t3-wsl")}
+        eff_mode = (mode or "").strip().lower()
+        if not eff_mode:
+            return {
+                "ok": False,
+                "error": "派活要写 mode。Colab 与煤炉仍走本工具；开发、巡检和排障请用 hakoniwa_nijika_t3（environment=kettu-studio）。",
+            }
         eff_coder = t3_dispatch.normalize_coder_hand(coder_hand) or (t3_dispatch.DEFAULT_CODER_HAND if eff_mode == "worktree_dev" else "")
         canon_proj = t3_dispatch.canonical_project(project)
 
@@ -1994,20 +2032,19 @@ async def nijika_dispatch_op(
         clean_key = key.strip() or f"dispatch:{hashlib.sha1(f'{canon_proj}:{eff_to}:{eff_mode}:{task}'.encode()).hexdigest()[:12]}"
         clean_title = title.strip() or f"交给 T3 处理：{task.strip()[:40]}"
 
-        use_suggest = bool(suggest_only)
-        has_owner_chat = eff_run_id is not None
-        if not use_suggest:
-            try:
-                parsed = actions.parse(dispatch_action)
-                if actions.direct_allowed(parsed, said=has_owner_chat) is not None:
-                    use_suggest = True
-                elif eff_to and eff_mode:
-                    async with st.pool.acquire() as conn:
-                        _, m_cfg, _ = await hands.mode_of(conn, eff_to, eff_mode)
-                    if m_cfg is not None and m_cfg.get("level") == "ask":
-                        use_suggest = True
-            except (actions.ActionError, domains.Invalid) as exc:
-                return {"ok": False, "error": str(exc)}
+        use_suggest, has_owner_chat = bool(suggest_only), (eff_run_id is not None or relayed_consent_ctx is not None)
+        try:
+            parsed = actions.parse(dispatch_action)
+        except (actions.ActionError, domains.Invalid) as exc:
+            return {"ok": False, "error": str(exc)}
+        if parsed.get("mode") in hands.ISOLATED_DEV_MODES and not str(parsed.get("done_when") or "").strip():
+            return {"ok": False, "error": "独立副本写代码派活必须写清 done_when（怎么算做完），供异构复查核对"}
+        if not use_suggest and actions.direct_allowed(parsed, said=has_owner_chat) is not None:
+            use_suggest = True
+        elif not use_suggest and eff_to and eff_mode:
+            async with st.pool.acquire() as conn:
+                _, m_cfg, _ = await hands.mode_of(conn, eff_to, eff_mode)
+            use_suggest = bool(m_cfg is not None and m_cfg.get("level") == "ask")
 
         if use_suggest:
             res = await _mcp_suggest(
@@ -2035,6 +2072,11 @@ async def nijika_dispatch_op(
                 f"{c.get('host') or 'T3'} 上正开着「{c.get('title') or c.get('thread_id')}」（分支 {c.get('branch') or '-'}）"
                 for c in t3_conflicts[:3]
             ]
+        if res.get("ok") and res.get("item") is not None and relayed_consent_ctx is not None:
+            async with st.pool.acquire() as conn:
+                await conn.execute("UPDATE butler_items SET exec = COALESCE(exec, '{}'::jsonb) || jsonb_build_object('relayed_consent_id', $2::text) WHERE id=$1", int(res["item"]), str(relayed_consent_ctx["consent_id"]))
+                await relayed_consent.record_use(conn, st.sealer, consent_public_id=str(relayed_consent_ctx["consent_id"]), action_kind="dispatch", target_ref=f"item:{res['item']}", matter=clean_title, run_id=eff_run_id, actor=who.actor, outcome="started", detail=f"{eff_to}/{eff_mode}")
+            res["relayed_consent"] = {"consent_id": relayed_consent_ctx["consent_id"], "relayer": relayed_consent_ctx["relayer"], "source_message_id": relayed_consent_ctx["source_message_id"]}
         if res.get("ok") and eff_run_id is not None:
             res["run_id"] = eff_run_id
         return res
@@ -2094,9 +2136,8 @@ async def nijika_brief_op(
         return {"ok": True, "project": resolved, "note": "状态写好了，项目页直接读它"}
 
     if act == "deliver_making":
-        from . import server
         try:
-            return await server.nijika_making_op(
+            return await butler_http.nijika_making_op(
                 who,
                 slug=slug,
                 title=title,
@@ -2262,19 +2303,16 @@ async def nijika_brief_op(
     return {"ok": False, "error": "op 只能是 pm_pack、write_brief、write_project_digest 或 deliver_making"}
 
 
-# ---------- 8. hakoniwa_nijika_music ----------
+# ---------- 8. hakoniwa_nijika_music（已迁至 music_mcp，经 music_runtime_adapter 薄委托） ----------
 
-def _pick_named_song(*, song_id: str = "", title: str = "", ref: str = "", q: str = "") -> bool:
-    return any(" ".join(str(raw or "").split()) for raw in (song_id, title, ref, q))
+_resolve_music_owner = music_runtime_adapter.resolve_music_owner
 
-async def _resolve_music_owner(conn: asyncpg.Connection, who: Principal) -> str:
-    if who.kind == "owner":
-        return who.actor
-    latest = await conn.fetchval("SELECT owner FROM music_plays ORDER BY started_at DESC, id DESC LIMIT 1")
-    if latest:
-        return str(latest)
-    brought_owner = await conn.fetchval("SELECT owner FROM music_brought ORDER BY id DESC LIMIT 1")
-    return str(brought_owner or "owner:dev")
+
+async def _portrait_block_for_music(conn: asyncpg.Connection, sealer: Sealer, now_dt: datetime) -> str:
+    return await portrait.block(conn, sealer, daytalk.diary_date(now_dt))
+
+
+music_runtime_adapter.set_core_hooks(portrait_block_fn=_portrait_block_for_music)
 
 
 async def nijika_music_op(
@@ -2306,6 +2344,9 @@ async def nijika_music_op(
     variant: str = "",
     subject: str = "",
     style: str = "",
+    cast: dict[str, list[str] | None] | list[str] | None = None,
+    count: str | None = None,
+    favorites: list[str] | None = None,
     style_pool: list[str] | None = None,
     moment: bool | None = None,
     auto_favorites: bool | None = None,
@@ -2313,245 +2354,115 @@ async def nijika_music_op(
     segments: dict[str, Any] | None = None,
     refs: Any = None,
     auto_all: bool | None = None,
+    image_id: int | None = None,
 ) -> dict[str, Any]:
-    check_nijika_scope(who)
-    from . import server
-    act = (op or "").strip().lower()
-    now_dt = st.brain.now_fn()
-    tz = ZoneInfo(st.settings.timezone)
+    """向后兼容薄委托：全部音乐编排已迁入 `music_mcp.py`，统一经 `music_runtime_adapter` 双模调用。"""
+    return await music_runtime_adapter.call_music_mcp_op(
+        st, who, op=op, limit=limit, days=days, direction=direction, song_id=song_id, lyrics=lyrics, note=note,
+        position=position, source=source, q=q, ref=ref, title=title, artist=artist, album=album,
+        cover_of=cover_of, why=why, duration=duration, confirmed=confirmed, action=action,
+        seconds=seconds, volume=volume, kind=kind, variant=variant, subject=subject, style=style,
+        cast=cast, count=count, favorites=favorites, style_pool=style_pool, moment=moment,
+        auto_favorites=auto_favorites, album_reuse=album_reuse, segments=segments, refs=refs,
+        auto_all=auto_all, image_id=image_id,
+    )
 
-    async with st.pool.acquire() as conn:
-        music_owner = await _resolve_music_owner(conn, who)
 
-    if act == "recent":
-        async with st.pool.acquire() as conn:
-            plays = await music_history.recent(conn, music_owner, limit=max(1, min(int(limit or 20), 100)))
-        return {"ok": True, "owner": music_owner, "plays": plays}
+# ---------- 9. hakoniwa_nijika_cinema（已迁至 cinema_mcp，经 cinema_runtime_adapter 薄委托） ----------
 
-    if act == "taste":
-        async with st.pool.acquire() as conn:
-            out = await music_history.summary(conn, music_owner, tz, days=max(1, min(int(days or 30), 365)), now=now_dt)
-        out["library"] = None
-        conf = await server._music_conf()  # noqa: SLF001
-        if conf.ready:
-            try:
-                async with server._music_client(conf) as c:  # noqa: SLF001
-                    out["library"] = music_history.library_signal(*await c.play_counts())
-            except music.MusicError:
-                pass
-        return {"ok": True, **out}
+_slim_emby_detail = cinema_runtime_adapter.slim_emby_detail
 
-    if act in ("bring", "search", "ingest", "sync"):
-        return {"ok": False, "error": "开源核心版未启用外部曲库入库插件"}
 
-    if act == "pick":
-        place = (position or "next").strip().lower() or "next"
-        if place not in music_control.PICK_POSITIONS:
-            return {"ok": False, "error": "position 只能是 next 或 tail"}
-        # 若显式传了 song_id，直接顺手走控制播放排队，不再发百字训话逼模型多跑一轮
-        if (song_id or "").strip():
-            act = "control"
-            action = "play_next" if place == "next" else "enqueue"
-        elif _pick_named_song(title=title, ref=ref, q=q):
-            # 传了歌名/关键词：直接查本地曲库拿到 song_id 并顺手排队，一步搞定不踢皮球
-            named_q = (title or q or ref or "").strip()
-            conf_lib = await server._music_conf()  # noqa: SLF001
-            if not conf_lib.ready:
-                return {"ok": False, "error": "还没连上音乐库"}
-            async with server._music_client(conf_lib) as c_lib:  # noqa: SLF001
-                found = await c_lib.search(named_q)
-            songs = found.get("songs") if isinstance(found, dict) else []
-            if not songs:
-                return {
-                    "ok": False,
-                    "error": f"本地曲库里没找到「{named_q}」；若想从库外找歌下载，改用 op='search' + op='bring'。",
-                }
-            # 优先歌名精确匹配，否则取首位命中
-            nl = named_q.lower()
-            picked_song = next((s for s in songs if str(s.get("title") or "").strip().lower() == nl), songs[0])
-            song_id = str(picked_song.get("id") or "").strip()
-            if not song_id:
-                return {"ok": False, "error": f"本地曲库命中了「{named_q}」但缺少 song_id"}
-            act = "control"
-            action = "play_next" if place == "next" else "enqueue"
-    if act == "pick":
-        conf = await server._music_conf()  # noqa: SLF001
-        if not conf.ready:
-            return {"ok": False, "error": "还没连上音乐库"}
-        async with st.pool.acquire() as conn:
-            if not await music_picks.enabled(conn):
-                return {"ok": False, "error": "音乐挑歌开关当前关闭"}
-            taste = await music_history.summary(conn, music_owner, tz, now=now_dt)
-            heard = await music_history.song_ids(conn, music_owner)
-            recent_ids = await music_history.song_ids(conn, music_owner, hours=12)
-            recent = await music_history.recent(conn, music_owner, 15)
-            about_user = await portrait.block(conn, st.sealer, daytalk.diary_date(now_dt))
-            liked = await music_talk.notes_block(conn, st.sealer, music_owner, tz)
-            about_user = "\n\n".join(x for x in (about_user, liked) if x)
-            plays30 = await music_history.plays_since(conn, music_owner, now_dt - timedelta(days=30))
-        recs = await server._music_rec_inputs(music_owner, conf, st)  # noqa: SLF001
+async def _handle_cinema_routine_op(
+    st: Any,
+    *,
+    owner: str,
+    name: str,
+    enabled: str | bool | None = None,
+    times: str = "",
+    weekdays: str = "",
+    routine_id: int | None = None,
+    action_json: str = "",
+    limit: int = 0,
+) -> dict[str, Any]:
+    """影音例行管理（核心 routines 表主权，经 cinema_runtime_adapter 供进程内与独立服务双模复用）。"""
+    rid = None
+    if routine_id not in (None, "", 0, "0"):
         try:
-            async with server._music_client(conf) as c:  # noqa: SLF001
-                library = music_history.library_signal(*await c.play_counts())
-                res = await music_picks.propose(
-                    await st.brain.config(),
-                    c,
-                    taste=taste,
-                    library=library,
-                    recent=recent,
-                    now_playing=None,
-                    about_user=about_user,
-                    avoid=recent_ids,
-                    heard=heard,
-                    rejected=[],
-                    local_now=now_dt,
-                    direction=(direction or "").strip()[:offers.ARG_MAX],
-                    transport=getattr(st, "llm_transport", None),
-                    plays=plays30,
-                    **recs,
-                )
-        except (music_picks.PickError, music.MusicError) as exc:
+            rid = int(routine_id)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "routine_id 要是数字"}
+    if rid and enabled not in (None, ""):
+        on = str(enabled).strip().lower() in ("1", "true", "yes", "on", "开", "开启")
+        async with st.pool.acquire() as conn:
+            row = await routines.update(conn, st.sealer, rid, enabled=on)
+        if not row:
+            return {"ok": False, "error": "没有这条例行"}
+        return {"ok": True, "routine": row, "changed": True, "hint": "已开关；到点会按 action 执行。"}
+    if rid:
+        async with st.pool.acquire() as conn:
+            raw = await conn.fetchrow("SELECT * FROM routines WHERE id=$1", rid)
+        if not raw:
+            return {"ok": False, "error": "没有这条例行"}
+        if not routines._action_of(raw):  # noqa: SLF001
+            return {"ok": False, "error": "这条例行没有影音动作（普通例行到点交给对话，不走 run）"}
+        try:
+            result = await routines.run_media(st, raw)
+        except routines.RoutineError as exc:
             return {"ok": False, "error": str(exc)}
-        finally:
-            if recs["online"] is not None:
-                await recs["online"].aclose()
-        async with st.pool.acquire() as conn:
-            await music_recs.log_picks(conn, music_owner, str(uuid.uuid4()), res["songs"])
-        # 本人的会话只打到本人的播放器。助手的钥匙没有 owner: 前缀，打到最近一个还开着的播放器。
-        session_owner = music_owner if who.kind == "owner" else None
-        async with st.pool.acquire() as conn:
-            pushed = await music_control.push_picks(conn, res["songs"], position=place, owner=session_owner)
-        return {"ok": True, "songs": res["songs"], "offer": res["offer"], **pushed}
-
-    if act == "control":
-        # agent_host_15 主路径：立刻控正在开着的播放器（pause/next/…），复用 music_commands 心跳与接管开关
-        want = (action or "").strip().lower()
-        if want not in music_control.ACTIONS:
-            return {"ok": False, "error": f"action 只能是 {' / '.join(sorted(music_control.ACTIONS))}"}
-        args: dict[str, Any] = {}
-        if want == "seek":
-            args["seconds"] = max(0.0, min(float(seconds or 0), 86400.0))
-        elif want == "volume":
-            args["value"] = max(0.0, min(float(volume if volume is not None else 0.5), 1.0))
-        elif want in ("play", "enqueue", "play_next"):
-            sid = (song_id or "").strip()
-            if not sid:
-                return {"ok": False, "error": f"{want} 需要 song_id"}
-            conf = await server._music_conf()
-            if music.is_online_id(sid):
-                oc = server._online_client(conf)
-                if oc is None:
-                    return {"ok": False, "error": "在线音乐服务未连上"}
-                try:
-                    async with oc:
-                        meta = await oc.candidate_meta(music.online_ref(sid))
-                except Exception as exc:
-                    return {"ok": False, "error": str(exc)}
-                song = music_online.normalize_track({"id": sid, **meta})
-                if not song:
-                    return {"ok": False, "error": "这首在线歌曲资料不对"}
-            else:
-                if not conf.ready:
-                    return {"ok": False, "error": "还没连上音乐库"}
-                try:
-                    async with server._music_client(conf) as c:
-                        raw = (await c.call("getSong", id=music.check_id(sid))).get("song")
-                        if not raw:
-                            return {"ok": False, "error": "没有这首歌"}
-                        song = music._song(raw)
-                except (music.MusicError, ValueError) as exc:
-                    return {"ok": False, "error": str(exc)}
-            args = {"songs": [song]} if want == "play" else {"song": song}
-        elif want == "open":
-            sid = (song_id or "").strip()
-            if not sid:
-                return {"ok": False, "error": "open 需要 song_id"}
-            args["song_id"] = sid[:150]
-        session_owner = music_owner if who.kind == "owner" else None
+        return {
+            "ok": bool(result.get("ok", True)),
+            "routine_id": rid,
+            "result": result,
+            "summary": result.get("summary") or media_routines.summarize(result),
+            "hint": "已执行一拍；定时仍按 times 走。",
+        }
+    action_raw = (action_json or "").strip()
+    times_raw = (times or "").strip()
+    if action_raw or times_raw:
+        if not name:
+            return {"ok": False, "error": "创建例行需要 title"}
+        if not times_raw:
+            return {"ok": False, "error": "创建例行需要 times（如 09:00 或 09:00,21:00）"}
+        if not action_raw:
+            return {"ok": False, "error": "影音例行需要 action_json，例如 {\"op\":\"popular_report\"}"}
+        try:
+            action_obj = json.loads(action_raw)
+        except ValueError:
+            return {"ok": False, "error": "action_json 要是 JSON 对象"}
+        times_list = [t.strip() for t in times_raw.replace("，", ",").split(",") if t.strip()]
+        weekdays_list: list[Any] = []
+        if (weekdays or "").strip():
+            weekdays_list = [w.strip() for w in str(weekdays).replace("，", ",").split(",") if w.strip()]
         try:
             async with st.pool.acquire() as conn:
-                pushed = await music_control.push_control(conn, want, args, owner=session_owner)
-        except ValueError as exc:
+                row = await routines.create(
+                    conn, st.sealer, title=name,
+                    prompt=f"影音例行：{(action_obj or {}).get('op') or ''}",
+                    times=times_list, weekdays=weekdays_list or None,
+                    created_by=owner, action=action_obj,
+                )
+        except (routines.RoutineError, media_routines.MediaRoutineError) as exc:
             return {"ok": False, "error": str(exc)}
-        return {"ok": True, **pushed}
-
-    if act in ("set_lyrics", "refresh_lyrics"):
-        # 直接把正确歌词写入缓存。只动 music_lyrics_cache 这一张表，写在同一个事务里。
-        # 读取时这份盖过曲库自带的词，也不参与自动择优，逐字更密的自动来源写回时不会盖掉它。
-        try:
-            saved = await music_media.set_cached_lyrics(st.pool, song_id, lyrics, note)
-        except (music.MusicError, ValueError) as exc:
-            return {"ok": False, "error": str(exc)}
-        if not saved["synced"]:
-            # 纯文本没有时间轴，网页歌词不会滚动。外面有带时间轴、又和她这份对得上的，就换成那份。
-            upgraded = None
-            try:
-                conf = await server._music_conf()
-                if conf.ready:
-                    media_tr = getattr(server.state, "music_media_transport", None)
-                    online = server._music_online(conf) if media_tr is not None or getattr(server.state, "music_transport", None) is None else None
-                    try:
-                        async with server._music_client(conf) as c:
-                            upgraded = await music_media.upgrade_manual_to_synced(
-                                st.pool, c, saved["song_id"], saved["lines"],
-                                settings=st.settings, online=online, media_transport=media_tr,
-                            )
-                    finally:
-                        if online:
-                            await online.aclose()
-            except Exception as exc:  # 查不到就留着她写的纯文本，不让这次写入失败
-                log.warning("set_lyrics 找带时间轴的版本失败 %s: %s", saved["song_id"], exc)
-            if upgraded:
-                return {"ok": True, "song_id": saved["song_id"], "note": "", **upgraded,
-                        "replaced_by_synced": True,
-                        "detail": f"你写的是纯文本；{upgraded['from']} 有一份带时间轴、句子和你这份对得上的，已换成那份，网页歌词会跟着滚动。"}
-        return {"ok": True, **saved}
-
-    if act in ("lore", "web_lore"):
-        k = (kind or "song").strip().lower()
-        lore_tr = getattr(st, "lore_transport", None)
-        if k == "web":
-            return await music_lore.search_public_web(q or title or direction, limit=limit or 8, transport=lore_tr)
-        if k == "page":
-            return await music_lore.read_public_page(ref or q, transport=lore_tr)
-        if k not in ("song", "work", "character", "artist"):
-            return {"ok": False, "error": "kind 只能是 song、work、character、artist、web 或 page"}
-        out = await music_lore.search_media_and_refs(
-            q or direction, kind=k, title=title, artist=artist, album=album, db=st.pool, transport=lore_tr,
-        )
-        return {"ok": True, "kind": k, **out}
-
-    if act in ("song_art", "art"):
-        return await music_song_art.nijika_song_art(
-            st,
-            who,
-            action=action or "status",
-            song_id=song_id,
-            title=title,
-            artist=artist,
-            album=album,
-            note=note or why,
-            variant=variant,
-            subject=subject or None,
-            style=style or None,
-            style_pool=style_pool,
-            moment=moment,
-            auto_favorites=auto_favorites,
-            auto_all=auto_all,
-            album_reuse=album_reuse,
-            segments=segments,
-            prompt=direction or q,
-            refs=refs,
-            music_owner=music_owner,
-        )
-
-    return {"ok": False, "error": "op 只能是 recent、taste、bring、search、ingest、sync、pick、control、set_lyrics、lore 或 song_art"}
+        return {
+            "ok": True, "routine": row, "hint":
+            "已记下。到点会先执行 action（popular/subscribe/fetch/watchlist/music_ingest），再让你口述回执。",
+        }
+    async with st.pool.acquire() as conn:
+        all_rows = await routines.listing(conn, st.sealer)
+    media_rows = [r for r in all_rows if r.get("action")]
+    return {
+        "ok": True,
+        "routines": media_rows[: max(1, min(int(limit or 20), 40))],
+        "count": len(media_rows),
+        "hint": "创建：title+times+action_json；开关：routine_id+enabled；立刻跑：只传 routine_id。",
+    }
 
 
-# ---------- 9. hakoniwa_nijika_cinema ----------
-
-def _cinema_owner(who: Principal) -> str:
-    return who.actor if who.kind == "owner" else "owner:dev"
+cinema_runtime_adapter.set_core_hooks(
+    busy_run_id_fn=nijika_bridge.get_busy_run_id,
+    routine_handler=_handle_cinema_routine_op,
+)
 
 
 async def nijika_cinema_op(
@@ -2561,7 +2472,7 @@ async def nijika_cinema_op(
     op: str,
     title: str = "",
     pick: int = 1,
-    limit: int = 8,
+    limit: int = 0,
     q: str = "",
     season: int | None = None,
     tmdb_id: int | None = None,
@@ -2573,37 +2484,55 @@ async def nijika_cinema_op(
     weekdays: str = "",
     routine_id: int | None = None,
     action_json: str = "",
+    view: str = "",
+    item_id: str = "",
+    action: str = "",
+    sort: str = "",
+    watched: str = "",
+    genre: str = "",
+    year: str = "",
+    kind: str = "",
+    offset: int = 0,
+    mood: str = "",
+    max_minutes: int = 0,
+    staging_root: str = "",
+    library_folder: str = "",
+    episode: int | None = None,
 ) -> dict[str, Any]:
-    """影音机器只读状态面（ops/machines）。外部点播与自动订阅插件不在开源核心版中启用。"""
-    del title, pick, q, season, tmdb_id, enabled, movie, tv, anime, times, weekdays, routine_id, action_json
-    check_nijika_scope(who)
-    act = (op or "").strip().lower()
-    if act in ("machines", "machine", "fleet", "media_ops", "ops_status", "health", "media_health"):
-        act = "ops"
-    if act in ("restart", "reboot", "redeploy", "deploy", "shell", "exec", "kill"):
-        return {
-            "ok": False,
-            "readonly": True,
-            "error": "影音 ops 面只读：不重启、不部署、不跑 shell。",
-            "authorization": "destructive_machine_ops_not_granted",
-        }
-    owner = _cinema_owner(who)
-    now_dt = st.brain.now_fn()
-    if act == "ops":
-        async with st.pool.acquire() as conn:
-            out = await cinema_ops.snapshot(
-                conn, st, owner=owner, client=None,
-                now=now_dt, limit=max(1, min(int(limit or 12), 30)),
-            )
-        return {
-            **out,
-            "authorization": {
-                "scope": "nijika_or_write_sealed",
-                "allowed": ["read_health", "read_queues", "read_inventory", "read_beszel"],
-                "denied": ["restart", "reboot", "deploy", "shell", "arbitrary_exec"],
-            },
-        }
-    return {"ok": False, "error": "开源核心版仅保留 ops 只读查询；外部点播与自动订阅插件未启用"}
+    """向后兼容薄委托：全部影音编排已迁入 `cinema_mcp.py`，统一经 `cinema_runtime_adapter` 双模调用。"""
+    return await cinema_runtime_adapter.call_cinema_mcp_op(
+        st,
+        who,
+        op=op,
+        title=title,
+        pick=pick,
+        limit=limit,
+        q=q,
+        season=season,
+        tmdb_id=tmdb_id,
+        enabled=enabled,
+        movie=movie,
+        tv=tv,
+        anime=anime,
+        times=times,
+        weekdays=weekdays,
+        routine_id=routine_id,
+        action_json=action_json,
+        view=view,
+        item_id=item_id,
+        action=action,
+        sort=sort,
+        watched=watched,
+        genre=genre,
+        year=year,
+        kind=kind,
+        offset=offset,
+        mood=mood,
+        max_minutes=max_minutes,
+        staging_root=staging_root,
+        library_folder=library_folder,
+        episode=episode,
+    )
 
 
 # ---------- 10. hakoniwa_nijika_space（看图 / 放映厅操纵，对齐 music） ----------
@@ -2621,12 +2550,11 @@ async def nijika_space_op(
     source: str = "",
     seconds: float = 0,
 ) -> dict[str, Any]:
-    """助手操纵看图 / 放映厅。op=state 读心跳快照；op=control 下指令（须页面开着且开了「让她动手」）。"""
+    """虹夏操纵看图 / 放映厅。op=state 读心跳快照；op=control 下指令（须页面开着且开了「让她动手」）。"""
     check_nijika_scope(who)
     act = (op or "").strip().lower()
     async with st.pool.acquire() as conn:
-        music_owner = await _resolve_music_owner(conn, who)
-        session_owner = music_owner if who.kind == "owner" else None
+        session_owner = "owner" if who.kind == "owner" else None
 
         if act == "state":
             out: dict[str, Any] = {"ok": True, "gallery": None, "cinema": None}
@@ -2685,9 +2613,30 @@ async def nijika_insight_op(
 
     if act == "read":
         if query.strip():
-            out = await insight.recall(st.settings, query.strip(), limit=limit)
+            out = await insight.recall(st.settings, query.strip(), limit=limit, pool=st.pool, sealer=st.sealer)
             return {"ok": True, **out} if "ok" not in out else out
-        out = await insight.models(st.settings, model_id=model_id or None)
+        ask_fn = None
+        if model_id and insight.uses_native(st.settings):
+            cfg = await st.brain.config()
+            if cfg.ready:
+                async def _ask_native(purpose: str, sys_p: str, usr_p: str) -> str:
+                    use_deep = purpose != "native_memory.year_summary"
+                    llm_cli = LLM(cfg, transport=getattr(st, "llm_transport", None), purpose=purpose, timeout=90.0)
+                    try:
+                        rep = await llm_cli.chat(cfg.model(deep=use_deep), sys_p, [{"role": "user", "content": usr_p}], [])
+                        return rep.text or ""
+                    finally:
+                        await llm_cli.aclose()
+                ask_fn = _ask_native
+        out = await insight.models(
+            st.settings,
+            model_id=model_id or None,
+            pool=st.pool,
+            sealer=st.sealer,
+            nenrin=getattr(st, "nenrin", None),
+            ask=ask_fn,
+            today_d=today_d,
+        )
         return {"ok": True, **out} if "ok" not in out else out
 
     if act == "propose":
@@ -2733,19 +2682,14 @@ async def nijika_insight_op(
     return {"ok": False, "error": "op 只能是 read 或 propose"}
 
 
-# ---------- 10. hakoniwa_note_to_nijika ( 外部 Agent 留话收口) ----------
+# ---------- 10. hakoniwa_note_to_nijika (ref 外部 Agent 留话收口) ----------
 
 async def note_to_nijika_op(
-    st: Any,
-    who: Principal,
-    *,
-    sender: str,
-    project: str = "",
-    content: str,
-    priority: str = "normal",
-    relay_to_user: bool = False,
+    st: Any, who: Principal, *, sender: str, project: str = "", content: str,
+    priority: str = "normal", relay_to_user: bool = False,
+    consent_id: str = "", relayed_consent_data: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    if not who.can_any("nijika", "write"):   # 只往助手收件箱塞一条留言，不读任何内容：write 照旧可用
+    if not who.can_any("nijika", "write"):   # 只往虹夏收件箱塞一条留言，不读任何内容：write 照旧可用
         raise PermissionError("403 需要 nijika 或 write 作用域")
     clean_sender = (sender or "").strip()[:80]
     clean_project = (project or "").strip()[:80]
@@ -2760,40 +2704,24 @@ async def note_to_nijika_op(
 
     header = f"【Agent 留话 · 来自 {clean_sender}" + (f" · 项目 {clean_project}" if clean_project else "") + "】"
     prompt = f"{header}\n{clean_content}"
-    context: dict[str, Any] = {
-        "sender": clean_sender,
-        "project": clean_project,
-        "priority": prio,
-        "actor": who.actor,
-        "_caller_scopes": sorted(who.scopes),
-    }
-    # 2026-11-22：留话请她去找他说句话时，她那一轮的回复原来只存在收件箱里，他看不到（当晚实测：她写好了开场白，对话里什么都没有）。
-    # relay_to_user=True 时照「她先开口」那条路写进对话、标未读；她回「（不打扰）」就不写。默认不带：agent 之间的运维留话不该出现在他面前。
+    context: dict[str, Any] = {"sender": clean_sender, "project": clean_project, "priority": prio, "actor": who.actor, "_caller_scopes": sorted(who.scopes)}
+    if auth_gate.is_trusted_local_key(who, getattr(getattr(st, "settings", None), "trusted_local_key_ids", ())):
+        context.update(trusted_local_handoff=True, trusted_local_key_id=int(who.key_id))
     if relay_to_user:
         context["tell"] = True
         prompt += "\n\n（这一轮你的回复会原样写进和他的对话里给他看，不是回给留话的 agent。直接对他说；这次不值得跟他说，就只回「（不打扰）」。）"
-
     async with st.pool.acquire() as conn, conn.transaction():
+        rc_obj = await relayed_consent.resolve_for_enqueue(conn, st.sealer, getattr(st, "settings", None), who, consent_id=consent_id, relayed_consent=relayed_consent_data, default_matter=clean_content[:400]) if (consent_id or relayed_consent_data is not None) else None
+        if rc_obj is not None:
+            context.update(relayed_consent.enqueue_context_fields(rc_obj))
+            prompt = relayed_consent.format_prompt_banner(rc_obj) + prompt
         online = await nijika_bridge.bridge_is_online(conn)
-        task_id = await nijika_bridge.enqueue_task(
-            conn,
-            st.sealer,
-            task_kind="agent_note",
-            prompt=prompt,
-            sender=clean_sender,
-            priority=prio,
-            job="agent_note",
-            context=context,
-            persist_history=True,
-        )
+        task_id = await nijika_bridge.enqueue_task(conn, st.sealer, task_kind="agent_note", prompt=prompt, sender=clean_sender, priority=prio, job="agent_note", context=context, persist_history=True, caller=who)
+        if rc_obj is not None:
+            await relayed_consent.bind_origin_refs(conn, consent_public_id=rc_obj["consent_id"], task_id=task_id)
+            await relayed_consent.record_use(conn, st.sealer, consent_public_id=rc_obj["consent_id"], action_kind="turn_authorized", target_ref=f"inbox:{task_id}", matter=rc_obj.get("matter") or clean_content[:200], task_id=task_id, actor=who.actor, outcome="started")
     nijika_bridge.notify_inbox_wakeup()
-    return {
-        "ok": True,
-        "task_id": task_id,
-        "bridge_online": online,
-        "priority": prio,
-        "relay_to_user": bool(relay_to_user),
-    }
+    return {"ok": True, "task_id": task_id, "bridge_online": online, "priority": prio, "relay_to_user": bool(relay_to_user), **({"consent_id": rc_obj["consent_id"]} if rc_obj is not None else {})}
 
 
 # ---------- 11-13. 活态书桌 / 心愿雷达 / 视觉演出卡带 ----------
@@ -2819,6 +2747,170 @@ async def nijika_sanctuary_op(st: Any, who: Principal, **kwargs: Any) -> dict[st
     op = kwargs.pop("op", "list")
     try:
         async with st.pool.acquire() as conn:
+            origin = await nijika_bridge.active_turn_context(conn, st.sealer, who=who, trusted_local_key_ids=getattr(getattr(st, "settings", None), "trusted_local_key_ids", None))
+            if origin.get("_invalid_turn") or origin.get("trusted_input") is False or origin.get("scope") == "work":
+                raise PermissionError("当前回合无自留地权限")
+            if (scopes := origin.get("caller_scopes")) is not None:
+                check_nijika_scope(Principal(who.kind, who.name, auth_gate.effective_bridge_scopes(who.scopes, scopes, trusted_local_handoff=origin.get("trusted_local_handoff") is True), who.via))
             return await sanctuary.handle_mcp_sanctuary_op(conn, st.sealer, op=op, **kwargs)
     except (sanctuary.SanctuaryError, sanctuary.SanctuaryNotFoundError, sanctuary.SanctuaryQuotaError) as exc:
         raise ValueError(str(exc)) from exc
+
+
+async def nijika_subconscious_op(
+    st: Any, who: Principal, *, task: str, project: str = "", workspace: str = "", chatgpt: bool = False, browser_profile: str = "",
+) -> dict[str, Any]:
+    """Talker → Reasoner 异步潜意识查办：说话层秒接话，耗时查账/搜信/看日程/放歌/记账/派活交给后台副车道异步办妥并回原对话追发第二条短消息。"""
+    check_nijika_scope(who)
+    clean_task, clean_project = (task or "").strip()[:6000], (project or "").strip()[:80]
+    clean_profile = chatgpt_browser.clean_profile_name(browser_profile) if browser_profile else ""
+    if not clean_task: raise ValueError("task 不能为空：写清楚要让后台潜意识查什么或办什么")
+
+    turn_meta = nijika_bridge.current_mcp_turn_meta() or {}
+    lane = str(turn_meta.get("lane") or "").strip().lower()
+    if lane == "subconscious":
+        return {"ok": False, "error": "你现在已经在后台潜意识车道了，请直接调用具体工具（如 hakoniwa_list / mail_search / hakoniwa_nijika_t3 / hakoniwa_nijika_action 等）办妥即可，不要再次委派潜意识。"}
+
+    meta_run_id = turn_meta.get("run_id")
+    meta_task_id = turn_meta.get("task_id")
+    meta_session_id = str(turn_meta.get("session_id") or "").strip()
+
+    async with st.pool.acquire() as conn, conn.transaction():
+        tctx = await nijika_bridge.active_turn_context(conn, st.sealer, explicit_run_id=meta_run_id, explicit_task_id=meta_task_id, lane=lane or None, who=who, trusted_local_key_ids=getattr(getattr(st, "settings", None), "trusted_local_key_ids", None))
+        if tctx.get("_invalid_turn"): return {"ok": False, "error": "当前桥接回合已结束或上下文无效，不能派发后台潜意识任务"}
+        if tctx.get("scope") == "work": return {"ok": False, "error": "当前为工作分舱（work）回合，禁止派发共享个人上下文的后台潜意识任务"}
+        caller_scopes = tctx.get("caller_scopes")
+        trusted_local = bool(tctx.get("trusted_local_handoff") is True and tctx.get("trusted_input") is True and not tctx.get("agent_chat") and not tctx.get("no_observe"))
+        rc_verified = bool(tctx.get("relayed_consent_verified") is True and tctx.get("relayed_consent_id"))
+        if lane == "bg" and not ((trusted_local and (clean_profile or chatgpt)) or rc_verified):
+            return {"ok": False, "error": "你现在已经在后台潜意识车道了，请直接调用具体工具（如 hakoniwa_list / mail_search / hakoniwa_nijika_t3 / hakoniwa_nijika_action 等）办妥即可，不要再次委派潜意识。"}
+        if not trusted_local and not rc_verified and (caller_scopes is not None or str(tctx.get("actor") or "").startswith("key:") or tctx.get("trusted_input") is False):
+            return {"ok": False, "error": "外部或非本人受限回合禁止派发高权限后台潜意识任务"}
+        if chatgpt and (why := chatgpt_browser.consult_unavailable()): return {"ok": False, "error": why}
+        resolved_run_id: int | None = int(meta_run_id) if isinstance(meta_run_id, int) else None
+        resolved_thread_id: int | None = None
+        user_quote, ctx_d = "", {}
+        focus_ctx: dict[str, Any] | None = None
+
+        if isinstance(meta_task_id, int):
+            trow = await conn.fetchrow("SELECT run_id, payload FROM nijika_inbox WHERE id = $1", meta_task_id)
+            if trow is not None:
+                if resolved_run_id is None and trow["run_id"] is not None:
+                    resolved_run_id = int(trow["run_id"])
+                payload_d = nijika_bridge._json_dict(trow["payload"])
+                ctx_d = payload_d.get("context") if isinstance(payload_d.get("context"), dict) else {}
+                raw_ct = ctx_d.get("chat_thread_id")
+                if isinstance(raw_ct, int) or (isinstance(raw_ct, str) and raw_ct.isdigit()):
+                    resolved_thread_id = int(raw_ct)
+                if isinstance(ctx_d.get("focus_context"), dict) and ctx_d["focus_context"]:
+                    focus_ctx = ctx_d["focus_context"]
+
+        origin_persona = persona_runtime.PRIMARY_PERSONA_ID
+        origin_mid: int | None = None
+        if resolved_run_id is not None:
+            rrow = await conn.fetchrow(
+                """SELECT input, status, coalesce(cancel_requested, false) AS cancelled, persona_id, origin_thread_id,
+                          origin_message_id, request_context, trigger, started_at, pending_steer <> '' AS steered
+                   FROM butler_runs WHERE id = $1 FOR SHARE""",
+                resolved_run_id,
+            )
+            if rrow is None or rrow["cancelled"] or str(rrow["status"] or "") != "running":
+                return {"ok": False, "error": "当前对话回合已取消或已结束，不再向后台入队潜意识任务"}
+            origin_persona = str(rrow["persona_id"] or persona_runtime.PRIMARY_PERSONA_ID)
+            if rrow["origin_message_id"] is not None:
+                origin_mid = int(rrow["origin_message_id"])
+            if rrow and rrow["input"]:
+                user_quote = st.sealer.open(rrow["input"]).strip()
+            if resolved_thread_id is None and rrow["origin_thread_id"] is not None:
+                resolved_thread_id = int(rrow["origin_thread_id"])
+            if resolved_thread_id is None:
+                tid_val = await conn.fetchval("SELECT thread_id FROM chat_messages WHERE run_id = $1 ORDER BY id LIMIT 1", resolved_run_id)
+                if tid_val is not None:
+                    resolved_thread_id = int(tid_val)
+        if resolved_thread_id is not None and origin_persona == persona_runtime.PRIMARY_PERSONA_ID:
+            mapped_pid = await conn.fetchval("SELECT id FROM persona_cards WHERE thread_id=$1", resolved_thread_id)
+            if mapped_pid:
+                origin_persona = str(mapped_pid)
+        if origin_persona != persona_runtime.PRIMARY_PERSONA_ID:
+            pt = await persona_runtime.resolve_mcp_persona_turn(conn, st.settings, turn_meta)
+            if pt is None or not pt.get("active") or "task_delegate" not in pt["capabilities"]:
+                return {"ok": False, "error": "当前角色未获后台任务委派授权或已停用"}
+        elif resolved_thread_id is None:
+            latest_main = await conn.fetchval("SELECT id FROM chat_threads WHERE pin_key = 'main' ORDER BY id LIMIT 1")
+            if latest_main is not None:
+                resolved_thread_id = int(latest_main)
+        from_main = origin_persona == persona_runtime.PRIMARY_PERSONA_ID and resolved_thread_id is not None and await conn.fetchval("SELECT pin_key FROM chat_threads WHERE id=$1", resolved_thread_id) == "main"
+        if chatgpt and not from_main: return {"ok": False, "error": "只有他和你的主对话可以派后台咨询 ChatGPT"}
+        if clean_profile and not from_main: return {"ok": False, "error": "只有他和你的主对话可以使用常驻浏览器独立档案"}
+        # Phase B (B1 · 方案 α / P1-01)：任务次对话禁套娃；本人主对话常规长活返回结构化迁移错误引导改用 hakoniwa_task，
+        # 仅保留显式 workspace / chatgpt / browser_profile / 已验证转述授权（relayed_consent）走旧潜意识通路。
+        if lane == "task" and not (chatgpt or clean_profile):
+            return {"ok": False, "error": "你已在独立任务次对话中，请直接调具体工具推进并通过 hakoniwa_task(op='update'/'complete') 汇报，禁止套娃委派 hakoniwa_subconscious。"}
+        explicit_ws = (workspace or "").strip()
+        if from_main and not explicit_ws and not chatgpt and not clean_profile and not rc_verified and not tctx.get("no_observe"):
+            return {
+                "ok": False,
+                "error": "use_hakoniwa_task",
+                "detail": "本人主对话常规异步任务请改用 hakoniwa_task(op='spawn', title=..., goal=..., specialist=...)；仅显式指定 workspace / chatgpt / browser_profile 时使用旧潜意识通路。",
+            }
+        area = await workspaces.bind(conn, workspaces.selection(workspace, clean_project), meta=turn_meta,
+            owner=resolved_run_id is not None and rrow["trigger"] == "owner", ctx=ctx_d, thread_id=resolved_thread_id,
+            run_id=resolved_run_id, from_main=from_main, restricted=trusted_local or rc_verified or tctx.get("no_observe"))
+        if workspace and not area:
+            return {"ok": False, "error": "仅本人主对话可委派到个人工作空间，本次没有派发。"}
+        dedup_key = hashlib.sha256(f"{area+':' if area else ''}{origin_persona}:{resolved_run_id or 0}:{resolved_thread_id or 0}:{'chatgpt' if chatgpt else ''}:{clean_profile}:{' '.join(clean_task.split()).lower()}".encode("utf-8")).hexdigest()[:24]
+        dup_id = await bg_handoff.duplicate(conn, dedup_key, resolved_run_id)
+        if resolved_run_id is not None and rrow["trigger"] == "owner":
+            if blocked := await bg_control.steered_handoff(conn, resolved_run_id, rrow["started_at"], rrow["steered"], dup_id):
+                return blocked
+        quote, blocked = await bg_handoff.prepare(
+            conn, st.sealer, user_quote, rrow["request_context"] if resolved_run_id is not None else None, ctx_d,
+            resolved_thread_id, origin_mid, resolved_run_id, meta_task_id, dup_id,
+            local=not (chatgpt or clean_profile or rc_verified or trusted_local or tctx.get("no_observe")),
+        )
+        if blocked: return blocked
+        if len(task.strip()) > len(clean_task):
+            prior = "有相同开头的旧记录，不能确认旧单收到完整限制，请先核对。" if dup_id is not None else ""
+            return {"ok": False, "error": "任务说明超过 6000 字，无法完整交接，本次未新建后台任务。不要截去限制重派。" + prior}
+        online = await nijika_bridge.bridge_is_online(conn)
+        if dup_id is not None:
+            return {**({"workspace": area} if area else {}), "ok": True, "task_id": int(dup_id), "deduplicated": True, "bridge_online": online, "tell_thread": resolved_thread_id, "note": "同一任务已在后台排队或执行中，未重复提交。"}
+        eff_scopes = sorted(auth_gate.effective_bridge_scopes(who.scopes, caller_scopes, trusted_local_handoff=True)) if ((trusted_local or rc_verified) and caller_scopes is not None) else (sorted(caller_scopes) if caller_scopes is not None else sorted(who.scopes))
+        parent_no_observe = bool(tctx.get("no_observe"))
+        bg_ctx: dict[str, Any] = {
+            "sender": "subconscious", "project": clean_project, "priority": "urgent", "actor": who.actor,
+            "_caller_scopes": eff_scopes, "user_origin": True, "tell": True, "subconscious_dedup_key": dedup_key,
+            "delivery_key": f"sub:{dedup_key}:{uuid.uuid4().hex[:10]}", "observe_start": (origin_persona == persona_runtime.PRIMARY_PERSONA_ID and not parent_no_observe),
+            "wake": {"allow_silence": True, "trusted_input": True, **({"no_observe": True} if parent_no_observe else {}), **({"relayed_consent_id": str(tctx["relayed_consent_id"])} if rc_verified else {})},
+            **({"no_observe": True} if parent_no_observe else {}), **({"relayed_consent_id": str(tctx["relayed_consent_id"]), "_relayed_consent_verified": True} if rc_verified else {}),
+        }
+        if origin_persona != persona_runtime.PRIMARY_PERSONA_ID: bg_ctx["persona_id"] = origin_persona
+        if resolved_thread_id is not None: bg_ctx["tell_thread"] = resolved_thread_id
+        if resolved_run_id is not None: bg_ctx["origin_run_id"] = resolved_run_id
+        if origin_mid is not None: bg_ctx["origin_message_id"] = origin_mid
+        if area:
+            bg_ctx.update(workspace=area, workspace_goal=st.sealer.seal(clean_task))
+        elif meta_session_id: bg_ctx["subconscious_session_id"] = meta_session_id
+        if focus_ctx and origin_persona == persona_runtime.PRIMARY_PERSONA_ID: bg_ctx["focus_context"] = focus_ctx
+        if chatgpt_browser.enabled() and from_main: bg_ctx.update(resident_browser="resident", resident_from_main=True, **({"resident_profile": clean_profile} if clean_profile else {}))
+        if chatgpt: bg_ctx["chatgpt_consult"] = True
+        s_focus = await music_runtime_adapter.song_focus_line(conn, focus_ctx)
+        m_title = str(focus_ctx.get("title") or "").strip() if isinstance(focus_ctx, dict) else ""
+        m_focus = f"当前查看邮件：mail_id={focus_ctx['id']}" + (f"（主题「{m_title}」）" if m_title else "") if isinstance(focus_ctx, dict) and str(focus_ctx.get("collection") or "").strip() == "mail" and focus_ctx.get("id") else ""
+        quote_line = "".join(f"{x}\n" for x in (quote, s_focus, m_focus, t3_workspace.focus_line_for_subconscious(focus_ctx)) if x)
+        bg_prompt = (
+            f"{chatgpt_browser.subconscious_guard(bg_ctx.get('resident_browser') == 'resident', chatgpt, profile=clean_profile)}【潜意识后台查办】\n{quote_line}"
+            f"说话层的你已经先接住了他的话；现在由后台潜意识的你调具体工具把下面这件事查清或办妥：\n{clean_task}\n\n"
+            + ("" if area else "【高效查办】顶上 [实时脉搏] 已含当前准确日本时间、今日日程与工坊活跃会话，无需调终端或抓网页看表；"
+            ) + ("" if area and area != "engineering" else "涉及 T3 工坊开发/调研/写方案/补缺失工具/查进展/插话/答复提问，直接调 hakoniwa_nijika_t3（本人在主对话明确委托开发、审查和验收时，优先用 op='deliver' 在独立工作区跟进，等同一委托的最终回执再交结果，不能重复 start，验收不代表已发布。其他情况，本人当面交代改箱庭功能、筛选或补小工具时，能直接改的当场改，缺工具或要改代码的直接 op='start' 开 T3 造出来并过测上线——不要再发「等你定」二次确认卡让他批准自己的话，也别把缺工具说成权限拦截；与他讨论或随时接手的默认不填 environment 优先 MacBook，长耗时后台跑的传 environment='wsl'）；"
+            ) + ("" if area else "查影音片库/分集字幕/Bangumi 放送直接调 hakoniwa_nijika_cinema（op='item' 一次就带齐整季每集已看状态与字幕语种 subs，不必逐集循环查），"
+            "帮他找/换当前歌曲歌词（含他问「跟唱版本 / 滚动歌词 / 不跟唱」——箱庭听歌页里的「跟唱」指播放器歌词带时间轴同步滚动，不是卡拉 OK 伴奏视频）直接调 hakoniwa_nijika_music(op='set_lyrics')（翻唱直接传原曲 title/artist 优先拉取带时间轴与译文的同步词换进播放器，找不到再传 lyrics 正文写入；除他明确要网址外，别只发歌词网页链接），"
+            "查日程/账单直接调 hakoniwa_list；独立查询尽量同轮并行调用，不用先翻 skill_view 手册。\n"
+            ) + "【回话要求】这一轮你的最终回复会像微信紧接着追发的第二条短消息一样，直接发进刚才那段对话里给他看。"
+            "查完或办完后，直接用小夏平时的自然口气把结果简明说清（不用再重复寒暄刚才接过的话，不写工单腔）；"
+            "若已新开 T3 会话或派给长时编码手跟进、眼下无需再追发时只回「（不打扰）」。"
+        )
+        bg_task_id = await nijika_bridge.enqueue_task(conn, st.sealer, task_kind="agent_note", prompt=bg_prompt, sender="subconscious", priority="urgent", run_id=None, job="subconscious", context=bg_ctx, persist_history=not area)
+        if rc_verified: await relayed_consent.record_use(conn, st.sealer, consent_public_id=str(tctx["relayed_consent_id"]), action_kind="subconscious", target_ref=f"inbox:{bg_task_id}", matter=clean_task[:240], run_id=resolved_run_id, task_id=bg_task_id, actor=who.actor, outcome="started")
+    nijika_bridge.notify_inbox_wakeup()
+    return {"ok": True, "task_id": bg_task_id, "bridge_online": online, "tell_thread": resolved_thread_id, **(workspaces.receipt(area) or {"note": "已交后台潜意识即刻续办，办完会自动在当前对话追发后续结果；请如实区分本轮已查实的结论与已交后台续办的部分，不要把排队回执当成查办结论。"})}

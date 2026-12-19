@@ -1,5 +1,7 @@
+@import "./place-map.css";
+
 /* 新空间 · 整页对话（2026-11-12）。
-   设计说明：「有时候想要长文本 有时候想要气泡 有时候就想要一整页的对话 想要 我能给他发图片」
+   设计约定：「有时候想要长文本 有时候想要气泡 有时候就想要一整页的对话 想要 我能给他发图片」
             「我觉得这种还是用入口来区分形态吧 不要强行融合」
    2026-11-13 他又说整页对话不方便聊天、样子不合理。这一页的壳子仍铺满顶栏以下，
    消息收成居中一列，最宽 42rem；你的话靠右，她的话靠左，两侧都留出呼吸。
@@ -10,182 +12,8 @@
 
 .hk-space-root[data-posture="talk"] .sp-omni-dock { display: none !important; }   /* 这一页自己有输入栏，底下那一栏不出现 */
 
-.sp-talk {
-  display: grid;
-  grid-template-columns: minmax(13rem, 16rem) minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr);
-  gap: 20px 32px;
-  flex: 1 1 0;
-  height: 100%;
-  min-height: 0;
-  --talk-gold: #ffe8a3;
-  /* 台面细行是 0 1px 3px / 0.72 加 0 0 14px / 0.36，听歌顶栏是同一套稍收一点。 */
-  --talk-shadow: 0 0 1px rgba(0, 0, 0, 0.9), 0 1px 3px rgba(0, 0, 0, 0.72), 0 0 14px rgba(0, 0, 0, 0.45);
-  box-sizing: border-box;
-  width: 100%;
-  max-width: none;
-  margin: 0;
-  padding: 0;
-  color: #faf7f2;
-  text-shadow: var(--talk-shadow);
-  position: relative;
-  isolation: isolate;
-}
-/* 会话列表：字浮壁纸。不要再给侧栏单独铺一块暗底——overflow 会把它裁成硬黑框 */
-.sp-talk-threads {
-  position: relative;
-  min-height: 0;
-  overflow-x: hidden;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  padding: 12px 10px 20px 6px;
-  scrollbar-width: none;
-  z-index: 1;
-  background: transparent;
-}
-.sp-talk-threads::-webkit-scrollbar { display: none; }
-.sp-talk-threads-inner {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-height: 0;
-}
-.sp-talk-ico {
-  width: 15px;
-  height: 15px;
-  flex: none;
-  display: block;
-}
-.sp-talk-thread-new {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  width: 100%;
-  margin: 0 0 6px;
-  padding: 10px 10px 10px 4px;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  color: #fffdf8;
-  font: inherit;
-  font-size: 14px;
-  font-weight: 560;
-  letter-spacing: -0.01em;
-  line-height: 1.3;
-  text-align: left;
-  text-shadow: var(--talk-shadow);
-  cursor: pointer;
-}
-.sp-talk-thread-new .sp-talk-ico { opacity: 0.9; }
-.sp-talk-thread-new:hover { color: #fffdf8; }
-.sp-talk-thread-new.is-active {
-  color: var(--talk-gold);
-  background: transparent;
-}
-.sp-talk-thread-search {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 0 4px 10px;
-  padding: 6px 2px;
-  border: 0;
-  border-radius: 0;
-  color: rgba(255, 248, 235, 0.42);
-  background: transparent;
-}
-.sp-talk-thread-search input {
-  flex: 1 1 auto;
-  min-width: 0;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: #fff8ee;
-  font: inherit;
-  font-size: 13px;
-  text-shadow: var(--talk-shadow);
-  outline: none;
-}
-.sp-talk-thread-search input::placeholder { color: rgba(255, 248, 235, 0.36); }
-.sp-talk-thread-search:focus-within {
-  color: rgba(255, 248, 235, 0.7);
-  background: transparent;
-}
-.sp-talk-thread-group { display: flex; flex-direction: column; gap: 1px; margin: 0 0 8px; }
-.sp-talk-thread-section {
-  margin: 10px 10px 4px;
-  font-size: 11px;
-  font-weight: 500;
-  letter-spacing: 0.12em;
-  color: rgba(255, 248, 235, 0.34);
-  text-shadow: var(--talk-shadow);
-}
-.sp-talk-thread-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  margin: 0;
-  padding: 9px 10px 9px 4px;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  color: rgba(255, 248, 235, 0.58);
-  font: inherit;
-  font-size: 13.5px;
-  font-weight: 450;
-  letter-spacing: -0.01em;
-  line-height: 1.35;
-  text-align: left;
-  text-shadow: var(--talk-shadow);
-  cursor: pointer;
-}
-/* 选中/悬停只靠字色与字重，不画胶囊底——硬边来自那块半透明圆角块 */
-.sp-talk-thread-row:hover .sp-talk-thread-item,
-.sp-talk-thread-row:focus-within .sp-talk-thread-item {
-  color: rgba(255, 253, 248, 0.94);
-  background: transparent;
-}
-.sp-talk-thread-row.is-active .sp-talk-thread-item {
-  color: var(--talk-gold);
-  font-weight: 600;
-  background: transparent;
-  box-shadow: none;
-  text-shadow: var(--talk-shadow), 0 0 22px rgba(255, 232, 163, 0.28);
-}
-.sp-talk-thread-title {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.sp-talk-thread-actions {
-  display: flex;
-  align-items: center;
-  gap: 0;
-  flex: none;
-  opacity: 0;
-  transition: opacity var(--dur-1);
-}
-.sp-talk-thread-row:hover .sp-talk-thread-actions,
-.sp-talk-thread-row:focus-within .sp-talk-thread-actions { opacity: 1; }
-.sp-talk-thread-act {
-  width: 28px;
-  height: 28px;
-  display: grid;
-  place-items: center;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  color: rgba(255, 248, 235, 0.55);
-  cursor: pointer;
-  text-shadow: var(--talk-shadow);
-}
-.sp-talk-thread-act:hover { color: #fffdf8; background: transparent; }
-.sp-talk-thread-act:focus-visible { outline: 2px solid var(--talk-gold, #f7d78b); outline-offset: 2px; }
+.hk-space-root { --talk-gold: #ffe8a3; }
+
 .visually-hidden {
   position: absolute;
   width: 1px;
@@ -197,194 +25,27 @@
   white-space: nowrap;
   border: 0;
 }
-.sp-talk-thread-empty {
-  margin: 16px 10px;
-  font-size: 13px;
-  color: rgba(255, 248, 235, 0.48);
-}
-
-.sp-talk-main {
-  display: grid;
-  grid-template-rows: minmax(0, 1fr) auto;
-  gap: 36px;
-  min-width: 0;
-  min-height: 0;
-}
-
-.sp-talk-list {
-  min-height: 0;
-  min-width: 0;
-  overflow-x: hidden;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 20px;
-  /* 上沿躲开顶栏，下沿停在输入栏上方：滚动时第一条和最后一条都整条露在外面 */
-  padding: 16px 12px 18px;
-  scroll-padding-top: 12px;
-  scroll-padding-bottom: 18px;
-  scrollbar-width: none;
-  mask-image: none;
-  -webkit-mask-image: none;
-}
-.sp-talk-list::-webkit-scrollbar { display: none; }
-
-.sp-talk-day {
-  align-self: center;
-  font-size: 12px;
-  letter-spacing: 0.14em;
-  color: rgba(255, 248, 235, 0.78);
-}
-.sp-talk-older {
-  align-self: center;
-  padding: 0; border: 0; background: none; cursor: pointer;
-  font: inherit; font-size: 12.5px; letter-spacing: 0.06em;
-  color: rgba(255, 248, 235, 0.78);
-  text-shadow: inherit;
-}
-.sp-talk-older:hover { color: #fffdf8; }
-
-.sp-talk-turn {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  justify-items: start;
-  gap: 14px;
-  width: 100%;
-  min-width: 0;
-  max-width: 42rem;
-}
-/* 轮与轮之间比一轮里的两句更开一档。space-clear 把列表 gap 写成 20px，这里更具体，只动这一页。 */
-.hk-space-root[data-posture="talk"] .sp-talk-list { gap: 28px; }
-
-/* 你的话靠右。短句收着，长句到列宽的 78% 就停，对侧留出一截，不靠盒子分出这一条。 */
-.sp-talk-said {
-  justify-self: end;
-  width: fit-content;
-  min-width: 0;
-  max-width: min(78%, 42rem);
-  text-align: start;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  box-shadow: none;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  font-size: 14.5px;
-  font-weight: 500;
-  line-height: 1.65;
-  color: var(--talk-gold);
-  text-shadow: var(--talk-shadow);
-  overflow-wrap: anywhere;
-}
-.sp-talk-said-text { white-space: pre-wrap; overflow-wrap: anywhere; }
-.sp-talk-said-files { margin-top: 4px; font-size: 12.5px; font-weight: 500; letter-spacing: 0.04em; color: var(--talk-gold); }
-.sp-talk-said-thumbs { display: flex; justify-content: flex-end; gap: 6px; margin-top: 6px; }
-.sp-talk-said-thumbs img { width: 48px; height: 48px; object-fit: cover; border-radius: 6px; border: 1px solid rgba(255, 255, 255, 0.35); }
-
-/* 她的话靠左。长回复比短句更宽，到列宽的 78% 就停，不拉满这一列；过长仍由正文里的「展开全文」折叠。 */
-.sp-talk-reply {
-  justify-self: start;
-  width: fit-content;
-  min-width: 0;
-  max-width: min(78%, 42rem);
-  padding: 0;
-  border: 0;
-  background: transparent;
-  box-shadow: none;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  font-size: 15.5px;
-  font-weight: 500;
-  line-height: 1.75;
-  letter-spacing: 0.02em;
-  color: var(--sp-ink-1, #fffdf8);
-  text-shadow: var(--talk-shadow);
-  overflow-wrap: anywhere;
-}
-.sp-talk-reply :where(img, pre, table, video) { max-width: 100%; }
-.sp-talk-reply .chat-md :where(ol, ul) { margin: 12px 0; padding-left: 1.4em; }
-.sp-talk-reply .chat-md li + li { margin-top: 8px; }
-.sp-talk-reply .chat-md,
-.sp-talk-reply .chat-md :where(p, li, strong, em, h1, h2, h3, h4, blockquote, td, th) { color: inherit; }
-.sp-talk-reply .chat-md > :first-child { margin-top: 0; }
-.sp-talk-reply .chat-md > :last-child { margin-bottom: 0; }
-.sp-talk-reply .chat-md :where(h1, h2, h3, h4) { font-size: 1.04em; margin: 1.1em 0 0.4em; }
-.sp-talk-reply .chat-md a { color: var(--talk-gold); }
-.sp-talk-reply p { margin: 0 0 0.75em; }
-.sp-talk-reply p:last-child { margin-bottom: 0; }
-.sp-talk-reply.is-pending { color: rgba(250, 247, 242, 0.64); font-size: 14px; line-height: 1.6; }
-.sp-talk-reply .chat-more-btn,
-.sp-talk-reply .chat-more-btn:hover {
-  margin-top: 8px;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-  color: var(--talk-gold);
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-shadow: var(--talk-shadow);
-}
-.sp-talk-reply .chat-more-btn:hover { color: #fffdf8; }
-.sp-talk-reply .chat-more-btn:focus-visible { outline: 2px solid var(--talk-gold); outline-offset: 2px; }
-.sp-talk-reply.is-failed,
-.sp-talk-reply.is-empty,
-.sp-talk-reply.is-cancelled,
-.sp-talk-reply.is-blocked { color: rgba(255, 248, 235, 0.72); font-size: 14px; }
-.sp-talk-retry {
-  display: inline-block;
-  margin-top: 10px;
-  padding: 0;
-  border: 0;
-  background: none;
-  cursor: pointer;
-  font: inherit;
-  font-size: 13px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  color: var(--talk-gold);
-  text-shadow: var(--talk-shadow);
-}
-.sp-talk-retry:hover { color: #fffdf8; }
-.sp-talk-retry:focus-visible { outline: 2px solid var(--talk-gold); outline-offset: 2px; }
-.sp-talk-wait { white-space: pre-wrap; }
-.sp-talk-waited { margin-left: 12px; font-size: 12.5px; color: var(--sp-ink-3, rgba(255, 248, 235, 0.64)); }
-
-.sp-talk-empty { margin: auto 0; color: rgba(250, 247, 242, 0.88); }
-.sp-talk-empty strong { display: block; font-size: 20px; font-weight: 600; color: #fffdf8; margin-bottom: 8px; }
-.sp-talk-empty p { margin: 0; font-size: 14.5px; line-height: 1.8; }
-
-.sp-talk-foot { display: grid; gap: 8px; }
 .sp-talk-tray { display: flex; flex-wrap: wrap; gap: 4px 14px; min-height: 0; font-size: 12.5px; }
 .sp-talk-file { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; color: rgba(250, 247, 242, 0.88); }
 .sp-talk-file svg { width: 13px; height: 13px; flex: none; }
 .sp-talk-file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px; }
 .sp-talk-file.is-bad { color: oklch(0.84 0.11 30); }
 .sp-talk-file-x {
+  position: relative;
   display: grid; place-items: center;
   width: 20px; height: 20px; border-radius: 50%;
-  border: 0; background: transparent; color: inherit; cursor: pointer;
+  border: 0; background: transparent; color: inherit; cursor: default;
+}
+.sp-talk-file-x::after {
+  content: "";
+  position: absolute;
+  inset: -6px;
+}
+@media (hover: none), (max-width: 743px) {
+  .sp-talk-file-x::after { inset: -12px; }
 }
 .sp-talk-file-x:hover { background: rgba(255, 255, 255, 0.16); }
 
-/* 输入栏：薄透胶囊浮在画上，不要硬描边实心底 */
-.sp-talk-composer {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: end;
-  gap: 4px;
-  padding: 4px 4px 4px 2px;
-  border: 1px solid rgba(255, 248, 235, 0.10);
-  border-radius: 22px;
-  background: rgba(22, 18, 16, 0.48);
-  transition: border-color var(--dur-1) var(--ease-out), background-color var(--dur-1) var(--ease-out);
-}
-.sp-talk-composer:focus-within,
-.sp-talk.is-dropping .sp-talk-composer {
-  border-color: rgba(255, 232, 163, 0.42);
-  background: rgba(22, 18, 16, 0.58);
-}
 .sp-talk-input {
   width: 100%;
   min-height: 36px;
@@ -397,174 +58,134 @@
   text-shadow: none;
 }
 .sp-talk-input:focus,
-.sp-talk-input:focus-visible { outline: none; box-shadow: none; }   /* 聚焦由那条线变色表示，不在里面再套方框 */
+.sp-talk-input:focus-visible { outline: none; box-shadow: none; }
 .sp-talk-input::placeholder { color: rgba(250, 247, 242, 0.58); transition: opacity var(--dur-1) var(--ease-out); }
 .sp-talk-input:focus::placeholder { opacity: 0.6; }
 .sp-talk-attach,
 .sp-talk-send {
   display: grid; place-items: center;
   width: 36px; height: 36px; border-radius: 50%;
-  border: 0; background: transparent; cursor: pointer;
+  border: 0; background: transparent; 
   color: var(--sp-ink-2, rgba(255, 250, 240, 0.84));
 }
 .sp-talk-attach:hover, .sp-talk-send:hover { background: rgba(255, 255, 255, 0.14); color: #faf7f2; }
-/* 空着的时候：传图的图标淡着，发出的箭头不在；有字了箭头才浮出来 */
 .sp-talk-attach { opacity: 0.45; transition: opacity var(--dur-1) var(--ease-out); }
-.sp-talk-composer:focus-within .sp-talk-attach, .sp-talk-attach:hover, .sp-talk-attach:focus-visible { opacity: 0.9; }
+.sp-talk-attach:hover, .sp-talk-attach:focus-visible { opacity: 0.9; }
 .sp-talk-send { color: var(--talk-gold); opacity: 0; pointer-events: none; transition: opacity var(--dur-1) var(--ease-out); }
-.sp-talk-composer.has-text .sp-talk-send { opacity: 1; pointer-events: auto; }
-.sp-talk-composer.has-text .sp-talk-send:disabled { opacity: 0.45; cursor: default; }
 .sp-talk-attach svg, .sp-talk-send svg { width: 17px; height: 17px; }
-.sp-talk-attach:focus-visible, .sp-talk-send:focus-visible, .sp-talk-file-x:focus-visible, .sp-talk-older:focus-visible { outline: 2px solid var(--talk-gold); outline-offset: 2px; }
+.sp-talk-attach:focus-visible, .sp-talk-send:focus-visible, .sp-talk-file-x:focus-visible { outline: 2px solid var(--talk-gold); outline-offset: 2px; }
 
-/* ---- 气泡入口：⌘K 那一栏随口说一句，回复贴在输入栏上方 ----
-   原来回复在右侧一块浮动小面板里：左下打字、右边出字，他说「现在说话的时候有点割裂」。
-   现在只留眼前这一来一回，两个小气泡叠在输入栏正上方；默认最多八行，超长就地展开，不逼跳整页。
-   第一稿在气泡后面铺了一层暗、气泡和输入栏等宽，agy 验收说脏、像一块板子（6.0 分）。这一稿：
-   不铺暗，气泡用实底，被它盖住的那一截台面内容自己退掉。数值是 agent 定的。
-   这一叠的左沿对着输入栏里的头像、右沿对着「开口」，比输入栏两头各收 12px：输入栏是圆头的，气泡齐着它的外沿放会显得探出去。 */
+/* ---- 气泡入口：⌘K 那一栏随口说一句，回复贴在输入栏上方（2026-11-22 小窗形态）----
+   同一句话在气泡和整页对话里是同一套字：你的话 15px/1.7 半粗淡金，她的话 16px/1.8 暖白，段距 14px
+   （数值照 agent-ui/ask.css 的 .ask-said / .ask-answer / .ask-md，改那边要一起改这里；tests/space_bubble_window.mjs 会比）。
+   没有卡片：字直接浮在画上，后面垫一层看不出边界的暗纱；收起用 Esc 或点别处。 */
 .hk-space-root .sp-chat-bubble {
   position: absolute;
   left: 52px;
   bottom: calc(100% + 6px);
-  width: min(496px, calc(100vw - 104px));
+  width: min(596px, calc(100vw - 104px));
   display: grid;
   gap: 8px;
+  isolation: isolate;
   pointer-events: auto;
   animation: spBubbleIn var(--dur-spring-snappy) var(--spring-snappy);
 }
 @keyframes spBubbleIn {
   from { opacity: 0; transform: translateY(6px) scale(0.96); }
 }
-@media (prefers-reduced-motion: reduce) {
-  .hk-space-root .sp-chat-bubble { animation: none; }
-}
-/* 输入栏收到和上面这一叠同宽：点右端「开口」，你的话就从正上方冒出来，上下是一个整体 */
-.hk-space-root .sp-omni-bar { width: min(520px, calc(100vw - 80px)); }
-/* 前面的「同看 · …」是一枚很淡的小签，和输入的地方分开；不然静止的光标夹在两段灰字中间像一条分隔线 */
+.hk-space-root .sp-omni-bar { width: min(620px, 100%); align-items: end; }
 .hk-space-root .sp-omni-bar .sp-omni-presence { padding: 3px 10px; border-radius: 999px; background: rgba(255, 255, 255, 0.08); margin-right: 6px; }
-/* 光标用暖黄、紧挨着字：灰色的、和字隔开一截的竖线看上去是栏里的分隔线（agy 验收） */
 .hk-space-root .sp-omni-bar .sp-omni-input { caret-color: #f4c430; padding-left: 2px; }
 .hk-space-root .sp-chat-bubble[hidden] { display: none; }
-/* 气泡接着哪一段（和整页对话是同一段，计划阶段 2.2）：一行浮在画上的小字，不加底和框；「新的一段」是同一行里的淡金字 */
+/* 气泡接着哪一段：一行浮在画上的小字，不加底和框；「新的一段」是同一行里的淡金字 */
 .hk-space-root .sp-chat-bubble .sp-chat-thread {
   display: flex; align-items: baseline; gap: 10px; min-width: 0;
-  font-size: 12px; line-height: 1.4; color: rgba(255, 248, 235, 0.78);
-  text-shadow: 0 0 1px rgba(0, 0, 0, 0.9), 0 1px 3px rgba(0, 0, 0, 0.72);
+  padding: 0 2px; font-size: 12.5px; font-weight: 500; line-height: 1.4; color: rgba(255, 250, 240, 0.94);
+  text-shadow: 0 0 1px rgba(0, 0, 0, 0.95), 0 1px 3px rgba(0, 0, 0, 0.8);
 }
 .hk-space-root .sp-chat-bubble .sp-chat-thread[hidden] { display: none; }
 .hk-space-root .sp-chat-bubble .sp-chat-thread-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hk-space-root .sp-chat-bubble .sp-chat-thread-fresh {
-  flex: none; padding: 0; border: 0; background: none; cursor: pointer;
+  flex: none; padding: 0; border: 0; background: none; 
   font: inherit; font-weight: 600; color: #ffe8a3; text-shadow: inherit;
 }
 .hk-space-root .sp-chat-bubble .sp-chat-thread-fresh:hover { color: #fffdf8; }
-/* 这一来一回收成一小叠：宽度跟着两句里长的那句走，你的话就落在她那句的右上角，不会一个贴左一个飘到最右。
-   旧面板给对话流加的顶部渐隐在这里要去掉，不然你那句话的上沿是虚的。 */
+/* 没有卡片把一句句隔开：靠间距分组——你的一句离上一轮远、离她的回答近 */
 .hk-space-root .sp-chat-bubble .sp-chat-stream {
-  display: grid; gap: 8px;
+  display: grid; gap: 4px;
   width: fit-content; max-width: 100%;
-  max-height: none; overflow: visible; padding: 0; margin: 0;
+  max-height: min(58dvh, 560px); overflow: hidden auto; overscroll-behavior: contain;
+  padding: 0; margin: 0;
   mask-image: none; -webkit-mask-image: none;
 }
-.hk-space-root .sp-chat-bubble .sp-turn { display: flex; margin: 0; padding: 0; animation: spTurnIn var(--dur-spring-smooth) var(--spring-smooth) both; }
-@keyframes spTurnIn { from { opacity: 0; transform: translateY(7px); } }
-@media (prefers-reduced-motion: reduce) { .hk-space-root .sp-chat-bubble .sp-turn { animation: none; } }
-.hk-space-root .sp-chat-bubble .sp-turn.is-user { justify-content: flex-end; }
+.hk-space-root .sp-chat-bubble .sp-turn { display: flex; margin: 0; padding: 0; }
+.hk-space-root .sp-chat-bubble .sp-turn.is-entering { animation: spTurnIn var(--dur-1, 160ms) var(--ease-out) both; }
+@keyframes spTurnIn { from { opacity: 0; transform: translateY(5px); } }
+.hk-space-root .sp-chat-bubble .sp-turn-body.is-streaming-text { white-space: pre-wrap; }
+.hk-space-root .sp-chat-bubble .sp-turn-secret-host[hidden],
+.hk-space-root .sp-chat-bubble .sp-turn-extras[hidden],
+.hk-space-root .sp-chat-bubble .sp-turn-text[hidden],
+.hk-space-root .sp-chat-bubble .sp-turn-dot[hidden] { display: none; }
+.hk-space-root .sp-chat-bubble .sp-turn.is-user { justify-content: flex-end; margin-top: 14px; }
+.hk-space-root .sp-chat-bubble .sp-turn.is-user:first-child { margin-top: 0; }
+.hk-space-root .sp-chat-bubble .sp-turn.is-nijika + .sp-turn.is-nijika { margin-top: 10px; }
 .hk-space-root .sp-chat-bubble .sp-turn-bubble {
   position: relative;
   max-width: 100%;
   padding: 0 2px;
   border: 0; box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none;
   border-radius: 0;
-  background: none;   /* 没有卡片：字直接浮在画上（用户 2026-11-22 选的，见下面「气泡是这段对话的小窗」那一段） */
-  color: #faf7f2;
-  font-size: 14px; line-height: 1.6;
+  background: none;
+  color: #fff8ee;
+  font-size: 16px; line-height: 1.8;
   overflow-wrap: anywhere;
   text-shadow: 0 0 1px rgba(0, 0, 0, 0.9), 0 1px 3px rgba(0, 0, 0, 0.72), 0 0 14px rgba(0, 0, 0, 0.45);
 }
-/* 你的话：暖金的字，靠右（和整页对话里你的话一个颜色）。
-   更早的一稿是亮黄实底，和台面的主按钮抢，也压过了真正该读的她的回复（agy 验收）。 */
 .hk-space-root .sp-chat-bubble .sp-turn.is-user .sp-turn-bubble {
   color: #ffe8a3;
-  font-size: 13.5px;
+  font-size: 15px;
+  line-height: 1.7;
   font-weight: 500;
   white-space: pre-wrap;
 }
-.hk-space-root .sp-chat-bubble .sp-turn.is-nijika .sp-turn-text { max-height: calc(1.6em * 8); overflow: hidden; }   /* 默认八行；展开后不截 */
+.sp-turn-steers { white-space: pre-wrap; color: #ffe8a3; font-size: 15px; line-height: 1.6; margin-bottom: 6px; }
+.sp-turn-steers small { opacity: .82; }
+.hk-space-root[data-light-stage] .sp-turn-steers { color: #9a4406; }
+/* 只有最后一条回复默认收成八行（「展开」就挂在它上面）；前面的不截 */
+.hk-space-root .sp-chat-bubble .sp-turn.is-nijika .sp-turn-text { max-height: none; overflow: visible; }
+.hk-space-root .sp-chat-bubble .sp-turn.is-nijika.is-last:not(.is-expanded) .sp-turn-text { max-height: calc(1.8em * 8); overflow: hidden; }
 .hk-space-root .sp-chat-bubble .sp-turn.is-nijika.is-expanded .sp-turn-text { max-height: none; overflow: visible; }
+.hk-space-root .sp-chat-bubble .sp-turn-bubble.is-long .sp-turn-text { -webkit-mask-image: linear-gradient(#000 calc(100% - 1.8em), transparent); mask-image: linear-gradient(#000 calc(100% - 1.8em), transparent); }
+.hk-space-root .sp-chat-bubble .sp-turn.is-expanded .sp-turn-bubble.is-long .sp-turn-text { -webkit-mask-image: none; mask-image: none; }
 .hk-space-root .sp-chat-bubble .sp-turn.is-pending .sp-turn-bubble { color: rgba(250, 247, 242, 0.84); }
 .hk-space-root .sp-chat-bubble .sp-turn.is-blocked .sp-turn-bubble { color: rgba(250, 247, 242, 0.78); }
 .hk-space-root .sp-chat-bubble .sp-chat-retry {
-  display: inline-block; margin-top: 8px; padding: 0; border: 0; background: none; cursor: pointer;
+  display: inline-block; margin-top: 8px; padding: 0; border: 0; background: none; 
   font: inherit; font-size: 12.5px; font-weight: 600; letter-spacing: 0.04em; color: #f4c430;
 }
 .hk-space-root .sp-chat-bubble .sp-chat-retry:hover { color: #ffe8a3; }
 /* 正文的字号行高和气泡一致：这样行高算得准 */
 .hk-space-root .sp-chat-bubble .chat-md,
-.hk-space-root .sp-chat-bubble .chat-md :where(p, li, strong, em, h1, h2, h3, h4) { color: inherit; font-size: 14px; line-height: 1.6; }
+.hk-space-root .sp-chat-bubble .chat-md :where(p, li, strong, em, h1, h2, h3, h4) { color: inherit; font-size: 16px; line-height: 1.8; }
 .hk-space-root .sp-chat-bubble .chat-md > :first-child { margin-top: 0; }
 .hk-space-root .sp-chat-bubble .chat-md > :last-child { margin-bottom: 0; }
-.hk-space-root .sp-chat-bubble .chat-md p { margin: 0; }
+.hk-space-root .sp-chat-bubble .chat-md p { margin: 0 0 14px; }
 .sp-turn-waited { margin-left: 10px; font-size: 12px; opacity: 0.7; }
-/* 「展开 / 收起」落在末行行尾：左边垫一小段从透明到气泡底色的过渡 */
+/* 「展开 / 收起」落在末行行尾 */
 .sp-chat-bubble-more {
-  position: absolute; right: 14px; bottom: 10px;
-  height: 1.6em; line-height: 1.6;
-  border: 0; cursor: pointer; padding: 0 0 0 3.2em;
-  background: linear-gradient(90deg, rgba(28, 25, 23, 0) 0, rgb(34, 30, 28) 2.6em);
-  font: inherit; font-size: 12.5px; letter-spacing: 0.04em;
-  color: #f4c430;
+  position: absolute; right: 2px; bottom: 0;
+  height: 1.8em; line-height: 1.8;
+  border: 0; padding: 0;
+  background: none;
+  font: inherit; font-size: 12.5px; font-weight: 600; letter-spacing: 0.04em;
+  color: #ffe8a3; text-shadow: inherit;
 }
 .hk-space-root .sp-chat-bubble .sp-turn.is-nijika.is-expanded .sp-chat-bubble-more {
   position: static; display: block; margin: 6px 0 0 auto; padding: 0;
   background: none; height: auto;
 }
-.sp-chat-bubble-x {
-  position: absolute; top: -6px; right: -6px;
-  display: grid; place-items: center;
-  width: 20px; height: 20px; border-radius: 50%;
-  border: 0; cursor: pointer; padding: 0;
-  background: rgba(28, 25, 23, 0.88);
-  color: rgba(255, 255, 255, 0.65);
-  opacity: 0;
-  transition: opacity var(--dur-1) var(--ease-out);
-}
-.sp-chat-bubble:hover .sp-chat-bubble-x, .sp-chat-bubble-x:focus-visible { opacity: 1; }
-.sp-chat-bubble-x svg { width: 11px; height: 11px; }
-.sp-chat-bubble-more:focus-visible, .sp-chat-bubble-x:focus-visible { outline: 2px solid #ffe8a3; outline-offset: 2px; }
-/* 说话栏或气泡开着时，真被它压到的那几块台面内容整块退掉（哪几块由 omni-converse.js 的 syncShell 标上），收起就回来 */
-.hk-space-root:is(.is-chat-summoned, .is-bubble-open) .sp-stage-main .is-under-bubble {
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity var(--dur-2) var(--ease-out);
-}
-@media (max-width: 760px) {
-  .hk-space-root .sp-chat-bubble { left: 28px; width: calc(100vw - 56px); }
-}
-@media (prefers-reduced-motion: reduce) { .sp-chat-bubble-x, .hk-space-root:is(.is-chat-summoned, .is-bubble-open) .sp-stage-main .is-under-bubble { transition: none; } }
-
-/* ---- 2026-11-22：气泡是这段对话的小窗（需求说明：「气泡和这个对话界面还是有点割裂」，看过方案后「就这样吧 开始做」）----
-   同一句话在气泡和整页对话里是同一套字：你的话 15px/1.7 半粗淡金，她的话 16px/1.8 暖白，段距 14px
-   （数值照 agent-ui/ask.css 的 .ask-said / .ask-answer / .ask-md，改那边要一起改这里；tests/space_bubble_window.mjs 会比）。
-   「去…看看」是一行淡金的字，等她时前面一颗跳动的小点，她给的选项是一排胶囊，都和整页对话同一个样子。
-   没有卡片：字直接浮在画上，后面只垫一层看不出边界的暗纱（和整页对话、她先开口的那一句同一种做法）。
-   用户 2026-11-22 在「深色卡片」和这一版里选了这一版（原话「第一版好」，指着 ?try=bubble-veil 那一条说「就是这个版本」）。
-   暗纱的浓淡和范围这些数值是 agent 定的。 */
-.hk-space-root .sp-chat-bubble { width: min(596px, calc(100vw - 104px)); }
-.hk-space-root .sp-omni-bar { width: min(620px, 100%); }
-.hk-space-root .sp-chat-bubble .sp-turn-bubble { color: #fff8ee; font-size: 16px; line-height: 1.8; }
-.hk-space-root .sp-chat-bubble .sp-turn.is-user .sp-turn-bubble { color: #ffe8a3; font-size: 15px; line-height: 1.7; font-weight: 500; }
-.hk-space-root .sp-chat-bubble .chat-md,
-.hk-space-root .sp-chat-bubble .chat-md :where(p, li, strong, em, h1, h2, h3, h4) { font-size: 16px; line-height: 1.8; }
-.hk-space-root .sp-chat-bubble .chat-md p { margin: 0 0 14px; }
-.hk-space-root .sp-chat-bubble .chat-md > :last-child { margin-bottom: 0; }
-/* 只有最后一条回复默认收成八行（「展开」就挂在它上面）；前面的不截 */
-.hk-space-root .sp-chat-bubble .sp-turn.is-nijika .sp-turn-text { max-height: none; overflow: visible; }
-.hk-space-root .sp-chat-bubble .sp-turn.is-nijika.is-last:not(.is-expanded) .sp-turn-text { max-height: calc(1.8em * 8); overflow: hidden; }
-.hk-space-root .sp-chat-bubble .sp-turn-bubble.is-long .sp-turn-text { -webkit-mask-image: linear-gradient(#000 calc(100% - 1.8em), transparent); mask-image: linear-gradient(#000 calc(100% - 1.8em), transparent); }
-.hk-space-root .sp-chat-bubble .sp-turn.is-expanded .sp-turn-bubble.is-long .sp-turn-text { -webkit-mask-image: none; mask-image: none; }
-.hk-space-root .sp-chat-bubble .sp-chat-bubble-more { right: 2px; bottom: 0; height: 1.8em; line-height: 1.8; padding-left: 0; background: none; font-weight: 600; color: #ffe8a3; text-shadow: inherit; }
+.hk-space-root .sp-chat-bubble-x { display: none; }   /* 没有卡片可挂：收起用 Esc 或点别处 */
+.sp-chat-bubble-more:focus-visible { outline: 2px solid #ffe8a3; outline-offset: 2px; }
 /* 等她：一颗跳动的小点、一行淡字（和整页对话的等待行同一个样子） */
 .hk-space-root .sp-chat-bubble .sp-turn.is-thinking .sp-turn-bubble { font-size: 14px; color: rgba(250, 247, 242, 0.64); }
 .sp-turn-dot {
@@ -573,6 +194,7 @@
 }
 @keyframes spTurnPulse { 50% { opacity: 0.3; transform: scale(0.82); } }
 /* 「打开作品」「去…看看」：一行淡金的字 */
+.sp-turn-record { margin-top: 4px; font-size: 13px; color: #fff8ee; }
 .sp-turn-links { display: flex; flex-wrap: wrap; gap: 2px 18px; margin-top: 6px; }
 .sp-turn-link { padding: 0; border: 0; background: none; text-shadow: inherit; cursor: pointer; font: inherit; font-size: 13px; font-weight: 600; letter-spacing: 0.04em; line-height: 1.8; color: #ffe8a3; }
 .sp-turn-link:hover { color: #fffdf8; }
@@ -580,7 +202,7 @@
    没有底、没有边，和「打开作品」那一行是同一种字；触屏没有悬停，最后一句下面一直淡淡地在 */
 .sp-turn-marks { display: flex; gap: 2px 14px; margin-top: 4px; min-height: 22px; opacity: 0; transition: opacity var(--dur-1, 160ms); }
 .sp-turn:hover .sp-turn-marks, .sp-turn-marks:focus-within, .sp-turn-marks.is-chosen { opacity: 1; }
-.sp-turn-mark { padding: 0; border: 0; background: none; text-shadow: inherit; cursor: pointer; font: inherit; font-size: 12.5px; line-height: 22px; color: rgba(255, 248, 235, 0.64); }
+.sp-turn-mark { padding: 0; border: 0; background: none; text-shadow: inherit; font: inherit; font-size: 12.5px; line-height: 22px; color: rgba(255, 248, 235, 0.64); }
 .sp-turn-mark:hover { color: #fffdf8; }
 .sp-turn-mark.is-on { color: rgba(255, 250, 240, 0.78); }
 .sp-turn-mark.is-on.is-got { color: var(--sp-accent, oklch(0.77 0.135 70)); }
@@ -588,14 +210,14 @@
 @media (hover: none) {
   .sp-turn.is-last .sp-turn-marks { opacity: 0.85; }
   .sp-turn-mark { line-height: 30px; }
+  .sp-talk-thread-row.is-active .sp-talk-thread-actions { opacity: 0.85; }
 }
-@media (prefers-reduced-motion: reduce) { .sp-turn-marks { transition: none; } }
 /* 她给的选项：一句问话、一排胶囊；点过以后是一行淡字 */
 .sp-turn-widget { display: flex; flex-direction: column; gap: 8px; margin: 10px 0 2px; }
 .sp-turn-widget-prompt { margin: 0; font-size: 14.5px; font-weight: 560; line-height: 1.55; color: #fffdf8; }
 .sp-turn-opts { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
 .sp-turn-opt {
-  min-height: 32px; padding: 5px 14px; border: 0; border-radius: 999px; cursor: pointer; text-align: left;
+  min-height: 32px; padding: 5px 14px; border: 0; border-radius: 999px; text-align: left;
   background: rgba(24, 20, 18, 0.88); color: #fffdf8; font: inherit; font-size: 13.5px; font-weight: 500; line-height: 1.4; text-shadow: none;
   box-shadow: inset 0 1px 0 rgba(255, 250, 240, 0.10), inset 0 0 0 1px rgba(255, 248, 235, 0.14);
   transition: background-color var(--dur-1) var(--ease-out), box-shadow var(--dur-1) var(--ease-out),
@@ -615,7 +237,7 @@
 .sp-turn-opt.is-danger { color: oklch(0.84 0.11 30); }
 .sp-turn-opt:disabled { opacity: 0.45; cursor: default; }
 .sp-turn-custom-btn {
-  min-height: 30px; padding: 4px 12px; border: 0; border-radius: 999px; cursor: pointer;
+  min-height: 30px; padding: 4px 12px; border: 0; border-radius: 999px; 
   background: rgba(255, 255, 255, 0.07); color: rgba(255, 248, 235, 0.72);
   font: inherit; font-size: 13px; text-shadow: none;
   transition: background-color var(--dur-1) var(--ease-out), color var(--dur-1) var(--ease-out), scale var(--dur-spring-snappy) var(--spring-snappy);
@@ -663,12 +285,12 @@
 .sp-turn-sug:hover { background: rgba(34, 29, 25, 0.94); box-shadow: inset 0 0 0 1px rgba(255, 232, 163, 0.36); transform: translateY(-1px); }
 .sp-turn-sug-main {
   min-height: 29px; padding: 3px 9px 3px 12px; border: 0; border-radius: 999px 0 0 999px;
-  background: transparent; color: rgba(255, 250, 240, 0.88); font: inherit; font-size: 13px; font-weight: 500; cursor: pointer;
+  background: transparent; color: rgba(255, 250, 240, 0.88); font: inherit; font-size: 13px; font-weight: 500; 
 }
 .sp-turn-sug-main:hover { color: #fffdf8; }
 .sp-turn-sug-edit {
   display: inline-grid; place-items: center; width: 24px; height: 24px; margin-right: 3px; padding: 0;
-  border: 0; border-radius: 50%; background: transparent; color: rgba(255, 248, 235, 0.54); cursor: pointer;
+  border: 0; border-radius: 50%; background: transparent; color: rgba(255, 248, 235, 0.54); 
 }
 .sp-turn-sug-edit:hover { background: rgba(255, 255, 255, 0.14); color: #ffe8a3; }
 .sp-turn-sug-edit .sp-turn-ico, .sp-turn-sug-edit svg { width: 12px; height: 12px; }
@@ -690,7 +312,7 @@ dialog.sp-chat-modal .sp-cm-muted { margin: 0; font-size: 13px; color: rgba(255,
 dialog.sp-chat-modal .sp-cm-err { margin: 0; padding: 8px 12px; border-radius: 10px; background: rgba(224, 92, 82, 0.16); color: #ffb4ad; font-size: 13px; }
 dialog.sp-chat-modal .sp-cm-ext { display: inline-flex; align-items: center; gap: 5px; align-self: flex-start; padding: 5px 11px; border-radius: 999px; background: rgba(255, 232, 163, 0.12); color: #ffe8a3; font-size: 13px; text-decoration: none; }
 dialog.sp-chat-modal .sp-cm-seg { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 4px; border-radius: 12px; background: rgba(255, 255, 255, 0.06); }
-dialog.sp-chat-modal .sp-cm-seg-btn { height: 32px; border: 0; border-radius: 9px; background: transparent; color: rgba(255, 248, 235, 0.62); font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; }
+dialog.sp-chat-modal .sp-cm-seg-btn { height: 32px; border: 0; border-radius: 9px; background: transparent; color: rgba(255, 248, 235, 0.62); font: inherit; font-size: 13px; font-weight: 500; }
 dialog.sp-chat-modal .sp-cm-seg-btn.is-on { background: rgba(255, 255, 255, 0.14); color: #fffdf8; font-weight: 600; }
 dialog.sp-chat-modal .sp-cm-vault-quick { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 13px; border-radius: 13px; background: rgba(255, 232, 163, 0.10); box-shadow: inset 0 0 0 1px rgba(255, 232, 163, 0.28); }
 dialog.sp-chat-modal .sp-cm-vault-copy { display: flex; flex-direction: column; gap: 2px; }
@@ -700,14 +322,14 @@ dialog.sp-chat-modal .sp-cm-grid-2 { display: grid; grid-template-columns: repea
 dialog.sp-chat-modal .sp-cm-field { display: flex; flex-direction: column; gap: 5px; }
 dialog.sp-chat-modal .sp-cm-field-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 dialog.sp-chat-modal .sp-cm-field-lbl { font-size: 13px; font-weight: 500; color: rgba(255, 250, 240, 0.8); }
-dialog.sp-chat-modal .sp-cm-mini-btn { padding: 2px 8px; border: 0; border-radius: 6px; background: rgba(255, 255, 255, 0.08); color: rgba(255, 248, 235, 0.68); font: inherit; font-size: 12px; cursor: pointer; }
+dialog.sp-chat-modal .sp-cm-mini-btn { padding: 2px 8px; border: 0; border-radius: 6px; background: rgba(255, 255, 255, 0.08); color: rgba(255, 248, 235, 0.68); font: inherit; font-size: 12px; }
 dialog.sp-chat-modal .sp-cm-input, dialog.sp-chat-modal .sp-cm-textarea { width: 100%; box-sizing: border-box; padding: 9px 11px; border: 1px solid rgba(255, 248, 235, 0.14); border-radius: 11px; outline: 0; background: rgba(14, 12, 10, 0.56); color: #fffdf8; font: inherit; font-size: 14px; }
 dialog.sp-chat-modal .sp-cm-input:focus, dialog.sp-chat-modal .sp-cm-textarea:focus { border-color: rgba(255, 232, 163, 0.52); box-shadow: 0 0 0 3px rgba(255, 232, 163, 0.11); }
 dialog.sp-chat-modal .sp-cm-input.is-mono, dialog.sp-chat-modal .sp-cm-textarea.is-mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 13px; }
 dialog.sp-chat-modal .sp-cm-textarea.is-masked { -webkit-text-security: disc; }
 dialog.sp-chat-modal .sp-cm-secret-row { display: flex; align-items: center; gap: 6px; }
-dialog.sp-chat-modal .sp-cm-eye { display: grid; place-items: center; width: 34px; height: 34px; border: 0; border-radius: 9px; background: rgba(255, 255, 255, 0.08); color: rgba(255, 248, 235, 0.78); cursor: pointer; flex: none; }
-dialog.sp-chat-modal .sp-cm-check { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: 12px; background: rgba(255, 255, 255, 0.045); border: 1px solid rgba(255, 248, 235, 0.08); cursor: pointer; }
+dialog.sp-chat-modal .sp-cm-eye { display: grid; place-items: center; width: 34px; height: 34px; border: 0; border-radius: 9px; background: rgba(255, 255, 255, 0.08); color: rgba(255, 248, 235, 0.78); flex: none; }
+dialog.sp-chat-modal .sp-cm-check { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: 12px; background: rgba(255, 255, 255, 0.045); border: 1px solid rgba(255, 248, 235, 0.08); }
 dialog.sp-chat-modal .sp-cm-check input { width: 16px; height: 16px; margin-top: 2px; accent-color: var(--sp-accent, oklch(0.77 0.135 70)); flex: none; }
 dialog.sp-chat-modal .sp-cm-check span { display: flex; flex-direction: column; gap: 2px; }
 dialog.sp-chat-modal .sp-cm-check strong { font-size: 13px; color: #fffdf8; }
@@ -720,7 +342,7 @@ dialog.sp-chat-modal .sp-cm-qtitle { margin: 0; font-size: 14px; font-weight: 60
 dialog.sp-chat-modal .sp-cm-qtag { margin-left: auto; padding: 1px 7px; border-radius: 999px; background: rgba(255, 255, 255, 0.08); color: rgba(255, 248, 235, 0.62); font-size: 11px; }
 dialog.sp-chat-modal .sp-cm-qhelp { margin: -2px 0 0 28px; font-size: 12px; color: rgba(255, 248, 235, 0.6); }
 dialog.sp-chat-modal .sp-cm-grid { display: flex; flex-direction: column; gap: 7px; }
-dialog.sp-chat-modal .sp-cm-tile { display: flex; align-items: flex-start; gap: 10px; width: 100%; padding: 10px 12px; border: 1px solid rgba(255, 248, 235, 0.11); border-radius: 12px; background: rgba(255, 255, 255, 0.04); color: #fffdf8; font: inherit; text-align: left; cursor: pointer; transition: background-color var(--dur-1) var(--ease-out), border-color var(--dur-1) var(--ease-out), scale var(--dur-spring-snappy) var(--spring-snappy); }
+dialog.sp-chat-modal .sp-cm-tile { display: flex; align-items: flex-start; gap: 10px; width: 100%; padding: 10px 12px; border: 1px solid rgba(255, 248, 235, 0.11); border-radius: 12px; background: rgba(255, 255, 255, 0.04); color: #fffdf8; font: inherit; text-align: left; transition: background-color var(--dur-1) var(--ease-out), border-color var(--dur-1) var(--ease-out), scale var(--dur-spring-snappy) var(--spring-snappy); }
 dialog.sp-chat-modal .sp-cm-tile:hover { background: rgba(255, 255, 255, 0.09); border-color: rgba(255, 248, 235, 0.22); }
 dialog.sp-chat-modal .sp-cm-tile:active { scale: 0.985; }
 dialog.sp-chat-modal .sp-cm-tile.is-selected { background: rgba(255, 232, 163, 0.12); border-color: rgba(255, 232, 163, 0.56); }
@@ -735,26 +357,27 @@ dialog.sp-chat-modal .sp-cm-block { display: flex; flex-direction: column; gap: 
 dialog.sp-chat-modal .sp-cm-k { font-size: 12px; font-weight: 600; color: #ffe8a3; }
 dialog.sp-chat-modal .sp-cm-block p { margin: 0; font-size: 14px; line-height: 1.55; color: rgba(255, 250, 240, 0.86); white-space: pre-wrap; }
 dialog.sp-chat-modal .sp-cm-ev { padding: 9px 12px; border-radius: 12px; background: rgba(255, 255, 255, 0.035); border: 1px solid rgba(255, 248, 235, 0.08); }
-dialog.sp-chat-modal .sp-cm-ev summary { cursor: pointer; font-size: 13px; color: rgba(255, 250, 240, 0.84); }
+dialog.sp-chat-modal .sp-cm-ev summary { font-size: 13px; color: rgba(255, 250, 240, 0.84); }
 dialog.sp-chat-modal .sp-cm-ev ul { margin: 8px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: rgba(255, 248, 235, 0.64); }
 dialog.sp-chat-modal .sp-cm-ev li { display: flex; flex-direction: column; gap: 2px; }
 dialog.sp-chat-modal .sp-cm-ev li strong { color: #fffdf8; }
 dialog.sp-chat-modal .sp-cm-reply-row { display: flex; gap: 8px; align-items: center; }
 dialog.sp-chat-modal .sp-cm-invite { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 12px; background: rgba(255, 232, 163, 0.10); border: 1px solid rgba(255, 232, 163, 0.34); }
 dialog.sp-chat-modal .sp-cm-invite code { flex: 1 1 auto; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 16px; color: #ffe8a3; }
-dialog.sp-chat-modal .sp-cm-pill { height: 32px; padding: 0 14px; border: 0; border-radius: 999px; background: rgba(255, 255, 255, 0.10); color: rgba(255, 250, 240, 0.86); font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; transition: background-color var(--dur-1) var(--ease-out), scale var(--dur-spring-snappy) var(--spring-snappy); }
+dialog.sp-chat-modal .sp-cm-pill { height: 32px; padding: 0 14px; border: 0; border-radius: 999px; background: rgba(255, 255, 255, 0.10); color: rgba(255, 250, 240, 0.86); font: inherit; font-size: 13px; font-weight: 500; transition: background-color var(--dur-1) var(--ease-out), scale var(--dur-spring-snappy) var(--spring-snappy); }
 dialog.sp-chat-modal .sp-cm-pill:hover:not(:disabled) { background: rgba(255, 255, 255, 0.18); color: #fffdf8; }
 dialog.sp-chat-modal .sp-cm-pill:active:not(:disabled) { scale: 0.95; }
 dialog.sp-chat-modal .sp-cm-pill:disabled { opacity: 0.42; cursor: default; }
 dialog.sp-chat-modal .sp-cm-pill.is-ghost { background: transparent; color: rgba(255, 248, 235, 0.6); padding: 0 10px; }
 dialog.sp-chat-modal .sp-cm-pill.is-primary { background: var(--sp-accent, oklch(0.77 0.135 70)); color: var(--sp-accent-ink, #2a1c0c); font-weight: 600; }
 dialog.sp-chat-modal .sp-cm-pill.is-danger { background: rgba(224, 92, 82, 0.2); color: #ffb4ad; }
-@media (prefers-reduced-motion: reduce) { .sp-turn-sug { animation: none; } }
-.sp-turn-settled { margin: 6px 0 0; font-size: 13.5px; line-height: 1.8; color: rgba(255, 248, 235, 0.58); }
+.sp-turn-settled { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin: 6px 0 0; font-size: 13.5px; line-height: 1.8; color: rgba(255, 248, 235, 0.58); }
 .sp-turn-settled.is-dismissed { color: rgba(255, 248, 235, 0.46); }
+.sp-turn-settled.is-unknown { color: #ffe8a3; }
+.sp-turn-settled .sp-turn-link { margin: 0; font-size: 13px; }
 .sp-turn-link:focus-visible, .sp-turn-opt:focus-visible, .sp-chat-thread-earlier:focus-visible { outline: 2px solid #ffe8a3; outline-offset: 2px; }
 /* 「前面 N 句」：和「接着「…」」同一行的淡字，点了（或在这一叠上往上滚）就能看这段对话前面说的 */
-.hk-space-root .sp-chat-bubble .sp-chat-thread-earlier { flex: none; padding: 0; border: 0; background: none; cursor: pointer; font: inherit; color: inherit; text-shadow: inherit; }
+.hk-space-root .sp-chat-bubble .sp-chat-thread-earlier { flex: none; padding: 0; border: 0; background: none; font: inherit; color: inherit; text-shadow: inherit; }
 .hk-space-root .sp-chat-bubble .sp-chat-thread-earlier::before { content: '↑ '; }
 .hk-space-root .sp-chat-bubble .sp-chat-thread-earlier:hover { color: #fffdf8; }
 .hk-space-root .sp-chat-bubble .sp-chat-thread-earlier[hidden] { display: none; }
@@ -764,119 +387,47 @@ dialog.sp-chat-modal .sp-cm-pill.is-danger { background: rgba(224, 92, 82, 0.2);
   -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 26px); mask-image: linear-gradient(to bottom, transparent 0, #000 26px);
 }
 .hk-space-root .sp-chat-bubble .sp-chat-stream.is-window::-webkit-scrollbar { display: none; }
-/* 呼出后的那行提示挨着输入栏、靠左（以前横在整屏正中，离输入栏很远）；有「接着「…」」时点它就把刚才那一来一回摆出来 */
+/* 呼出后的那行提示挨着输入栏、靠左；有「接着「…」」时点它就把刚才那一来一回摆出来 */
 .hk-space-root .sp-omni-dock .sp-omni-idle-hint { margin: 0 0 6px 56px; padding: 0; max-width: min(500px, calc(100vw - 112px)); text-align: left; }
-.hk-space-root .sp-omni-dock .sp-omni-idle-hint.is-openable { pointer-events: auto; cursor: pointer; }
+.hk-space-root .sp-omni-dock .sp-omni-idle-hint.is-openable { pointer-events: auto; }
 .hk-space-root .sp-omni-dock .sp-omni-idle-hint.is-openable:hover { color: var(--sp-ink-1); }
-@media (max-width: 760px) {
-  .hk-space-root .sp-chat-bubble { width: calc(100vw - 56px); }
-  .hk-space-root .sp-omni-bar { width: 100%; }
-  .hk-space-root .sp-omni-dock .sp-omni-idle-hint { margin-left: 30px; }
-}
-@media (prefers-reduced-motion: reduce) { .sp-turn-dot { animation: none; } }
-/* 「接着「…」」那一行在亮的壁纸上也要读得清：字亮一档、投影厚一档 */
-.hk-space-root .sp-chat-bubble .sp-chat-thread {
-  padding: 0 2px; font-size: 12.5px; font-weight: 500; color: rgba(255, 250, 240, 0.94);
-  text-shadow: 0 0 1px rgba(0, 0, 0, 0.95), 0 1px 3px rgba(0, 0, 0, 0.8);
-}
-/* 字后面的那层暗纱：左浓右淡，四边都化开，看不出边界 */
+/* 字后面的那层局部柔和暗纱：closest-side 在伪元素四边内 100% 衰减到透明，无任何方框硬边；中心沉稳托住浮字，气泡外零遮暗 */
 .hk-space-root .sp-chat-bubble::before {
-  content: ''; position: absolute; inset: -200px -170px -120px -110px; z-index: -1; pointer-events: none;
-  background: linear-gradient(to right, rgba(14, 12, 10, 0.6), rgba(14, 12, 10, 0.44) 55%, rgba(14, 12, 10, 0) 100%);
-  /* 上沿也化开（先慢后快，拉长到 230px）：不然亮的壁纸上能看出一条横线 */
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0, rgba(0, 0, 0, 0.3) 110px, #000 230px);
-  mask-image: linear-gradient(to bottom, transparent 0, rgba(0, 0, 0, 0.3) 110px, #000 230px);
+  content: ''; position: absolute; inset: -76px -110px -56px -88px; z-index: -1; pointer-events: none;
+  background: radial-gradient(closest-side at 46% 55%, rgba(14, 12, 10, 0.90) 0%, rgba(14, 12, 10, 0.78) 54%, rgba(14, 12, 10, 0.36) 78%, rgba(14, 12, 10, 0) 100%);
 }
-/* 往上看前几轮时字多、压着的画面也多：暗纱浓一档 */
+/* 往上看前几轮时字多：暗纱中心略沉一档，四边仍自然消散 */
 .hk-space-root .sp-chat-bubble:has(.sp-chat-stream.is-window)::before {
-  background: linear-gradient(to right, rgba(14, 12, 10, 0.72), rgba(14, 12, 10, 0.6) 60%, rgba(14, 12, 10, 0) 100%);
+  background: radial-gradient(closest-side at 48% 54%, rgba(14, 12, 10, 0.93) 0%, rgba(14, 12, 10, 0.82) 60%, rgba(14, 12, 10, 0.40) 82%, rgba(14, 12, 10, 0) 100%);
 }
-/* 手机上字排满整个屏宽：暗纱也铺满，不往右淡出 */
-@media (max-width: 760px) {
-  .hk-space-root .sp-chat-bubble::before,
-  .hk-space-root .sp-chat-bubble:has(.sp-chat-stream.is-window)::before { inset: -200px -28px -120px -28px; background: rgba(14, 12, 10, 0.58); }
-}
-/* 没有卡片把一句句隔开：靠间距分组——你的一句离上一轮远、离她的回答近（和整页对话一样） */
-.hk-space-root .sp-chat-bubble .sp-chat-stream { gap: 4px; }
-.hk-space-root .sp-chat-bubble .sp-turn.is-user { margin-top: 14px; }
-.hk-space-root .sp-chat-bubble .sp-turn.is-user:first-child { margin-top: 0; }
-.hk-space-root .sp-chat-bubble .sp-turn.is-nijika + .sp-turn.is-nijika { margin-top: 10px; }
-.hk-space-root .sp-chat-bubble-x { display: none; }   /* 没有卡片可挂：收起用 Esc 或点别处 */
 
 /* 点气泡栏的「整页」：对话这一栏从气泡所在的左下角长出来（220ms，不回弹，不挡操作）。
-   用户 2026-11-22：「可以加一个过渡动画」（年轮 ）。起点的位置和大小是 agent 定的。 */
+   用户 2026-11-22：「可以加一个过渡动画」（年轮 ref）。 */
 .hk-space-root .sp-ask.is-from-bubble .ask-main {
   transform-origin: 0 100%;
   animation: spAskFromBubble var(--dur-2) var(--ease-snappy) both;
 }
 @keyframes spAskFromBubble { from { opacity: 0; transform: translate(-22%, 6%) scale(0.74); } }
-@media (prefers-reduced-motion: reduce) { .hk-space-root .sp-ask.is-from-bubble .ask-main { animation: none; } }
-
-@media (max-width: 760px) {
-  .sp-talk {
-    width: 100%; max-width: none; padding: 0;
-    grid-template-columns: 1fr;
-    grid-template-rows: auto minmax(0, 1fr);
-    gap: 10px;
-  }
-  .sp-talk::before { background: none; }
-  .sp-talk::after { left: 0; right: 0; }
-  .sp-talk-threads {
-    overflow-x: auto;
-    overflow-y: hidden;
-    padding: 8px 4px 4px;
-  }
-  .sp-talk-threads-inner {
-    flex-direction: row;
-    flex-wrap: nowrap;
-    align-items: center;
-    gap: 6px;
-  }
-  .sp-talk-thread-search { display: none; } /* 窄屏先藏搜索，横滑列表为主 */
-  .sp-talk-thread-section { display: none; }
-  .sp-talk-thread-new,
-  .sp-talk-thread-row {
-    flex: 0 0 auto;
-    max-width: 42vw;
-  }
-  .sp-talk-thread-empty { display: none; }
-  .sp-talk-input { font-size: 16px; }   /* 小于 16px 时手机聚焦会放大，页面被撑出横向滚动 */
-}
-@media (prefers-reduced-motion: reduce) {
-  .sp-talk-composer, .sp-talk-attach, .sp-talk-send { transition: none; }
-}
 
 /* 输入内容在两个入口间连续；短聊仍然是贴在原地的气泡。 */
 .hk-space-root .sp-omni-input { resize: none; min-height: 24px; max-height: 140px; line-height: 1.5; padding: 0; white-space: pre-wrap; }
-.hk-space-root .sp-omni-bar { align-items: end; }
 .hk-space-root .sp-omni-bar .sp-talk-attach { flex: none; width: 30px; height: 30px; }
 .hk-space-root .sp-omni-dock > .sp-talk-tray:not(:empty) { margin: 0 12px 8px; padding: 8px 12px; border-radius: 12px; background: rgba(22,18,16,.8); max-width: 480px; }
 .sp-draft-thumb { width: 28px; height: 28px; object-fit: cover; border-radius: 4px; }
-@media (max-width: 760px) { .sp-omni-presence { display: none; } }
 
-/* 会话改名、改某一句另开分支（2026-11-14）：都只用字和细线，不画底卡 */
-.sp-talk-thread-row { display: flex; align-items: center; min-width: 0; gap: 2px; }
-.sp-talk-thread-row .sp-talk-thread-item { flex: 1 1 auto; min-width: 0; }
-.sp-talk-thread-input {
-  width: 100%; min-width: 0; box-sizing: border-box; padding: 7px 10px; border: 0; border-bottom: 1px solid rgba(255, 232, 163, 0.7);
-  border-radius: 0; background: transparent; color: var(--talk-gold, #ffe8a3); font: inherit; font-size: 13px; text-shadow: var(--talk-shadow);
-}
-.sp-talk-thread-input:focus-visible, .sp-talk-edit-x:focus-visible { outline: 2px solid var(--talk-gold, #f7d78b); outline-offset: 2px; }
-.sp-talk-edit-banner {
-  display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0 12px 6px;
-  font-size: 12.5px; color: rgba(255, 248, 235, 0.78); text-shadow: var(--talk-shadow);
-}
-.sp-talk-edit-banner[hidden] { display: none; }
-.sp-talk-edit-x { border: 0; background: transparent; color: var(--talk-gold, #ffe8a3); font: inherit; cursor: pointer; padding: 2px 4px; }
-@media (hover: none) {
-  .sp-talk-thread-row.is-active .sp-talk-thread-actions { opacity: 0.85; }
-}
 @media (max-width: 760px) {
-  .sp-talk-thread-row { flex: 0 0 auto; max-width: 54vw; }
-  .sp-talk-thread-row .sp-talk-thread-item { max-width: none; }
-  .sp-talk-thread-actions { display: none; } /* 窄屏横滑只切会话，改名/归档回桌面 */
+  .hk-space-root .sp-chat-bubble { left: 28px; width: calc(100vw - 56px); }
+  .hk-space-root .sp-chat-bubble::before,
+  .hk-space-root .sp-chat-bubble:has(.sp-chat-stream.is-window)::before {
+    inset: -56px -28px -72px -28px;
+    background: linear-gradient(to bottom, rgba(16, 14, 12, 0) 0%, rgba(16, 14, 12, 0.88) 14%, rgba(16, 14, 12, 0.95) 42%, rgba(16, 14, 12, 0.96) 100%);
+  }
+  .hk-space-root .sp-omni-bar { width: 100%; }
+  .hk-space-root .sp-omni-dock .sp-omni-idle-hint { margin-left: 30px; }
+  .sp-omni-presence { display: none; }
+  .sp-talk-input { font-size: 16px; }
+  .sp-turn-custom-btn, .sp-turn-opt, .sp-turn-mark, .sp-turn-settled .sp-turn-link { min-height: 36px; display: inline-flex; align-items: center; }
 }
-@media (prefers-reduced-motion: reduce) { .sp-talk-thread-actions { transition: none; } }
 
 /* 「刚改了什么」浮条：别处写了日程/账本，当前页底部一行，字带投影，不画实心底卡 */
 .sp-recent-change {
@@ -889,14 +440,14 @@ dialog.sp-chat-modal .sp-cm-pill.is-danger { background: rgba(224, 92, 82, 0.2);
 }
 .sp-recent-change[hidden] { display: none; }
 .sp-recent-btn, .sp-recent-x {
-  border: 0; background: transparent; font: inherit; cursor: pointer; padding: 2px 0; color: var(--talk-gold, #f7d78b); text-shadow: inherit;
+  border: 0; background: transparent; font: inherit; padding: 2px 0; color: var(--talk-gold, #f7d78b); text-shadow: inherit;
 }
 .sp-recent-btn:hover:not(:disabled), .sp-recent-x:hover { color: #fffdf8; }
 .sp-recent-btn:disabled { opacity: 0.5; cursor: default; }
 .sp-recent-x { color: rgba(255, 248, 235, 0.6); padding: 2px 4px; }
 .sp-recent-btn:focus-visible, .sp-recent-x:focus-visible { outline: 2px solid var(--talk-gold, #f7d78b); outline-offset: 3px; }
 
-/* 台面左下角她先开口的那一句（计划阶段 2.3；用户 11-16 在两版里选了「A 左下角」，）。
+/* 台面左下角她先开口的那一句（计划阶段 2.3；用户 11-16 在两版里选了「A 左下角」，ref）。
    停在气泡平时出现的位置：小头像、一句、「看看」「晚点」两颗胶囊。字浮在壁纸上，没有底和框，
    靠左下一团很淡的暗晕和字的投影看清（样板 4）。主按钮用琥珀实心，和听歌的播放键同一个强调色。 */
 .hk-space-root .sp-her-line {
@@ -937,22 +488,204 @@ dialog.sp-chat-modal .sp-cm-pill.is-danger { background: rgba(224, 92, 82, 0.2);
   color: #faf7f2;
   background: rgba(255, 255, 255, 0.12);
   text-shadow: none;
-  cursor: pointer;
   transition: background var(--dur-1) var(--ease-out), transform var(--dur-1) var(--ease-out);
 }
 .sp-her-line-btn:hover { background: rgba(255, 255, 255, 0.2); }
 .sp-her-line-btn:active { transform: scale(0.96); }
 .sp-her-line-btn.is-primary { background: #f3c25b; color: #2a1d05; font-weight: 600; }
 .sp-her-line-btn.is-primary:hover { background: #f7cf72; }
+.sp-her-line-btn[aria-disabled="true"] { opacity: .65; cursor: default; }
 .sp-her-line-btn:focus-visible { outline: 2px solid #ffe8a3; outline-offset: 2px; }
 @keyframes spHerLineIn { from { opacity: 0; transform: translateY(8px); } }
-@media (prefers-reduced-motion: reduce) { .hk-space-root .sp-her-line { animation: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .hk-space-root .sp-chat-bubble,
+  .hk-space-root .sp-chat-bubble .sp-turn.is-entering,
+  .hk-space-root .sp-ask.is-from-bubble .ask-main,
+  .hk-space-root .sp-her-line,
+  .sp-turn-sug,
+  .sp-turn-dot { animation: none; }
+  .sp-turn-marks,
+  .sp-talk-attach,
+  .sp-talk-send { transition: none; }
+}
 @media (max-width: 640px) { .hk-space-root .sp-her-line { bottom: calc(18px + env(safe-area-inset-bottom, 0px)); } }
 
 /* 听歌页：浮条抬到播放器上面，别压住歌名、喜欢、上一首（docs/ux-ledger.md U34）。高度跟说话栏在听歌页的那几档一样 */
-.hk-space-root[data-posture="music"][data-music-mode="clean"] .sp-recent-change { bottom: calc(190px + env(safe-area-inset-bottom, 0px)); }
+.hk-space-root[data-posture="music"] .sp-recent-change { bottom: calc(190px + env(safe-area-inset-bottom, 0px)); }
 @media (max-width: 720px) {
-  .hk-space-root[data-posture="music"][data-music-mode="library"] .sp-recent-change { bottom: calc(150px + env(safe-area-inset-bottom, 0px)); }
-  /* 手机上清爽模式的唱机舱收紧后约 172px 高：浮条和说话栏都放到它上面 */
-  .hk-space-root[data-posture="music"][data-music-mode="clean"] .sp-recent-change { bottom: calc(204px + env(safe-area-inset-bottom, 0px)); }
+  /* 与播放队列共用实测高度，另留底边距与 8px 间隔 */
+  .hk-space-root[data-posture="music"] .sp-recent-change { bottom: calc(var(--spm-pod-height, 194px) + 26px + env(safe-area-inset-bottom, 0px)); }
 }
+
+/* =========================================================================
+ * 现代浅色（暖纸气泡小窗与审批弹层）
+ * ========================================================================= */
+.hk-space-root[data-light-stage] { --talk-gold: #9A4406; }
+.hk-space-root[data-light-stage] .sp-talk-file { color: #4A453E; }
+.hk-space-root[data-light-stage] .sp-talk-file.is-bad { color: #C4271D; }
+.hk-space-root[data-light-stage] .sp-talk-file-x:hover { background: rgba(28, 27, 25, 0.08); }
+.hk-space-root[data-light-stage] .sp-talk-input { color: #1C1B19; }
+.hk-space-root[data-light-stage] .sp-talk-input::placeholder { color: #787067; }
+.hk-space-root[data-light-stage] .sp-talk-attach:hover,
+.hk-space-root[data-light-stage] .sp-talk-send:hover { background: rgba(28, 27, 25, 0.07); color: #1C1B19; }
+
+/* 气泡入口与底部附件托盘（浅色台面） */
+.hk-space-root[data-light-stage] .sp-omni-bar .sp-omni-presence { background: rgba(28, 27, 25, 0.06); }
+.hk-space-root[data-light-stage] .sp-omni-bar .sp-omni-input { caret-color: #B45309; }
+.hk-space-root[data-light-stage] .sp-omni-bar .sp-talk-secret:hover { color: #9A4406; background: rgba(180, 83, 9, 0.10); }
+.hk-space-root[data-light-stage] .sp-omni-dock > .sp-talk-tray:not(:empty) {
+  background: #FFFFFF;
+  border: 1px solid rgba(28, 27, 25, 0.10);
+  box-shadow: 0 8px 24px -12px rgba(28, 24, 18, 0.12);
+}
+.hk-space-root[data-light-stage] .sp-chat-bubble::before,
+.hk-space-root[data-light-stage] .sp-chat-bubble:has(.sp-chat-stream.is-window)::before {
+  background: radial-gradient(closest-side at 46% 55%, rgba(246, 244, 240, 0.97) 0%, rgba(246, 244, 240, 0.90) 56%, rgba(246, 244, 240, 0.44) 80%, rgba(246, 244, 240, 0) 100%);
+}
+@media (max-width: 760px) {
+  .hk-space-root[data-light-stage] .sp-chat-bubble::before,
+  .hk-space-root[data-light-stage] .sp-chat-bubble:has(.sp-chat-stream.is-window)::before {
+    background: linear-gradient(to bottom, rgba(246, 244, 240, 0) 0%, rgba(246, 244, 240, 0.82) 24%, rgba(246, 244, 240, 0.95) 58%, rgba(246, 244, 240, 0.97) 100%);
+  }
+}
+.hk-space-root[data-light-stage] .sp-chat-bubble .sp-chat-thread { color: #4A453E; text-shadow: none; }
+.hk-space-root[data-light-stage] .sp-chat-bubble .sp-chat-thread-fresh,
+.hk-space-root[data-light-stage] .sp-chat-bubble .sp-chat-retry,
+.hk-space-root[data-light-stage] .sp-chat-bubble-more,
+.hk-space-root[data-light-stage] .sp-turn-link { color: #9A4406; }
+.hk-space-root[data-light-stage] .sp-chat-bubble .sp-chat-thread-fresh:hover,
+.hk-space-root[data-light-stage] .sp-chat-bubble .sp-chat-thread-earlier:hover,
+.hk-space-root[data-light-stage] .sp-turn-link:hover { color: #1C1B19; }
+.hk-space-root[data-light-stage] .sp-chat-bubble .sp-turn-bubble { color: #1C1B19; text-shadow: none; }
+.hk-space-root[data-light-stage] .sp-chat-bubble .sp-turn.is-user .sp-turn-bubble {
+  color: #1C1B19;
+  padding: 7px 13px;
+  border-radius: 15px 15px 4px 15px;
+  background: rgba(28, 27, 25, 0.06);
+}
+.hk-space-root[data-light-stage] .sp-chat-bubble .sp-turn.is-pending .sp-turn-bubble,
+.hk-space-root[data-light-stage] .sp-chat-bubble .sp-turn.is-blocked .sp-turn-bubble,
+.hk-space-root[data-light-stage] .sp-chat-bubble .sp-turn.is-thinking .sp-turn-bubble { color: #57514A; }
+.hk-space-root[data-light-stage] .sp-turn-dot { background: #B45309; }
+.hk-space-root[data-light-stage] .sp-turn-mark { color: #6E675F; }
+.hk-space-root[data-light-stage] .sp-turn-mark:hover,
+.hk-space-root[data-light-stage] .sp-turn-mark.is-on { color: #1C1B19; }
+.hk-space-root[data-light-stage] .sp-turn-mark.is-on.is-got { color: #B45309; }
+.hk-space-root[data-light-stage] .sp-turn-widget-prompt { color: #1C1B19; }
+.hk-space-root[data-light-stage] .sp-turn-opt {
+  background: #FFFFFF;
+  color: #1C1B19;
+  box-shadow: inset 0 0 0 1px rgba(28, 27, 25, 0.12), 0 2px 6px rgba(28, 24, 18, 0.05);
+}
+.hk-space-root[data-light-stage] .sp-turn-opt:hover:not(:disabled) {
+  background: #FAF8F5;
+  box-shadow: inset 0 0 0 1px rgba(180, 83, 9, 0.45);
+}
+.hk-space-root[data-light-stage] .sp-turn-opt.is-primary { color: #9A4406; box-shadow: inset 0 0 0 1px rgba(180, 83, 9, 0.40); }
+.hk-space-root[data-light-stage] .sp-turn-opt.is-checked { background: rgba(180, 83, 9, 0.11); color: #9A4406; box-shadow: inset 0 0 0 1px rgba(180, 83, 9, 0.55); }
+.hk-space-root[data-light-stage] .sp-turn-opt.is-danger { color: #C4271D; }
+.hk-space-root[data-light-stage] .sp-turn-custom-btn { background: rgba(28, 27, 25, 0.055); color: #4A453E; }
+.hk-space-root[data-light-stage] .sp-turn-custom-btn:hover:not(:disabled) { background: rgba(28, 27, 25, 0.10); color: #1C1B19; }
+.hk-space-root[data-light-stage] .sp-turn-custom-row { background: #FFFFFF; box-shadow: inset 0 0 0 1px rgba(180, 83, 9, 0.45); }
+.hk-space-root[data-light-stage] .sp-turn-custom-in { color: #1C1B19; }
+.hk-space-root[data-light-stage] .sp-turn-card {
+  background: #FFFFFF;
+  box-shadow: inset 0 0 0 1px rgba(28, 27, 25, 0.10), 0 10px 26px -14px rgba(28, 24, 18, 0.12);
+}
+.hk-space-root[data-light-stage] .sp-turn-card.is-high-risk { box-shadow: inset 0 0 0 1px rgba(196, 39, 29, 0.35); }
+.hk-space-root[data-light-stage] .sp-turn-card-copy strong { color: #1C1B19; }
+.hk-space-root[data-light-stage] .sp-turn-card-copy strong .sp-turn-ico { color: #B45309; }
+.hk-space-root[data-light-stage] .sp-turn-card-copy small { color: #6E675F; }
+.hk-space-root[data-light-stage] .sp-turn-card-badge,
+.hk-space-root[data-light-stage] .sp-turn-secret-sent { background: rgba(180, 83, 9, 0.10); color: #9A4406; box-shadow: none; }
+.hk-space-root[data-light-stage] .sp-turn-secret-sent small { color: #6E675F; }
+.hk-space-root[data-light-stage] .sp-turn-sug {
+  background: #FFFFFF;
+  box-shadow: inset 0 0 0 1px rgba(28, 27, 25, 0.11);
+}
+.hk-space-root[data-light-stage] .sp-turn-sug:hover { background: #FAF8F5; box-shadow: inset 0 0 0 1px rgba(180, 83, 9, 0.40); }
+.hk-space-root[data-light-stage] .sp-turn-sug-main { color: #1C1B19; }
+.hk-space-root[data-light-stage] .sp-turn-sug-main:hover { color: #1C1B19; }
+.hk-space-root[data-light-stage] .sp-turn-sug-edit { color: #6E675F; }
+.hk-space-root[data-light-stage] .sp-turn-sug-edit:hover { background: rgba(28, 27, 25, 0.07); color: #9A4406; }
+.hk-space-root[data-light-stage] .sp-turn-settled,
+.hk-space-root[data-light-stage] .sp-turn-settled.is-dismissed { color: #6E675F; }
+
+/* 「刚改了什么」浮条与左下角主动开口 */
+.hk-space-root[data-light-stage] .sp-recent-change {
+  background: rgba(255, 255, 255, 0.94);
+  color: #1C1B19;
+  border: 1px solid rgba(28, 27, 25, 0.10);
+  box-shadow: 0 10px 28px -12px rgba(28, 24, 18, 0.14);
+  text-shadow: none;
+}
+.hk-space-root[data-light-stage] .sp-recent-btn { color: #9A4406; }
+.hk-space-root[data-light-stage] .sp-recent-x { color: #6E675F; }
+.hk-space-root[data-light-stage] .sp-recent-btn:hover:not(:disabled),
+.hk-space-root[data-light-stage] .sp-recent-x:hover { color: #1C1B19; }
+.hk-space-root[data-light-stage] .sp-her-line { color: #1C1B19; text-shadow: none; }
+.hk-space-root[data-light-stage] .sp-her-line::before {
+  background: radial-gradient(closest-side, rgba(246, 244, 240, 0.94), rgba(246, 244, 240, 0));
+}
+.hk-space-root[data-light-stage] .sp-her-line-who { color: #6E675F; }
+.hk-space-root[data-light-stage] .sp-her-line-btn { background: rgba(28, 27, 25, 0.07); color: #1C1B19; }
+.hk-space-root[data-light-stage] .sp-her-line-btn:hover { background: rgba(28, 27, 25, 0.12); }
+.hk-space-root[data-light-stage] .sp-her-line-btn.is-primary { background: #B45309; color: #FFFFFF; }
+.hk-space-root[data-light-stage] .sp-her-line-btn.is-primary:hover { background: #9A4406; }
+
+/* 全局审批/密钥/多题模态框（dialog.sp-chat-modal） */
+.hk-space-root[data-appearance="light"] dialog.sp-dialog.sp-chat-modal,
+html[data-space-appearance="light"] dialog.sp-dialog.sp-chat-modal {
+  color-scheme: light;
+  background: #FAF8F5;
+  border-color: rgba(28, 27, 25, 0.10);
+  box-shadow: 0 24px 60px -20px rgba(28, 24, 18, 0.18);
+  text-shadow: none;
+}
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-body,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-check strong,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-qtitle,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-ev li strong { color: #1C1B19; }
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-desc,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-field-lbl,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-block p,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-ev summary { color: #4A453E; }
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-muted,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-vault-copy span,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-check small,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-qtag,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-qhelp,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-sub,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-ev ul { color: #6E675F; }
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-err,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-pill.is-danger { background: rgba(196, 39, 29, 0.10); color: #C4271D; }
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-ext,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-qnum,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-rec { background: rgba(180, 83, 9, 0.11); color: #9A4406; }
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-vault-quick,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-invite { background: rgba(180, 83, 9, 0.08); border-color: rgba(180, 83, 9, 0.28); box-shadow: none; }
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-vault-copy strong,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-k,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-invite code { color: #9A4406; }
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-seg { background: rgba(28, 27, 25, 0.06); }
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-seg-btn { color: #4A453E; }
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-seg-btn.is-on { background: #FFFFFF; color: #1C1B19; box-shadow: 0 1px 2px rgba(28, 24, 18, 0.08); }
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-mini-btn,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-eye,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-qtag { background: rgba(28, 27, 25, 0.06); color: #4A453E; }
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-input,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-textarea { background: #FFFFFF; border-color: rgba(28, 27, 25, 0.14); color: #1C1B19; }
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-input:focus,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-textarea:focus { border-color: rgba(180, 83, 9, 0.55); box-shadow: 0 0 0 3px rgba(180, 83, 9, 0.12); }
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-check,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-block,
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-ev { background: #FFFFFF; border-color: rgba(28, 27, 25, 0.09); }
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-tile { background: #FFFFFF; border-color: rgba(28, 27, 25, 0.10); color: #1C1B19; }
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-tile:hover { background: #F6F4F0; border-color: rgba(28, 27, 25, 0.20); }
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-tile.is-selected { background: rgba(180, 83, 9, 0.09); border-color: rgba(180, 83, 9, 0.50); }
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-ind { border-color: rgba(28, 27, 25, 0.30); }
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-tile.is-selected .sp-cm-ind { border-color: #B45309; background: #B45309; color: #FFFFFF; }
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-pill { background: rgba(28, 27, 25, 0.07); color: #1C1B19; }
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-pill:hover:not(:disabled) { background: rgba(28, 27, 25, 0.12); color: #1C1B19; }
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-pill.is-ghost { background: transparent; color: #6E675F; }
+html[data-space-appearance="light"] dialog.sp-chat-modal .sp-cm-pill.is-primary { background: #B45309; color: #FFFFFF; }

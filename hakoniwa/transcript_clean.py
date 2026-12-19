@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 from datetime import datetime, timezone
 from typing import Any
@@ -69,8 +70,17 @@ _PLAN_KIND_TO_SCENE: dict[str, str] = {
 # 整理稿与 V3 正式对话精洗
 DIALOGUE_VERSION = 3       # 3：整场精读规划 + 混说拆轮 + 话题分节正式对话实录
 PLAN_MAX_TOKENS = 12288
-DIALOGUE_MAX_TOKENS = 12288
-DIALOGUE_BATCH_CHARS = 14000
+DIALOGUE_MAX_TOKENS = 16384
+DIALOGUE_BATCH_CHARS = 5000   # 控制单批输出 JSON 远低于 DIALOGUE_MAX_TOKENS，且长场次可走 CONCURRENCY=3 并发
+DIALOGUE_BATCH_TURNS = 160    # 防止短句密集录音（如 600+ 行）虽未满字数仍把单批 JSON 撑爆截断
+SHORT_CLEAN_MAX_CHARS = 3200  # R1a：短且低歧义录音单次合并规划+精洗上限（超出则走完整二段深度处理）
+SHORT_CLEAN_MAX_TURNS = 80
+SHORT_CLEAN_MAX_SPEAKERS = 4
+SHORT_CLEAN_MAX_MIXED_RATIO = 0.35
+SHORT_CLEAN_MAX_TOKENS = 16384
+_GENERIC_SPEAKER_LABELS = frozenset({"", "说话人", "原声记录", "多人混着说", "未知"})
+_UNSEPARATED_SPK_RE = re.compile(r"^(?:说话人\s*\d*|原声记录|多人混着说|未知)?$")
+_NUM_EXPR_RE = re.compile(r"(?:\d+(?:\.\d+)?|[一二两三四五六七八九十百千万亿]{2,})")
 TIDY_VERSION = 2           # 保持 2 避免后台自动重洗全部历史场次；新场次与手动重洗均产出 V3 dialogue
 TIDY_SOURCE = "llm_tidy"
 RATE_LIMITED_NOTE = "模型网关在限流，过一阵再整理"
@@ -379,7 +389,7 @@ def apply_tidy(clean: dict[str, Any], turns: list[dict[str, Any]], got: dict[int
 
 
 def tidy_ready(clean: dict[str, Any] | None) -> bool:
-    """这份清洗结果带没带整理稿（哪一版都算）：有就给页面和助手看。旧版的要不要重做看 tidy_complete。"""
+    """这份清洗结果带没带整理稿（哪一版都算）：有就给页面和虹夏看。旧版的要不要重做看 tidy_complete。"""
     meta = (clean or {}).get("tidy")
     return isinstance(meta, dict) and meta.get("source") == TIDY_SOURCE and int(meta.get("version") or 0) >= 1
 
@@ -617,7 +627,7 @@ _V3_PLAN_PROMPT = (
     "请先通读整场原始听写稿，为第二步生成「正式对话实录」做好全局规划，只输出一个合法 JSON 对象：\n"
     "1. `title`（≤24 字）：精炼具体的场次标题（写清核心谈话对象或议题）。\n"
     "2. `summary`（80–220 字）：写给录音主人自己看的全场概览（主人在稿子里叫「我」，不要写「用户」）。\n"
-    "3. `participants`（数组）：识别本场真正参与对话的人，每项含 `label`（简洁干净的人名或角色名，如「我」「联系人A」「对方」，"
+    "3. `participants`（数组）：识别本场真正参与对话的人，每项含 `label`（简洁干净的人名或角色名，如「我」「郭子豪」「唐延」「对方」，"
     "不要把「（推断）」「（身份待核）」写进 label）、`is_self`（bool）、`clues`（一句话说明其发言线/业务线特征）。纯独白只列「我」。\n"
     "4. `fixes`（数组，最多 40 条）：听写错词对照表，每项 `{\"heard\": \"原稿错词（≥2字，原样出现在稿中）\", \"should\": \"正确写法\", \"certain\": true/false}`。\n"
     "   大胆动用生活、商业、签证、税务、科技与日语/英语常识抓错字，不要因保守漏掉明显谐音错字：\n"
@@ -642,7 +652,7 @@ _V3_DIALOGUE_PROMPT = (
     "核心原则：\n"
     "1. 【彻底拆开混说与未分离问答】：当原始说话人是「多人混着说」或未区分的「说话人」，且一行内包含两人一问一答、插话、视角切换或不同业务线时，"
     "必须拆分成多条独立发言对象，按全局人物发言线标清每条说话人；已通过声纹/手动绑定认出真名或 `[本人]` 的尊重原归属。"
-    "`speaker` 只写干净人名或简洁角色名（如「我」「对方」「示例联系人」），绝不写「（推断）」「（身份待核）」后缀，用 `inferred: true/false` 表达是否推断。"
+    "`speaker` 只写干净人名或简洁角色名（如「我」「对方」「唐延」），绝不写「（推断）」「（身份待核）」后缀，用 `inferred: true/false` 表达是否推断。"
     "纯独白（`self_note`）不要凭空编第二个人，全归「我」。\n"
     "2. 【合并同人碎句、去口吃废话、100% 忠实原意】：合并同人被切碎的连续句子；去掉结巴重复、纯无意义语气词、孤立的 2–5 字断头残句（如「但是……」「他就在……」）、"
     "以及穿插在正事里无意义的吃菜/点菜插嘴；绝不删减真实事实、数字、报价、人名、立场、情绪和逻辑；绝不改写成干瘪书面总结、不脑补没说过的话；中/日/英混说各保留原语言不翻译。\n"
@@ -653,9 +663,66 @@ _V3_DIALOGUE_PROMPT = (
     '{"speaker": "我", "is_self": true, "inferred": false, "time": "17:25", "idxs": [98], "text": "干净口语实录"}]}]}'
 )
 
+_V3_SHORT_MERGED_PROMPT = (
+    "你是一位顶级的中文/中日双语随身录音速记、精校与对话还原专家。\n"
+    "本次是一段较短且结构清晰的随身录音原始听写稿（ASR 稿常缺标点、有口吃或同音错字）。"
+    "请在一次通读中同时完成「全局规划」与「正式对话实录精洗」，只输出一个合法 JSON 对象：\n"
+    "1. `title`（≤24 字）：精炼具体的场次标题（写清核心谈话对象或议题）。\n"
+    "2. `summary`（60–220 字）：写给录音主人自己看的全场概览（主人在稿子里叫「我」，不要写「用户」）。\n"
+    "3. `participants`（数组）：识别真正参与对话的人，每项含 `label`（简洁人名或角色名，不带「（推断）」后缀）、`is_self`（bool）、`clues`（发言线特征）。纯独白只列「我」。\n"
+    "4. `fixes`（数组，最多 40 条）：听写错词对照表 `{\"heard\": \"原稿错词（≥2字）\", \"should\": \"正确写法\", \"certain\": true/false}`。\n"
+    "5. `sections`（数组）：把整场所有行号划成连续段落，每项含 `from`、`to`、`kind`、`keep`、`title`。\n"
+    "   - `kind` 只能是：`topic`、`self_note`、`chitchat`、`self_chatter`、`voice_input`、`media`、`bystander`、`transit`、`ambient`；仅 `topic` 和 `self_note` 标 `keep: true`。\n"
+    "   - 夹在正事里的短报价、数字、约定、截止时间必须留在 `topic` 内绝不误杀；标有 `[声纹提示:疑似非人声]` 的行按语义裁决。\n"
+    "6. `dialogue_sections`（数组）：对所有 `keep: true` 的段落产出「正式对话实录」（若整场均无 `keep: true` 段落，输出 `[]`）：\n"
+    "   - 每项为 `{\"title\": \"话题标题\", \"from\": 起始行号, \"to\": 结束行号, \"entries\": [{\"speaker\": \"我\", \"is_self\": true, \"inferred\": false, \"time\": \"17:25\", \"idxs\": [0], \"text\": \"干净口语实录\"}]}`。\n"
+    "   - 必须 100% 保留所有承诺/约定、金额/报价、截止日期/时间点、人名与说话人归属（用 `inferred: true/false` 标注是否推断，已确认 `[本人]` 或绑定姓名尊重原归属）；\n"
+    "   - 合并同人碎句、拆开混说问答、去掉口吃与无意义语气词，绝不改写成干瘪总结、不脑补未说过的话、中/日/英混说保留原语言；\n"
+    "   - 高度确定的同音错字直接改对；合理推测但不 100% 确定写成 `推测词〔原听写：原词〕`；听不清写 `〔听不清〕`；每条发言必须带升序 `idxs` 精确回溯原始 `[行号]`。"
+)
 
-async def _stream_noop(_chunk: str) -> None:
-    return None
+
+def is_short_clean_eligible(
+    turns: list[dict[str, Any]],
+    *,
+    existing_plan: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """判定一场录音是否适合 R1a 单次合并清洗（短且低歧义）；复杂长场次、混说/未分离多说话人或已有规划断点一律走完整二段深度处理。"""
+    if isinstance(existing_plan, dict) and existing_plan.get("sections"):
+        return False, "existing_plan"
+    speech = [t for t in turns if not is_hard_nonspeech(t) and str(t.get("text") or "").strip()]
+    if not speech:
+        return False, "empty"
+    if len(speech) > SHORT_CLEAN_MAX_TURNS:
+        return False, "too_many_turns"
+    total_chars = sum(min(len(str(t.get("text") or "")), LINE_CLIP) for t in speech)
+    if total_chars > SHORT_CLEAN_MAX_CHARS:
+        return False, "too_long"
+    # 同时检查 speaker_label 与 raw_speaker：任何短场次出现混说或长于 4 行时混说比例超阈，均走二段深度拆轮
+    mixed = sum(
+        1 for t in speech
+        if "混" in str(t.get("speaker_label") or "") or "混" in str(t.get("raw_speaker") or "")
+    )
+    if mixed > 0 and (len(speech) <= 4 or (mixed / len(speech)) >= SHORT_CLEAN_MAX_MIXED_RATIO):
+        return False, "high_mixed_speaker_ratio"
+    # 未分离的匿名「说话人/说话人 1/2」占主体（>=3 行且半数以上为非本人未分离行）需要二段全局人物线规划
+    unseparated_non_self = sum(
+        1 for t in speech
+        if not t.get("is_self")
+        and _UNSEPARATED_SPK_RE.match(str(t.get("speaker_label") or t.get("raw_speaker") or "").strip()) is not None
+    )
+    if len(speech) >= 3 and unseparated_non_self >= 2 and (unseparated_non_self / len(speech)) >= 0.5:
+        return False, "unseparated_speakers"
+    speakers: set[str] = set()
+    for t in speech:
+        lbl = str(t.get("speaker_label") or "").strip()
+        raw = str(t.get("raw_speaker") or "").strip()
+        chosen = raw if (lbl in _GENERIC_SPEAKER_LABELS and raw) else (lbl or raw)
+        if chosen and chosen not in _GENERIC_SPEAKER_LABELS:
+            speakers.add(chosen)
+    if len(speakers) > SHORT_CLEAN_MAX_SPEAKERS:
+        return False, "too_many_speakers"
+    return True, "short_unambiguous"
 
 
 def _clean_speaker_label(name: str) -> str:
@@ -739,14 +806,13 @@ async def call_llm_session_plan(
         + script
     )
     model = cfg.review_model()
-    on_text = _stream_noop
     client = brain_llm.LLM(cfg, transport=llm_transport, timeout=300.0, purpose="review.clean")
     try:
         for attempt in range(2):
             try:
                 reply = await client.chat(
                     model, _V3_PLAN_PROMPT, [{"role": "user", "content": user_prompt}], [],
-                    max_tokens=PLAN_MAX_TOKENS, on_text=on_text,
+                    max_tokens=PLAN_MAX_TOKENS,
                 )
                 parsed = _extract_json_object(reply.text)
                 parsed["_model"] = str(model)
@@ -781,7 +847,7 @@ async def call_llm_dialogue_clean(
     sealer: Any = None,
     llm_transport: Any = None,
 ) -> tuple[dict[str, Any] | None, str]:
-    """V3 第 2 步：对保留的正事章节按 ≤2800 字切小批并发精洗，产出分话题、拆好说话人的正式对话实录。"""
+    """V3 第 2 步：对保留的正事章节按 ≤5000 字且 ≤160 行切小批并发精洗，产出分话题、拆好说话人的正式对话实录。"""
     if cfg is None:
         if conn is None or sealer is None:
             return None, "缺少模型配置"
@@ -803,30 +869,38 @@ async def call_llm_dialogue_clean(
         sec_idxs = [i for i in speech_idxs if sec["from"] <= i <= sec["to"]]
         if not sec_idxs:
             continue
-        sub_start, sub_chars = sec_idxs[0], 0
+        sub_start, sub_chars, sub_turns = sec_idxs[0], 0, 0
         prev_i = sec_idxs[0]
         for i in sec_idxs:
             c_len = min(len(str((by_idx.get(i) or {}).get("text") or "")), LINE_CLIP)
-            if i > sub_start and sub_chars + c_len > DIALOGUE_BATCH_CHARS - 200:
+            if i > sub_start and (
+                sub_chars + c_len > DIALOGUE_BATCH_CHARS - 200
+                or sub_turns >= DIALOGUE_BATCH_TURNS
+            ):
                 unit_secs.append({**sec, "from": sub_start, "to": prev_i})
-                sub_start, sub_chars = i, 0
+                sub_start, sub_chars, sub_turns = i, 0, 0
             sub_chars += c_len
+            sub_turns += 1
             prev_i = i
         unit_secs.append({**sec, "from": sub_start, "to": sec_idxs[-1]})
 
     batches: list[list[dict[str, Any]]] = []
     cur_b: list[dict[str, Any]] = []
     cur_chars = 0
+    cur_turns = 0
     for sec in unit_secs:
-        sec_chars = sum(
-            min(len(str((by_idx.get(i) or {}).get("text") or "")), LINE_CLIP)
-            for i in speech_idxs if sec["from"] <= i <= sec["to"]
-        )
-        if cur_b and cur_chars + sec_chars > DIALOGUE_BATCH_CHARS:
+        sec_idxs = [i for i in speech_idxs if sec["from"] <= i <= sec["to"]]
+        sec_chars = sum(min(len(str((by_idx.get(i) or {}).get("text") or "")), LINE_CLIP) for i in sec_idxs)
+        sec_turns = len(sec_idxs)
+        if cur_b and (
+            cur_chars + sec_chars > DIALOGUE_BATCH_CHARS
+            or cur_turns + sec_turns > DIALOGUE_BATCH_TURNS
+        ):
             batches.append(cur_b)
-            cur_b, cur_chars = [], 0
+            cur_b, cur_chars, cur_turns = [], 0, 0
         cur_b.append(sec)
         cur_chars += sec_chars
+        cur_turns += sec_turns
     if cur_b:
         batches.append(cur_b)
 
@@ -837,7 +911,6 @@ async def call_llm_dialogue_clean(
         if isinstance(f, dict) and f.get("heard") and f.get("should")
     )
     summary_txt = own_voice(str(plan.get("summary") or ""))[:400]
-    on_text = _stream_noop
     client = brain_llm.LLM(cfg, transport=llm_transport, timeout=300.0, purpose="review.clean")
     gate = asyncio.Semaphore(CONCURRENCY)
     limited: list[int] = []
@@ -869,8 +942,10 @@ async def call_llm_dialogue_clean(
                 try:
                     reply = await client.chat(
                         model, _V3_DIALOGUE_PROMPT, [{"role": "user", "content": user_msg}], [],
-                        max_tokens=DIALOGUE_MAX_TOKENS, on_text=on_text,
+                        max_tokens=DIALOGUE_MAX_TOKENS,
                     )
+                    if reply.truncated:
+                        raise ValueError(f"输出在 max_tokens={DIALOGUE_MAX_TOKENS} 处截断（{len(reply.text)} 字）")
                     parsed = _extract_json_object(reply.text)
                     got_secs = [x for x in (parsed.get("sections") or []) if isinstance(x, dict)]
                     if got_secs:
@@ -899,6 +974,169 @@ async def call_llm_dialogue_clean(
         if p:
             merged.extend(p)
     return {"sections": merged, "_model": str(model), "batches": len(batches), "failed_batches": failed}, ""
+
+
+async def call_llm_short_session_clean(
+    *,
+    turns: list[dict[str, Any]],
+    on_d: str,
+    place: str = "",
+    names: list[str] | None = None,
+    user_note: str = "",
+    owner_hint: str = "",
+    cross_context: str = "",
+    cfg: Any = None,
+    conn: Any = None,
+    sealer: Any = None,
+    llm_transport: Any = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str]:
+    """R1a 短且低歧义录音单次合并清洗：一次模型调用同时产出全局规划与正式对话实录。
+
+    返回 (plan, dialogue_raw, err)：
+    - 成功：plan 与 dialogue_raw 均非 None，err == ""；
+    - 仅规划完整但对话实录缺失/覆盖不足：返回 (plan, None, "dialogue_incomplete")，由上层复用 plan 仅补跑 Step 2（绝不浪费规划）；
+    - 限流/超预算：返回 (None, None, err) 立即终止；
+    - 解析失败或截断：返回 (None, None, "fallback") 交由上层平滑回退至二段深度处理。
+    """
+    if cfg is None:
+        if conn is None or sealer is None:
+            return None, None, "缺少模型配置"
+        cfg = await brain_llm.load_config(conn, sealer)
+    if not cfg.ready:
+        return None, None, "模型网关尚未启用"
+    speech = [t for t in turns if not is_hard_nonspeech(t) and str(t.get("text") or "").strip()]
+    if not speech:
+        empty_plan = {"title": "", "summary": "", "participants": [], "fixes": [], "sections": [], "_model": ""}
+        return empty_plan, {"sections": [], "_model": "", "batches": 0, "failed_batches": 0, "mode": "short_single_pass"}, ""
+
+    script = "\n".join(_script_line(t) for t in speech)
+    known = [n for n in dict.fromkeys(x.strip() for x in (names or []) if x and x.strip())][:BRIEF_MAX_NAMES]
+    lo_i, hi_i = int(speech[0]["idx"]), int(speech[-1]["idx"])
+    user_prompt = (
+        f"日期：{on_d} | 地点：{place or '未知'} | 行号范围：{lo_i} ~ {hi_i}（共 {len(speech)} 行）\n"
+        + (f"【录音主人背景线索】{owner_hint.strip()[:300]}\n" if owner_hint and owner_hint.strip() else "")
+        + (f"【用户补充背景】{user_note.strip()[:300]}\n" if user_note and user_note.strip() else "")
+        + (f"{cross_context.strip()}\n" if cross_context and cross_context.strip() else "")
+        + (f"【已知人名】{'、'.join(known)}\n" if known else "")
+        + "\n【整场原始听写稿】\n"
+        + script
+    )
+    model = cfg.review_model()
+    client = brain_llm.LLM(cfg, transport=llm_transport, timeout=300.0, purpose="review.clean")
+    try:
+        try:
+            reply = await client.chat(
+                model, _V3_SHORT_MERGED_PROMPT, [{"role": "user", "content": user_prompt}], [],
+                max_tokens=SHORT_CLEAN_MAX_TOKENS,
+            )
+            if reply.truncated:
+                log.warning("r1a short clean truncated at max_tokens=%s, falling back to staged v3", SHORT_CLEAN_MAX_TOKENS)
+                return None, None, "fallback"
+            parsed = _extract_json_object(reply.text)
+        except brain_llm.OverBudget as exc:
+            return None, None, f"额度不足：{str(exc)[:120]}"
+        except brain_llm.LLMError as exc:
+            log.warning("r1a short clean gateway error: %s", str(exc)[:180])
+            if rate_limited(exc):
+                return None, None, RATE_LIMITED_NOTE
+            return None, None, f"整场精读规划请求失败：{str(exc)[:120]}"
+        except Exception as exc:  # noqa: BLE001
+            log.warning("r1a short clean parse failed, falling back to staged v3: %s", str(exc)[:180])
+            if rate_limited(exc):
+                return None, None, RATE_LIMITED_NOTE
+            return None, None, "fallback"
+    finally:
+        await client.aclose()
+
+    sections = _normalize_plan_sections(parsed.get("sections"), turns)
+    if not sections:
+        return None, None, "fallback"
+    plan = {
+        "title": parsed.get("title") or "",
+        "summary": parsed.get("summary") or "",
+        "participants": parsed.get("participants") or [],
+        "fixes": parsed.get("fixes") or [],
+        "sections": parsed.get("sections") or [],
+        "_model": str(model),
+    }
+    kept_secs = [s for s in sections if s.get("keep")]
+    if not kept_secs:
+        return plan, {"sections": [], "_model": str(model), "batches": 0, "failed_batches": 0, "mode": "short_single_pass"}, ""
+
+    raw_dlg = parsed.get("dialogue_sections")
+    if not isinstance(raw_dlg, list) or not raw_dlg:
+        return plan, None, "dialogue_incomplete"
+
+    speech_by_idx = {int(t["idx"]): t for t in speech}
+    speech_idx_set = set(speech_by_idx)
+    kept_speech_idxs = {i for s in kept_secs for i in speech_idx_set if s["from"] <= i <= s["to"]}
+    subst_kept_turns = [
+        speech_by_idx[i] for i in sorted(kept_speech_idxs)
+        if len(_MEANINGFUL_RE.findall(str(speech_by_idx[i].get("text") or ""))) >= 6
+    ]
+    subst_idxs = {int(t["idx"]) for t in subst_kept_turns}
+    valid_secs: list[dict[str, Any]] = []
+    covered_idxs: set[int] = set()
+    valid_entries: list[dict[str, Any]] = []
+    for ds in raw_dlg:
+        if not isinstance(ds, dict):
+            continue
+        ents = [e for e in (ds.get("entries") or []) if isinstance(e, dict) and strip_lead(str(e.get("text") or ""))]
+        if not ents:
+            continue
+        for e in ents:
+            valid_entries.append(e)
+            for raw_i in (e.get("idxs") or []):
+                try:
+                    ii = int(raw_i)
+                except (TypeError, ValueError):
+                    continue
+                if ii in speech_idx_set:
+                    covered_idxs.add(ii)
+        valid_secs.append(ds)
+
+    if not valid_entries:
+        return plan, None, "dialogue_incomplete"
+
+    # 1) 实质正事行号覆盖度门禁：<=4 行要求 100% 覆盖，>4 行要求 >=85% 覆盖，杜绝静默丢句
+    if subst_idxs:
+        min_cov = len(subst_idxs) if len(subst_idxs) <= 4 else math.ceil(len(subst_idxs) * 0.85)
+        if len(covered_idxs & subst_idxs) < min_cov:
+            log.warning(
+                "r1a short clean incomplete coverage (%d/%d substantive kept turns), reusing plan for step 2",
+                len(covered_idxs & subst_idxs), len(subst_idxs),
+            )
+            return plan, None, "dialogue_incomplete"
+
+    # 2) 反过度浓缩/吞内容门禁：输出有效字数低于实质原话 45% 时拒收单次结果，改走二段精洗
+    dlg_all_text = "\n".join(strip_lead(str(e.get("text") or "")) for e in valid_entries)
+    subst_chars = sum(len(_MEANINGFUL_RE.findall(str(t.get("text") or ""))) for t in subst_kept_turns)
+    dlg_chars = len(_MEANINGFUL_RE.findall(dlg_all_text))
+    if subst_chars >= 40 and dlg_chars < int(subst_chars * 0.45):
+        log.warning("r1a short clean over-compressed (%d/%d chars), reusing plan for step 2", dlg_chars, subst_chars)
+        return plan, None, "dialogue_incomplete"
+
+    # 3) 数字/金额/日期保真门禁：实质原话含数字/金额表达时，输出不能清空或大幅丢失数字密度
+    in_nums = [m for t in subst_kept_turns for m in _NUM_EXPR_RE.findall(str(t.get("text") or ""))]
+    out_nums = _NUM_EXPR_RE.findall(dlg_all_text)
+    if in_nums and len(out_nums) < max(1, len(in_nums) // 2):
+        log.warning("r1a short clean lost numeric details (%d -> %d), reusing plan for step 2", len(in_nums), len(out_nums))
+        return plan, None, "dialogue_incomplete"
+
+    # 4) 说话人归属防坍塌门禁：实质保留行同时含已确认本人与已确认他人时，输出不得全部塌缩到同一侧
+    has_confirmed_self = any(bool(t.get("is_self")) for t in subst_kept_turns)
+    has_confirmed_other = any(
+        (not t.get("is_self")) and str(t.get("speaker_label") or "").strip() not in _GENERIC_SPEAKER_LABELS
+        for t in subst_kept_turns
+    )
+    if has_confirmed_self and has_confirmed_other:
+        out_has_self = any(bool(e.get("is_self")) or _clean_speaker_label(str(e.get("speaker") or "")) == "我" for e in valid_entries)
+        out_has_other = any(not (bool(e.get("is_self")) or _clean_speaker_label(str(e.get("speaker") or "")) == "我") for e in valid_entries)
+        if not (out_has_self and out_has_other):
+            log.warning("r1a short clean collapsed speaker attribution, reusing plan for step 2")
+            return plan, None, "dialogue_incomplete"
+
+    return plan, {"sections": valid_secs, "_model": str(model), "batches": 1, "failed_batches": 0, "mode": "short_single_pass"}, ""
 
 
 def dialogue_ready(clean: dict[str, Any] | None) -> bool:
@@ -1004,7 +1242,7 @@ def build_v3_clean(
             "sections": norm_sections,
             "dropped": dropped_sections,
         }
-        # 回填 turns[].tidy / filler，保证 recording_text（助手上下文与回忆检索）与旧接口无缝读取精洗后的干净文本
+        # 回填 turns[].tidy / filler，保证 recording_text（虹夏上下文与回忆检索）与旧接口无缝读取精洗后的干净文本
         per_idx_entries: dict[int, list[dict[str, Any]]] = {}
         absorbed_idxs: set[int] = set()
         for sec in norm_sections:
@@ -1041,6 +1279,7 @@ def build_v3_clean(
             "missed": 0,
             "batches": int(dialogue_raw.get("batches") or 0),
             "failed_batches": int(dialogue_raw.get("failed_batches") or 0),
+            "mode": str(dialogue_raw.get("mode") or "staged_v3"),
         }
     clean["v3_plan"] = {
         "title": str(plan.get("title") or "").strip()[:40],
@@ -1063,16 +1302,35 @@ async def clean_session_v3(
     owner_hint: str = "",
     cross_context: str = "",
     existing_plan: dict[str, Any] | None = None,
+    on_plan: Any = None,
+    allow_short_merge: bool = True,
     cfg: Any = None,
     conn: Any = None,
     sealer: Any = None,
     llm_transport: Any = None,
 ) -> tuple[dict[str, Any] | None, str]:
-    """V3 统一精洗入口：Step 1 整场精读规划（已有可复用）+ Step 2 并发混说拆轮精洗。
-    Step 2 失败且非限流时，仍返回 Step 1 的场景标签与摘要（tidy_ready=False），避免丢弃已产出的场景规划。"""
+    """V3 统一精洗入口：
+    - 短且低歧义场次（R1a）：默认单次合并产出规划与正式对话实录；若对话部分不完整则复用已产出规划仅补跑 Step 2，若失败则平滑回退二段深度处理；
+    - 长/复杂/高混说场次或已有规划断点：走完整 Step 1 整场精读规划（on_plan 落盘）+ Step 2 并发混说拆轮精洗。"""
+    plan: dict[str, Any] | None = None
     if isinstance(existing_plan, dict) and existing_plan.get("sections"):
         plan = existing_plan
-    else:
+    elif allow_short_merge and is_short_clean_eligible(turns, existing_plan=existing_plan)[0]:
+        s_plan, s_dlg, s_err = await call_llm_short_session_clean(
+            turns=turns, on_d=on_d, place=place, names=names,
+            user_note=user_note, owner_hint=owner_hint, cross_context=cross_context,
+            cfg=cfg, conn=conn, sealer=sealer, llm_transport=llm_transport,
+        )
+        if s_err == RATE_LIMITED_NOTE or s_err.startswith(("额度不足：", "整场精读规划请求失败：")) or s_err in ("缺少模型配置", "模型网关尚未启用"):
+            return None, s_err
+        if s_plan is not None and s_dlg is not None:
+            return build_v3_clean(turns, s_plan, s_dlg, user_note=user_note), ""
+        if s_plan is not None:
+            plan = s_plan
+            if on_plan is not None:
+                await on_plan(plan)
+
+    if plan is None:
         plan, err = await call_llm_session_plan(
             turns=turns, on_d=on_d, place=place, names=names,
             user_note=user_note, owner_hint=owner_hint, cross_context=cross_context,
@@ -1080,6 +1338,8 @@ async def clean_session_v3(
         )
         if plan is None:
             return None, err
+        if on_plan is not None:
+            await on_plan(plan)
     sections = _normalize_plan_sections(plan.get("sections"), turns)
     dialogue_raw, d_err = await call_llm_dialogue_clean(
         turns=turns, plan=plan, sections=sections,

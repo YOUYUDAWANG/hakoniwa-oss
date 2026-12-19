@@ -15,30 +15,91 @@ from __future__ import annotations
 import asyncio
 import html
 from html.parser import HTMLParser
+import ipaddress
 import json
 import os
 import re
+import socket
 import unicodedata
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlsplit
 
 import httpx
 
-from . import music_match
+from . import domain_registry, music_match, viewer
 from .config import get_settings
 
-# 维基和 MusicBrainz 要求 UA 里带联系方式：用这个实例自己的网址
-CONTACT = os.environ.get("HAKONIWA_LORE_CONTACT") or get_settings().origin
-UA = f"HakoniwaNijika/1.0 ({CONTACT}; personal music companion; httpx)"
+_FALLBACK_BLOCKED_HOSTS = frozenset({"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback", "metadata", "metadata.google.internal", "instance-data"})
+_FALLBACK_BLOCKED_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa", ".lan")
+_FALLBACK_TEST_SUFFIXES = (".example", ".example.com", ".example.org", ".example.net", ".test", ".invalid")
+_FALLBACK_GATE_RE = re.compile(r"cf-turnstile|challenges\.cloudflare\.com/turnstile|Attention Required!\s*\|\s*Cloudflare|<title>\s*Just a moment\.\.\.\s*</title>|\bg-recaptcha\b|\bh-captcha\b|verify\s+you\s+are\s+(?:a\s+)?human|请完成人机验证", re.I)
+
+
+def _fallback_validate_public_url(url: str, *, allow_offline_test_host: bool = False) -> tuple[str, list[str]]:
+    s = (url or "").strip()
+    parts = urlsplit(s)
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not s or len(s) > 2000 or scheme not in ("http", "https") or not host or parts.username or parts.password:
+        raise ValueError("URL 不符合公开外网安全边界")
+    if host in _FALLBACK_BLOCKED_HOSTS or any(host.endswith(suf) for suf in _FALLBACK_BLOCKED_SUFFIXES):
+        raise ValueError(f"禁止访问内网或本机主机名：{host}")
+    try:
+        ip_obj = ipaddress.ip_address(host.strip("[]"))
+        if not ip_obj.is_global:
+            raise ValueError(f"禁止访问非公网地址：{ip_obj}")
+        return s, [str(ip_obj)]
+    except ValueError as exc:
+        if "禁止访问" in str(exc):
+            raise
+    try:
+        infos = socket.getaddrinfo(host, parts.port or (443 if scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        if allow_offline_test_host and any(host.endswith(suf) for suf in _FALLBACK_TEST_SUFFIXES):
+            return s, []
+        raise ValueError(f"无法解析目标域名：{host}") from exc
+    ips = []
+    for info in infos:
+        ip_str = str(info[4][0])
+        if not ipaddress.ip_address(ip_str).is_global:
+            raise ValueError(f"域名解析到非公网地址：{ip_str}")
+        if ip_str not in ips:
+            ips.append(ip_str)
+    if not ips:
+        raise ValueError(f"域名未解析出有效公网地址：{host}")
+    return s, ips
+
+
+def _fallback_is_gated_response(status_code: int, body: str = "", headers: Any = None) -> bool:
+    if status_code in (401, 403, 429) or status_code >= 500:
+        return True
+    if headers and "challenge" in str({str(k).lower(): str(v) for k, v in headers.items()}.get("cf-mitigated", "")).lower():
+        return True
+    return bool(_FALLBACK_GATE_RE.search(body or ""))
+
+
+def _active_web_guard() -> tuple[Any, Any, type[Exception], int]:
+    guard = domain_registry.get_web_guard()
+    if guard is not None:
+        return guard.validate_public_url_fn, guard.is_gated_response_fn, guard.blocked_error_cls, guard.max_redirect_hops
+    return _fallback_validate_public_url, _fallback_is_gated_response, ValueError, 3
+
 TTL_FOUND = timedelta(days=30)
 TTL_EMPTY = timedelta(hours=6)
+TTL_WEB = timedelta(days=7)
 TIMEOUT = 8.0
 MAX_FACTS = 14
 SNIP = 210
 WIKI = (("ja", "日语维基百科"), ("zh", "中文维基百科"), ("en", "英语维基百科"))
 default_transport: httpx.AsyncBaseTransport | None = None   # 测试用：整个模块的联网都走这个
+
+
+def _user_agent() -> str:
+    # 只在发出资料请求时取联系方式，避免导入模块就固定整套进程配置。
+    contact = os.environ.get("HAKONIWA_LORE_CONTACT") or get_settings().origin
+    return f"HakoniwaNijika/1.0 ({contact}; personal music companion; httpx)"
 
 
 # ---------- 归一化：同名同歌手的不同版本算同一首 ----------
@@ -80,6 +141,9 @@ def norm(text: str) -> str:
 
 def song_key(title: str, artist: str) -> str:
     return f"{norm(strip_version(title))}|{norm(artist_core(artist))}"
+
+
+domain_registry.register_music_analytics_providers(song_key_fn=song_key)
 
 
 def _has(blob: str, needle: str) -> bool:
@@ -343,7 +407,7 @@ async def _vocadb(http: httpx.AsyncClient, title: str, artist: str, album: str) 
 async def fetch(title: str, artist: str = "", album: str = "", *, transport: httpx.AsyncBaseTransport | None = None) -> dict[str, Any]:
     """不碰库，直接去各来源查一遍。返回 {facts, sources, errors}；各来源互不影响。"""
     jobs: list[tuple[str, Any]] = []
-    async with httpx.AsyncClient(headers={"User-Agent": UA, "Accept": "application/json"}, timeout=httpx.Timeout(TIMEOUT), follow_redirects=True,
+    async with httpx.AsyncClient(headers={"User-Agent": _user_agent(), "Accept": "application/json"}, timeout=httpx.Timeout(TIMEOUT), follow_redirects=True,
                                  transport=transport or default_transport) as http:
         for lang, label in WIKI:
             jobs.append((label, _wikipedia(http, lang, label, title, artist, album)))
@@ -415,7 +479,7 @@ async def lookup(db: Any | None, title: str, artist: str = "", album: str = "", 
     got = await fetch(title, artist, album, transport=transport)
     out = {"key": song_key(title, artist), "title": title, "artist": artist, "facts": got["facts"], "sources": got["sources"], "errors": got["errors"],
            "title_only": got["title_only"], "cached": False, "found": bool(got["facts"]), "fetched_at": now.isoformat()}
-    if db is not None and (got["facts"] or not got["errors"]):    # 全都连不上时不缓存，免得把「没查到」当成结论
+    if db is not None and viewer.writes_allowed() and (got["facts"] or not got["errors"]):    # 全都连不上时不缓存，免得把「没查到」当成结论
         async with _use(db) as conn:
             await conn.execute(
                 """INSERT INTO music_lore_cache(song_key, title, artist, facts, sources, fetched_at) VALUES ($1,$2,$3,$4,$5,$6)
@@ -451,6 +515,18 @@ _BROWSER_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Safari/537.36"
 )
 _YTIMG_HOSTS = ("i.ytimg.com", "img.youtube.com", "ytimg.com")
+_NON_AUTHORITATIVE_REF_HOSTS = (
+    "safebooru.org",
+    "danbooru.donmai.us",
+    "gelbooru.com",
+    "yande.re",
+    "zerochan.net",
+    "moegirl.org.cn",
+    "moegirl.uk",
+    "vocadb.net",
+    "wikia.nocookie.net",
+    "fandom.com",
+)
 _BAD_REF_URL_TOKENS = (
     "gthumb",
     "no_image",
@@ -464,6 +540,11 @@ _BAD_REF_URL_TOKENS = (
     "header_logo",
     "/common/icon",
     "sprite",
+    "/img/artist/main",
+    "/icon_u/",
+    "/profile_images/",
+    "_thumb.",
+    "/thumb/",
 )
 
 
@@ -473,7 +554,7 @@ def _is_usable_ref_image_url(url: str) -> bool:
         return False
     parsed = urlparse(u)
     host = (parsed.hostname or "").lower()
-    if not host or any(host == h or host.endswith("." + h) for h in _YTIMG_HOSTS):
+    if not host or any(host == h or host.endswith("." + h) for h in (*_YTIMG_HOSTS, *_NON_AUTHORITATIVE_REF_HOSTS)):
         return False
     path_low = (parsed.path or "").lower()
     if path_low.endswith((".svg", ".ico")):
@@ -528,6 +609,66 @@ def _item_match_rank(qn: str, item: dict[str, Any]) -> int:
     return 2
 
 
+def _ext_cache_key(kind: str, query: str) -> str:
+    k = (kind or "").strip().lower()
+    if k == "page":
+        return f"page:{(query or '').strip()[:500]}"
+    return f"{k}:{norm(query)[:180]}"
+
+
+async def _ext_cache_get(
+    db: Any | None,
+    cache_key: str,
+    *,
+    ttl_found: timedelta = TTL_FOUND,
+    ttl_empty: timedelta = TTL_EMPTY,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    if db is None or not cache_key:
+        return None
+    try:
+        async with _use(db) as conn:
+            if not hasattr(conn, "fetchrow"):
+                return None
+            r = await conn.fetchrow(
+                "SELECT payload, fetched_at FROM music_lore_ext_cache WHERE cache_key = $1",
+                cache_key,
+            )
+    except Exception:  # noqa: BLE001 — 缓存不可用时不阻断联网查询
+        return None
+    if not r:
+        return None
+    payload = r["payload"] if not isinstance(r["payload"], str) else json.loads(r["payload"])
+    if not isinstance(payload, dict):
+        return None
+    has_data = bool(payload.get("items") or payload.get("images") or payload.get("results") or payload.get("text"))
+    age = (now or datetime.now(timezone.utc)) - r["fetched_at"]
+    if age >= (ttl_found if has_data else ttl_empty):
+        return None
+    return dict(payload, cached=True)
+
+
+async def _ext_cache_put(db: Any | None, cache_key: str, *, kind: str, query: str, payload: dict[str, Any]) -> None:
+    if db is None or not cache_key or not viewer.writes_allowed():
+        return
+    try:
+        async with _use(db) as conn:
+            if not hasattr(conn, "execute"):
+                return
+            await conn.execute(
+                """INSERT INTO music_lore_ext_cache(cache_key, kind, query, payload, fetched_at)
+                   VALUES ($1, $2, $3, $4, now())
+                   ON CONFLICT (cache_key) DO UPDATE SET
+                     kind = EXCLUDED.kind,
+                     query = EXCLUDED.query,
+                     payload = EXCLUDED.payload,
+                     fetched_at = now()""",
+                cache_key, kind[:40], query[:240], payload,
+            )
+    except Exception:  # noqa: BLE001 — 缓存写失败不影响主链路
+        return
+
+
 async def search_media_and_refs(
     query: str,
     *,
@@ -538,15 +679,28 @@ async def search_media_and_refs(
     db: Any | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
-    """查歌曲 / 作品 / 角色与虚拟歌手背景，顺带收集官方条目图与人物图 URL（免密公开 API）。"""
+    """查歌曲 / 作品 / 角色与虚拟歌手背景，顺带收集官方条目图与人物图 URL（免密公开 API，结果本地缓存 30 天）。"""
     q = (query or "").strip()[:160] or f"{title} {artist}".strip()[:160]
     if not q:
         return {"facts": [], "items": [], "images": []}
     k = (kind or "song").strip().lower()
+    ck = _ext_cache_key(k, q) if k != "song" else ""
+    if ck:
+        hit = await _ext_cache_get(db, ck)
+        if hit is not None:
+            if isinstance(hit.get("images"), list):
+                hit = dict(
+                    hit,
+                    images=[
+                        im for im in hit["images"]
+                        if isinstance(im, dict) and _is_usable_ref_image_url(str(im.get("url") or ""))
+                    ],
+                )
+            return hit
     facts_out: list[dict[str, Any]] = []
     items_out: list[dict[str, Any]] = []
 
-    async with httpx.AsyncClient(timeout=TIMEOUT, headers={"User-Agent": UA}, transport=transport, follow_redirects=True) as http:
+    async with httpx.AsyncClient(timeout=TIMEOUT, headers={"User-Agent": _user_agent()}, transport=transport, follow_redirects=True) as http:
         if k == "song" and title.strip():
             try:
                 res = await lookup(db, title.strip(), artist.strip(), album.strip(), transport=transport)
@@ -689,7 +843,10 @@ async def search_media_and_refs(
         label = f"{name}{f'（{name_cn}）' if name_cn else ''}"
         images.append({"url": u, "label": label[:120], "source": str(it.get("source") or "")[:60]})
 
-    return {"facts": facts_out[:MAX_FACTS], "items": items_out[:12], "images": images[:12]}
+    out = {"facts": facts_out[:MAX_FACTS], "items": items_out[:12], "images": images[:12]}
+    if ck:
+        await _ext_cache_put(db, ck, kind=k, query=q, payload=out)
+    return out
 
 
 class _PageImageParser(HTMLParser):
@@ -765,22 +922,31 @@ def _collect_page_images(raw_html: str, base_url: str, og_image: str) -> list[di
     return out
 
 
-async def read_public_page(url: str, *, transport: httpx.AsyncBaseTransport | None = None) -> dict[str, Any]:
-    """安全读取公开网页文本摘要、og:image 与页面内视觉图片列表（SSRF 防护 + 遇到 403/验证码静默跳过）。"""
-    from . import wish_radar
+async def read_public_page(
+    url: str,
+    *,
+    db: Any | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """安全读取公开网页文本摘要、og:image 与页面内视觉图片列表（SSRF 防护 + 本地缓存 30 天 + 遇到 403/验证码静默跳过）。"""
+    validate_url, is_gated, blocked_err, max_hops = _active_web_guard()
 
     current = str(url or "").strip()
     if not current.startswith(("http://", "https://")):
         return {"ok": False, "error": "只支持 http/https 网址"}
+    ck = _ext_cache_key("page", current)
+    hit = await _ext_cache_get(db, ck)
+    if hit is not None:
+        return hit
     allow_test = transport is not None
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(10.0, connect=6.0), follow_redirects=False, trust_env=False,
         headers={"User-Agent": _BROWSER_UA, "Accept-Language": "ja,zh-CN;q=0.9,en;q=0.8"}, transport=transport,
     ) as client:
-        for _ in range(wish_radar.MAX_REDIRECT_HOPS + 1):
+        for _ in range(max_hops + 1):
             try:
-                await asyncio.to_thread(wish_radar.validate_public_url, current, allow_offline_test_host=allow_test)
-            except wish_radar.SSRFBlockedError as exc:
+                await asyncio.to_thread(validate_url, current, allow_offline_test_host=allow_test)
+            except blocked_err as exc:
                 return {"ok": False, "error": f"地址不允许访问：{exc}"}
             try:
                 resp = await client.get(current)
@@ -793,7 +959,7 @@ async def read_public_page(url: str, *, transport: httpx.AsyncBaseTransport | No
                 current = urljoin(current, loc)
                 continue
             raw_text = resp.text[:500_000]
-            if resp.status_code >= 400 or wish_radar.is_gated_response(resp.status_code, raw_text, resp.headers):
+            if resp.status_code >= 400 or is_gated(resp.status_code, raw_text, resp.headers):
                 return {"ok": False, "error": f"页面受限或需要验证（HTTP {resp.status_code}）"}
             title_m = _TITLE_RE.search(raw_text)
             page_title = html.unescape(re.sub(r"\s+", " ", title_m.group(1))).strip() if title_m else ""
@@ -803,7 +969,7 @@ async def read_public_page(url: str, *, transport: httpx.AsyncBaseTransport | No
             cleaned = _HTML_STRIP_RE.sub(" ", raw_text)
             cleaned = _TAG_RE.sub(" ", cleaned)
             cleaned = re.sub(r"\s+", " ", html.unescape(cleaned)).strip()[:2500]
-            return {
+            out = {
                 "ok": True,
                 "url": current,
                 "title": page_title[:160],
@@ -811,6 +977,8 @@ async def read_public_page(url: str, *, transport: httpx.AsyncBaseTransport | No
                 "images": page_images,
                 "text": cleaned,
             }
+            await _ext_cache_put(db, ck, kind="page", query=current, payload=out)
+            return out
     return {"ok": False, "error": "重定向次数过多"}
 
 
@@ -927,15 +1095,20 @@ async def search_public_web(
     query: str,
     *,
     limit: int = 8,
+    db: Any | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
-    """公开网页自由搜索（Yahoo!検索为主源，Bing 备源；遇到反爬/挑战页面静默跳过）。"""
-    from . import wish_radar
+    """公开网页自由搜索（Yahoo!検索为主源，Bing 备源；命中结果本地缓存 7 天，避免高频重复搜触发 429）。"""
+    _validate_url, is_gated, _blocked_err, _max_hops = _active_web_guard()
 
     q = (query or "").strip()[:160]
     if not q:
         return {"ok": False, "query": "", "results": [], "error": "搜索词不能为空"}
     max_n = max(1, min(int(limit or 8), 15))
+    ck = _ext_cache_key("web", q)
+    hit = await _ext_cache_get(db, ck, ttl_found=TTL_WEB, ttl_empty=TTL_EMPTY)
+    if hit is not None and hit.get("ok"):
+        return dict(hit, results=list(hit.get("results") or [])[:max_n])
     headers = {"User-Agent": _BROWSER_UA, "Accept-Language": "ja,zh-CN;q=0.9,en;q=0.8"}
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(8.0, connect=5.0), follow_redirects=False, trust_env=False,
@@ -951,7 +1124,7 @@ async def search_public_web(
             except httpx.HTTPError:
                 continue
             body = resp.text[:700_000]
-            if resp.status_code != 200 or wish_radar.is_gated_response(resp.status_code, body, resp.headers):
+            if resp.status_code != 200 or is_gated(resp.status_code, body, resp.headers):
                 continue
             if name == "yahoo_jp":
                 items = _extract_yahoo_algos(body)
@@ -964,5 +1137,7 @@ async def search_public_web(
                     pass
                 items = parser.results
             if items:
-                return {"ok": True, "query": q, "source": name, "results": items[:max_n]}
+                out = {"ok": True, "query": q, "source": name, "results": items[:max_n]}
+                await _ext_cache_put(db, ck, kind="web", query=q, payload=out)
+                return out
     return {"ok": False, "query": q, "results": [], "error": "公开搜索引擎暂时没有返回可用结果"}

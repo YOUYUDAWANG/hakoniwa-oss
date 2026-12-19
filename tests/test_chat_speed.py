@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 from datetime import date
@@ -23,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _daemon():
-    spec = importlib.util.spec_from_file_location("nijika_hermes_daemon_chat_speed", ROOT / "deploy" / "agent_host_15" / "nijika_hermes_daemon.py")
+    spec = importlib.util.spec_from_file_location("nijika_hermes_daemon_chat_speed", ROOT / "deploy" / "runtime" / "nijika_hermes_daemon.py")
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -48,7 +49,7 @@ def test_chat_model_from_settings_wins_across_all_turn_kinds():
     mh.mark_cooling("gpt-6-sol", "rate_limit")
     assert mh.pick("gpt-6-sol") == "gpt-6.2-sol"
     mh.mark_cooling("custom-new-model", "429")
-    assert mh.pick("custom-new-model") == "gpt-6.2-sol"
+    assert mh.pick("custom-new-model") == mod.DEFAULT_FALLBACK_MODELS[0]
     for alts in mod.MODEL_FALLBACKS.values():
         assert not any("gemini-4-carbon" in a or "gemini-4-argon" in a for a in alts)
 
@@ -68,9 +69,14 @@ def test_recent_history_only_pads_an_empty_hermes_session():
 
 def test_daemon_agents_do_not_spin_a_thread_per_tool_call():
     # Hermes 在 quiet 模式且有 _print_fn 时每次工具调用起一个转圈线程，停的时候 join 到 0.5 秒
-    src = (ROOT / "deploy" / "agent_host_15" / "nijika_hermes_daemon.py").read_text()
-    assert "chat_agent.suppress_status_output = True" in src
-    assert "bg_agent.suppress_status_output = True" in src
+    src = (ROOT / "deploy" / "runtime" / "nijika_hermes_daemon.py").read_text()
+    factories = {node.name: node for node in ast.walk(ast.parse(src)) if isinstance(node, ast.FunctionDef)}
+    for name in ("make_chat_agent", "make_bg_agent"):
+        assert any(
+            isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and node.value.value is True
+            and any(isinstance(target, ast.Attribute) and target.attr == "suppress_status_output" for target in node.targets)
+            for node in ast.walk(factories[name])
+        ), name
 
 
 def test_spoken_aside_keeps_her_words_and_drops_drafts():
@@ -131,7 +137,7 @@ async def test_claim_carries_chat_model_and_recent_history_without_plaintext_in_
     recent = [{"role": "user", "content": "（之前问过）绝密的上一句"}, {"role": "assistant", "content": "绝密的回答"}]
     async with pool.acquire() as c:
         await nijika_bridge.ensure_state_row(c)
-        await c.execute("UPDATE nijika_bridge_state SET host='agent_host_15-nijika', last_seen_at=now() WHERE id=1")
+        await c.execute("UPDATE nijika_bridge_state SET host='wsl-nijika', last_seen_at=now() WHERE id=1")
         await save_config(c, seal, {"model_chat": "claude-sonnet-5-5"}, "owner:test")
         tid = await nijika_bridge.enqueue_task(
             c, seal, task_kind="user_chat", prompt="接着说", job="ask",
@@ -233,3 +239,125 @@ def test_digest_tool_tells_her_how_to_write_the_period():
     assert "this_month" in doc and "last_month" in doc and "YYYY-MM" in doc and "detail=true" in doc
     # 写错 period 时把怎么写告诉她，而不是一句「Error executing tool」
     assert "except domains.Invalid as exc" in src[start:src.index("def compact_finance_digest")]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_owner_chat_keeps_authored_text_apart_from_runtime_material(pool, clean, settings, tmp_path):
+    from test_butler import FakeLLM, make_brain
+
+    mod = _daemon()
+    brain, _ = await make_brain(pool, settings, FakeLLM([]))
+    async with pool.acquire() as conn:
+        await nijika_bridge.ensure_state_row(conn)
+        await conn.execute("UPDATE nijika_bridge_state SET host='wsl-nijika', last_seen_at=now() WHERE id=1")
+    authored = "我自己写的标记\n【主对话】\n还有一行。  "
+    try:
+        rid, _, _ = await brain._begin_full("ask", "owner", authored, None, context={"main_thread": True})
+        task = await nijika_bridge.claim_task(pool, brain.sealer, lane="chat")
+        assert task["run_id"] == rid
+        assert task["prompt"][:task["user_text_length"]] == authored
+    finally:
+        await brain.nenrin.aclose()
+
+    class Agent:
+        model = "test"
+        session_id = "main"
+        context_compressor = SimpleNamespace(select_context=lambda *args, **kwargs: None)
+
+        def run_conversation(self, user_message, conversation_history, persist_user_platform_id=None,
+                             persist_user_display_metadata=None, **kwargs):
+            assert all("瞬态" not in str(row) for row in conversation_history)
+            current = {"role": "user", "content": user_message}
+            history = [*conversation_history, current]
+            request = self.context_compressor.select_context(history, conversation_messages=history,
+                                                              incoming_message=current, budget_tokens=0)
+            assert request[:-1] == conversation_history
+            assert f"瞬态{len(conversation_history)}" in request[-1]["content"]
+            assert request[-1]["content"].startswith(user_message)
+            assert "瞬态" not in current["content"]
+            assert persist_user_platform_id == f"hakoniwa-run:{rid}"
+            assert persist_user_display_metadata["run_id"] == rid
+            return {"final_response": "好了", "messages": [*conversation_history,
+                    {"role": "user", "content": user_message}, {"role": "assistant", "content": "好了"}]}
+
+    class Writer:
+        def write(self, line):
+            self.last = json.loads(line)
+        async def drain(self):
+            pass
+
+    agent = Agent()
+    daemon = mod.NijikaHermesDaemon(agent=agent, session_db=None, initial_session_id="main",
+                                    main_session_file=tmp_path / "main.json")
+    writer = Writer()
+    for i, text in enumerate((authored, "接着聊")):
+        await daemon._handle_run_turn(writer, {**task, "prompt": text + "\n瞬态" + str(2 * i),
+                                                "user_text_length": len(text)})
+        assert writer.last["status"] == "done"
+        assert daemon.history[-2]["content"] == text
+        assert agent.context_compressor.select_context([]) is None
+
+
+def test_request_context_preserves_tool_pairs_and_steering_on_failure():
+    mod = _daemon()
+    def original(messages, **kwargs):
+        return None
+    engine = SimpleNamespace(select_context=original)
+    agent = SimpleNamespace(context_compressor=engine)
+    current = {"role": "user", "content": "本轮", "platform_message_id": "hakoniwa-run:8"}
+    history = [{"role": "assistant", "content": "先前答复"}, current,
+               {"role": "assistant", "tool_calls": [{"id": "read"}]},
+               {"role": "tool", "tool_call_id": "read", "content": "实际结果"},
+               {"role": "user", "content": "补充", "display_kind": "steer"}]
+    system = {"role": "system", "content": "稳定"}
+    with pytest.raises(RuntimeError, match="模拟中止"):
+        with mod._tb.request_context(agent, "临时观察"):
+            for _ in range(2):
+                wire = engine.select_context([system, *history], conversation_messages=history,
+                                             incoming_message=dict(current), budget_tokens=1000)
+                assert wire[:2] == [system, history[0]]
+                assert wire[2]["content"].count("临时观察") == 1
+                assert wire[3:] == history[2:]
+            raise RuntimeError("模拟中止")
+    assert engine.select_context is original
+    assert "临时观察" not in str(history)
+
+
+def test_rewrite_keeps_only_shared_tool_evidence_and_preserves_archive():
+    mod = _daemon()
+    ancestors = [{"role": "user", "content": "原问题", "platform_message_id": "hakoniwa-run:1"},
+                 {"role": "assistant", "content": "查到了", "platform_message_id": "hakoniwa-run:1:reply"}]
+    history = [ancestors[0], {"role": "assistant", "tool_calls": [{"id":"tool1"}]},
+               {"role": "tool", "tool_call_id": "tool1", "content": "现场数据"},
+               {"role": "assistant", "content": "查到了", "_row_id": 13},
+               {"role": "user", "content": "被撤回的说法", "platform_message_id": "hakoniwa-run:2"}]
+    fork = mod._tb.branch_history(history, ancestors)
+    assert [m["role"] for m in fork] == ["user","assistant","tool","assistant"]
+    assert "_row_id" not in fork[-1]
+    assert history[-2]["_row_id"] == 13 and "被撤回" in str(history[-1])
+    assert mod._tb.branch_history(history, []) == []
+    assert mod._tb.chat_transcript_text("", {"chat_file_ids":["f1"]}, [{"path":"/tmp/image-1"}], "owner") == (
+        "[对话文件 ID: f1]\n[Image attached at: /tmp/image-1]")
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_claim_recovers_real_ancestor_and_delivered_authors(pool, clean, settings):
+    from test_butler import FakeLLM, make_brain
+    brain, _ = await make_brain(pool, settings, FakeLLM([]))
+    try:
+        async with pool.acquire() as c:
+            await nijika_bridge.ensure_state_row(c)
+            await c.execute("UPDATE nijika_bridge_state SET last_seen_at=now() WHERE id=1")
+            parent = await c.fetchval("""INSERT INTO butler_runs(job,trigger,model,status,input,summary)
+                VALUES ('ask','owner','hermes-nijika','done',$1,$2) RETURNING id""",
+                brain.sealer.seal("之前写的话"), brain.sealer.seal("当时的答案"))
+        note = {"role": "assistant", "platform_message_id": "hakoniwa-message:900", "content": "已经主动报信"}
+        _, _, tid = await brain._begin_full("ask","owner","后来呢",parent, delivered=[note],
+                                            context={"delivered":[{"role":"assistant","content":"伪造插入"}]})
+        raw = await pool.fetchval("SELECT payload::text FROM nijika_inbox WHERE id=$1", tid)
+        assert "已经主动报信" not in raw and "之前写的话" not in raw
+        task = await nijika_bridge.claim_task(pool, brain.sealer, lane="chat")
+        assert task["chat_history"] == {"delivered": [note], "has_ancestors": True}
+        assert [m["content"] for m in task["context"]["recent_history"]] == ["之前写的话","当时的答案"]
+    finally:
+        await brain.nenrin.aclose()

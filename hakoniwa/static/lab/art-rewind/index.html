@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="referrer" content="same-origin">
+  <title>听图 · 箱庭</title>
+  <link rel="stylesheet" href="./rewind.css">
+</head>
+<body>
+  <header><a href="/#/space/music" aria-label="回音栖" data-ramble-return>音栖</a><span>曲绘小游乐</span></header>
+  <main>
+    <div class="entry">
+      <div><p class="eyebrow">从一张图，想起一首歌</p><h1>听图</h1></div>
+      <button id="library" class="quiet">用我的近期曲绘</button>
+    </div>
+    <p id="mode" class="mode">演示 · 画与歌名均为虚构</p>
+    <p class="status"><span id="status" role="status"></span> <a id="library-login" href="/" target="_blank" rel="noopener" hidden>登录箱庭</a></p>
+    <section class="round" aria-labelledby="prompt">
+      <div id="frame"><img id="art" alt="等待揭晓歌名的曲绘"><div id="image-note" hidden><span id="image-note-text" aria-live="polite">这幅图暂时读不到。</span> <button id="retry-image" class="quiet" type="button">重试这张</button></div></div>
+      <div class="play">
+        <p class="eyebrow" id="number"></p>
+        <h2 id="prompt" tabindex="-1">这张图是哪首歌？</h2>
+        <div id="options" aria-label="候选歌名"></div>
+        <div id="answer" hidden aria-live="polite">
+          <p id="verdict"></p><p id="meta" class="mode"></p>
+          <div class="answer-actions"><button id="another" class="quiet" type="button" hidden>同曲换图</button><a id="work" hidden>回画桌看原版</a></div>
+        </div>
+        <div class="controls"><button id="flip" class="quiet">直接翻面</button><button id="next" class="primary">换一张</button></div>
+      </div>
+    </section>
+  </main>
+  <script type="module" src="../ramble-return.js"></script>
+  <script type="module" src="./rewind.js"></script>
+</body>
+</html>

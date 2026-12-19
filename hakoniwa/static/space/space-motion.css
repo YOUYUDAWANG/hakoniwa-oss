@@ -98,7 +98,7 @@
   opacity: 0;
 }
 
-/* ---------- 按压：按下快缩，松手弹簧收回 ---------- */
+/* ---------- 按压：短促纯减速收口，高频按钮不加回弹弹簧 ---------- */
 .sp-btn,
 .sp-icon-btn,
 .sp-posture-tab,
@@ -123,7 +123,7 @@
     color var(--dur-1) var(--ease-out),
     border-color var(--dur-1) var(--ease-out),
     opacity var(--dur-1) var(--ease-out),
-    scale var(--dur-spring-snappy) var(--spring-snappy);
+    scale var(--dur-1) var(--ease-out);
 }
 
 .sp-btn:active,
@@ -150,7 +150,7 @@
 }
 
 .sp-play-fab {
-  transition: scale var(--dur-spring-bouncy) var(--spring-bouncy), background-color var(--dur-1) var(--ease-out), color var(--dur-1) var(--ease-out);
+  transition: scale var(--dur-1) var(--ease-out), background-color var(--dur-1) var(--ease-out), color var(--dur-1) var(--ease-out);
 }
 
 .sp-play-fab:active {

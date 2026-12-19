@@ -1,8 +1,8 @@
 /* 新空间「等你定」（decide-sheet.js，2026-11-15）。
-   设计说明：「老版的桌面里面的今天 那种卡片式的提案 请求确认之类的做的还挺好的 … 重写一下放进新版界面」。
+   设计约定：「老版的桌面里面的今天 那种卡片式的提案 请求确认之类的做的还挺好的 … 重写一下放进新版界面」。
    卡片的骨架照旧「今天」的定事卡（views/say-card.js，样式原在 static/ui/components.css 的 .say*）；这里只换成新空间的样子
    （数值是 agent 定的）：
-   - 浮层就是新空间统一的那一层（一整块薄暗纱 + 字影，没有毛玻璃、没有亮边，  ），只略深一点：字多，要读得清。
+   - 浮层就是新空间统一的那一层（一整块薄暗纱 + 字影，没有毛玻璃、没有亮边，ref ref ref），只略深一点：字多，要读得清。
    - 卡片没有底、没有框，卡与卡之间一条细线（user-taste：不套卡片，一行一件事一条细线）。
    - 层级靠字重和透明度：一句结论又白又粗，她做了什么淡一档，来源和缓急最淡；要赶时间的那几个字用低饱和的暖红。
    - 只有最上面那张卡的主动作是实心琥珀色（新空间唯一的强调色），其余是淡底胶囊；别的动作是一行小字链接。
@@ -28,11 +28,17 @@ dialog.sp-dialog.sp-decide-dialog {
 .hk-space-root .sp-decide-board {
   --label: #fffdf8;
   --label-2: rgba(255, 248, 235, 0.72);
+  --label-3: rgba(255, 248, 235, 0.60);
   --accent: #e8a45a;
   --accent-hover: #f0b36f;
   --on-accent: #1c1612;
+  --link-accent: #ffd3a0;
   --bg: transparent;
   --bg-grouped: rgba(255, 255, 255, 0.10);
+  --bg-grouped-hover: rgba(255, 255, 255, 0.18);
+  --surface-soft: rgba(255, 255, 255, 0.05);
+  --input-bg: rgba(255, 255, 255, 0.08);
+  --input-border: transparent;
   --bg-elevated: transparent;
   --separator: rgba(255, 248, 235, 0.10);
   --ribbon: oklch(0.80 0.10 38);      /* 「今天要定」这类字：低饱和暖红，不抢琥珀 */
@@ -72,13 +78,13 @@ dialog.sp-dialog.sp-decide-dialog {
 .hk-space-root .sp-decide-board .say-error[hidden] { display: none; }
 .hk-space-root .sp-decide-board .say-link:focus-visible,
 .hk-space-root .sp-decide-board .btn:focus-visible,
+.hk-space-root .sp-decide-board .ui-input:focus-visible,
 .hk-space-root .sp-decide-board summary:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; border-radius: 8px; }
 .hk-space-root .sp-decide-board details > summary {
   display: flex;
   align-items: center;
   gap: 4px;
   list-style: none;
-  cursor: pointer;
 }
 .hk-space-root .sp-decide-board details > summary::-webkit-details-marker { display: none; }
 .hk-space-root .sp-decide-board details > summary::after {
@@ -112,7 +118,6 @@ dialog.sp-dialog.sp-decide-dialog {
   font-family: inherit;
   line-height: 1.2;
   white-space: nowrap;
-  cursor: pointer;
   -webkit-tap-highlight-color: transparent;
   transition: background-color var(--dur-1) var(--ease-out), transform var(--dur-1) var(--ease-out), opacity var(--dur-1) var(--ease-out);
 }
@@ -144,7 +149,7 @@ dialog.sp-dialog.sp-decide-dialog {
   gap: 2px 12px;
   font-size: 13px;
   letter-spacing: 0.02em;
-  color: rgba(255, 248, 235, 0.60);
+  color: var(--label-3);
 }
 .hk-space-root .sp-decide-board .say-eyebrow b { color: var(--ribbon); font-weight: 650; }
 
@@ -166,14 +171,14 @@ dialog.sp-dialog.sp-decide-dialog {
 .hk-space-root .sp-decide-board .say-note {
   font-size: 13px;
   line-height: 1.6;
-  color: rgba(255, 248, 235, 0.62);
+  color: var(--label-3);
 }
 
 .hk-space-root .sp-decide-board details.ui-disclosure > summary {
   width: fit-content;
   min-block-size: 28px;
   font-size: 13px;
-  color: rgba(255, 248, 235, 0.66);
+  color: var(--label-3);
 }
 .hk-space-root .sp-decide-board details.ui-disclosure > summary:hover { color: var(--label); }
 
@@ -183,13 +188,13 @@ dialog.sp-dialog.sp-decide-dialog {
   margin-block-start: 8px;
   padding: 12px 14px;
   border-radius: 12px;
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--surface-soft);
   font-size: 14px;
   line-height: 1.65;
 }
-.hk-space-root .sp-decide-board .say-evidence dt { color: rgba(255, 248, 235, 0.60); }
+.hk-space-root .sp-decide-board .say-evidence dt { color: var(--label-3); }
 .hk-space-root .sp-decide-board .say-evidence .mail-body { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; color: var(--label); }
-.hk-space-root .sp-decide-board .say-evidence .mail-body a { color: #ffd3a0; }
+.hk-space-root .sp-decide-board .say-evidence .mail-body a { color: var(--link-accent); }
 
 .hk-space-root .sp-decide-board .say-opts { gap: 8px; margin-block-start: 4px; }
 .hk-space-root .sp-decide-board .btn {
@@ -202,25 +207,26 @@ dialog.sp-dialog.sp-decide-dialog {
 }
 .hk-space-root .sp-decide-board .btn:not(.quiet) { background: var(--accent); color: var(--on-accent); }
 .hk-space-root .sp-decide-board .btn:not(.quiet):hover:not(:disabled) { background: var(--accent-hover); color: var(--on-accent); }
-.hk-space-root .sp-decide-board .btn.quiet { background: rgba(255, 255, 255, 0.10); color: var(--label); }
-.hk-space-root .sp-decide-board .btn.quiet:hover:not(:disabled) { background: rgba(255, 255, 255, 0.18); color: var(--label); }
+.hk-space-root .sp-decide-board .btn.quiet { background: var(--bg-grouped); color: var(--label); }
+.hk-space-root .sp-decide-board .btn.quiet:hover:not(:disabled) { background: var(--bg-grouped-hover); color: var(--label); }
 .hk-space-root .sp-decide-board .btn .sp-ico,
 .hk-space-root .sp-decide-board .btn svg { width: 14px; height: 14px; margin-inline-end: -4px; }
-.hk-space-root .sp-decide-board .say-pick { font-size: 12px; color: rgba(255, 248, 235, 0.56); }
+.hk-space-root .sp-decide-board .say-pick { font-size: 12px; color: var(--label-3); }
 
 .hk-space-root .sp-decide-board .say-more { gap: 0 18px; }
 .hk-space-root .sp-decide-board .say-more:empty { display: none; }
-.hk-space-root .sp-decide-board .say-link { font-size: 13px; color: rgba(255, 248, 235, 0.58); }
+.hk-space-root .sp-decide-board .say-link { font-size: 13px; color: var(--label-3); }
 .hk-space-root .sp-decide-board .say-link:hover:not(:disabled) { color: var(--label); }
 
 .hk-space-root .sp-decide-board .ui-input {
   min-block-size: 36px;
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--input-bg);
+  border: 1px solid var(--input-border);
   color: var(--label);
   text-shadow: none;
 }
-.hk-space-root .sp-decide-board .ui-input::placeholder { color: rgba(255, 248, 235, 0.50); opacity: 1; }
+.hk-space-root .sp-decide-board .ui-input::placeholder { color: var(--label-3); opacity: 1; }
 
 .hk-space-root .sp-decide-board .say-error { font-size: 13px; color: var(--danger); }
 
@@ -232,13 +238,13 @@ dialog.sp-dialog.sp-decide-dialog {
 }
 .hk-space-root .sp-decide-board .say-done-text > span[aria-hidden] { color: var(--success); font-weight: 700; }
 .hk-space-root .sp-decide-board .say-done.is-bad .say-done-text { color: var(--danger); }
-.hk-space-root .sp-decide-board .say-done-text small { margin-block-start: 2px; color: rgba(255, 248, 235, 0.60); }
+.hk-space-root .sp-decide-board .say-done-text small { margin-block-start: 2px; color: var(--label-3); }
 
 /* 「还有 N 件不急的」 */
 .hk-space-root .sp-decide-board .say-rest > summary {
   padding: 16px 0 6px;
   font-size: 14px;
-  color: rgba(255, 248, 235, 0.72);
+  color: var(--label-2);
 }
 .hk-space-root .sp-decide-board .say-rest-list { gap: 0; margin-block-start: 0; }
 
@@ -262,7 +268,7 @@ dialog.sp-dialog.sp-decide-dialog {
   width: 4px;
   height: 4px;
   border-radius: 50%;
-  background: rgba(255, 248, 235, 0.55);
+  background: var(--label-3);
 }
 .hk-space-root .sp-decide-board .sp-decide-why { color: var(--ribbon); }
 
@@ -276,14 +282,15 @@ dialog.sp-dialog.sp-decide-dialog {
   .hk-space-root .sp-decide-board .say-title { font-size: 17px; }
   .hk-space-root .sp-decide-board .say-link { min-block-size: 44px; }
   .hk-space-root .sp-decide-board .btn { min-block-size: 40px; }
+  .hk-space-root .sp-decide-board .ui-input { min-block-size: 40px; }
 }
 
 /* 取不到最新数据时最上面的一行提示 */
 .hk-space-root .sp-decide-board .sp-decide-stale { padding-top: 14px; }
 
 /* ---------- 台面卡片里嵌的定事卡（2026-11-15） ----------
-   设计说明：「点击拍板是去是留竟然是对话 我觉得这种就完全没有智能」。台面主卡片（和精选小卡）关联了还在等你定的提案时，
-   选项就在卡上点；她做了什么、两种选法的后果收在「助手先做了的」里。这张卡本身没有底，嵌进来的这一块也不加底和线。 */
+   设计约定：「点击拍板是去是留竟然是对话 我觉得这种就完全没有智能」。台面主卡片（和精选小卡）关联了还在等你定的提案时，
+   选项就在卡上点；她做了什么、两种选法的后果收在「虹夏先做了的」里。这张卡本身没有底，嵌进来的这一块也不加底和线。 */
 .hk-space-root .sp-decide-embed { margin: 0; padding: 0; font-size: 15px; }
 .hk-space-root .sp-decide-embed > .say,
 .hk-space-root .sp-decide-embed > .say-done { padding: 0; border-bottom: 0; }
@@ -291,11 +298,12 @@ dialog.sp-dialog.sp-decide-dialog {
 .hk-space-root .sp-decide-embed details.say-fold > summary {
   font-size: 15px;
   font-weight: 500;
-  color: rgba(255, 250, 240, 0.84);
+  color: var(--label-2);
 }
 .hk-space-root .sp-decide-embed .say-evidence { margin-block-start: 10px; padding: 14px 16px; font-size: 14px; }
 .hk-space-root .sp-decide-embed .say-evidence .say-did { font-size: 15px; color: var(--label); }
 .hk-space-root .sp-decide-embed .btn { min-block-size: 38px; padding: 0 18px; font-size: 15px; }
+.hk-space-root .sp-decide-embed .ui-input { min-block-size: 38px; }
 .hk-space-root .sp-decide-embed .say-done { font-size: 15px; }
 .hk-space-root .sp-artifact-card .sp-decide-embed .btn { min-block-size: 34px; font-size: 14px; }
 
@@ -314,7 +322,7 @@ dialog.sp-dialog.sp-decide-dialog {
 .hk-space-root .sp-compass-settled svg { width: 15px; height: 15px; }
 
 /* ---------- 每个回答「选了之后」、直达链接、她办完的结果（2026-11-15） ----------
-   需求说明：「她这个也能为我先做什么呢」。每个按钮下面一行小字写他选了以后她接着做什么；要他自己去别家网站动手的，
+   需求：「她这个也能为我先做什么呢」。每个按钮下面一行小字写他选了以后她接着做什么；要他自己去别家网站动手的，
    一个「打开 某网站 ↗」直达链接；回答以后她办完的结果写回「已回答」那一行。 */
 .hk-space-root .sp-decide-board .say-opts.is-stacked { flex-direction: column; align-items: stretch; gap: 12px; }
 .hk-space-root .sp-decide-board .say-opt { display: grid; gap: 5px; }
@@ -324,7 +332,7 @@ dialog.sp-dialog.sp-decide-dialog {
   padding-inline-start: 4px;
   font-size: 13px;
   line-height: 1.6;
-  color: rgba(255, 248, 235, 0.70);
+  color: var(--label-2);
 }
 .hk-space-root .sp-decide-board .say-go {
   display: inline-flex;
@@ -332,7 +340,7 @@ dialog.sp-dialog.sp-decide-dialog {
   margin-inline-start: 8px;
   font-size: 13px;
   font-weight: 600;
-  color: #ffd3a0;
+  color: var(--link-accent);
   text-decoration: none;
   white-space: nowrap;
 }
@@ -343,7 +351,45 @@ dialog.sp-dialog.sp-decide-dialog {
   margin-block-start: 6px;
   font-size: 14px;
   line-height: 1.6;
-  color: rgba(255, 248, 235, 0.84);
+  color: var(--label-2);
 }
 .hk-space-root .sp-decide-board .say-follow.is-done { color: var(--label); }
 .hk-space-root .sp-decide-board .say-follow.is-bad { color: var(--danger); }
+
+/* 现代浅色（暖纸浮层与台面内嵌定事卡） */
+.hk-space-root[data-appearance="light"] dialog.sp-dialog.sp-decide-dialog,
+html[data-space-appearance="light"] dialog.sp-dialog.sp-decide-dialog {
+  color-scheme: light;
+  background: #FAF8F5;
+  color: #1C1B19;
+  border: 1px solid rgba(28, 27, 25, 0.09);
+  box-shadow: 0 24px 60px -20px rgba(28, 24, 18, 0.18);
+  text-shadow: none;
+}
+.hk-space-root[data-appearance="light"] dialog.sp-dialog.sp-decide-dialog::backdrop,
+html[data-space-appearance="light"] dialog.sp-dialog.sp-decide-dialog::backdrop {
+  background: rgba(28, 24, 20, 0.28);
+}
+.hk-space-root[data-light-stage] .sp-decide-board,
+.hk-space-root[data-appearance="light"] .sp-decide-dialog .sp-decide-board,
+html[data-space-appearance="light"] .sp-decide-dialog .sp-decide-board {
+  --label: #1C1B19;
+  --label-2: #4A453E;
+  --label-3: #6E675F;
+  --accent: #B45309;
+  --accent-hover: #9A4406;
+  --on-accent: #FFFFFF;
+  --link-accent: #9A4406;
+  --bg-grouped: rgba(28, 27, 25, 0.06);
+  --bg-grouped-hover: rgba(28, 27, 25, 0.11);
+  --surface-soft: rgba(28, 27, 25, 0.04);
+  --input-bg: #FFFFFF;
+  --input-border: rgba(28, 27, 25, 0.12);
+  --separator: rgba(28, 27, 25, 0.09);
+  --ribbon: #B45309;
+  --danger: #C4271D;
+  --success: #157347;
+  --focus-ring: rgba(180, 83, 9, 0.45);
+  text-shadow: none;
+}
+.hk-space-root[data-light-stage] .sp-compass-settled { color: var(--sp-ok, #157347); }

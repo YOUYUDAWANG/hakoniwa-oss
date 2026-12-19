@@ -97,7 +97,7 @@ async def test_sync_extract_and_subscriptions(pool, clean, settings):
     msgs.append(gmail_msg("m6", "修士論文提出のお知らせ", "修士論文の提出締切は来週です。期限までに提出してください。", now - timedelta(days=1), sender="大学院事務所 <office@example.ac.jp>"))
     g = FakeGoogle(msgs=msgs)
     # 收全部信：6 封都进模型（W3-1 batch=3，按 received_at 升序分两批：m2(0),m4(1),m1(2) 和 m3(0),m5(1),m6(2)）
-    assert "example.edu" not in mail.FREE_MAIL
+    assert "example.com" not in mail.FREE_MAIL
     due = (now + timedelta(days=10)).date().isoformat()
     llm = FakeLLM([
         json.dumps({"items": [
@@ -211,7 +211,7 @@ async def test_sync_backs_off_on_rate_limit_and_keeps_cursor_until_all_fetched(p
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_sync_skips_deleted_message_instead_of_stalling(pool, clean, settings, monkeypatch):
-    """2026-11-16 线上：chaoyi.blue 的 history 里有一封后来被删的信，取它 Gmail 一直回 404。
+    """2026-11-16 线上：user.example.com 的 history 里有一封后来被删的信，取它 Gmail 一直回 404。
     原来当成「没取到」，进度和 historyId 都不挪，11 个多小时每轮都写「还有 1 封没取到」，邮箱页一直显示上次收信 11 小时前。
     现在：404 是信没了，跳过它，其余照常收，进度往前挪。"""
     sealer = Sealer(settings.seal_key.get_secret_value())
@@ -280,7 +280,7 @@ async def test_concurrent_extract_inserts_each_charge_once(pool, clean, settings
         for i in range(3):
             await c.execute("""INSERT INTO mail_messages(id, account, received_at, sender_domain, sender, subject, body, status)
                                VALUES ($1, 'me@example.com', $2, 'apple.com', $3, $4, $5, 'new')""",
-                            f"c{i}", now - timedelta(hours=3 - i), sealer.seal("Apple <no_reply@example.com>"), sealer.seal("ご注文の確認"), sealer.seal(f"合計 ¥{1000 * (i + 1)}"))
+                            f"c{i}", now - timedelta(hours=3 - i), sealer.seal("Apple <user@example.com>"), sealer.seal("ご注文の確認"), sealer.seal(f"合計 ¥{1000 * (i + 1)}"))
     reply = json.dumps({"items": [{"i": i, "kind": "receipt", "summary": f"Apple ¥{1000 * (i + 1)}", "action": "", "important": False, "charges": [
         {"kind": "one_time", "merchant": "Apple", "product": "", "amount": 1000 * (i + 1), "currency": "JPY", "charged_on": now.date().isoformat()}]} for i in range(3)]})
     asked, both = [], asyncio.Event()
@@ -322,7 +322,7 @@ async def test_cancelled_order_voids_the_charge_and_same_order_counts_once(pool,
         async with pool.acquire() as c:
             await c.execute("""INSERT INTO mail_messages(id, account, received_at, sender_domain, sender, subject, body, status)
                                VALUES ($1, 'me@example.com', $2, 'apple.com', $3, $4, $5, 'new')""",
-                            mid, now - timedelta(hours=hours_ago), sealer.seal("Apple Store <order_acknowledgment@example.com>"), sealer.seal(mid), sealer.seal(f"{mid} 正文"))
+                            mid, now - timedelta(hours=hours_ago), sealer.seal("Apple Store <user@example.com>"), sealer.seal(mid), sealer.seal(f"{mid} 正文"))
 
     def reply(*charges):
         return json.dumps({"items": [{"i": i, "kind": "order", "summary": "Apple 订单", "action": "", "important": False, "charges": [ch]} for i, ch in enumerate(charges)]})
@@ -408,7 +408,7 @@ async def test_refetch_brings_back_skipped_mail_for_reextract(pool, clean, setti
     """旧版只抽扣费时，没扣费的信标成跳过、正文清掉了（Apple 取消信就是这样漏的）：从 Gmail 重新取正文、改回 new 重抽；已经抽出扣费的不动。"""
     sealer = Sealer(settings.seal_key.get_secret_value())
     when = datetime.now(timezone.utc) - timedelta(hours=3)
-    g = FakeGoogle(msgs=[gmail_msg("s1", "注文番号W1の商品がキャンセルされました。", "これらの商品に対する請求は行われません。145,800円", when, sender="Apple <no_reply@example.com>")])
+    g = FakeGoogle(msgs=[gmail_msg("s1", "注文番号W1の商品がキャンセルされました。", "これらの商品に対する請求は行われません。145,800円", when, sender="Apple <user@example.com>")])
     async with pool.acquire() as c:
         await mail.save_client(c, sealer, "123-abc.apps.googleusercontent.com", "s", "owner:test")
         await c.execute("INSERT INTO mail_accounts(email, refresh_token, scope, connected_by) VALUES ('me@example.com', $1, $2, 'owner:test')", sealer.seal("rt"), mail.SCOPE)
@@ -447,3 +447,419 @@ async def test_a_batch_with_broken_json_is_retried_one_mail_at_a_time(pool, clea
         st = {r["id"]: (r["status"], r["attempts"]) for r in await c.fetch("SELECT id, status, attempts FROM mail_messages")}
         assert st["b1"][0] == "done" and st["b3"][0] == "done" and st["b2"] == ("failed", 1)
         assert sealer.open(await c.fetchval("SELECT summary FROM mail_info WHERE message_id='b3'")) == "Google One"
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_gmail_history_delta_syncs_read_archive_and_trash_bidirectionally(pool, clean, settings):
+    """M1：Gmail 增量同步不再只听 messageAdded；远端标已读、归档、删进废纸篓都会双向同步到本地 mail_messages。"""
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    now = datetime.now(timezone.utc)
+    m_new = gmail_msg("m-new-1", "新通知", "请确认明天会议时间", now, sender="老师 <prof@example.com>")
+    m_new["labelIds"] = ["INBOX", "UNREAD"]
+    m_new["payload"]["headers"].extend([
+        {"name": "List-Unsubscribe", "value": "<https://lists.example.com/unsub?id=1>"},
+        {"name": "List-Unsubscribe-Post", "value": "List-Unsubscribe=One-Click"},
+    ])
+    history_calls = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/token":
+            return httpx.Response(200, json={"access_token": "at-1", "expires_in": 3600})
+        if req.url.path.endswith("/history"):
+            history_calls.append(req.url.params.get_list("historyTypes"))
+            return httpx.Response(200, json={
+                "historyId": "200",
+                "history": [
+                    {"messagesAdded": [{"message": {"id": "m-new-1", "labelIds": ["INBOX", "UNREAD"]}}]},
+                    {"labelsRemoved": [
+                        {"message": {"id": "m-old-read", "labelIds": ["INBOX"]}, "labelIds": ["UNREAD"]},
+                        {"message": {"id": "m-old-arch", "labelIds": []}, "labelIds": ["INBOX"]},
+                    ]},
+                    {"labelsAdded": [
+                        {"message": {"id": "m-old-trash", "labelIds": ["TRASH"]}, "labelIds": ["TRASH"]},
+                    ]},
+                ],
+            })
+        if req.url.path.endswith("/messages/m-new-1"):
+            return httpx.Response(200, json=m_new)
+        return httpx.Response(404)
+
+    async with pool.acquire() as c:
+        await mail.save_client(c, sealer, "123-abc.apps.googleusercontent.com", "s", "owner:test")
+        await c.execute(
+            "INSERT INTO mail_accounts(email, refresh_token, scope, connected_by, history_id) VALUES ('me@example.com', $1, $2, 'owner:test', '100')",
+            sealer.seal("rt"), mail.SCOPE,
+        )
+        for mid in ("m-old-read", "m-old-arch", "m-old-trash"):
+            await c.execute(
+                "INSERT INTO mail_messages(id, account, received_at, sender_domain, subject, status, unread, box) VALUES ($1, 'me@example.com', $2, 'example.com', $3, 'done', true, 'inbox')",
+                mid, now - timedelta(hours=2), sealer.seal(mid),
+            )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        out = await mail.sync(pool, sealer, http)
+    assert out == {"me@example.com": 1}
+    assert set(history_calls[0]) == {"messageAdded", "messageDeleted", "labelAdded", "labelRemoved"}
+    async with pool.acquire() as c:
+        rows = {r["id"]: (r["unread"], r["box"], r["list_unsubscribe"], r["list_unsubscribe_post"])
+                for r in await c.fetch("SELECT id, unread, box, list_unsubscribe, list_unsubscribe_post FROM mail_messages")}
+    assert rows["m-new-1"] == (True, "inbox", "https://lists.example.com/unsub?id=1", True)
+    assert rows["m-old-read"][:2] == (False, "inbox")
+    assert rows["m-old-arch"][:2] == (True, "archived")
+    assert rows["m-old-trash"][:2] == (True, "trash")
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_l0_muted_noise_skips_llm_while_flea_and_money_still_extract(pool, clean, settings):
+    """M1：L0 前置拦截把已静音无金额噪音（含 CI 失败信）零 Token 直接结单；煤炉账单和含金额收据照常进模型。"""
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    now = datetime.now(timezone.utc)
+    async with pool.acquire() as c:
+        await c.execute(
+            "INSERT INTO mail_accounts(email, refresh_token, scope, connected_by) VALUES ('me@example.com', $1, $2, 'owner:test')",
+            sealer.seal("rt"), mail.SCOPE,
+        )
+        await c.execute(
+            "INSERT INTO attention_rules(rule_key, kind, scope, sender_domain, note) VALUES ('test:mute-promo', 'mute', 'mail', 'promo.noise', '静音推广')",
+        )
+        # 1) CI 噪音：应 L0 直接跳过 LLM
+        await c.execute(
+            """INSERT INTO mail_messages(id, account, received_at, sender_domain, sender, subject, body, status)
+               VALUES ('l0-ci', 'me@example.com', $1, 'github.com', $2, $3, $4, 'new')""",
+            now - timedelta(minutes=10), sealer.seal("GitHub <user@example.com>"),
+            sealer.seal("[repo] Run failed: tests"), sealer.seal("Some jobs were not successful."),
+        )
+        # 2) 用户静音域且无金额：应 L0 直接跳过 LLM
+        await c.execute(
+            """INSERT INTO mail_messages(id, account, received_at, sender_domain, sender, subject, body, status)
+               VALUES ('l0-promo', 'me@example.com', $1, 'promo.noise', $2, $3, $4, 'new')""",
+            now - timedelta(minutes=8), sealer.seal("Promo <news@example.com>"),
+            sealer.seal("本周精选文章"), sealer.seal("随便看看"),
+        )
+        # 3) 煤炉含金额：虽然不提醒，但必须送模型记账
+        await c.execute(
+            """INSERT INTO mail_messages(id, account, received_at, sender_domain, sender, subject, body, status)
+               VALUES ('l0-mercari', 'me@example.com', $1, 'mercari.jp', $2, $3, $4, 'new')""",
+            now - timedelta(minutes=5), sealer.seal("メルカリ <user@example.com>"),
+            sealer.seal("【メルカリ】ご購入ありがとうございます"), sealer.seal("合計 ¥2,800 お支払い完了"),
+        )
+    llm = FakeLLM([json.dumps({"items": [
+        {"i": 0, "kind": "receipt", "summary": "メルカリ 购入 ¥2,800", "action": "", "important": False, "charges": [
+            {"kind": "one_time", "merchant": "メルカリ", "product": "中古グッズ", "amount": 2800, "currency": "JPY", "charged_on": now.date().isoformat()}]},
+    ]}, ensure_ascii=False)])
+    cfg = Config("openai", "https://gw.test/v1", "sk", "m", "", True)
+    got = await mail.extract(pool, sealer, cfg, transport=httpx.MockTransport(llm.handler))
+    assert len(llm.requests) == 1
+    assert "l0-ci" not in llm.requests[0]["messages"][-1]["content"]
+    assert "本周精选文章" not in llm.requests[0]["messages"][-1]["content"]
+    assert "¥2,800" in llm.requests[0]["messages"][-1]["content"]
+    assert got["done"] == 3 and got["charges"] == 1
+    async with pool.acquire() as c:
+        st = {r["id"]: r["status"] for r in await c.fetch("SELECT id, status FROM mail_messages")}
+        assert st == {"l0-ci": "done", "l0-promo": "done", "l0-mercari": "done"}
+        assert await c.fetchval("SELECT count(*) FROM shield_events WHERE dedupe_key IN ('mail:l0-ci', 'mail:l0-promo')") == 2
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_reextract_does_not_reopen_done_mail(pool, clean, settings, monkeypatch):
+    """已点「处理了」的邮件若后续被重抽，不得重新变成 needs_action=true、不得再进 info_today，也不得再次 ingest_mail_signal。"""
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    now = datetime.now(timezone.utc)
+    due_str = (now + timedelta(days=7)).date().isoformat()
+    msg_id = "1a230d878960a472"
+    signals: list[str] = []
+
+    async def spy_ingest(*args, **kwargs):
+        signals.append(str(kwargs.get("message_id") or ""))
+        return {"ok": True}
+
+    from hakoniwa import event_coalescer
+    monkeypatch.setattr(event_coalescer, "ingest_mail_signal", spy_ingest)
+
+    async with pool.acquire() as c:
+        await c.execute(
+            "INSERT INTO mail_accounts(email, refresh_token, scope, connected_by) VALUES ('me@example.com', $1, $2, 'owner:test')",
+            sealer.seal("rt"), mail.SCOPE,
+        )
+        await c.execute(
+            """INSERT INTO mail_messages(id, account, received_at, sender_domain, sender, subject, body, status)
+               VALUES ($1, 'me@example.com', $2, 'mail.kylon.io', $3, $4, $5, 'new')""",
+            msg_id,
+            now - timedelta(hours=2),
+            sealer.seal("Faye Liu <invite@example.com>"),
+            sealer.seal("吕刻昂工作区邀请"),
+            sealer.seal("请于 7 天内接受 Kylon 团队邀请"),
+        )
+
+    extract_payload = json.dumps({
+        "items": [{
+            "i": 0,
+            "kind": "account",
+            "summary": "Faye Liu 邀请你加入 Kylon / 吕刻昂工作区",
+            "action": "接受 Kylon 邀请",
+            "due": due_str,
+            "important": True,
+        }],
+    }, ensure_ascii=False)
+    cfg = Config("openai", "https://gw.test/v1", "sk", "m", "", True)
+
+    llm1 = FakeLLM([extract_payload])
+    got1 = await mail.extract(pool, sealer, cfg, transport=httpx.MockTransport(llm1.handler))
+    assert got1["done"] == 1 and got1["todo"] == 1
+    assert signals == [msg_id]
+
+    async with pool.acquire() as c:
+        before_done = await mail.info_today(c, sealer, now.date())
+        assert any(msg_id in g["ids"] for g in before_done["todo"])
+        assert await mail.info_done(c, [msg_id]) == 1
+        after_done = await mail.info_today(c, sealer, now.date())
+        assert not any(msg_id in g["ids"] for g in after_done["todo"])
+
+        # 模拟消息被重抽（例如 status 回到 new）
+        await c.execute(
+            "UPDATE mail_messages SET status='new', body=$2, extracted_at=NULL WHERE id=$1",
+            msg_id,
+            sealer.seal("请于 7 天内接受 Kylon 团队邀请"),
+        )
+
+    llm2 = FakeLLM([extract_payload])
+    got2 = await mail.extract(pool, sealer, cfg, transport=httpx.MockTransport(llm2.handler))
+    assert got2["done"] == 1 and got2["todo"] == 0
+    assert signals == [msg_id]
+
+    async with pool.acquire() as c:
+        row = await c.fetchrow("SELECT needs_action, done_at FROM mail_info WHERE message_id=$1", msg_id)
+        assert row is not None
+        assert row["done_at"] is not None
+        assert row["needs_action"] is False
+        after_reextract = await mail.info_today(c, sealer, now.date())
+        assert not any(msg_id in g["ids"] for g in after_reextract["todo"])
+
+
+def test_part_text_and_imap_content_japanese_and_mismatched_charsets():
+    import base64
+    from email.message import EmailMessage
+
+    jp = "LIU demo_user 様\nお問い合わせ番号：02004048\n■E-Mailアドレス：user@example.com"
+
+    # 1) Gmail API 常见场景：body.data 已转码为 UTF-8，但 Content-Type 头仍写 ISO-2022-JP（曾把正文全解成 U+FFFD）
+    b64_utf8 = base64.urlsafe_b64encode(jp.encode("utf-8")).decode("ascii")
+    gmail_part_mismatched = {
+        "mimeType": "text/plain",
+        "headers": [{"name": "Content-Type", "value": 'text/plain; charset="ISO-2022-JP"'}],
+        "body": {"data": b64_utf8},
+    }
+    decoded_gmail = mail.part_text(gmail_part_mismatched)
+    assert decoded_gmail == jp
+    assert "\ufffd" not in decoded_gmail
+
+    # 2) 真正的原始 ISO-2022-JP 字节（含 ESC $ B）依然正确解码
+    b64_iso = base64.urlsafe_b64encode(jp.encode("iso-2022-jp")).decode("ascii")
+    gmail_part_iso = {
+        "mimeType": "text/plain",
+        "headers": [{"name": "Content-Type", "value": "text/plain; charset=iso-2022-jp"}],
+        "body": {"data": b64_iso},
+    }
+    assert mail.part_text(gmail_part_iso) == jp
+
+    # 3) 真正的 Shift_JIS / CP932（含 Windows 扩展字符 ① ㈱）与 GBK 字节
+    cp932_txt = "①㈱テスト支払金額￥12,800"
+    b64_sjis = base64.urlsafe_b64encode(cp932_txt.encode("cp932")).decode("ascii")
+    gmail_part_sjis = {
+        "mimeType": "text/plain",
+        "headers": [{"name": "Content-Type", "value": "text/plain; charset=shift_jis"}],
+        "body": {"data": b64_sjis},
+    }
+    assert mail.part_text(gmail_part_sjis) == cp932_txt
+
+    gbk_txt = "中文账单明细：合计人民币 256 元"
+    b64_gbk = base64.urlsafe_b64encode(gbk_txt.encode("gb18030")).decode("ascii")
+    gmail_part_gbk = {
+        "mimeType": "text/plain",
+        "headers": [{"name": "Content-Type", "value": "text/plain; charset=gb2312"}],
+        "body": {"data": b64_gbk},
+    }
+    assert mail.part_text(gmail_part_gbk) == gbk_txt
+
+    # 4) IMAP 邮件：无 charset 声明却塞入 UTF-8 日文 / shift_jis 声明却含 CP932 / 未知别名 x-sjis
+    raw_no_charset = (
+        b"From: test@example.com\r\n"
+        b"Subject: =?ISO-2022-JP?B?GyRCJCo5fCRiJC8kPyQ1JF4kNyQ/GyhC?=\r\n"
+        b"Content-Type: text/plain\r\n"
+        b"Content-Transfer-Encoding: base64\r\n\r\n"
+        + base64.b64encode(jp.encode("utf-8"))
+    )
+    import email as _email
+    import email.policy
+
+    msg1 = _email.message_from_bytes(raw_no_charset, policy=email.policy.default)
+    c1 = mail.imap_content(msg1)
+    assert c1["text"] == jp
+
+    raw_xsjis = (
+        b"From: shop@example.jp\r\n"
+        b"Content-Type: text/plain; charset=x-sjis\r\n"
+        b"Content-Transfer-Encoding: base64\r\n\r\n"
+        + base64.b64encode(cp932_txt.encode("cp932"))
+    )
+    msg2 = _email.message_from_bytes(raw_xsjis, policy=email.policy.default)
+    c2 = mail.imap_content(msg2)
+    assert c2["text"] == cp932_txt
+
+    # 5) RFC 2047 头部含 CP932 扩展字符也能无损解码
+    hdr_b64 = base64.b64encode(cp932_txt.encode("cp932")).decode("ascii")
+    assert mail._hdr(f"=?shift_jis?B?{hdr_b64}?=") == cp932_txt
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_billing_summary_undated_items_blocked_and_rerun_idempotent(pool, clean, settings):
+    """回归 2026-12-11：月度账单结清汇总（正文无逐笔日期、到达在东京凌晨 04:33 / UTC 前一天 19:33）
+    不得生成当日消费（个人或公司）、不得生成已扣订阅、不得推进固定订阅下次扣款日，且同一结清重跑完全幂等。"""
+    from hakoniwa import calendar_hub, finance
+
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    # 模拟 2026-12-11 04:33:53 JST (= 2026-12-10 19:33:53 UTC) 到达的脱敏月结还款完成通知
+    arrived_utc = datetime(2026, 12, 10, 19, 33, 53, tzinfo=timezone.utc)
+    summary_body = (
+        "デモペイをご利用いただきありがとうございます。\n\n"
+        "デモペイの11月分のお支払いが完了しました。\n\n"
+        "■ご利用合計額 : 88,800円\n"
+        "■清算時手数料 : 0円\n"
+        "■ご請求金額 : 88,800円\n"
+        "■利用履歴\n"
+        "デモAI SUBSCR : 2,500円\n"
+        "デモモバイルご利用料金 : 500円\n"
+        "デモ光ネット : 4,800円\n"
+        "デモでんき 10月分 : 5,000円\n"
+        "サンプルスーパー : 1,000円\n"
+        "サンプルカード プリシク 2枚 : 75,000円\n"
+    )
+    msg = gmail_msg(
+        "stmt-dec-01",
+        "【デモペイ】12月請求の支払いが完了しました",
+        summary_body,
+        arrived_utc,
+        sender="デモペイ <no-reply@demopay.example>",
+    )
+    assert mail.is_billing_summary_mail(msg["payload"]["headers"][1]["value"], summary_body) is True
+
+    # 即使模型不听提示、强行把整笔还款和全部无日期历史明细（含个人、公司、订阅、伪造日期）都吐进 charges，程序层仍必须全部拦住
+    llm_reply = json.dumps({"items": [{
+        "i": 0, "kind": "receipt", "summary": "11月分月结账单 ¥88,800 已结清", "action": "",
+        "important": False, "is_statement_summary": True,
+        "charges": [
+            {"kind": "one_time", "merchant": "デモペイ", "product": "11月分請求支払い", "amount": 88800, "currency": "JPY", "charged_on": "2026-12-10"},
+            {"kind": "subscription", "merchant": "デモAI", "product": "月度订阅", "amount": 2500, "currency": "JPY", "period": "month", "charged_on": None, "sub": "S1"},
+            {"kind": "subscription", "merchant": "デモモバイル", "product": "ご利用料金", "amount": 500, "currency": "JPY", "period": "month", "charged_on": "2026-12-10"},
+            {"kind": "subscription", "merchant": "デモ光ネット", "product": "网费", "amount": 4800, "currency": "JPY", "period": "month", "charged_on": "2026-12-11"},
+            {"kind": "one_time", "merchant": "デモでんき", "product": "10月电费", "amount": 5000, "currency": "JPY", "charged_on": "2026-11-15", "sub": "S2"},
+            {"kind": "one_time", "merchant": "サンプルスーパー", "product": "超市", "amount": 1000, "currency": "JPY", "book": "个人收支", "charged_on": None},
+            {"kind": "one_time", "merchant": "サンプルカード プリシク 2枚", "product": "进货", "amount": 75000, "currency": "JPY", "book": "合伙卡牌", "charged_on": "2026-12-10"},
+        ],
+    }]}, ensure_ascii=False)
+
+    async with pool.acquire() as conn:
+        await conn.execute("INSERT INTO settings(key, value, updated_by) VALUES ('finance.mail_since', '2026-11-07', 'test')")
+        await mail.save_manual_subscription(conn, {
+            "service": "デモAI", "plan": "月度订阅", "amount": 2500, "currency": "JPY",
+            "period": "month", "next_renewal": "2026-12-23", "owner": "个人", "mail_billed": True,
+        })
+        await mail.save_manual_subscription(conn, {
+            "service": "デモでんき", "plan": "11月电费", "kind": "variable", "amount": 1800, "currency": "JPY",
+            "period": "month", "next_renewal": "2026-12-28", "owner": "个人", "mail_billed": True,
+        })
+        await mail.save_client(conn, sealer, "123-abc.apps.googleusercontent.com", "s", "owner:test")
+        await conn.execute("INSERT INTO mail_accounts(email, refresh_token, scope, connected_by) VALUES ('demo@example.com', $1, $2, 'owner:test')", sealer.seal("rt"), mail.SCOPE)
+        await mail._store(conn, sealer, "demo@example.com", mail.parse_message(msg))
+
+    llm = FakeLLM([llm_reply, llm_reply])
+    cfg = Config(kind="openai", base_url="https://llm.test/v1", api_key="k", model_fast="m", model_deep="m", enabled=True)
+    got1 = await mail.extract(pool, sealer, cfg, transport=httpx.MockTransport(llm.handler))
+    assert got1["done"] == 1 and got1["charges"] == 0
+    # 传给模型的收信日应为东京自然日 2026-12-11（而非 UTC 2026-12-10）
+    assert "收信日 2026-12-11（东京时间）" in llm.requests[0]["messages"][-1]["content"]
+
+    async with pool.acquire() as conn:
+        sync1 = await finance.sync_charges(conn, sealer, "mail", today=date(2026, 12, 11))
+        assert sync1["imported"] == 0
+        assert await conn.fetchval("SELECT COUNT(*) FROM charges") == 0
+        assert await conn.fetchval("SELECT COUNT(*) FROM transactions") == 0
+        subs = {r["service"]: r for r in await conn.fetch("SELECT service, amount, next_renewal, last_settled_on FROM manual_subscriptions")}
+        assert subs["デモAI"]["next_renewal"] == date(2026, 12, 23) and subs["デモAI"]["last_settled_on"] is None
+        assert int(subs["デモでんき"]["amount"]) == 1800 and subs["デモでんき"]["next_renewal"] == date(2026, 12, 28)
+
+        cal = await calendar_hub.build_panoramic_calendar(conn, sealer, settings, today_d=date(2026, 12, 11), month_param="2026-12", selected_param="2026-12-10")
+        assert cal["selected_detail"]["finance"]["items"] == []
+        assert not any(m["kind"] == "subscription_paid" for m in cal["selected_detail"]["markers"])
+
+        # 同一结清通知重跑抽取与同步：依然 0 扣费、0 流水、0 订阅变更
+        await conn.execute("UPDATE mail_messages SET status='new', body=$1 WHERE id='stmt-dec-01'", sealer.seal(summary_body))
+
+    got2 = await mail.extract(pool, sealer, cfg, transport=httpx.MockTransport(llm.handler))
+    assert got2["done"] == 1 and got2["charges"] == 0
+    async with pool.acquire() as conn:
+        await finance.sync_charges(conn, sealer, "mail", today=date(2026, 12, 11))
+        assert await conn.fetchval("SELECT COUNT(*) FROM charges") == 0
+        assert await conn.fetchval("SELECT COUNT(*) FROM transactions") == 0
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_billing_summary_with_explicit_item_dates_and_tokyo_month_end_single_tx(pool, clean, settings):
+    """回归：1) 带逐笔可核对原始交易日期的账单只按原交易日归日（个人/公司分轨），整笔还款与无日期行不落结清日；
+    2) 月末东京跨日单笔刷卡通知按东京自然日归日（2026-11-30 16:30 UTC -> 2026-12-01 JST）；
+    3) 单笔水电月度刷卡通知（含「11月分」）不被误判为汇总账单。"""
+    from hakoniwa import finance
+
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    dated_stmt_body = (
+        "12月ご請求金額が確定しました。\n"
+        "お支払日：2026/12/10\n"
+        "■ご請求金額 : 30,500円\n"
+        "■ご利用明細\n"
+        "2026/11/14 サンプルスーパー 1,500円\n"
+        "2026/11/15 トレカ仕入ショップ 28,500円\n"
+        "日付不明店舗 500円\n"
+    )
+    m_stmt = gmail_msg("stmt-dated", "【デモカード】12月ご請求金額確定のお知らせ", dated_stmt_body, datetime(2026, 12, 1, 2, 0, tzinfo=timezone.utc), sender="card@example.jp")
+    # 月末东京跨日单笔通知：2026-11-30 16:30 UTC = 2026-12-01 01:30 JST（正文故意不写日期，靠收信东京日归日）
+    m_cross = gmail_msg("tx-cross", "デモカードのご利用がありました", "店舗名 深夜カフェ\n決済金額 ￥680\n決済方法 デモカード\n", datetime(2026, 11, 30, 16, 30, tzinfo=timezone.utc), sender="card@example.jp")
+    # 单笔月度水电刷卡通知（含「11月分」，不应被汇总过滤器误杀）
+    m_util = gmail_msg("tx-util", "メルカードのご利用がありました", "店舗名 デモでんき １１月分\n決済金額 ￥1,783\n決済日時 2026/11/28 23:38\n取引番号 019009729822\n", datetime(2026, 11, 28, 14, 38, tzinfo=timezone.utc), sender="user@example.com")
+
+    assert mail.is_billing_summary_mail("【デモカード】12月ご請求金額確定のお知らせ", dated_stmt_body) is True
+    assert mail.is_billing_summary_mail("メルカードのご利用がありました", "店舗名 デモでんき １１月分\n決済金額 ￥1,783\n") is False
+
+    # 按 received_at 升序：m_util(0), m_cross(1), m_stmt(2)
+    llm = FakeLLM([json.dumps({"items": [
+        {"i": 0, "kind": "receipt", "summary": "11月电费 ¥1,783", "action": "", "important": False, "charges": [
+            {"kind": "one_time", "merchant": "デモでんき", "product": "11月电费", "category": "住房", "book": "个人收支", "amount": 1783, "currency": "JPY", "charged_on": "2026-11-28"},
+        ]},
+        {"i": 1, "kind": "receipt", "summary": "深夜咖啡 ¥680", "action": "", "important": False, "charges": [
+            {"kind": "one_time", "merchant": "深夜カフェ", "product": "咖啡", "category": "餐饮", "book": "个人收支", "amount": 680, "currency": "JPY", "charged_on": None},
+        ]},
+        {"i": 2, "kind": "bill", "summary": "12月账单确定 ¥30,500", "action": "", "important": True, "is_statement_summary": True, "charges": [
+            {"kind": "one_time", "merchant": "デモカード", "product": "12月ご請求金額", "amount": 30500, "currency": "JPY", "charged_on": "2026-12-10"},
+            {"kind": "one_time", "merchant": "サンプルスーパー", "product": "超市", "category": "日用", "book": "个人收支", "amount": 1500, "currency": "JPY", "charged_on": "2026-11-14"},
+            {"kind": "one_time", "merchant": "トレカ仕入ショップ", "product": "卡牌进货", "category": "公司经营", "book": "合伙卡牌", "amount": 28500, "currency": "JPY", "charged_on": "2026-11-15"},
+            {"kind": "one_time", "merchant": "日付不明店舗", "product": "杂项", "category": "其他", "book": "个人收支", "amount": 500, "currency": "JPY", "charged_on": "2026-12-10"},
+        ]},
+    ]}, ensure_ascii=False)])
+
+    async with pool.acquire() as conn:
+        await conn.execute("INSERT INTO settings(key, value, updated_by) VALUES ('finance.mail_since', '2026-11-07', 'test')")
+        await conn.execute("INSERT INTO mail_accounts(email, refresh_token, scope, connected_by) VALUES ('demo@example.com', $1, $2, 'owner:test')", sealer.seal("rt"), mail.SCOPE)
+        for m in (m_util, m_cross, m_stmt):
+            await mail._store(conn, sealer, "demo@example.com", mail.parse_message(m))
+
+    cfg = Config(kind="openai", base_url="https://llm.test/v1", api_key="k", model_fast="m", model_deep="m", enabled=True)
+    got = await mail.extract(pool, sealer, cfg, transport=httpx.MockTransport(llm.handler))
+    assert got["done"] == 3 and got["charges"] == 4
+    async with pool.acquire() as conn:
+        await finance.sync_charges(conn, sealer, "mail", today=date(2026, 12, 11))
+        rows = await conn.fetch("SELECT on_date, merchant, amount, owner, book FROM transactions WHERE source='mail' ORDER BY on_date, amount")
+    got_tuples = [(r["on_date"], r["merchant"], int(r["amount"]), r["owner"], r["book"]) for r in rows]
+    assert got_tuples == [
+        (date(2026, 11, 14), "サンプルスーパー", 1500, "个人", "个人收支"),
+        (date(2026, 11, 15), "トレカ仕入ショップ", 28500, "公司", "合伙卡牌"),
+        (date(2026, 11, 28), "デモでんき", 1783, "个人", "个人收支"),
+        (date(2026, 12, 1), "深夜カフェ", 680, "个人", "个人收支"),
+    ]

@@ -1,13 +1,13 @@
-"""助手和外部代理两个人之间的对话（2026-11-22）。
+"""虹夏和爱丽丝两个人之间的对话（2026-11-22）。
 
-设计说明：「让助手也可以主动去找外部代理 然后还有我可以看他们聊天的地方」。外部代理是他 QQ 上的伙伴，跑在另一套系统里；
+设计约定：「让虹夏也可以主动去找爱丽丝 然后还有我可以看他们聊天的地方」。爱丽丝是他 QQ 上的伙伴，跑在另一套系统里；
 两边不互相依赖，这里只有三件事：
-- 外部代理聊完一次，把全文交过来存着（`save`）；
-- 助手想找外部代理时留一句开场（`say`，她的工具 hakoniwa_nijika_alice），外部代理那边定时来取（`take`），
+- 爱丽丝聊完一次，把全文交过来存着（`save`）；
+- 虹夏想找爱丽丝时留一句开场（`say`，她的工具 hakoniwa_nijika_alice），爱丽丝那边定时来取（`take`），
   接着聊完再把全文交回来；
 - 他在新空间里翻看（`recent`）。
 
-正文封存。外部代理不来取，留的话就一直是 waiting，箱庭这边什么都不受影响。"""
+正文封存。爱丽丝不来取，留的话就一直是 waiting，箱庭这边什么都不受影响。"""
 
 from __future__ import annotations
 
@@ -20,15 +20,16 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import auth, clock
+from . import auth, clock, http_core
 from .auth import Principal
 from .seal import Sealer
 
-WHO = {"alice": "外部代理", "nijika": "助手"}
+WHO = {"alice": "爱丽丝", "nijika": "虹夏"}
+ALLOWED_WHO = frozenset({*WHO.values(), "小夏"})
 MAX_LINES = 40
 LINE_MAX = 2000
-NIJIKA_PER_DAY = 3                      # 她一天最多主动找外部代理这么多次
-RETAKE_AFTER = timedelta(minutes=30)    # 取走以后这么久没交回全文，下次再给一遍（外部代理那边中途断了）
+NIJIKA_PER_DAY = 3                      # 她一天最多主动找爱丽丝这么多次
+RETAKE_AFTER = timedelta(minutes=30)    # 取走以后这么久没交回全文，下次再给一遍（爱丽丝那边中途断了）
 
 
 class TogetherError(ValueError):
@@ -41,8 +42,8 @@ def _clean(lines: Any) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
     for it in lines[:MAX_LINES]:
         who, text = (str(it.get("who") or "").strip(), str(it.get("text") or "").strip()) if isinstance(it, dict) else ("", "")
-        if who not in WHO.values() or not text:
-            raise TogetherError("每一句要写明是外部代理还是助手说的，而且不能是空的")
+        if who not in ALLOWED_WHO or not text:
+            raise TogetherError("每一句要写明是爱丽丝还是小夏说的，而且不能是空的")
         out.append({"who": who, "text": text[:LINE_MAX]})
     return out
 
@@ -54,7 +55,7 @@ def _row(r: asyncpg.Record, sealer: Sealer) -> dict[str, Any]:
 
 
 async def say(conn: asyncpg.Connection, sealer: Sealer, text: str, now: datetime | None = None) -> dict[str, Any]:
-    """助手先开口：留一句给外部代理（2026-11-23 Wave G：取消每日 3 次配额与单条 waiting 死锁）。"""
+    """虹夏先开口：留一句给爱丽丝（2026-11-23 Wave G：取消每日 3 次配额与单条 waiting 死锁）。"""
     text = (text or "").strip()
     if not text:
         raise TogetherError("想跟她说什么没写")
@@ -66,7 +67,7 @@ async def say(conn: asyncpg.Connection, sealer: Sealer, text: str, now: datetime
 
 
 async def take(conn: asyncpg.Connection, sealer: Sealer, now: datetime | None = None) -> list[dict[str, Any]]:
-    """外部代理来取助手留给她的话：没取过的，和取走太久没交回的。"""
+    """爱丽丝来取虹夏留给她的话：没取过的，和取走太久没交回的。"""
     now = now or clock.now()
     async with conn.transaction():
         rows = await conn.fetch("""SELECT * FROM together_talks
@@ -79,7 +80,7 @@ async def take(conn: asyncpg.Connection, sealer: Sealer, now: datetime | None = 
 
 async def save(conn: asyncpg.Connection, sealer: Sealer, *, lines: Any, talk_id: int | None = None,
                external_id: str | None = None, now: datetime | None = None) -> dict[str, Any]:
-    """外部代理交回一次对话的全文。talk_id 是助手先开口的那一次；external_id 是她自己先开口的那一次的名字。"""
+    """爱丽丝交回一次对话的全文。talk_id 是虹夏先开口的那一次；external_id 是她自己先开口的那一次的名字。"""
     sealed = sealer.seal(json.dumps(_clean(lines), ensure_ascii=False))
     now = now or clock.now()
     if talk_id is not None:
@@ -105,7 +106,7 @@ async def recent(conn: asyncpg.Connection, sealer: Sealer, limit: int = 30, befo
 
 
 async def nijika_alice_op(st: Any, who: Principal, *, op: str = "say", text: str = "", limit: int = 5) -> dict[str, Any]:
-    """助手的工具：say 留一句给外部代理；recent 看最近几次两个人说过什么。"""
+    """虹夏的工具：say 留一句给爱丽丝；recent 看最近几次两个人说过什么。"""
     if not auth.can_nijika(who):
         raise PermissionError(f"403 {auth.NIJIKA_SCOPE_HINT}")
     async with st.pool.acquire() as conn:
@@ -127,16 +128,6 @@ def _json(status: int, data: Any) -> Response:
                     headers={"Cache-Control": "no-store"})
 
 
-async def _body(request: Request) -> dict[str, Any]:
-    try:
-        body = await request.json()
-    except ValueError as exc:
-        raise TogetherError("请求体不是合法的 JSON") from exc
-    if not isinstance(body, dict):
-        raise TogetherError("请求体必须是 JSON 对象")
-    return body
-
-
 async def api_recent(request: Request, who: Principal, st: Any) -> Response:
     q = request.query_params
     before = int(q["before"]) if (q.get("before") or "").isdigit() else None
@@ -145,7 +136,7 @@ async def api_recent(request: Request, who: Principal, st: Any) -> Response:
 
 
 async def api_save(request: Request, who: Principal, st: Any) -> Response:
-    b = await _body(request)
+    b = await http_core._body(request)
     tid = b.get("talk_id")
     async with st.pool.acquire() as conn:
         row = await save(conn, st.sealer, lines=b.get("lines"), talk_id=tid if isinstance(tid, int) and not isinstance(tid, bool) else None,
@@ -161,10 +152,9 @@ async def api_take(request: Request, who: Principal, st: Any) -> Response:
 
 
 def routes() -> list[Route]:
-    """挂到 http_core.api 上（规范 7）。读写的都是封存级内容：和助手那组工具同一道闸门（nijika，或 write 加 sealed）。"""
-    from . import http_core
+    """挂到 http_core.api 上（规范 7）。爱丽丝可用最小权限 together 独立收发留话，绝不绑定全量 can_nijika。"""
     http_core.register_error(TogetherError, 400, "invalid")
-    gate = http_core.api(("nijika", "write"), allow=auth.can_nijika, allow_hint=auth.NIJIKA_SCOPE_HINT)
+    gate = http_core.api(("together", "nijika", "write"), allow=auth.can_together, allow_hint=auth.TOGETHER_SCOPE_HINT)
 
     def with_state(fn: Callable[[Request, Principal, Any], Awaitable[Response]]) -> Any:
         async def handler(request: Request, who: Principal) -> Response:

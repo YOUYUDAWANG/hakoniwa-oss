@@ -208,7 +208,7 @@ async def test_iphone_sensors_ingest_quietly_and_route_cleanly(pool, clean, sett
                         "uuid": "IPHONE-ASSET-001",
                         "taken_at": "2026-11-19T09:10:00+09:00",
                         "kind": "photo",
-                        "place": "示例街区",
+                        "place": "下北泽",
                         "filename": "IMG_0001.HEIC",
                         "favorite": False,
                     }
@@ -277,7 +277,7 @@ async def test_iphone_sensors_ingest_quietly_and_route_cleanly(pool, clean, sett
         asset = await conn.fetchrow("SELECT library, place, filename, favorite FROM photo_assets WHERE uuid='IPHONE-ASSET-001'")
         assert asset is not None
         assert asset["library"] == "iphone"
-        assert asset["place"].startswith("enc:v1:") and sealer.open(asset["place"]) == "示例街区"
+        assert asset["place"].startswith("enc:v1:") and sealer.open(asset["place"]) == "下北泽"
         assert asset["filename"].startswith("enc:v1:") and sealer.open(asset["filename"]) == "IMG_0001.HEIC"
 
 

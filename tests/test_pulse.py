@@ -87,12 +87,13 @@ async def test_replaying_the_two_watch_fragments_raises_no_insomnia_alarm(pool, 
 
 
 @pytest.mark.asyncio(loop_scope="session")
-async def test_real_short_sleep_still_raises_the_alarm(pool, clean, settings):
-    """门禁只挡残片，不能把真的睡不够也藏起来：两晚完整但都只有 4.5、5 小时，照样提醒。"""
+async def test_real_short_sleep_still_raises_gentle_rhythm_signal(pool, clean, settings):
+    """门禁只挡残片，真的睡不够仍给出中性节奏提示（不标 high 红警、不写「仅 X 小时」羞耻句）。"""
     await sleep_rows(pool, [(date(2026, 11, 8), 4.5), (date(2026, 11, 9), 5.0), (date(2026, 11, 7), 2.4)])   # 2.4 是残片，不进平均
     p = await build(pool, settings)
     t = next(x for x in p["tensions"] if x["kind"] == "health_rhythm")
-    assert "近 7 天平均睡眠仅 4.8 小时" in t["detail"] and t["severity"] == "high"
+    assert "近 7 天平均睡眠 4.8 小时（偏短）" in t["detail"] and t["severity"] == "warn"
+    assert "仅" not in t["detail"]
     assert p["sensing"]["sleep"]["valid_nights"] == 2 and p["sensing"]["sleep"]["partial_nights"] == 1
 
 

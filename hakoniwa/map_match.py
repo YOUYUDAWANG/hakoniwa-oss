@@ -18,6 +18,8 @@ from typing import Any
 import asyncpg
 import httpx
 
+from . import viewer
+
 DEFAULT_MAP_MATCH_URL = ""
 _MAX_INPUT_POINTS = 70
 _MAX_ONLINE_CALLS_PER_DAY = 4
@@ -56,8 +58,12 @@ def _profile_for(mode: str) -> str:
 
 
 def _downsample(pts: list[list[Any]], cap: int) -> list[list[Any]]:
+    if cap <= 0:
+        return []
     if len(pts) <= cap:
         return pts
+    if cap == 1:
+        return [pts[0]]
     stride = (len(pts) - 1) / float(cap - 1)
     idxs = sorted({0, len(pts) - 1, *(int(round(k * stride)) for k in range(1, cap - 1))})
     return [pts[i] for i in idxs]
@@ -89,6 +95,12 @@ def _interpolate_along_arc(
     last_src = len(src_pts) - 1
     for i, c in enumerate(coords):
         f = (dst_cum[i] / dst_total) if dst_cum[-1] > 0 else (i / max(1, len(coords) - 1))
+        if i == len(coords) - 1:
+            p_end = src_pts[last_src]
+            t_val = int(p_end[2])
+            s_val = float(p_end[3]) if len(p_end) >= 4 else 4.0
+            out.append([round(float(c[1]), 6), round(float(c[0]), 6), t_val, round(s_val, 2)])
+            continue
         while j < last_src - 1 and src_fracs[j + 1] < f:
             j += 1
         f0, f1 = src_fracs[j], src_fracs[min(j + 1, last_src)]
@@ -146,6 +158,8 @@ async def _write_cache(
     is_miss: bool = False,
     sealer: Any = None,
 ) -> None:
+    if not viewer.writes_allowed():
+        return
     now_utc = datetime.now(timezone.utc)
     expires_at = now_utc + (timedelta(hours=_MISS_TTL_HOURS) if is_miss else timedelta(days=_CACHE_TTL_DAYS))
     payload = "" if is_miss else json.dumps(pts or [], separators=(",", ":"))
@@ -296,6 +310,8 @@ def schedule_background_match(
     sealer: Any = None,
 ) -> None:
     """后台异步回填 OSRM 路网吸附缓存，绝不阻塞 GET /api/space/review/footprints。"""
+    if not viewer.writes_allowed():
+        return
     todo = [j for j in jobs if j[0] not in _BG_INFLIGHT]
     if not todo:
         return

@@ -18,7 +18,7 @@ export const createDeskKitWidget = (c) => {
   kitCalls.push(c && c.widget_type);
   return { root: mk('section', { class: 'sp-kit-widget', 'data-widget-type': (c && c.widget_type) || '' }), dispose() {}, slug: (c && c.slug) || '' };
 };
-export const isDeskKitCreation = (c) => Boolean(c && (c.widget_type === 'checklist' || c.widget_type === 'countdown'));
+export const isDeskKitCreation = (c) => Boolean(c && ['checklist', 'countdown', 'metrics', 'compare', 'schedule', 'board'].includes(String(c.widget_type || '').toLowerCase()));
 export async function fetchSanctuaryCreations() { return creations.slice(); }
 const mk = (tag, attrs, ...kids) => {
   const node = { tag, attrs: { ...(attrs || {}) }, kids: kids.flat().filter((k) => k != null && k !== false),
@@ -116,24 +116,21 @@ const lead = {
 
 stubMod.__resetKits();
 stubMod.__setCreations([
-  { slug: 'buy-today', placement: 'desk', widget_type: 'checklist', title: '今天代买', widget_spec: { title: '今天代买', items: [{ id: 'tap', label: '挂毯' }] } },
+  { slug: 'today-board', placement: 'desk', widget_type: 'board', title: '今天推进', version: 1, widget_spec: { title: '今天推进', sections: [{ id: 'c', type: 'checklist', items: [{ id: 'tap', label: '挂毯' }] }] } },
 ]);
-const hidden = mod.createDeskView({
+const withBoard = mod.createDeskView({
   deskState: { leadCompass: lead, curatedCards: [], workshopItems: [] },
   companionPulse: {},
 });
 await flush();
-const hiddenNodes = walk(hidden.root);
-assert.equal(stubMod.__kitCalls().length, 0, 'checklist widget must not be created on the desk');
-assert.equal(hiddenNodes.some((n) => n.tag === 'input' || String(n.attrs?.type) === 'checkbox'), false);
-assert.equal(hiddenNodes.some((n) => String(n.attrs?.class || '').includes('sp-kit-widget')), false);
-assert.equal(hiddenNodes.some((n) => n.tag === 'ul' || n.tag === 'li'), false);
-const shown = hiddenNodes.filter((n) => n.tag === 'p' && n.attrs.class === 'sp-compass-why');
+assert.deepEqual(stubMod.__kitCalls(), ['board']);
+const shown = walk(withBoard.root).filter((n) => n.tag === 'p' && n.attrs.class === 'sp-compass-why');
 assert.deepEqual(textsOf(shown), lines);
+assert.equal(walk(withBoard.root).some((n) => String(n.attrs?.class || '').includes('sp-kit-widget')), true);
 
 stubMod.__resetKits();
 stubMod.__setCreations([
-  { slug: 'focus', placement: 'desk', widget_type: 'countdown', title: '番茄', widget_spec: { title: '番茄', seconds: 60 } },
+  { slug: 'focus', placement: 'desk', widget_type: 'countdown', title: '番茄', version: 1, widget_spec: { title: '番茄', seconds: 60 } },
 ]);
 const timed = mod.createDeskView({
   deskState: { leadCompass: lead, curatedCards: [], workshopItems: [] },
@@ -154,6 +151,5 @@ assert.equal(whyCss.includes('is-line'), false);
 assert.equal(/backdrop-filter:\s*(?!none)[a-z]/i.test(whyCss), false);
 assert.equal(src.includes('sp-compass-why-list'), false);
 assert.equal(src.includes("class: 'sp-compass-why is-line'"), false);
-assert.ok(src.includes("widget_type || '').toLowerCase() === 'checklist'"));
 
-console.log('compass why is one plain sentence per line, checklist stays off the desk');
+console.log('compass why is one plain sentence per line, and Mini-PageKit widgets mount cleanly on desk');

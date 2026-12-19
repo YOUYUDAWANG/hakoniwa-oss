@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -289,7 +290,9 @@ def _parse(payload: Any, now: datetime) -> FxQuote:
             raise FxUnavailable("汇率暂时取不到") from exc
         if per_eur <= 0:
             continue
-        out[cur] = float((jpy_per_eur / per_eur).quantize(_RATE_Q, rounding=ROUND_HALF_UP))
+        exact_rate = jpy_per_eur / per_eur
+        q_rate = float(exact_rate.quantize(_RATE_Q, rounding=ROUND_HALF_UP))
+        out[cur] = q_rate if q_rate > 0 else float(exact_rate)
     return FxQuote(rates_to_jpy=out, fetched_at=now, rate_date=rate_date, source_label=SOURCE_LABEL, stale=False)
 
 
@@ -415,12 +418,14 @@ async def _report_fail(error: str, now: datetime) -> None:
 
 
 def ordered_bag(bag: dict[str, float] | None) -> dict[str, float]:
-    cleaned: dict[str, float] = {}
+    raw_sums: dict[str, float] = {}
     for key, value in (bag or {}).items():
         cur = str(key or "JPY").upper()
-        amount = round(float(value or 0), 2)
-        if amount:
-            cleaned[cur] = round(cleaned.get(cur, 0.0) + amount, 2)
+        val = float(value or 0)
+        if not math.isfinite(val):
+            continue
+        raw_sums[cur] = raw_sums.get(cur, 0.0) + val
+    cleaned = {cur: r for cur, s in raw_sums.items() if (r := round(s, 2))}
     keys = sorted(cleaned, key=lambda cur: (_ORDER.index(cur) if cur in _ORDER else 99, cur))
     return {key: cleaned[key] for key in keys}
 
@@ -435,7 +440,10 @@ def foreign_currencies(*bags: dict[str, float] | None) -> list[str]:
 
 
 def fold_to_jpy(bag: dict[str, float] | None, quote: FxQuote | None) -> float | None:
-    """把一只按币种分开的金额折成日元。缺任何一只非日元的牌价就返回 None，不许按 1:1 或写死汇率补上。"""
+    """把一只按币种分开的金额折成日元。缺任何一只非日元的牌价（或含非有限数）就返回 None，不许按 1:1 或写死汇率补上。"""
+    for value in (bag or {}).values():
+        if value is not None and not math.isfinite(float(value)):
+            return None
     total = Decimal("0")
     seen = False
     for cur, amount in ordered_bag(bag).items():

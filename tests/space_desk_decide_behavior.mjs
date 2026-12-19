@@ -1,8 +1,8 @@
 // 新空间台面主卡片：关联了还在等你定的提案时就地给选项（2026-11-15）。
-// 设计说明：「感觉这个提示非常不舒服 就是设计的很烂的感觉 她这个也能为我先做什么呢 点击拍板是去是留竟然是对话 我觉得这种就完全没有智能」。
+// 设计约定：「感觉这个提示非常不舒服 就是设计的很烂的感觉 她这个也能为我先做什么呢 点击拍板是去是留竟然是对话 我觉得这种就完全没有智能」。
 // 用假的后端把新空间整页跑起来，核对：
 // 1. 主卡片上直接是两个写明结果的选项，没有「拍板留还是停 ↗」那种点了进对话的按钮；进对话的按钮写明「到对话里聊这件事」；
-// 2. 「助手先做了的」展开是她查过的事和两种选法的后果；
+// 2. 「虹夏先做了的」展开是她查过的事和两种选法的后果；
 // 3. 点选项走原来的回答接口，卡上收成一行「已回答」，顶栏「等你定」跟着少一件；过一会儿这张台面卡记成做完了收走。
 // 用法：node tests/space_desk_decide_behavior.mjs [可选截图目录]
 import assert from 'node:assert/strict';
@@ -33,9 +33,21 @@ const ITEM = {
   // 2026-11-15 起每个回答带 then（选了以后她做什么）；要他自己去续费的带 url
   options: [
     { label: '不续了', does: 'answer', recommended: false, then: '到期就让它停；网页版 ChatGPT 改连你的个人账号，明早我再确认一遍能用' },
-    { label: '继续留着', does: 'answer', recommended: false, then: '你要在 ChatGPT 的账单页点「续订」', url: 'https://chatgpt.com/admin/billing' },
+    { label: '继续留着', does: 'answer', recommended: false, then: '你要在 ChatGPT 的账单页点「续订」', url: 'https://example.com/admin/billing' },
   ],
   action: { type: 'inquire', options: ['不续了', '继续留着'], context: '团队空间明天到期，看是要留还是要停。' },
+  created_at: new Date().toISOString(),
+};
+const OPEN_LEAD = {
+  id: 'lead-open-ask', kicker: '等你拿主意', title: '演示站的咨询表单，要不要真的发信',
+  why_now: '现在点了提交只在页面上说已收到，内容不会到任何人那里。',
+  half_step: '我刚打开过演示站，页脚和表单都写着 info@example.com。',
+  next_label: '去定夺', dossier_slug: '', action_payload: { item_id: 432, kind: 'butler_item' }, evidence_refs: [],
+};
+const OPEN_ITEM = {
+  id: 432, key: 'buyna:demo-form-mail', kind: '叩问', status: 'open', title: '演示站的咨询表单，要不要真的发信', due: null, can_undo: false,
+  did: '我刚打开过演示站。点了提交只在页面上显示已收到，信不会发到任何地方。',
+  evidence: [], options: [], action: { type: 'inquire', options: [] },
   created_at: new Date().toISOString(),
 };
 const state = { pending: [ITEM], lead: LEAD };
@@ -82,10 +94,19 @@ const server = http.createServer((req, res) => {
       posts.push({ path: url.pathname, body });
       if (url.pathname === '/api/butler/items/264/reply') {
         state.pending = [];
-        return json(res, 200, { item: { ...ITEM, status: 'accepted', result: body.answer }, run: 555 });
+        return json(res, 200, { item: { ...ITEM, status: 'accepted', result: body.answer }, run: 555, thread: 87 });
+      }
+      if (url.pathname === '/api/butler/items/432/reply') {
+        state.pending = [];
+        return json(res, 200, { item: { ...OPEN_ITEM, status: 'accepted', result: body.answer }, run: null });
+      }
+      if (url.pathname === '/__test/switch-open-ask') {
+        state.lead = OPEN_LEAD;
+        state.pending = [OPEN_ITEM];
+        return json(res, 200, { ok: true });
       }
       if (url.pathname === '/api/space/desk/mark') {
-        if (body.card_id === 'lead-compass' && body.verdict === 'done') state.lead = null;
+        if ((body.card_id === 'lead-compass' || body.card_id === 'lead-open-ask') && body.verdict === 'done') state.lead = null;
         return json(res, 200, desk());
       }
       return json(res, 200, { ok: true });
@@ -137,6 +158,7 @@ try {
   const lead = page.locator('.sp-compass-card.is-deciding');
   await lead.waitFor({ timeout: 10000 });
   await page.waitForFunction(() => document.querySelector('.sp-decide-pill .sp-top-badge')?.textContent === '1', null, { timeout: 10000 });
+  await lead.locator('.say-opts .btn').first().waitFor({ timeout: 10000 });
   const look = await lead.evaluate((card) => ({
     title: card.querySelector('.sp-compass-title')?.textContent,
     options: [...card.querySelectorAll('.say-opts .btn')].map((b) => b.textContent),
@@ -151,8 +173,8 @@ try {
   assert.equal(look.title, 'ChatGPT 团队订阅明天到期，看你要不要留');
   assert.deepEqual(look.options, ['不续了', '继续留着']);
   assert.equal(look.stacked, true, '写了「选了之后」的选项一个一行，下面一行小字');
-  assert.deepEqual(look.thens, ['到期就让它停；网页版 ChatGPT 改连你的个人账号，明早我再确认一遍能用', '你要在 ChatGPT 的账单页点「续订」打开 chatgpt.com ↗']);
-  assert.deepEqual(look.go, [['打开 chatgpt.com ↗', 'https://chatgpt.com/admin/billing', '_blank']], '要他自己去续费的给直达链接');
+  assert.deepEqual(look.thens, ['到期就让它停；网页版 ChatGPT 改连你的个人账号，明早我再确认一遍能用', '你要在 ChatGPT 的账单页点「续订」打开 example.com ↗']);
+  assert.deepEqual(look.go, [['打开 example.com ↗', 'https://example.com/admin/billing', '_blank']], '要他自己去续费的给直达链接');
   assert.ok(!look.buttons.some((t) => t.includes('拍板留还是停')), `二选一的事不再做成「去聊天」：${JSON.stringify(look.buttons)}`);
   assert.equal(look.chat, '到对话里聊这件事');
   assert.equal(look.eyebrow, false, '台面卡自己有标题，嵌进来的定事卡不再画来源行和标题');
@@ -185,13 +207,13 @@ try {
   assert.deepEqual(posts.find((p) => p.path === '/api/butler/items/264/reply')?.body, { answer: '不续了' });
   const doneText = await page.locator('.sp-compass-card .say-done').innerText();
   assert.match(doneText, /接下来：到期就让它停/);
-  assert.match(doneText, /她在办……|办好了/);
+  assert.match(doneText, /她在办……|小夏回复/);
   assert.ok(!doneText.includes('结果在聊天里'), '结果写回卡上，不再叫他去聊天里找');
   await page.waitForFunction(() => !document.querySelector('.sp-decide-pill .sp-top-badge')?.textContent, null, { timeout: 10000 });
   assert.ok(await page.locator('.sp-compass-card .say-done').isVisible(), '定完那一行要看得见');
   await page.waitForFunction(() => !document.querySelector('.sp-compass-card .sp-chat-about'), null, { timeout: 5000 });   // 那一行自带「去聊天看」
   // 4b. 她办完：结果写回这一行（第一段话），聊天只作补充
-  await page.locator('.sp-compass-card .say-follow.is-done', { hasText: '办好了：好，团队版到期就让它停。网页版 ChatGPT 已经改连你的个人账号，明早我再确认一遍。' }).waitFor({ timeout: 8000 });
+  await page.locator('.sp-compass-card .say-follow.is-done', { hasText: '小夏回复：好，团队版到期就让它停。网页版 ChatGPT 已经改连你的个人账号，明早我再确认一遍。' }).waitFor({ timeout: 8000 });
   assert.equal(await page.locator('.sp-compass-card .say-done .say-link', { hasText: '去聊天看全文' }).count(), 1);
   await shot(page, '7-改后-点完之后结果写回卡上.png');
 
@@ -201,7 +223,22 @@ try {
   assert.ok(!posts.some((p) => p.path === '/api/space/desk/mark'), '没点「做完了」不记');
   await page.locator('.sp-compass-card').getByRole('button', { name: '做完了' }).click();
   await page.waitForFunction(() => !document.querySelector('.sp-compass-card'), null, { timeout: 8000 });
-  assert.deepEqual(posts.find((p) => p.path === '/api/space/desk/mark')?.body, { card_id: 'lead-compass', verdict: 'done' });
+  assert.deepEqual(posts.find((p) => p.path === '/api/space/desk/mark')?.body, { card_id: 'lead-compass', verdict: 'done', expected_version: 21, expected_updated_at: null });
+
+  // 6. 无选项叩问（#432）挂在台面主卡上：同样就地露出输入框，回车即走 /reply 结案并清顶栏角标
+  await page.evaluate(() => fetch('/__test/switch-open-ask', { method: 'POST' }));
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => document.documentElement.dataset.spaceReady === '1', null, { timeout: 20000 });
+  const openLead = page.locator('.sp-compass-card.is-deciding');
+  await openLead.waitFor({ timeout: 10000 });
+  const openInput = openLead.locator('.say-reply input.ui-input');
+  await openInput.waitFor({ state: 'visible', timeout: 10000 });
+  await shot(page, '8-无选项叩问台面就地回.png');
+  await openInput.fill('不要发信');
+  await openInput.press('Enter');
+  await page.locator('.sp-compass-card .say-done', { hasText: '已回答：不要发信' }).waitFor({ timeout: 5000 });
+  assert.deepEqual(posts.find((p) => p.path === '/api/butler/items/432/reply')?.body, { answer: '不要发信' });
+  await page.waitForFunction(() => !document.querySelector('.sp-decide-pill .sp-top-badge')?.textContent, null, { timeout: 10000 });
 
   assert.deepEqual(errors, []);
   console.log('desk decide ok');

@@ -17,8 +17,8 @@ SPACE = ROOT / "hakoniwa" / "static" / "space"
 def test_retired_zombie_modules_and_scripts_are_gone():
     for rel in (
         "hakoniwa/reach.py",
-        "deploy/agent_host_15/soul-persona.md",
-        "deploy/agent_host_15/install-exit-gate.sh",
+        "deploy/wsl/soul-persona.md",
+        "deploy/wsl/install-exit-gate.sh",
         "deploy/hands/capture-shots.mjs",
         "deploy/hands/nenrin-tests.py",
         "tests/space_control_toggle_unify_audit.mjs",
@@ -39,8 +39,8 @@ def test_retired_zombie_modules_and_scripts_are_gone():
 
 
 def test_making_clean_preserves_hash_numbers():
-    out = making_clean.present_making_brief("整理  问题", "今天确认了  和  的根因。")
-    assert "" in out["summary"] or "" in out["body"]
+    out = making_clean.present_making_brief("整理 ref 问题", "今天确认了 ref 和 ref 的根因。")
+    assert "ref" in out["summary"] or "ref" in out["body"]
 
 
 def test_space_frontend_has_no_production_test_hooks_or_dead_preview_stub():
@@ -59,7 +59,7 @@ def test_space_frontend_has_no_production_test_hooks_or_dead_preview_stub():
 
 
 def test_evalbench_fixes_removed_repeat_guard_and_s12_false_positive():
-    wsl_txt = (ROOT / "evalbench" / "agent_host_15.py").read_text(encoding="utf-8")
+    wsl_txt = (ROOT / "evalbench" / "wsl.py").read_text(encoding="utf-8")
     assert "repeat_guard" not in wsl_txt
     assert "studio/gemini-4-carbon(low)" not in wsl_txt
     run_txt = (ROOT / "evalbench" / "run.py").read_text(encoding="utf-8")
@@ -69,7 +69,7 @@ def test_evalbench_fixes_removed_repeat_guard_and_s12_false_positive():
 
 
 def test_hand_scripts_use_grok_high_and_propagate_failures(tmp_path: Path):
-    oci_txt = (ROOT / "deploy" / "hands" / "cursor-cloud_server.sh").read_text(encoding="utf-8")
+    oci_txt = (ROOT / "deploy" / "hands" / "cursor-oci.sh").read_text(encoding="utf-8")
     assert "grok-4.7-high" in oci_txt and "grok-4.7-low" not in oci_txt
 
     # agy.sh 遇到非零退出码必须如实返回非零，不再 || true 吞错

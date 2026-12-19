@@ -49,7 +49,7 @@ function mineRow(r, reload) {
       saving = false;
     }
   };
-  timesInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); timesInput.blur(); void save(); } });
+  timesInput.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); timesInput.blur(); void save(); } });
   timesInput.addEventListener('change', () => void save());
   return el('li', { class: 'sp-rt-row', 'data-id': String(r.id) },
     el('div', { class: 'sp-rt-main' },

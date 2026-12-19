@@ -1,32 +1,17 @@
 // 新空间各页占满顶栏以下的整页（2026-11-13）。
-// 设计说明：「这些页面都没有占整页 还是让它们都能够占整页 然后舒展开来就好了」。
-// 用夹具数据把外壳画出来，在两档桌面尺寸下量容器的盒子：宽度贴着舞台内边距，高度贴着顶栏下沿到舞台底。
+// 设计约定：「这些页面都没有占整页 还是让它们都能够占整页 然后舒展开来就好了」。
+// 用夹具数据量桌面页面，以及手机上的自留地和成长：宽度贴着舞台内边距，高度贴着顶栏下沿到舞台底。
 // 用法：node tests/space_fill_viewport.mjs
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { createRequire } from 'node:module';
+import { launchChromium } from './_playwright_helper.mjs';
 import { fileURLToPath } from 'node:url';
 
-const require = createRequire(import.meta.url);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const STATIC = path.join(ROOT, 'hakoniwa', 'static');
 const SHOTS = process.env.SPACE_FILL_SHOTS || '/tmp/space-fill-shots';
-
-function loadChromium() {
-  const tries = ['playwright-core', 'playwright'];
-  const cache = path.join(process.env.HOME || '', '.bun/install/cache');
-  if (fs.existsSync(cache)) {
-    for (const d of fs.readdirSync(cache).filter((x) => /^playwright(-core)?@/.test(x)).sort().reverse()) {
-      tries.push(path.join(cache, d));
-    }
-  }
-  for (const t of tries) {
-    try { return require(t).chromium; } catch { /* 下一个 */ }
-  }
-  throw new Error('找不到 playwright-core，没法在浏览器里量各页是否占满');
-}
 
 const HTML = `<!doctype html>
 <meta charset="utf-8">
@@ -89,12 +74,8 @@ function assertFills(name, el, inner) {
 
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const port = server.address().port;
-const chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 fs.mkdirSync(SHOTS, { recursive: true });
-const browser = await loadChromium().launch({
-  executablePath: fs.existsSync(chrome) ? chrome : undefined,
-  headless: true,
-});
+const browser = await launchChromium();
 const errors = [];
 try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
@@ -157,6 +138,10 @@ try {
       review: pick('.sp-rev-posture'),
       revRhythmChart: pick('.sp-rev-rhythm-chart'),
       sanc: pick('.sp-sanc-layout'),
+      sanctuaryTabs: pick('.sp-sanctuary-tabs'),
+      sanctuaryBody: pick('.sp-sanc-atelier'),
+      growth: pick('.sp-growth'),
+      growthTitle: pick('.sp-growth-title'),
       frame: pick('.sp-sanc-frame-wrap'),
       calendar: pick('.sp-cal-posture'),
       music: pick('.spm-root'),
@@ -164,7 +149,7 @@ try {
       main: pick('.spm-main'),
       side: pick('.spm-side'),
       right: pick('.spm-right:not([hidden])'),
-      bar: pick('.spm-bar'),
+      bar: pick('.sp-vinyl-pod'),
       vignette: vs ? { opacity: vs.opacity, visibility: vs.visibility } : null,
     };
   });
@@ -178,6 +163,22 @@ try {
     await page.keyboard.press(key);
     await page.waitForFunction(ready, null, { timeout: 8000 });
     await settle();
+  }
+
+  async function checkGrowth(vp) {
+    if (vp.w >= 900) {
+      await page.locator('[data-posture-tab="growth"]').click();
+    } else {
+      await page.locator('.sp-more-nav-btn').click();
+      await page.locator('[data-launch="growth"]').click();
+    }
+    await page.waitForFunction(() => document.querySelector('.sp-growth') && document.querySelector('link[href*="space-growth"]')?.sheet);
+    await settle();
+    const growth = await measure();
+    assertFills(`${vp.w} 成长`, growth.growth, growth.inner);
+    assert.equal(await page.locator('.sp-sanctuary-tabs').count(), 0, '自留地展示页退役后成长页不再挂自留地页签');
+    await page.screenshot({ path: path.join(SHOTS, `${vp.w}-growth.png`) });
+    return { w: growth.growth.w, h: growth.growth.h };
   }
 
   const report = [];
@@ -223,48 +224,18 @@ try {
       document.querySelector('.sp-desk-posture')?.classList.remove('is-empty', 'is-pure-wallpaper');
     });
 
-    await go('2', () => document.querySelector('.spm-root'));
-    if (await page.evaluate(() => document.querySelector('.spm-root')?.getAttribute('data-mode') !== 'clean')) {
-      await page.evaluate(() => document.querySelector('.spm-to-clean')?.click());
-      await page.waitForFunction(() => document.querySelector('.spm-root')?.getAttribute('data-mode') === 'clean');
-    }
-    await page.waitForFunction(() => document.querySelector('.spm-root[data-mode="clean"] .sp-music-left-col'));
-    m = await measure();
-    assertFills(`${vp.w} 听歌`, m.music, m.inner);
-    assert.ok(m.lyrics && m.lyrics.h >= m.music.h * 0.9, `歌词区偏矮 ${m.lyrics?.h} / ${m.music.h}`);
-    assert.ok(m.lyrics.w >= m.music.w * 0.85, `歌词区仍被收窄 ${m.lyrics.w} / ${m.music.w}`);
-    assert.equal(m.lyrics.maxW, 'none');
-    await page.screenshot({ path: path.join(SHOTS, `${vp.w}-music.png`) });
-
-    await page.getByRole('button', { name: '曲库', exact: true }).click();
-    await page.waitForFunction(() => document.querySelector('.spm-root')?.getAttribute('data-mode') === 'library');
-    // 宽屏进曲库时右栏会自己打开；窄屏才要点「歌词」。再点一次会把它关掉。
-    const opened = await page.evaluate(() => document.querySelector('.spm-root')?.hasAttribute('data-right-open'));
-    if (!opened) {
-      await page.evaluate(() => document.querySelector('.spm-bar button[aria-label="歌词（L）"]').click());
-    }
-    await page.waitForFunction(() => document.querySelector('.spm-root')?.hasAttribute('data-right-open'), null, { timeout: 4000 });
-    await settle();
-    m = await measure();
-    assertFills(`${vp.w} 曲库`, m.music, m.inner);
-    assert.ok(m.side && m.main && m.right && m.bar, `曲库三栏没齐 ${JSON.stringify({ side: m.side, main: m.main, right: m.right, bar: m.bar })}`);
-    for (const [label, col] of [['左栏', m.side], ['中间', m.main], ['右栏', m.right]]) {
-      assert.ok(col.h >= m.music.h - m.bar.h - 36, `${label} 没有拉到播放条 ${col.h} / ${m.music.h}`);
-      assert.ok(Math.abs(col.top - m.music.top) < 20, `${label} 没有从曲库顶上开始`);
-    }
-    assert.ok(m.main.w > m.music.w * 0.35, `曲库中间栏太窄 ${m.main.w}`);
-    assert.ok(Math.abs(m.bar.bottom - m.music.bottom) < 16, '播放条没有贴住曲库底边');
-    await page.screenshot({ path: path.join(SHOTS, `${vp.w}-library.png`) });
-
-    // 2026-11-15：顶栏的整页对话换成了新对话页（ask-view.js / ask.tsx）。左边是对话列表，右边对话区铺到页面右缘，
-    // 输入栏是对话区里居中的一列（最宽 46rem 加两边留白）。没有对话时输入栏在偏上的视觉中心，不贴底，所以这里不量贴底。
-    await go('3', () => document.querySelector('.sp-ask .ask-foot'));
+    // 2026-12-16 Wave 41 起听歌已独立为原生 App，顶栏 2 键为整页对话（ask-view.js / ask.tsx）。
+    await go('2', () => document.querySelector('.sp-ask .ask-foot'));
     m = await measure();
     assertFills(`${vp.w} 整页对话`, m.talk, m.inner);
     const askCap = 46 * parseFloat(await page.evaluate(() => getComputedStyle(document.documentElement).fontSize)) + 24;
     assert.ok(m.foot && m.foot.w <= askCap + 2, `输入栏应是居中一列，宽不超过 46rem 加留白（${askCap}px），现在 ${m.foot?.w}`);
-    assert.ok(m.threads && m.talkMain, `会话列表或对话区没渲染 ${JSON.stringify({ threads: m.threads, main: m.talkMain })}`);
-    assert.ok(m.threads.left >= m.talk.left - 2 && m.threads.right <= m.talkMain.left + 1, `会话列表应在对话区左边：侧栏 ${m.threads.left}–${m.threads.right}，对话区 ${m.talkMain.left}–${m.talkMain.right}`);
+    assert.ok(m.talkMain, `对话区没渲染 ${JSON.stringify({ threads: m.threads, main: m.talkMain })}`);
+    if (m.threads) {
+      assert.ok(m.threads.left >= m.talk.left - 2 && m.threads.right <= m.talkMain.left + 1, `会话列表应在对话区左边：侧栏 ${m.threads.left}–${m.threads.right}，对话区 ${m.talkMain.left}–${m.talkMain.right}`);
+    } else {
+      assert.ok(Math.abs(m.talkMain.left - m.talk.left) < 24, `无常驻左侧栏时对话区应从左缘展开：${m.talkMain.left} / ${m.talk.left}`);
+    }
     // 2026-11-16 起右边有「她这边」那一栏（计划阶段 2.6，宽屏才出）：对话区接着它，它铺到页面右缘
     const rightmost = m.her && m.her.w > 0 ? m.her : m.talkMain;
     if (rightmost === m.her) assert.ok(Math.abs(m.her.left - m.talkMain.right) < 40, `「她这边」应紧挨对话区右边：对话区到 ${m.talkMain.right}，她这边从 ${m.her.left}`);
@@ -274,9 +245,9 @@ try {
     await page.screenshot({ path: path.join(SHOTS, `${vp.w}-talk.png`) });
 
     const boards = [
-      ['4', 'economy', '经济', '.sp-econ-tracks, .sp-curve-wrap'],
+      ['5', 'economy', '经济', '.sp-econ-tracks, .sp-curve-wrap'],
       ['6', 'projects', '项目', '.sp-proj-list, .sp-projects-card'],
-      ['7', 'fleet', '算力', '.sp-node-grid'],
+      ['9', 'fleet', '算力', '.sp-node-grid'],
     ];
     for (const [key, id, label, selector] of boards) {
       await page.evaluate(() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); });
@@ -301,7 +272,7 @@ try {
       await page.screenshot({ path: path.join(SHOTS, `${vp.w}-${id}.png`) });
     }
 
-    await go('5', () => document.querySelector('.sp-rev-posture .sp-rev-kpi-strip'));
+    await go('7', () => document.querySelector('.sp-rev-posture .sp-rev-kpi-strip'));
     m = await measure();
     assertFills(`${vp.w} 复盘`, m.review, m.inner);
     await page.locator('#sp-rev-tab-rhythm').click();
@@ -311,21 +282,19 @@ try {
     assert.ok(m.revRhythmChart && m.revRhythmChart.h >= 160, `复盘内身心节律趋势图偏矮 ${m.revRhythmChart?.h}`);
     await page.screenshot({ path: path.join(SHOTS, `${vp.w}-review-rhythm.png`) });
 
-    await go('8', () => document.querySelector('.sp-sanc-layout'));
-    m = await measure();
-    assertFills(`${vp.w} 自留地`, m.sanc, m.inner);
-    assert.equal(m.sanc.maxH, 'none');
-    assert.ok(m.frame && m.frame.h >= 280, `自留地展示区偏矮 ${m.frame?.h}`);
-    const sancBox = { w: m.sanc.w, h: m.sanc.h };
-    await page.screenshot({ path: path.join(SHOTS, `${vp.w}-sanctuary.png`) });
+    const growthBox = await checkGrowth(vp);
 
-    await go('9', () => document.querySelector('.sp-cal-posture .sp-cal-grid'));
+    await go('4', () => document.querySelector('.sp-cal-posture .sp-cal-grid'));
     m = await measure();
     assertFills(`${vp.w} 日历`, m.calendar, m.inner);
     await page.screenshot({ path: path.join(SHOTS, `${vp.w}-calendar.png`) });
 
-    report.push({ vp, pad: m.inner.padL, inner: { w: m.inner.w, h: m.inner.h }, sanc: sancBox, cal: { w: m.calendar.w, h: m.calendar.h } });
+    report.push({ vp, pad: m.inner.padL, inner: { w: m.inner.w, h: m.inner.h }, growth: growthBox, cal: { w: m.calendar.w, h: m.calendar.h } });
   }
+
+  const phone = { w: 390, h: 844 };
+  await page.setViewportSize({ width: phone.w, height: phone.h });
+  report.push({ vp: phone, growth: await checkGrowth(phone) });
 
   assert.deepEqual(errors, []);
   console.log('ok ' + JSON.stringify(report));

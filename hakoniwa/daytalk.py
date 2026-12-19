@@ -3,10 +3,10 @@
 - 收集靠程序，不靠模型记得调工具：原话在 butler_runs.input 里，这里按天取出来。
 - 一天按自然日 00:00–24:00 算起（2026-11-19 统一口径），不再按凌晨 04:00 切日。
 - 收本人在网页上说的话（trigger=owner），和本人在 QQ 群里说的话（qqtalk 采进事件表的，标 where=同学群）。
-  同学在群里说的话不在这里：见 group_chat，只当背景。按钮触发的（「【意图】」开头）不算，回答助手提问的那一类算（那是用户自己的话）。
+  同学在群里说的话不在这里：见 group_chat，只当背景。按钮触发的（「【意图】」开头）不算，回答虹夏提问的那一类算（那是用户自己的话）。
 - agent 借用户的对话框做上线验收发的话不算（2026-11-15：11-14 的「这是聊天组件上线验收。请仅用 terminal 执行 printf…」
   进了一日复盘的时间线和自动日记）。以后 agent 在对话里验收，开头写「【验收】」；旧的按验收话术认，同一串续聊一起去掉。
-- 日记里的引文必须逐字来自当天的原话（match_quotes），对不上就不写：防止把模型的推测写成需求说明过的话。
+- 日记里的引文必须逐字来自当天的原话（match_quotes），对不上就不写：防止把模型的推测写成预期过的话。
 - 一天只留一篇（journal.source='talk'）。用户亲手改过的不覆盖，只在后面补记。"""
 
 from __future__ import annotations
@@ -32,26 +32,50 @@ QUOTE_SIMILARITY_MIN = 0.72   # W2-6：引文核验阈值放宽至 0.72，改标
 ANSWER_RE = re.compile(r"^你之前主动问我：「(.*?)」。\s*我现在回答你：「(.*)」。\s*(?:请按我的回答处理|$)", re.S)
 SOURCE = "talk"
 PROBE_MARK = "【验收】"
+_PROBE_TAG_RE = re.compile(r"^【(?:验收|演练)[^】\n]{0,8}】")
 # 只认 agent 的固定说法（开头就是「这是…上线验收」「做一个上线验收用的」、验收作品的 slug、约定的输出口令），用户随口提到「验收」不算
 PROBE_RE = re.compile(r"^(?:这是.{0,12}上线验收|做一个上线验收用的)|[a-z0-9]-acceptance-[a-z0-9]|printf chat-ui-ok")
 
 
 def is_probe(raw: str) -> bool:
-    """agent 借对话框做验收发的话（不是用户自己说的）。"""
+    """agent 借对话框做验收或演练发的话（不是用户自己说的）。"""
     s = (raw or "").strip()
-    return s.startswith(PROBE_MARK) or bool(PROBE_RE.search(s[:400]))
+    return bool(_PROBE_TAG_RE.match(s) or PROBE_RE.search(s[:400]))
 
 
 def is_probe_label(raw: str) -> bool:
-    """对话标题、自留地作品名这类「展示用短标签」是不是验收残留。
-    标题可能被 LLM 起成「验收查询今日…」丢掉括号标记，仍按验收话术认。"""
+    """对话标题、自留地作品名这类「展示用短标签」是不是验收/演练残留。
+    标题可能被 LLM 起成「验收查询今日…」或被归档标成「【演练归档】…」，仍按验收/演练认。"""
     s = (raw or "").strip()
     if not s:
         return False
     if is_probe(s):
         return True
     head = s[:40]
-    return head.startswith("验收") or "-acceptance-" in s.casefold()
+    return head.startswith(("验收", "演练归档")) or "-acceptance-" in s.casefold()
+
+
+async def probe_run_ids(
+    conn: asyncpg.Connection,
+    sealer: Sealer,
+    run_ids: list[int] | set[int],
+) -> set[int]:
+    """反查所属会话标题为验收/演练（如【演练归档】…、【验收】…）的 butler_runs.id。"""
+    ids = sorted({int(x) for x in run_ids if isinstance(x, int) and x > 0})
+    if not ids:
+        return set()
+    rows = await conn.fetch(
+        """SELECT DISTINCT m.run_id, t.title
+           FROM chat_messages m
+           JOIN chat_threads t ON t.id = m.thread_id
+           WHERE m.run_id = ANY($1::bigint[]) AND t.title <> ''""",
+        ids,
+    )
+    out: set[int] = set()
+    for r in rows:
+        if is_probe_label(sealer.open(r["title"])):
+            out.add(int(r["run_id"]))
+    return out
 
 
 def diary_date(now: datetime) -> date:
@@ -77,10 +101,10 @@ def _said(raw: str) -> tuple[str, str] | None:
     if not s:
         return None
     if s.startswith("【意图】"):
-        # 带着「当前专注」打的话（台面就地说话栏、看着某一页说的）也包成【意图】开头，末尾是「设计说明：…」。
+        # 带着「当前专注」打的话（台面就地说话栏、看着某一页说的）也包成【意图】开头，末尾是「设计约定：…」。
         # 那是他自己打的字，要收（2026-11-15 体验审查：近 7 天这样说的 21 句全没进一日复盘和日记）。
-        if "\n【当前专注上下文】" in s and "\n设计说明：" in s:
-            said = s.rsplit("\n设计说明：", 1)[1].strip()
+        if "\n【当前专注上下文】" in s and "\n设计约定：" in s:
+            said = s.rsplit("\n设计约定：", 1)[1].strip()
             return (said, "") if said else None
         _, _, rest = s.partition("\n")
         m = ANSWER_RE.match(rest.strip())   # 回答她的提问：是用户自己的话，留下；其余按钮触发的不算
@@ -88,6 +112,22 @@ def _said(raw: str) -> tuple[str, str] | None:
     from .chat_bridge_runtime import clean_chat_input
     c = clean_chat_input(s)
     return (c["display_input"].strip(), c["context_question"].strip()) if c["display_input"].strip() else None
+
+
+_PRIMARY_RUN = """(butler_runs.persona_id = 'nijika' AND NOT EXISTS (
+    SELECT 1 FROM chat_messages cm JOIN persona_cards pc ON pc.thread_id=cm.thread_id
+    WHERE cm.run_id=butler_runs.id
+))"""
+
+
+def _is_no_observe_ctx(sealer: Sealer, raw: str | None) -> bool:
+    if not raw:
+        return False
+    try:
+        parsed = json.loads(sealer.open(raw))
+        return isinstance(parsed, dict) and bool(parsed.get("no_observe") or parsed.get("task_handoff"))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 async def lines(
@@ -98,31 +138,38 @@ async def lines(
     *,
     window_override: tuple[datetime, datetime] | None = None,
 ) -> list[dict[str, Any]]:
-    """这一天用户在对话里说的话，按时间排。每条：run_id、at（HH:MM）、text，回答提问的带 asked，助手书房续聊带 where=助手书房。"""
+    """这一天用户在对话里说的话，按时间排。每条：run_id、at（HH:MM）、text，回答提问的带 asked，虹夏书房续聊带 where=虹夏书房。"""
     start, end = window_override if window_override is not None else window(d, tz)
     rows = await conn.fetch(
-        "SELECT id, model, input, thread_id, started_at FROM butler_runs WHERE trigger='owner' AND job = ANY($1::text[]) AND started_at >= $2 AND started_at < $3 AND input <> '' ORDER BY started_at, id",
+        f"SELECT id, model, input, thread_id, started_at, request_context FROM butler_runs WHERE {_PRIMARY_RUN} AND trigger='owner' AND job = ANY($1::text[]) AND started_at >= $2 AND started_at < $3 AND input <> '' ORDER BY started_at, id",
         list(JOBS), start, end)
     found: list[tuple[datetime, dict[str, Any]]] = []
     seen_runs: set[int] = set()
-    probe_runs: set[int] = set()
+    probe_runs = await probe_run_ids(conn, sealer, [int(r["id"]) for r in rows])
     for r in rows:
+        rid = int(r["id"])
         raw = sealer.open(r["input"])
         got = _said(raw)
-        if is_probe(raw) or (got is not None and is_probe(got[0])) or (r["thread_id"] is not None and int(r["thread_id"]) in probe_runs):
-            probe_runs.add(int(r["id"]))      # 验收这一串后面的续聊（加减按钮、改颜色）也是 agent 发的；带专注上下文的看设计说明那段
+        if (
+            rid in probe_runs
+            or _is_no_observe_ctx(sealer, r.get("request_context"))
+            or is_probe(raw)
+            or (got is not None and is_probe(got[0]))
+            or (r["thread_id"] is not None and int(r["thread_id"]) in probe_runs)
+        ):
+            probe_runs.add(rid)      # 验收/演练这一串后面的续聊也是 agent 发的；带专注上下文的看设计约定那段
             continue
         if got is None:
             continue
         text, asked = got
-        row: dict[str, Any] = {"run_id": r["id"], "at": r["started_at"].astimezone(tz).strftime("%H:%M"), "text": text}
+        row: dict[str, Any] = {"run_id": rid, "at": r["started_at"].astimezone(tz).strftime("%H:%M"), "text": text}
         if asked:
             row["asked"] = asked[:300]
         if r["model"] == "hermes-nijika":
-            row["where"] = "助手书房"
-        seen_runs.add(int(r["id"]))
+            row["where"] = "虹夏书房"
+        seen_runs.add(rid)
         found.append((r["started_at"], row))
-    # 用户回应 agent_host_15 助手书房 brought 投递的原话（若未落入上面的 butler_runs，从 hakoniwa-reply 事件兜底补齐，按 run_id 去重）
+    # 用户回应 WSL 虹夏书房 brought 投递的原话（若未落入上面的 butler_runs，从 hakoniwa-reply 事件兜底补齐，按 run_id 去重）
     for r in await conn.fetch(
         "SELECT id, payload, occurred_at FROM events WHERE source='hakoniwa-reply' AND kind='brought' AND occurred_at >= $1 AND occurred_at < $2 ORDER BY occurred_at, id",
         start, end,
@@ -132,16 +179,16 @@ async def lines(
         except (ValueError, TypeError):
             continue
         rid = p.get("run_id")
-        if isinstance(rid, int) and rid in seen_runs:
+        if isinstance(rid, int) and (rid in seen_runs or rid in probe_runs):
             continue
         ans = str(p.get("answer") or "").strip()
-        if not ans:
+        if not ans or is_probe(ans) or is_probe_label(str(p.get("title") or "")):
             continue
         entry: dict[str, Any] = {
             "run_id": int(rid) if isinstance(rid, int) else -r["id"],
             "at": r["occurred_at"].astimezone(tz).strftime("%H:%M"),
             "text": ans,
-            "where": "助手书房",
+            "where": "虹夏书房",
         }
         if p.get("title"):
             entry["asked"] = str(p["title"]).strip()[:300]
@@ -165,8 +212,8 @@ WSL_CTX_MAX = 24000
 
 
 async def wsl_context(conn: asyncpg.Connection, sealer: Sealer, d: date, tz: ZoneInfo) -> list[dict[str, Any]]:
-    """当日 agent_host_15 助手主脑侧的上下文摘要（她主动带来的 brought/making/context 与她的续聊回复）。
-    严格只做晚间日谈背景，绝不混入 lines()，引文核验不认助手自己的话。"""
+    """当日 WSL 虹夏主脑侧的上下文摘要（她主动带来的 brought/making/context 与她的续聊回复）。
+    严格只做晚间日谈背景，绝不混入 lines()，引文核验不认虹夏自己的话。"""
     start, end = window(d, tz)
     out: list[tuple[datetime, dict[str, Any]]] = []
     for r in await conn.fetch(
@@ -186,17 +233,31 @@ async def wsl_context(conn: asyncpg.Connection, sealer: Sealer, d: date, tz: Zon
                 "title": title[:120],
                 "summary": raw_txt[:500],
             }))
-    for r in await conn.fetch(
-        "SELECT summary, finished_at, started_at FROM butler_runs WHERE model='hermes-nijika' AND status='done' AND summary <> '' AND started_at >= $1 AND started_at < $2 ORDER BY started_at, id",
+    reply_rows = await conn.fetch(
+        f"SELECT id, input, thread_id, summary, finished_at, started_at, request_context FROM butler_runs WHERE {_PRIMARY_RUN} AND model='hermes-nijika' AND status='done' AND summary <> '' AND started_at >= $1 AND started_at < $2 ORDER BY started_at, id",
         start, end,
-    ):
+    )
+    reply_probes = await probe_run_ids(conn, sealer, [int(r["id"]) for r in reply_rows])
+    for r in reply_rows:
+        rid = int(r["id"])
+        raw_in = sealer.open(r["input"]) if r["input"] else ""
+        got_in = _said(raw_in) if raw_in else None
+        if (
+            rid in reply_probes
+            or _is_no_observe_ctx(sealer, r.get("request_context"))
+            or is_probe(raw_in)
+            or (got_in is not None and is_probe(got_in[0]))
+            or (r["thread_id"] is not None and int(r["thread_id"]) in reply_probes)
+        ):
+            reply_probes.add(rid)
+            continue
         txt = sealer.open(r["summary"]).strip()
         ts = r["finished_at"] or r["started_at"]
         if txt:
             out.append((ts, {
                 "at": ts.astimezone(tz).strftime("%H:%M"),
                 "kind": "reply",
-                "title": "助手书房回复",
+                "title": "虹夏书房回复",
                 "summary": txt[:500],
             }))
     out.sort(key=lambda x: x[0])
@@ -293,7 +354,7 @@ async def mark(conn: asyncpg.Connection, journal_id: int, run_ids: list[int]) ->
 
 
 async def pack_daytalk(conn: asyncpg.Connection, sealer: Sealer, d: date, tz: ZoneInfo) -> dict[str, Any]:
-    """汇总当日箱庭对话 + 同学群本人原话 + agent_host_15 助手书房上下文摘要，供晚间日谈合流读取。"""
+    """汇总当日箱庭对话 + 同学群本人原话 + WSL 虹夏书房上下文摘要，供晚间日谈合流读取。"""
     raw_lines = await lines(conn, sealer, d, tz)
     kept_lines, dropped = trim(raw_lines)
     base = f"day-journal:{d.isoformat()}"
@@ -338,14 +399,14 @@ async def save_talk_diary(
     ls = await lines(conn, sealer, on_date, tz)
     verify_pool = list(ls)
     hit, unmatched = match_quotes(cleaned_quotes, verify_pool)
-    # 隔天凌晨补做前一天日记采访时，设计说明落在次日对话里：补查次日对话做引文核验，不再因当日无对话拒收整篇日记
+    # 隔天凌晨补做前一天日记采访时，设计约定落在次日对话里：补查次日对话做引文核验，不再因当日无对话拒收整篇日记
     if cleaned_quotes and (not ls or unmatched):
         next_ls = await lines(conn, sealer, on_date + timedelta(days=1), tz)
         if next_ls:
             verify_pool.extend(next_ls)
             hit, unmatched = match_quotes(cleaned_quotes, verify_pool)
     unmatched_set = set(unmatched)
-    # 不拒收整篇日记，但「原话依据」区只写入真正在当日或次日补采访设计说明中对上的句子（杜绝把别人或转述当成逐字原话落库）
+    # 不拒收整篇日记，但「原话依据」区只写入真正在当日或次日补采访设计约定中对上的句子（杜绝把别人或转述当成逐字原话落库）
     verified_quotes = [q for q in cleaned_quotes if q not in unmatched_set]
     base = f"day-journal:{on_date.isoformat()}"
     all_ids = sorted({row["run_id"] for row in ls} | set(hit))

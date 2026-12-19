@@ -23,7 +23,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import clock, domains, event_coalescer, fx, inventory, machine_metrics, mail, nijika_bridge, project_pulse, quotas, screen_time, words
+from . import clock, domains, event_coalescer, finance, fx, inventory, life_state, machine_metrics, nijika_bridge, project_pulse, quotas, screen_time, shop, subscriptions as _subscriptions, viewer, words, workshop_rules
 from .auth import Principal
 from .living_desk import sanitize_plain_text
 from .seal import Sealer
@@ -346,9 +346,9 @@ async def _build_personal_finance(
         _add_money(budget_bag, r["currency"], float(r["total"] or 0.0))
     budget = _prune_money(budget_bag)
 
-    # 固定订阅：统一走全站单一真源 mail.subscriptions()（含手记 + 邮箱自动识别，已处理 replaces_key 覆盖、静音与停订）。
+    # 固定订阅：统一走全站单一真源 subscriptions.subscriptions()（含手记 + 邮箱自动识别，已处理 replaces_key 覆盖、静音与停订）。
     # 只有写了下次扣款日的活跃项才进已排期合计；没写日期的留原币归入 undated_subscriptions，不折进这一笔。
-    resolved_sub_pack = sub_pack if sub_pack is not None else await mail.subscriptions(conn, today_d)
+    resolved_sub_pack = sub_pack if sub_pack is not None else await _subscriptions.subscriptions(conn, today_d)
     subs_bag: dict[str, float] = {}
     subscriptions: list[dict[str, Any]] = []
     undated_subscriptions: list[dict[str, Any]] = []
@@ -371,6 +371,13 @@ async def _build_personal_finance(
             "sub_key": str(s.get("sub_key") or ""),
             "source": "manual" if is_manual else "mail",
             "manual": is_manual,
+            "kind": str(s.get("kind") or "fixed"),
+            "category": str(s.get("category") or "通讯订阅"),
+            "book": str(s.get("book") or ("合伙卡牌" if s_owner == "公司" else "个人收支")),
+            "installment_current": s.get("installment_current"),
+            "installment_total": s.get("installment_total"),
+            "latest_mail_id": str(s.get("latest_mail_id") or ""),
+            "bank_notice": s.get("bank_notice"),
             "service": str(s.get("merchant") or ""),
             "plan": str(s.get("product") or ""),
             "amount": amt,
@@ -801,12 +808,7 @@ async def _build_business_book(
     membership = "shared" if book == "合伙卡牌" else "own"
     mine = (summary or {}).get("mine") or {}
     part = mine.get("shared_half" if membership == "shared" else "own") or {}
-    rev_rows = await conn.fetch(
-        """SELECT sold_on, count(*) AS cnt, COALESCE(SUM(COALESCE(net_jpy, gross_jpy)), 0) AS rev
-           FROM shop_orders WHERE membership = $1 AND sold_on BETWEEN $2 AND $3
-           GROUP BY sold_on""",
-        membership, start_30d, today_d,
-    )
+    rev_rows = await shop.receipts_by_day(conn, membership, start_30d, today_d)
     rev_by_day = {r["sold_on"]: (float(r["rev"] or 0), int(r["cnt"] or 0)) for r in rev_rows}
     received = round(sum(v[0] for v in rev_by_day.values()), 2)
     orders = sum(v[1] for v in rev_by_day.values())
@@ -830,18 +832,41 @@ async def _build_business_book(
            GROUP BY 1 ORDER BY 2 DESC""",
         book, start_30d, today_d,
     )
-    spent = round(sum(float(r["total"] or 0) for r in cat_rows), 2)
+    mail_refund_jpy = float(await conn.fetchval(
+        """SELECT COALESCE(SUM(amount), 0) FROM transactions
+           WHERE book = $1 AND dup_of IS NULL AND void_reason = '' AND direction = '收入' AND source = 'mail' AND currency = 'JPY'
+             AND on_date BETWEEN $2 AND $3""",
+        book, start_30d, today_d,
+    ) or 0.0)
+    non_jpy_rows = await conn.fetch(
+        """SELECT currency, COALESCE(SUM(amount), 0) AS total, count(*) AS cnt
+           FROM transactions
+           WHERE book = $1 AND dup_of IS NULL AND void_reason = '' AND direction = '支出' AND currency <> 'JPY'
+             AND on_date BETWEEN $2 AND $3
+           GROUP BY currency ORDER BY currency""",
+        book, start_30d, today_d,
+    )
+    gross_spent = round(sum(float(r["total"] or 0) for r in cat_rows), 2)
+    spent = round(max(0.0, gross_spent - mail_refund_jpy), 2)
     categories = [{
         "name": r["cat"],
         "currency": "JPY",
         "amount": round(float(r["total"] or 0), 2),
         "count": int(r["cnt"] or 0),
-        "ratio": round(float(r["total"] or 0) / spent, 4) if spent else 0.0,
+        "ratio": round(float(r["total"] or 0) / gross_spent, 4) if gross_spent else 0.0,
         "ref": {"kind": sheet_kind, "id": f"category:{r['cat']}"},
     } for r in cat_rows]
     unsure = int(await conn.fetchval(
         """SELECT count(*) FROM transactions
            WHERE book = $1 AND book_by = 'guess' AND dup_of IS NULL AND void_reason = ''""", book) or 0)
+    book_gaps = _book_gaps(summary or {}, membership)
+    if non_jpy_rows:
+        non_jpy_bag = {str(r["currency"] or ""): float(r["total"] or 0.0) for r in non_jpy_rows}
+        non_jpy_cnt = sum(int(r["cnt"] or 0) for r in non_jpy_rows)
+        phrase = format_money_phrase(non_jpy_bag)
+        gap_msg = f"另有 {non_jpy_cnt} 笔非日元支出（{phrase}）未折算进日元汇总"
+        if gap_msg not in book_gaps:
+            book_gaps.append(gap_msg)
     return {
         "book": book,
         "currency": "JPY",
@@ -855,24 +880,28 @@ async def _build_business_book(
         "recent_items": await _build_recent_tx_items(conn, sealer, [book], sheet_kind),
         "unsure_count": unsure,
         "unsure_ref": {"kind": sheet_kind, "id": "guess"},
-        "gaps": _book_gaps(summary or {}, membership),
+        "gaps": book_gaps,
         "note": ("和合伙人一起做的卡牌 · 利润是你的一半" if book == "合伙卡牌"
                  else "自己进货卖的周边和其他东西 · 利润全算你的"),
     }
 
 
 async def _build_mercari_studio(conn: asyncpg.Connection, today_d: date) -> dict[str, Any]:
-    """独立聚合煤炉/二手平台在途单（`escrow_orders`）与公司流水（`owner = '公司' AND dup_of IS NULL`）。"""
+    """独立聚合煤炉/二手平台在途单（`escrow_orders`）与公司流水（`owner = '公司' AND dup_of IS NULL`）。
+    主统计严格按日元（`currency = 'JPY'`）汇总，非日元单独在 `non_jpy` 列出，杜绝跨币种 1:1 混加；
+    已结算订单按订单身份（`ext_id` / `item_id`）去重，杜绝跨日结算被 `transactions` 与 `escrow_orders` 双重计入。"""
     start_30d = today_d - timedelta(days=29)
 
-    # 1. 在途与已结算订单漏斗
+    # 1. 在途与已结算订单漏斗（严格限定 owner = '公司' 且主汇总仅计 JPY）
     escrow_rows = await conn.fetch(
         """SELECT stage,
                   count(*) AS cnt,
                   COALESCE(SUM(COALESCE(est_net_amount, gross_amount)), 0) AS net_sum,
                   COALESCE(SUM(gross_amount), 0) AS gross_sum
            FROM escrow_orders
-           WHERE stage <> 'cancelled'
+           WHERE owner = '公司'
+             AND currency = 'JPY'
+             AND stage <> 'cancelled'
            GROUP BY stage"""
     )
     stage_map = {
@@ -883,6 +912,18 @@ async def _build_mercari_studio(conn: asyncpg.Connection, today_d: date) -> dict
         }
         for r in escrow_rows
     }
+
+    non_jpy_escrow_rows = await conn.fetch(
+        """SELECT currency,
+                  count(*) AS cnt,
+                  COALESCE(SUM(COALESCE(est_net_amount, gross_amount)), 0) AS net_sum
+           FROM escrow_orders
+           WHERE owner = '公司'
+             AND currency <> 'JPY'
+             AND stage IN ('awaiting_payment', 'awaiting_shipment', 'awaiting_settlement')
+           GROUP BY currency
+           ORDER BY currency"""
+    )
 
     in_transit_stages = ("awaiting_payment", "awaiting_shipment", "awaiting_settlement")
     in_transit_total = round(sum(stage_map.get(st, {}).get("net", 0.0) for st in in_transit_stages), 2)
@@ -899,7 +940,7 @@ async def _build_mercari_studio(conn: asyncpg.Connection, today_d: date) -> dict
             "ref": {"kind": "mercari", "id": f"stage:{st_key}"},
         })
 
-    # 2. 近 30 天公司已结算收支流水（严格限定 owner = '公司' AND dup_of IS NULL）
+    # 2. 近 30 天公司已结算收支流水（严格限定 owner = '公司' AND currency = 'JPY' AND dup_of IS NULL）
     comp_daily_rows = await conn.fetch(
         """SELECT on_date,
                   COALESCE(SUM(amount) FILTER (WHERE direction = '收入'), 0) AS rev,
@@ -908,6 +949,7 @@ async def _build_mercari_studio(conn: asyncpg.Connection, today_d: date) -> dict
                   count(*) AS total_cnt
            FROM transactions
            WHERE owner = '公司'
+             AND currency = 'JPY'
              AND dup_of IS NULL
              AND void_reason = ''
              AND on_date BETWEEN $1 AND $2
@@ -926,15 +968,48 @@ async def _build_mercari_studio(conn: asyncpg.Connection, today_d: date) -> dict
         for r in comp_daily_rows
     }
 
-    # 若 escrow_orders 有 settled 单但尚未落入公司收入流水，按 ordered_on 做补充参考
+    non_jpy_tx_rows = await conn.fetch(
+        """SELECT currency,
+                  COALESCE(SUM(amount) FILTER (WHERE direction = '收入'), 0) AS rev,
+                  COALESCE(SUM(amount) FILTER (WHERE direction = '支出'), 0) AS cost,
+                  count(*) FILTER (WHERE direction = '收入') AS rev_cnt,
+                  count(*) FILTER (WHERE direction = '支出') AS cost_cnt
+           FROM transactions
+           WHERE owner = '公司'
+             AND currency <> 'JPY'
+             AND dup_of IS NULL
+             AND void_reason = ''
+             AND on_date BETWEEN $1 AND $2
+           GROUP BY currency
+           ORDER BY currency""",
+        start_30d,
+        today_d,
+    )
+
+    # 仅补充「已在 escrow_orders 标为 settled、但尚未在任何日期落入公司收入 transactions」的订单（按订单 ext_id / item_id 身份去重）
     settled_escrow_rows = await conn.fetch(
-        """SELECT ordered_on,
+        """SELECT e.ordered_on,
                   count(*) AS cnt,
-                  COALESCE(SUM(COALESCE(est_net_amount, gross_amount)), 0) AS net_sum,
-                  COALESCE(SUM(gross_amount), 0) AS gross_sum
-           FROM escrow_orders
-           WHERE stage = 'settled' AND ordered_on BETWEEN $1 AND $2
-           GROUP BY ordered_on""",
+                  COALESCE(SUM(COALESCE(e.est_net_amount, e.gross_amount)), 0) AS net_sum,
+                  COALESCE(SUM(e.gross_amount), 0) AS gross_sum
+           FROM escrow_orders e
+           WHERE e.owner = '公司'
+             AND e.currency = 'JPY'
+             AND e.stage = 'settled'
+             AND e.ordered_on BETWEEN $1 AND $2
+             AND NOT EXISTS (
+                 SELECT 1 FROM transactions t
+                 WHERE t.owner = '公司'
+                   AND t.dup_of IS NULL
+                   AND t.void_reason = ''
+                   AND t.direction = '收入'
+                   AND t.ext_id <> ''
+                   AND (
+                       t.ext_id = e.ext_id
+                       OR (e.item_id <> '' AND t.ext_id = ('mrm:item:' || e.item_id))
+                   )
+             )
+           GROUP BY e.ordered_on""",
         start_30d,
         today_d,
     )
@@ -948,15 +1023,17 @@ async def _build_mercari_studio(conn: asyncpg.Connection, today_d: date) -> dict
     tot_rev = 0.0
     tot_cost = 0.0
     settled_tx_cnt = 0
+    unmatched_escrow_settled_cnt = 0
 
     for d in days_axis:
         rev, cost, r_cnt, t_cnt = comp_by_day.get(d, (0.0, 0.0, 0, 0))
         es_cnt, es_net, _ = escrow_settled_day.get(d, (0, 0.0, 0.0))
-        eff_rev = rev if rev > 0 else es_net
-        cnt = r_cnt if r_cnt > 0 else es_cnt
+        eff_rev = rev + es_net
+        cnt = r_cnt + es_cnt
         tot_rev += eff_rev
         tot_cost += cost
         settled_tx_cnt += r_cnt
+        unmatched_escrow_settled_cnt += es_cnt
         d_iso = d.isoformat()
         daily_series.append({
             "date": d_iso,
@@ -967,7 +1044,7 @@ async def _build_mercari_studio(conn: asyncpg.Connection, today_d: date) -> dict
             "ref": {"kind": "mercari", "id": d_iso},
         })
 
-    settled_count = max(stage_map.get("settled", {}).get("count", 0), settled_tx_cnt)
+    settled_count = settled_tx_cnt + unmatched_escrow_settled_cnt
 
     # 漏斗最后一格原来只数 escrow_orders 里走过在途再结算的单，和上面「已结算 N 单」对不上；改成同一个口径
     for f in funnel:
@@ -976,7 +1053,28 @@ async def _build_mercari_studio(conn: asyncpg.Connection, today_d: date) -> dict
             f["amount"] = round(tot_rev, 2)
             f["gross_amount"] = round(tot_rev, 2)
 
-    summary = {"orders": 0, "net": 0, "cost_known": 0, "profit": 0, "available": False}
+    non_jpy: dict[str, dict[str, float]] = {
+        "in_transit": {
+            str(r["currency"] or ""): round(float(r["net_sum"] or 0.0), 2)
+            for r in non_jpy_escrow_rows
+            if float(r["net_sum"] or 0.0) > 0
+        },
+        "received_30d": {
+            str(r["currency"] or ""): round(float(r["rev"] or 0.0), 2)
+            for r in non_jpy_tx_rows
+            if float(r["rev"] or 0.0) > 0
+        },
+        "purchases_30d": {
+            str(r["currency"] or ""): round(float(r["cost"] or 0.0), 2)
+            for r in non_jpy_tx_rows
+            if float(r["cost"] or 0.0) > 0
+        },
+    }
+
+    # 2026-11-12 需求：「大部分是我和合伙人的共同商品 然后大部分的成本也还没写进来」。
+    # 原来这里把「实收 − 在日本买卡的支出」叫落袋净利、再除出一个净毛利率：共同商品的进货成本（合伙人垫的人民币）
+    # 根本没进来，两人怎么分也没算，这两个数都不成立。现在只报实收，成本和归属登记到哪一步照实说（shop.digest）。
+    summary = await shop.digest(conn, start_30d, today_d)
 
     return {
         "track": "mercari_company",
@@ -987,6 +1085,7 @@ async def _build_mercari_studio(conn: asyncpg.Connection, today_d: date) -> dict
         "settled_count": settled_count,
         "daily_series": daily_series,
         "funnel": funnel,
+        "non_jpy": non_jpy,
         "shop": summary,
     }
 
@@ -1091,25 +1190,29 @@ async def _build_rhythm_telemetry(
             return {"on_date": None, "is_today": None, "day_label": ""}
         return {"on_date": d.isoformat(), "is_today": d == today_d, "day_label": day_label(d, today_d)}
 
-    # 睡眠环（目标 7.5h）
-    sleep_cur = sleep_info.get("avg_7d")
-    sleep_scope = "近 7 晚平均"
-    sleep_day = _day_of(None)   # 7 晚平均不是某一天的数
+    # 睡眠环（目标 7.5h）：优先读统一生活态的真实跨午夜整觉（纯只读，与脉搏、复盘、日页同源）
+    try:
+        ls_sleep = await life_state.get_day_sleep(conn, sealer, today_d)
+    except Exception:  # noqa: BLE001 — 测试假连接只支持基础查询时安全回落 health_digest
+        ls_sleep = {}
+    sleep_cur = ls_sleep.get("hours") if (ls_sleep.get("hours") is not None and not ls_sleep.get("is_partial")) else sleep_info.get("avg_7d")
+    sleep_scope = "昨晚整觉" if (ls_sleep.get("hours") is not None and not ls_sleep.get("is_partial")) else "近 7 晚平均"
+    sleep_day = {"on_date": today_d.isoformat(), "is_today": True, "day_label": "今天"} if sleep_scope == "昨晚整觉" else _day_of(None)
     if sleep_cur is None and "睡眠" in latest_by_kind:
         sleep_cur = latest_by_kind["睡眠"]["value"]
         sleep_day = _day_of(latest_by_kind["睡眠"])
         # 记在今天名下的那一觉就是昨晚睡的；更早的写明是哪天记的
         sleep_scope = "最近一晚" if sleep_day["is_today"] is not False else f"最近一晚（{sleep_day['day_label']}记的）"
     sleep_val = round(float(sleep_cur), 1) if sleep_cur is not None else 0.0
-    sleep_target = 7.5
+    sleep_target = domains.DAILY_SLEEP_TARGET_HOURS
     sleep_pct = min(100, int(round((sleep_val / sleep_target) * 100))) if sleep_val > 0 else 0
 
-    # 步数/活动环（目标 6000 步）
+    # 步数/活动环（目标与复盘身心节律统一为 domains.DAILY_STEPS_TARGET = 8,000 步）
     walk_entry = latest_by_kind.get("步数") or latest_by_kind.get("运动")
     walk_day = _day_of(walk_entry)
     walk_val = float(walk_entry["value"]) if walk_entry else 0.0
     walk_unit = str(walk_entry["unit"] or "步") if walk_entry else "步"
-    walk_target = 6000.0 if walk_unit == "步" else 30.0
+    walk_target = float(domains.DAILY_STEPS_TARGET) if walk_unit == "步" else 30.0
     walk_pct = min(100, int(round((walk_val / walk_target) * 100))) if walk_val > 0 else 0
 
     # 屏幕时长按东京时间 0 点切日，读昨天和今天两天；怎么算（去重、封顶、手机两路怎么取）在 screen_time
@@ -1117,7 +1220,9 @@ async def _build_rhythm_telemetry(
     day_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
     day_end = day_start + timedelta(days=1)
     st = await screen_time.load(conn, sealer, day_start - timedelta(days=1), day_end, now=now_dt, tz=JST)
-    hourly_spectrum, deep_focus_minutes, app_totals = spectrum_from_windows(st.mac_windows(day_start, day_end), now_local.hour)
+    mac_wins = st.mac_windows(day_start, day_end)
+    mac_synced = bool(mac_wins)
+    hourly_spectrum, deep_focus_minutes, app_totals = spectrum_from_windows(mac_wins, now_local.hour)
 
     # 手机的屏幕使用，两路来源：
     # 电脑读的那份（完整，但实测晚 6–17 小时）给昨天一整天和今天已经同步到的部分；
@@ -1138,19 +1243,30 @@ async def _build_rhythm_telemetry(
             "live": live_info,
         }
 
-    # 采集器没带应用明细时分不出「深度专注」，第一环照实显示屏幕活跃时长（目标按 8 小时画环）
+    # 当日无屏幕采集样本时严禁谎报 "0.0 小时"，诚实标记未同步（measured=False / current=None / 未同步）
     apps_known = bool(app_totals)
-    if apps_known:
+    if not mac_synced:
+        focus_hours: float | None = None
+        focus_target = domains.DAILY_DEEP_FOCUS_TARGET_HOURS
+        focus_pct = 0
+        focus_label = "未同步"
+        focus_name = "深度专注"
+    elif apps_known:
         focus_hours = round(deep_focus_minutes / 60.0, 1)
-        focus_target = 4.0
+        focus_target = domains.DAILY_DEEP_FOCUS_TARGET_HOURS
+        focus_pct = min(100, int(round((focus_hours / focus_target) * 100))) if focus_hours > 0 else 0
+        focus_label = f"{focus_hours} / {focus_target:g} 小时"
+        focus_name = "深度专注"
     else:
         focus_hours = round(sum(x["minutes"] for x in hourly_spectrum) / 60.0, 1)
         focus_target = 8.0
-    focus_pct = min(100, int(round((focus_hours / focus_target) * 100))) if focus_hours > 0 else 0
+        focus_pct = min(100, int(round((focus_hours / focus_target) * 100))) if focus_hours > 0 else 0
+        focus_label = f"{focus_hours} 小时"
+        focus_name = "屏幕活跃"
 
     # 今日总分只纳入今日真实测量值（昨日或更早的旧步数/单晚睡眠不再冒充今日总分）
     today_ring_vals: list[int] = []
-    if focus_pct > 0:
+    if mac_synced and focus_pct > 0:
         today_ring_vals.append(focus_pct)
     if sleep_pct > 0 and sleep_day["is_today"] is True:
         today_ring_vals.append(sleep_pct)
@@ -1158,7 +1274,7 @@ async def _build_rhythm_telemetry(
         today_ring_vals.append(walk_pct)
     score_pct = int(round(sum(today_ring_vals) / len(today_ring_vals))) if today_ring_vals else None
 
-    # 2026-11-23 解绑：删除写死假人设模板，观测台如实呈现数字，不拿 if/elif 冒充助手说话
+    # 2026-11-23 解绑：删除写死假人设模板，观测台如实呈现数字，不拿 if/elif 冒充虹夏说话
     note = ""
 
     top_apps = [
@@ -1170,17 +1286,21 @@ async def _build_rhythm_telemetry(
         "score_pct": score_pct,
         "rings": {
             "focus": {
+                "measured": mac_synced,
                 "current": focus_hours,
                 "target": focus_target,
                 "pct": focus_pct,
-                "label": f"{focus_hours} / {focus_target:g} 小时" if apps_known else f"{focus_hours} 小时",
-                "name": "深度专注" if apps_known else "屏幕活跃",
+                "label": focus_label,
+                "display": focus_label,
+                "name": focus_name,
             },
             "sleep": {
+                "measured": sleep_val > 0,
                 "current": sleep_val,
                 "target": sleep_target,
                 "pct": sleep_pct,
                 "label": f"{sleep_val} / {sleep_target} 小时" if sleep_val > 0 else "待同步",
+                "display": f"{sleep_val} / {sleep_target} 小时" if sleep_val > 0 else "待同步",
                 "name": "睡眠",
                 # 睡得少就照实说：原来只看「数据新不新」，2.4 小时旁边写着「节律平稳」
                 "detail": f"{sleep_scope}，偏少" if 0 < sleep_val < 6.0
@@ -1188,10 +1308,13 @@ async def _build_rhythm_telemetry(
                 **sleep_day,   # on_date / is_today / day_label：取的是「最近一晚」时，那一晚是哪天记的
             },
             "walk": {
+                "measured": walk_val > 0,
                 "current": round(walk_val, 0),
                 "target": walk_target,
+                "unit": walk_unit,
                 "pct": walk_pct,
                 "label": f"{int(walk_val):,} / {int(walk_target):,} {walk_unit}" if walk_val > 0 else "待同步",
+                "display": f"{int(walk_val):,} / {int(walk_target):,} {walk_unit}" if walk_val > 0 else "待同步",
                 **walk_day,    # 这个步数是哪天的；不是今天的页面要写明，不冒充今天
             },
         },
@@ -1206,13 +1329,22 @@ async def _build_rhythm_telemetry(
 
 PROJECT_ALIAS_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("箱庭", ("箱庭", "人生", "hakoniwa", "alife")),
+    ("音栖", ("音栖", "yinqi", "music-ios")),
     ("Mercari补货与经营系统", ("Mercari补货与经营系统", "煤炉管家", "mercari", "煤炉")),
     ("年轮", ("年轮", "nenrin")),
     ("日々", ("日々", "hibi")),
-    ("ExampleShop", ("ExampleShop", "example_shop", "test.example_shop.jp", "shop.example.com")),
-    ("中国代行网站", ("中国代行网站",)),
+    ("Buyna", ("Buyna", "buyna", "example.com", "example.com")),
+    ("中国代行网站", ("中国代行网站", "中国代行")),
     ("抽卡工坊", ("抽卡工坊", "gacha-framework", "gacha", "抽卡游戏")),
     ("日谷自拼盒", ("日谷自拼盒", "rigu-zipinhe", "rigu")),
+    ("AstrBot", ("AstrBot", "astrbot", "爱丽丝", "alice")),
+    ("卡牌套利", ("卡牌套利", "卡牌套利与价格数据", "ebay")),
+    ("Agent中台", ("Agent中台", "agent-autoloop", "autoloop", "中台")),
+)
+
+_PULSE_ITEM_CAP = 8
+_STALE_DIGEST_RE = re.compile(
+    r"没有新进展|无新进展|暂无新进展|停在规划|无新变动|没有新变动|无实质进展|长期未动|暂无进展"
 )
 
 _PROJECT_STAGE_STATUS_WORDS: dict[str, str] = {
@@ -1222,6 +1354,53 @@ _PROJECT_STAGE_STATUS_WORDS: dict[str, str] = {
     "done": "已收官",
     "archived": "已归档",
 }
+
+
+def _parse_progress_ts(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+    if isinstance(raw, date):
+        return datetime(raw.year, raw.month, raw.day, tzinfo=JST)
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        try:
+            d = date.fromisoformat(s)
+            return datetime(d.year, d.month, d.day, tzinfo=JST)
+        except ValueError:
+            return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _open_sealed_text(sealer: Any, raw: Any) -> str:
+    s = str(raw or "")
+    if not s:
+        return ""
+    if s.startswith("enc:v1:"):
+        if sealer is None or not getattr(sealer, "ready", True):
+            return ""
+        try:
+            return str(sealer.open(s) or "")
+        except Exception:  # noqa: BLE001
+            return ""
+    return s
+
+
+def _relative_update_label(upd: datetime, today_d: date) -> str:
+    upd_date = upd.astimezone(JST).date()
+    delta = (today_d - upd_date).days
+    if delta <= 0:
+        return "今天更新"
+    if delta == 1:
+        return "昨天更新"
+    if delta <= 14:
+        return f"{delta} 天前更新"
+    return f"{upd_date.strftime('%m/%d')} 更新"
 
 
 def canonical_project_key(raw_name: str | None) -> str:
@@ -1297,7 +1476,6 @@ async def _build_projects_momentum(
 ) -> list[dict[str, Any]]:
     """合并箱庭本地记录（project_digests / project_repos / dev_deliverables）与年轮全项目脉络（/v1/project-pulse），
     让全部活跃项目都在箱庭里体现，合并同一项目的别名，绝不塞弃置旧目标或假进度。"""
-    del sealer
     days_7 = [today_d - timedelta(days=6 - i) for i in range(7)]
     start_7d = days_7[0]
 
@@ -1319,13 +1497,19 @@ async def _build_projects_momentum(
     dev_meta_rows = await conn.fetch(
         """SELECT project,
                   count(*) FILTER (WHERE state = ANY($1::text[])) AS open_cnt,
-                  max(updated_at) AS last_dev_at,
-                  (ARRAY_AGG(title ORDER BY updated_at DESC, id DESC))[1] AS latest_title
+                  count(*) FILTER (WHERE state = 'deployed') AS deployed_cnt,
+                  max(updated_at) AS last_dev_at
            FROM dev_deliverables
            GROUP BY project""",
         open_states,
     )
-    # 「N 份等你点头」和顶栏「等你定」是同一个口径：停着、并且真要本人定的（归助手定的不算）
+    goal_rows = await conn.fetch(
+        """SELECT title, status, updated_at
+           FROM goals
+           WHERE coalesce(status, '') NOT IN ('已搁置', '已完成', '已取消')
+           ORDER BY updated_at DESC NULLS LAST, id DESC"""
+    )
+    # 「N 份等你点头」和顶栏「等你定」是同一个口径：停着、并且真要本人定的（归虹夏定的不算）
     from . import t3_dispatch
     awaiting_owner_by_project = await t3_dispatch.awaiting_by_project(conn)
     pulse_raw = await project_pulse.fetch(nenrin_client, days=14, limit=30)
@@ -1335,6 +1519,27 @@ async def _build_projects_momentum(
             "sampled_at": pulse_raw.get("sampled_at"),
             "unavailable": pulse_raw.get("unavailable") or "",
         })
+
+    t3_rows: list[Any] = []
+    try:
+        has_t3 = await conn.fetchval("SELECT to_regclass('public.t3_threads') IS NOT NULL")
+        if isinstance(has_t3, bool) and has_t3:
+            t3_rows = await conn.fetch(
+                """SELECT project, title_sealed, branch, worktree_path, status, updated_at
+                   FROM t3_threads
+                   WHERE archived = FALSE
+                     AND is_dispatch = FALSE
+                     AND (
+                       status IN ('running', 'waiting', 'starting', 'queued')
+                       OR (updated_at AT TIME ZONE 'Asia/Tokyo')::date BETWEEN $1 AND $2
+                     )
+                   ORDER BY updated_at DESC NULLS LAST
+                   LIMIT 120""",
+                start_7d,
+                today_d,
+            )
+    except Exception:  # noqa: BLE001 — 兼容测试假连接
+        t3_rows = []
 
     merged: dict[str, dict[str, Any]] = {}
 
@@ -1351,7 +1556,11 @@ async def _build_projects_momentum(
                 "daily": {d: 0 for d in days_7},
                 "awaiting_cnt": 0,
                 "open_cnt": 0,
-                "latest_dev_title": "",
+                "deployed_cnt": 0,
+                "t3_active_cnt": 0,
+                "t3_7d_cnt": 0,
+                "verified_7d": 0,
+                "goal_title": "",
                 "updated_at": None,
                 "pulse": None,
             }
@@ -1369,7 +1578,7 @@ async def _build_projects_momentum(
         b = _bucket(r["project"])
         if b is None:
             continue
-        _bump_ts(b, r["updated_at"])
+        # 定时摘要回写时间（project_digests.updated_at）不计入真实项目进展时间
         cur_d = b["digest"]
         if cur_d is None or (
             r["updated_at"] is not None
@@ -1385,7 +1594,6 @@ async def _build_projects_momentum(
             continue
         if not b["repo_path"] and r["repo_path"]:
             b["repo_path"] = str(r["repo_path"])
-        _bump_ts(b, r["updated_at"])
 
     for r in dev_daily_rows:
         b = _bucket(r["project"])
@@ -1393,15 +1601,27 @@ async def _build_projects_momentum(
         if b is not None and d_val in b["daily"]:
             b["daily"][d_val] += int(r["cnt"] or 0)
 
+    for raw_proj, aw_cnt in (awaiting_owner_by_project or {}).items():
+        b = _bucket(raw_proj)
+        if b is not None:
+            b["awaiting_cnt"] += int(aw_cnt or 0)
+
     for r in dev_meta_rows:
         b = _bucket(r["project"])
         if b is None:
             continue
-        b["awaiting_cnt"] += int(awaiting_owner_by_project.get(str(r["project"] or ""), 0))
         b["open_cnt"] += int(r["open_cnt"] or 0)
-        if r["latest_title"] and not b["latest_dev_title"]:
-            b["latest_dev_title"] = str(r["latest_title"])
-        _bump_ts(b, r["last_dev_at"])
+        b["deployed_cnt"] += int(r["deployed_cnt"] or 0)
+        _bump_ts(b, _parse_progress_ts(r["last_dev_at"]))
+
+    for gr in goal_rows:
+        g_title = _open_sealed_text(sealer, gr["title"])
+        if not g_title:
+            continue
+        for canon_key, b in merged.items():
+            if not b["goal_title"] and canon_key in g_title:
+                b["goal_title"] = g_title
+                break
 
     for p_entry in (pulse_raw.get("projects") or []):
         if not isinstance(p_entry, dict) or not project_pulse.is_display_project(p_entry):
@@ -1410,79 +1630,139 @@ async def _build_projects_momentum(
         if b is None:
             continue
         b["pulse"] = p_entry
-        raw_ts = p_entry.get("last_activity_at")
-        if raw_ts:
-            try:
-                _bump_ts(b, datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00")))
-            except ValueError:
-                pass
+        recent_ver = p_entry.get("recent_verified") or []
+        recent_arcs = p_entry.get("recent_arcs") or []
+        got_explicit_ts = False
+        ver_had_ts = False
+        for v in recent_ver:
+            if not isinstance(v, dict):
+                continue
+            v_ts = _parse_progress_ts(v.get("evidence_date") or v.get("created_at") or v.get("updated_at"))
+            if v_ts is not None:
+                got_explicit_ts = True
+                ver_had_ts = True
+                _bump_ts(b, v_ts)
+                if start_7d <= v_ts.astimezone(JST).date() <= today_d:
+                    b["verified_7d"] += 1
+        for a in recent_arcs:
+            if not isinstance(a, dict):
+                continue
+            a_ts = _parse_progress_ts(a.get("at") or a.get("created_at"))
+            if a_ts is not None:
+                got_explicit_ts = True
+                _bump_ts(b, a_ts)
+        # 仅当存在真实 verified / arcs 但条目缺时间戳时，才参考 pulse 的 last_activity_at
+        if (recent_ver or recent_arcs) and not got_explicit_ts:
+            fallback_ts = _parse_progress_ts(p_entry.get("last_activity_at"))
+            if fallback_ts is not None:
+                _bump_ts(b, fallback_ts)
+                if recent_ver and not ver_had_ts and start_7d <= fallback_ts.astimezone(JST).date() <= today_d:
+                    b["verified_7d"] += len(recent_ver)
+
+    for tr in t3_rows:
+        t_title = _open_sealed_text(sealer, tr["title_sealed"])
+        t_proj = workshop_rules.infer_project_from_thread(
+            str(tr["project"] or ""),
+            t_title,
+            str(tr["branch"] or ""),
+            str(tr["worktree_path"] or ""),
+        )
+        if not t_proj or t_proj in ("随手对话", "其他"):
+            continue
+        b = _bucket(t_proj)
+        if b is None:
+            continue
+        t_upd = _parse_progress_ts(tr["updated_at"])
+        _bump_ts(b, t_upd)
+        is_live = str(tr["status"] or "").lower() in ("running", "waiting", "starting", "queued")
+        in_window = False
+        if t_upd is not None:
+            d_jst = t_upd.astimezone(JST).date()
+            if d_jst in b["daily"]:
+                b["daily"][d_jst] += 1
+                b["t3_7d_cnt"] += 1
+                in_window = True
+        if is_live:
+            b["t3_active_cnt"] += 1
+            if not in_window and today_d in b["daily"]:
+                b["daily"][today_d] += 1
 
     items: list[tuple[tuple[int, int, int, int, int, float], dict[str, Any]]] = []
     for canon, b in merged.items():
         series = [int(b["daily"][d]) for d in days_7]
-        deliverables_7d = sum(series)
+        deliverables_7d = sum(
+            int(r["cnt"] or 0)
+            for r in dev_daily_rows
+            if canonical_project_key(r["project"]) == canon and r["d"] in b["daily"]
+        )
         active_days = sum(1 for x in series if x > 0)
         awaiting_cnt = int(b["awaiting_cnt"])
         open_cnt = int(b["open_cnt"])
+        t3_active_cnt = int(b["t3_active_cnt"])
+        t3_7d_cnt = int(b["t3_7d_cnt"])
+        verified_7d = int(b["verified_7d"])
         d_row = b["digest"]
         upd: datetime | None = b["updated_at"]
         p_entry = b["pulse"] if isinstance(b["pulse"], dict) else {}
         open_failures = p_entry.get("open_failures") or []
         open_next = p_entry.get("open_next") or []
         recent_arcs = p_entry.get("recent_arcs") or []
-        recent_verified = p_entry.get("recent_verified") or []
         fail_cnt = len(open_failures)
         next_cnt = len(open_next)
         arc_cnt = len(recent_arcs)
+        deployed_cnt = int(b["deployed_cnt"])
+
+        milestone_raw = str(d_row["stage_summary"] or "") if d_row else ""
+        digest_says_stalled = bool(_STALE_DIGEST_RE.search(milestone_raw))
+        has_real_7d = (deliverables_7d > 0) or (verified_7d > 0) or (t3_7d_cnt > 0) or (t3_active_cnt > 0)
+        stalled_override = (not has_real_7d) and digest_says_stalled
+
+        next_capped = next_cnt >= _PULSE_ITEM_CAP
+        arc_capped = arc_cnt >= _PULSE_ITEM_CAP
+        next_label = f"{_PULSE_ITEM_CAP}+ 项待推进" if next_capped else f"{next_cnt} 项待推进"
+        arc_label = f"近期 {_PULSE_ITEM_CAP}+ 轮对话" if arc_capped else f"近期 {arc_cnt} 轮对话"
 
         if awaiting_cnt > 0:
             status_label = f"{awaiting_cnt} 份等你点头"
         elif open_cnt > 0:
             status_label = f"{open_cnt} 份处理中"
-        elif fail_cnt > 0:
-            status_label = f"{fail_cnt} 项欠缺待修"
+        elif t3_active_cnt > 0:
+            status_label = f"{t3_active_cnt} 条工坊进行中"
+        elif stalled_override:
+            status_label = "待恢复" if next_cnt > 0 else "静置中"
         elif next_cnt > 0:
-            status_label = f"{next_cnt} 项待推进"
-        elif deliverables_7d > 0 or arc_cnt > 0:
+            status_label = next_label
+        elif deliverables_7d > 0 or verified_7d > 0 or t3_7d_cnt > 0 or arc_cnt > 0:
             status_label = "近期在推进"
+        elif deployed_cnt > 0:
+            status_label = f"已上线 {deployed_cnt} 版"
         elif d_row is not None and d_row["status"]:
             raw_st = str(d_row["status"]).strip()
             status_label = _PROJECT_STAGE_STATUS_WORDS.get(raw_st.lower(), raw_st[:16])
         else:
-            status_label = "常驻项目"
+            status_label = "暂无近期动态"
 
-        if deliverables_7d > 0:
+        if deliverables_7d > 0 and t3_7d_cnt > 0:
+            activity_label = f"7日 {deliverables_7d} 次改动 · {t3_7d_cnt} 条会话"
+        elif deliverables_7d > 0:
             activity_label = f"7日 {deliverables_7d} 次改动"
-        elif arc_cnt > 0:
-            activity_label = f"近期 {arc_cnt} 轮对话推进"
+        elif t3_active_cnt > 0:
+            activity_label = f"工坊 {t3_active_cnt} 条进行中 · 7日 {max(t3_7d_cnt, t3_active_cnt)} 条"
+        elif t3_7d_cnt > 0:
+            activity_label = f"7日 {t3_7d_cnt} 条工坊会话"
+        elif arc_cnt > 0 and not stalled_override:
+            activity_label = arc_label
         elif upd is not None:
-            upd_jst = upd.astimezone(JST)
-            activity_label = "今天更新" if upd_jst.date() == today_d else f"{upd_jst.strftime('%m/%d')} 更新"
+            activity_label = _relative_update_label(upd, today_d)
         else:
             activity_label = "暂无近期记录"
 
-        raw_summary = ""
-        if open_failures:
-            raw_summary = f"欠缺：{open_failures[0].get('text') or ''}"
-        elif open_next:
-            raw_summary = f"下一步：{open_next[0].get('text') or ''}"
-        elif recent_arcs:
-            raw_summary = f"最近在推：{recent_arcs[0].get('user_said') or ''}"
-        elif d_row is not None and d_row["stage_summary"]:
-            raw_summary = str(d_row["stage_summary"])
-        elif recent_verified:
-            raw_summary = f"已推进：{recent_verified[0].get('text') or ''}"
-        elif b["latest_dev_title"]:
-            raw_summary = f"最近改动：{b['latest_dev_title']}"
-        elif b["repo_path"]:
-            raw_summary = f"仓库：{Path(b['repo_path']).name}"
-
         sort_key = (
             1 if awaiting_cnt > 0 else 0,
-            1 if open_cnt > 0 else 0,
-            1 if (fail_cnt > 0 or next_cnt > 0 or arc_cnt > 0) else 0,
-            deliverables_7d,
-            active_days + min(arc_cnt, 7),
+            1 if (open_cnt > 0 or t3_active_cnt > 0) else 0,
+            1 if (has_real_7d or (not stalled_override and (next_cnt > 0 or arc_cnt > 0))) else 0,
+            deliverables_7d + t3_7d_cnt,
+            active_days + (0 if stalled_override else min(arc_cnt, 7)),
             upd.timestamp() if upd is not None else 0.0,
         )
         items.append((
@@ -1491,15 +1771,19 @@ async def _build_projects_momentum(
                 "id": f"project:{canon}",
                 "slug": canon,
                 "name": sanitize_plain_text(canon, max_len=48),
-                "milestone": sanitize_plain_text(raw_summary, max_len=96),
+                "milestone": sanitize_plain_text(milestone_raw, max_len=96) if d_row else "",
                 "progress_pct": None,
                 "active_days_7d": active_days,
                 "deliverables_7d": deliverables_7d,
+                "t3_active_count": t3_active_cnt,
+                "t3_sessions_7d": t3_7d_cnt,
                 "awaiting_count": awaiting_cnt,
                 "open_count": open_cnt,
                 "open_failures_count": fail_cnt,
                 "open_next_count": next_cnt,
+                "open_next_capped": next_capped,
                 "recent_arcs_count": arc_cnt,
+                "recent_arcs_capped": arc_capped,
                 "failures_preview": [sanitize_plain_text(str(x.get("text") or ""), max_len=80) for x in open_failures[:2]],
                 "next_preview": sanitize_plain_text(str(open_next[0].get("text") or ""), max_len=80) if open_next else "",
                 "series": series,
@@ -1516,10 +1800,48 @@ async def _build_projects_momentum(
 
 # ---------- 4. 算力舰队、编码手水位与静音护盾象限 ----------
 
-# Optional Beszel system name to local sample_key mapping (override via HAKONIWA_MACHINES)
-BESZEL_NAME_TO_KEY: dict[str, str] = {}
+# Beszel 机器名 → 舰队 sample_key。库里有 machine_samples 的仍优先用自己采的序列。
+BESZEL_NAME_TO_KEY: dict[str, str] = {
+    "home": "home",
+    "OCI Tokyo A1": "oci",
+    "MacBook Air": "macbook",
+    "Mac mini": "macmini",
+    "Mac Studio": "macstudio",
+    "tx": "tx",
+    "S10": "s10",
+    "bili": "bili",
+}
 
-BESZEL_NODE_META: dict[str, tuple[str, str]] = {}
+# 桥上报的 host（nijika_bridge_state.host）决定「虹夏书房」这一格读哪台机器。
+# 空和 wsl-nijika 是原来的 Windows 主机；studio 是 Mac Studio。表外的不猜成 home。
+NIJIKA_HOST_SAMPLE_KEY = {"": "home", "wsl-nijika": "home", "studio": "macstudio"}
+
+
+def nijika_host_sample_key(host: str | None) -> str | None:
+    """桥的 host 对应哪台机器的读数。认不出就返回 None，调用方不要拿别的机器来顶。"""
+    key = "" if host is None else str(host).strip().lower()
+    return NIJIKA_HOST_SAMPLE_KEY.get(key)
+
+
+def nijika_room_name(sample_key: str | None) -> str:
+    if sample_key == "macstudio":
+        return "虹夏书房（Mac Studio）"
+    if sample_key == "home":
+        return "虹夏书房（WSL）"
+    return "虹夏书房"
+
+
+# 舰队格子的名字和角色。虹夏书房那一格另起名字，读数仍用这里的 sample_key。cellar 用同一张表。
+FLEET_MACHINES: dict[str, tuple[str, str]] = {
+    "home": ("Windows 主机（home）", "按需 GPU 算力"),
+    "macstudio": ("开发主机（Mac Studio）", "开发主机"),
+    "oci": ("云端中枢（OCI）", "数据库与静音护盾网关"),
+    "macbook": ("随身工坊（MacBook）", "轻量随身机"),
+    "macmini": ("家庭网关（Mac mini）", "模型配额巡检与音乐库"),
+    "tx": ("腾讯云轻量（tx）", "上海轻量算力"),
+    "s10": ("Galaxy S10", "随身安卓节点"),
+    "bili": ("切片机（bili）", "朋友国内 Windows"),
+}
 
 
 def _parse_beszel_ts(raw: Any) -> datetime | None:
@@ -1709,16 +2031,24 @@ async def _build_fleet_telemetry(
         return _machine_spec_summary(machine_specs.get(skey)) or (
             _beszel_spec_summary(beszel_by_key[skey]) if skey in beszel_by_key else "")
 
-    def _node(node_id: str, name: str, role: str, *, sample_key: str | None = None) -> dict[str, Any]:
-        """一台机器：在线灯、状态的字、读数是什么时候的，都按读数的采样时间算（cloud_server 也一样，不写死在线）。"""
-        skey = sample_key or node_id
-        pts, state = _reading(skey)
+    def _node(node_id: str, name: str, role: str, *, sample_key: str | None = None, attach: bool = True) -> dict[str, Any]:
+        """一台机器：在线灯、状态的字、读数是什么时候的，都按读数的采样时间算（OCI 也一样，不写死在线）。
+        attach=False：这一格不挂任何机器的读数。桥报了认不出的 host 时用，不拿 Windows 的数来顶。"""
+        if attach:
+            skey = sample_key or node_id
+            pts, state = _reading(skey)
+            spec = _spec(skey)
+        else:
+            skey = None
+            pts = []
+            state = machine_state(None, now_dt)
+            spec = ""
         return {
             "id": node_id,
             "sample_key": skey,
             "name": name,
             "role": role,
-            "spec_summary": _spec(skey),
+            "spec_summary": spec,
             "latency_ms": None,
             "online": state["online"],
             "status_label": state["status_label"],
@@ -1730,26 +2060,39 @@ async def _build_fleet_telemetry(
             "samples": pts,
         }
 
-    # 助手书房：她在不在线只看桥，和对话路由用同一个函数（25 秒内有心跳）。
-    # 2026-11-15 前这里是「桥在线 / 有长轮询 / Windows 主机 25 分钟内有样本 / Beszel 里 home 是 up」任一成立就算在线，
-    # Windows 开着、agent_host_15 里的桥挂了也显示在线。主机那组读数照旧挂在这一格上，作不作数另算。
-    home = _node("agent_host_15-nijika", "助手书房（agent_host_15）", "唯一对话与策展主脑", sample_key="home")
+    def _has_reading(skey: str) -> bool:
+        return bool(series_map.get(skey)) or skey in last_sampled or skey in beszel_by_key
+
+    # 虹夏书房：她在不在线只看桥，和对话路由用同一个函数（25 秒内有心跳）。
+    # 读数跟着桥上报的 host 走。空 / wsl-nijika 仍是 Windows 主机；studio 是这台 Mac Studio。
+    # 认不出的 host 这一格没有读数。她不在哪台，那台有读数才单独成格，同一台不出现两次。
+    bridge_host = await conn.fetchval("SELECT host FROM nijika_bridge_state WHERE id = 1")
+    room_key = nijika_host_sample_key(bridge_host)
+    if room_key is None:
+        room = _node("wsl-nijika", nijika_room_name(None), "唯一对话与策展主脑", attach=False)
+    else:
+        room_role = "对话与策展主脑 · 开发主机" if room_key == "macstudio" else "唯一对话与策展主脑"
+        room = _node("wsl-nijika", nijika_room_name(room_key), room_role, sample_key=room_key)
     bridge_online = await nijika_bridge.bridge_is_online(conn)
     # 「思考中」的标记在一轮对话超时后可能留着：读它用 nijika_bridge 自己那个带时限的函数，并且桥得在线
     busy = bridge_online and (await nijika_bridge.get_busy_run_id(conn)) is not None
-    home.update(nijika_state(bridge_online=bridge_online, busy=busy, host=home))
-    nodes = [
-        home,
-        _node("cloud_server", "云端中枢（cloud_server）", "数据库与静音护盾网关"),
-        _node("macbook", "随身工坊（MacBook）", "多编码手与实时预览台"),
-        _node("workstation_4", "家庭网关（workstation_3）", "模型配额巡检与音乐库"),
-    ]
-    seen_keys = {str(n.get("sample_key") or n["id"]) for n in nodes}
+    room.update(nijika_state(bridge_online=bridge_online, busy=busy, host=room))
+    nodes = [room]
+    if room_key != "home":
+        nodes.append(_node("home", *FLEET_MACHINES["home"]))
+    nodes.extend([
+        _node("oci", *FLEET_MACHINES["oci"]),
+        _node("macbook", *FLEET_MACHINES["macbook"]),
+        _node("macmini", *FLEET_MACHINES["macmini"]),
+    ])
+    if room_key != "macstudio" and _has_reading("macstudio"):
+        nodes.append(_node("macstudio", *FLEET_MACHINES["macstudio"]))
+    seen_keys = {str(n["sample_key"]) for n in nodes if n.get("sample_key")}
     extras: list[dict[str, Any]] = []
     for skey, bz in beszel_by_key.items():
         if skey in seen_keys:
             continue
-        meta = BESZEL_NODE_META.get(skey)
+        meta = FLEET_MACHINES.get(skey)
         extras.append(_node(
             skey,
             meta[0] if meta else str(bz.get("name") or skey),
@@ -1760,7 +2103,7 @@ async def _build_fleet_telemetry(
 
     # 额度条照抄 HG 管理台的额度页（用户 2026-11-15：「那个额度条 我觉得就是和HG上面的同步就可以 同步显示HG上面的那些东西」）：
     # 只显示来源是 HG 的条目，顺序和 HG 页面一样，不按「快用完」重排；HG 这次没再报的（gone）不显示。
-    # Colab、Grok 命令行、手工登记的照旧在 quotas 表里（资源页、助手的早报在用），不进这一排。
+    # Colab、Grok 命令行、手工登记的照旧在 quotas 表里（资源页、虹夏的早报在用），不进这一排。
     quota_sync = quotas.hg_sync((q_digest.get("runs") or {}).get("hg"), now_dt)
     raw_quotas = [it for it in (q_digest.get("items") or [])
                   if it.get("auto_source") == "hg" and not it.get("archived") and it.get("status") != "gone"]
@@ -1838,7 +2181,14 @@ async def get_observatory_snapshot(
             return {**cached_entry[1], "cached": True}
 
     async with pool.acquire() as conn:
-        sub_pack = await mail.subscriptions(conn, today_d)
+        if viewer.writes_allowed():
+            has_due = await conn.fetchval(
+                "SELECT 1 FROM manual_subscriptions WHERE active AND next_renewal IS NOT NULL AND next_renewal <= $1 LIMIT 1",
+                today_d,
+            )
+            if has_due:
+                await finance.settle_due_subscriptions(conn, sealer, today_d)
+        sub_pack = await _subscriptions.subscriptions(conn, today_d)
         personal_fin = await _build_personal_finance(conn, sealer, today_d, owner="个人", now=ts, sub_pack=sub_pack)
         company_fin = await _build_personal_finance(conn, sealer, today_d, owner="公司", now=ts, sub_pack=sub_pack)
         mercari_fin = await _build_mercari_studio(conn, today_d)

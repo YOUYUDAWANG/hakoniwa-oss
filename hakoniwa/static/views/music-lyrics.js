@@ -29,9 +29,11 @@ export function createLyricsView({
   let following = true;
   let resumeTimer = null;
   let touchStartY = null;
+  let retryButton = null;
 
   const note = el('div', { class: 'om-lyrics-note', hidden: true }, '纯文本歌词 · 暂无时间轴');
-  const scroller = el('div', { class: 'om-lyrics-scroll' });
+  const scroller = el('div', { class: 'om-lyrics-scroll', tabindex: '-1' });
+  const statusText = el('p', { class: 'om-lyrics-empty', role: 'status' });
   const followBtn = el('button', {
     type: 'button',
     class: 'om-lyrics-follow',
@@ -142,16 +144,32 @@ export function createLyricsView({
     }
   }
 
-  function setStatusMessage(text, retrySong = null) {
+  function setStatusMessage(text, retrySong = null, retrying = false) {
     lineNodes = [];
     activeIndex = -1;
     lastScrolledIndex = -1;
     note.hidden = true;
     updateFollowUi();
-    scroller.replaceChildren(
-      el('p', { class: 'om-lyrics-empty' }, text),
-      retrySong ? el('button', { type: 'button', class: 'om-lyrics-retry', onclick: () => load(retrySong, { force: true }) }, '重试') : '',
-    );
+    if (statusText.parentNode !== scroller) scroller.replaceChildren(statusText);
+    statusText.textContent = text;
+    if (!retrySong) {
+      retryButton?.remove();
+      retryButton = null;
+      return;
+    }
+    if (!retryButton) {
+      retryButton = el('button', {
+        type: 'button',
+        class: 'om-lyrics-retry',
+        onclick: () => {
+          if (retryButton?.getAttribute('aria-disabled') === 'true') return;
+          void load(retrySong, { force: true });
+        },
+      }, '重试');
+      scroller.append(retryButton);
+    }
+    if (retrying) retryButton.setAttribute('aria-disabled', 'true');
+    else retryButton.removeAttribute('aria-disabled');
   }
 
   async function load(song, { force = false } = {}) {
@@ -173,27 +191,38 @@ export function createLyricsView({
       return;
     }
     const token = ++generation;
+    const keepRetry = nextId === songId && retryButton;
     songId = nextId;
     loaded = false;
     synced = false;
     lines = [];
     clearResumeTimer();
     following = true;
-    setStatusMessage('正在读取歌词…');
+    setStatusMessage('正在读取歌词…', keepRetry ? song : null, true);
     try {
       const result = await fetchLyrics(nextId);
       if (disposed || token !== generation) return;
+      // 共享歌词读取用 null 表示请求失败；成功的空歌词是一个对象。
+      if (result == null) {
+        setStatusMessage('歌词暂时读不到', song);
+        return;
+      }
+      const restoreFocus = retryButton && document.activeElement === retryButton;
       loaded = true;
-      lines = Array.isArray(result?.lines) ? result.lines : [];
+      const rawLines = Array.isArray(result?.lines) ? result.lines : [];
+      // 过滤 LRC 间奏空行（text 为空串），避免迷你播放器把空行画成「♪」或带出历史缓存误贴的重复译文
+      lines = rawLines.filter((ln) => ln && String(ln.text || '').trim());
       synced = Boolean(result?.synced) && lines.some((ln) => ln && ln.t != null);
       activeIndex = -1;
       lastScrolledIndex = -1;
       lastBoxHeight = 0;
       if (!lines.length) {
         setStatusMessage('这首歌还没有歌词');
+        if (restoreFocus) scroller.focus({ preventScroll: true });
         return;
       }
       note.hidden = synced;
+      retryButton = null;
       if (synced) {
         const lineClass = variant === 'desktop' ? 'om-lyric-line omw-line' : 'om-lyric-line';
         lineNodes = lines.map((ln) => {
@@ -230,6 +259,7 @@ export function createLyricsView({
         );
         scroller.scrollTop = 0;
       }
+      if (restoreFocus) scroller.focus({ preventScroll: true });
     } catch {
       if (disposed || token !== generation) return;
       loaded = false;

@@ -77,6 +77,7 @@ async def test_hakoniwa_and_alife_seven_new_tools_parity(pool, clean, settings, 
     tools = await mcp_tools.mcp.list_tools()
     by_name = {t.name: t for t in tools}
     expected_suffixes = {
+        "recall", "source", "send", "letters",  # 私人助手专用，普通钥匙不可见
         "schema", "add", "list", "update", "digest",
         "secrets", "pulse", "trajectory", "goal_steps",
         "person_dossier", "nijika_inbox", "nijika_making",
@@ -85,18 +86,25 @@ async def test_hakoniwa_and_alife_seven_new_tools_parity(pool, clean, settings, 
         "nijika_cinema",
         "nijika_space",  # 2026-11-16 看图/放映厅操纵（对齐 music 会话）
         "nijika_drive",  # 2026-11-23 多账号谷歌云盘远程 OAuth 授权与跨账号只读转存
+        "nijika_books",  # 2026-11-29 电子书 Z-Library 搜索下载与微信读书推送
         "nijika_insight", "note_to_nijika",
         "nijika_desk", "nijika_wish", "nijika_stage", "nijika_sanctuary",
-        "nijika_alice",   # 2026-11-22 助手找外部代理说话
+        "nijika_alice",   # 2026-11-22 虹夏找爱丽丝说话
+        "nijika_collab_letter",   # 2026-12-06 虹夏给点名协作者留短话（默认关闭）
         "nijika_inner",   # 2026-11-22 她自己的心情、日记和对他的看法
         "nijika_growth",  # 2026-11-22 成长回路：经验用没用上、规矩、二选一
         "nijika_recall",
         "chat_interact",  # 2026-11-24 对话内互动卡（选择框 / 零知识密钥 / 快捷回复 / 拍板弹窗）
         "atelier",   # 2026-11-16 画桌（别的 agent 起草、看作品）
+        "nijika_t3",  # 2026-11-26 工坊（T3 编码工作台）同看接手与双向协同
+        "subconscious",  # 2026-11-26 Talker → Reasoner 潜意识异步查办
+        "tool_artifact",  # 2026-12-05 Wave 4 MCP 超长输出加密外置按需复读
+        "relayed_consent",  # 2026-12-11 具名转达授权链（核验/留痕/主对话一键确认）
+        "task",  # 2026-12-18 Hakoniwa 2.0 Slice 1 主对话 + 独立任务次对话
+        "resources",  # 2026-12-19 个人统一资源目录（L0/L1 真源 + 自动发现 + 本机镜像）
     }
-    meta_only_suffixes = {"get_tools", "call_tool"}
     assert not {n for n in by_name if n.startswith("alife_")}
-    assert {n.removeprefix("hakoniwa_") for n in by_name if n.startswith("hakoniwa_")} == (expected_suffixes | meta_only_suffixes)
+    assert {n.removeprefix("hakoniwa_") for n in by_name if n.startswith("hakoniwa_")} == expected_suffixes
 
     fake = FakeNenrin()
     real = nenrin.NenrinClient
@@ -107,7 +115,7 @@ async def test_hakoniwa_and_alife_seven_new_tools_parity(pool, clean, settings, 
         niji_ro = await create_key(c, "nijika-home-ro", ["read", "sealed"])
         niji_out = await create_key(c, "nijika-home-out", ["write", "nijika"])
         await inv.ingest(c, {
-            "source": "cloud_server",
+            "source": "oci",
             "via": "本机",
             "collected_at": (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(),
             "partitions": {p: {"ok": True} for p in inv.PARTS["linux"]},
@@ -131,9 +139,9 @@ async def test_hakoniwa_and_alife_seven_new_tools_parity(pool, clean, settings, 
         assert st_l1 == "ok" and len(gs_hk["steps"]) == 2
 
         # 3) hakoniwa_person_dossier
-        call(tc, trusted, "log_interaction", {"person": "示例成员B", "summary": "排练贝斯", "kind": "见面"})
-        st_d1, dos_hk = call(tc, trusted, "hakoniwa_person_dossier", {"person": "示例成员B"})
-        assert st_d1 == "ok" and dos_hk["person"]["name"] == "示例成员B"
+        call(tc, trusted, "log_interaction", {"person": "山田凉", "summary": "排练贝斯", "kind": "见面"})
+        st_d1, dos_hk = call(tc, trusted, "hakoniwa_person_dossier", {"person": "山田凉"})
+        assert st_d1 == "ok" and dos_hk["person"]["name"] == "山田凉"
 
         # 4) hakoniwa_pulse & 5) hakoniwa_trajectory
         st_p1, pls_hk = call(tc, trusted, "hakoniwa_pulse", {})
@@ -169,16 +177,16 @@ async def test_alife_secrets_needs_sealed_and_gives_locations_only(pool, clean, 
     async with pool.acquire() as c:
         reader = await create_key(c, "sec-reader", ["read"])
         trusted = await create_key(c, "sec-trusted", ["read", "sealed"])
-        await inv.ingest(c, {"source": "cloud_server", "via": "本机", "collected_at": (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(),
+        await inv.ingest(c, {"source": "oci", "via": "本机", "collected_at": (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(),
                              "partitions": {p: {"ok": True} for p in inv.PARTS["linux"]},
                              "items": inv.parse_secrets(["~/services/nenrin/.env|600|1794172677|NENRIN_API_KEY", "~/services/app/.env|644|1794172677|"])})
     with TestClient(server.build_app(settings)) as tc:
         st, out = call(tc, reader, "hakoniwa_secrets", {})
         assert st == "error" and "sealed" in str(out)
         st, out = call(tc, trusted, "hakoniwa_secrets", {"owner": "nenrin"})
-        assert st == "ok" and out["total"] == 1 and out["items"][0] == {"machine": "cloud_server", "name": "nenrin/.env", "at": "~/services/nenrin/.env", "owner": "nenrin",
+        assert st == "ok" and out["total"] == 1 and out["items"][0] == {"machine": "oci", "name": "nenrin/.env", "at": "~/services/nenrin/.env", "owner": "nenrin",
                                                                         "type": "env", "mode": "600", "modified": "2026-11-08", "vars": ["NENRIN_API_KEY"]}
         st, out = call(tc, trusted, "hakoniwa_secrets", {"machine": "nowhere"})
         assert st == "error"
         st, out = call(tc, trusted, "hakoniwa_secrets", {})
-        assert st == "ok" and out["loose"] == [{"machine": "cloud_server", "at": "~/services/app/.env", "mode": "644"}]
+        assert st == "ok" and out["loose"] == [{"machine": "oci", "at": "~/services/app/.env", "mode": "644"}]

@@ -84,18 +84,20 @@ async def test_nenrin_feed_bootstraps_then_routes_by_rule(pool, clean, settings)
     assert second["ingested"] == 5
     assert (await events.pull_nenrin(env))["ingested"] == 0   # 游标推进了，再拉没有新的
     stats = await events.route_pending(env)
-    assert stats == {"routed": 1, "inbox": 1, "ignored": 3, "failed": 0, "notified": 0}   # 没配 VAPID、没接中台：只落库不推
+    assert stats == {"routed": 0, "inbox": 1, "ignored": 4, "failed": 0, "notified": 0}   # 没配 VAPID、没接中台：只落库不推
     async with pool.acquire() as c:
         rows = {r["external_id"]: r for r in await c.fetch("SELECT external_id, status, urgency, routed_to, note FROM events")}
-        assert rows["created:2:2026-11-08T02:00:00+00:00"]["status"] == "inbox" and rows["created:2:2026-11-08T02:00:00+00:00"]["urgency"] == "urgent"
-        assert rows["created:3:2026-11-08T03:00:00+00:00"]["routed_to"] == "butler_note:nenrin:3"
+        # 2026-11-26：同批里 fact #2 已经闭环（closed），follow.take_changes 同步结案事件或降级为 normal 缓冲（不再 0 秒标 urgent 广播）
+        assert rows["created:2:2026-11-08T02:00:00+00:00"]["status"] == "inbox" and rows["created:2:2026-11-08T02:00:00+00:00"]["urgency"] == "normal"
+        # 2026-11-26 记忆架构治本（阶段 1）：年轮画像不再反向抄镜像进 butler_notes
+        assert rows["created:3:2026-11-08T03:00:00+00:00"]["status"] == "ignored" and "身份层" in rows["created:3:2026-11-08T03:00:00+00:00"]["note"]
         assert rows["created:4:2026-11-08T04:00:00+00:00"]["status"] == "ignored" and "自己" in rows["created:4:2026-11-08T04:00:00+00:00"]["note"]
         assert rows["created:5:2026-11-08T05:00:00+00:00"]["urgency"] == "quiet"
         assert rows["created:5:2026-11-08T05:00:00+00:00"]["status"] == "ignored" and "只记不显" in rows["created:5:2026-11-08T05:00:00+00:00"]["note"]
         assert rows["closed:2:2026-11-08T02:00:00+00:00"]["status"] == "ignored"
-        assert env.sealer.open(await c.fetchval("SELECT body FROM butler_notes WHERE key='nenrin:3'")) == "用户偏好先看结论再看过程"
+        assert await c.fetchval("SELECT body FROM butler_notes WHERE key='nenrin:3'") is None
         inbox = await events.inbox(c, env.sealer)
-        assert [x["urgency"] for x in inbox] == ["urgent"] and inbox[0]["title"] == "年轮待办 · 人生"
+        assert [x["urgency"] for x in inbox] == ["normal"] and inbox[0]["title"] == "年轮待办 · 人生"
     await env.nenrin.aclose()
 
 
@@ -112,6 +114,10 @@ async def test_ingest_api_stream_and_push_endpoints(pool, clean, settings, monke
         ro = await create_key(c, "reader-k", ["read"])
     with TestClient(server.build_app(s), client=("127.0.0.1", 5000)) as tc:
         assert tc.post("/api/ingest", json={"source": "shortcut", "kind": "visit", "payload": {"place": "家", "event": "arrive"}}, headers={"Authorization": f"Bearer {ro}"}).status_code == 403
+        rejected = tc.post("/api/ingest", headers={"Authorization": f"Bearer {key}"}, json={"events": [
+            {"source": "atomic-audit", "kind": "valid"}, {"source": "atomic-audit", "kind": "bad kind"}]})
+        assert rejected.status_code == 400
+        assert tc.get("/api/events?source=atomic-audit").json()["events"] == []
         r = tc.post("/api/ingest", json={"events": [
             {"source": "shortcut", "kind": "visit", "external_id": "v1", "payload": {"place": "家", "event": "arrive", "at": "2026-11-08T19:00:00+09:00"}},
             {"source": "shortcut", "kind": "visit", "external_id": "v1", "payload": {"place": "家", "event": "arrive", "at": "2026-11-08T19:00:00+09:00"}},
@@ -195,7 +201,7 @@ async def test_gmail_history_incremental_with_fallback(pool, clean, settings):
     m1 = gmail_msg("m1", "Receipt", "¥100", NOW)
     m9 = gmail_msg("m9", "New one", "hello", NOW)
     spam = gmail_msg("s1", "Spam", "buy", NOW)
-    g = HistoryGoogle(msgs=[m1, m9, spam], added=[("m9", ["INBOX"]), ("s1", ["SPAM"])])
+    g = HistoryGoogle(msgs=[m1, m9, spam], added=[("m9", ["INBOX"]), ("s1", ["TRASH"])])
     async with pool.acquire() as c:
         await mail.save_client(c, sealer, "123-abc.apps.googleusercontent.com", "s", "owner:test")
         await c.execute("INSERT INTO mail_accounts(email, refresh_token, scope, connected_by) VALUES ('me@example.com', $1, $2, 'owner:test')", sealer.seal("rt"), mail.SCOPE)
@@ -316,7 +322,7 @@ class CalendarGoogle(FakeGoogle):
                           "organizer": {"self": True}, "updated": "2026-11-01T00:00:00Z", "htmlLink": "https://cal/e1"},
                          {"id": "e2", "status": "confirmed", "summary": "休日", "start": {"date": "2026-11-09"}, "end": {"date": "2026-11-10"}, "organizer": {"self": True}}]
                 return httpx.Response(200, json={"items": items, "nextSyncToken": "tok-1"})
-            items = [{"id": "e3", "status": "confirmed", "summary": "和示例联系人吃饭", "location": "新宿", "start": {"dateTime": "2099-01-01T19:00:00+09:00"}, "end": {"dateTime": "2099-01-01T21:00:00+09:00"},
+            items = [{"id": "e3", "status": "confirmed", "summary": "和华维吃饭", "location": "新宿", "start": {"dateTime": "2099-01-01T19:00:00+09:00"}, "end": {"dateTime": "2099-01-01T21:00:00+09:00"},
                       "organizer": {"self": False, "email": "huawei@example.com"}, "attendees": [{"email": "me@example.com", "responseStatus": "needsAction"}], "updated": "2026-11-08T01:00:00Z"}]
             return httpx.Response(200, json={"items": items, "nextSyncToken": "tok-2"})
         return super().handler(req)
@@ -368,12 +374,12 @@ async def test_calendar_sync_invites_reminders_and_agenda(pool, clean, settings)
         rows = {r["kind"]: r for r in await c.fetch("SELECT kind, urgency, status FROM events WHERE source='gcal'")}
         assert rows["invite"]["urgency"] == "normal" and rows["starting"]["urgency"] == "urgent"
         inbox = await events.inbox(c, sealer)
-        assert inbox[0]["kind"] == "starting" and "和示例联系人吃饭" in inbox[0]["title"]
+        assert inbox[0]["kind"] == "starting" and "和华维吃饭" in inbox[0]["title"]
 
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_event_rule_writes_and_status_commit_together(pool, clean, settings, monkeypatch):
-    """回归（2026-11-09 审查 ）：规则改的业务数据先提交、事件状态另写；状态回写失败时事件还是 new，
+    """回归（2026-11-09 审查 ref）：规则改的业务数据先提交、事件状态另写；状态回写失败时事件还是 new，
     下一轮又跑一遍规则，一个事件记两笔。现在两者同一个事务：规则出错全部回滚；两个调度同时跑同一条，只处理一次。"""
     import asyncio as _aio
     env = _env(pool, settings)
@@ -407,13 +413,13 @@ def test_search_snippet_is_readable_text_not_field_dump():
     现在只取文字字段、不重复标题，优先显示含搜索词的那段。"""
     from hakoniwa import domains
     c = domains.COLLECTIONS["transactions"]
-    row = {"id": 9, "account_id": 2, "on_date": "2026-11-04", "amount": 2400, "currency": "JPY", "category": "餐饮", "merchant": "和示例联系人吃饭",
+    row = {"id": 9, "account_id": 2, "on_date": "2026-11-04", "amount": 2400, "currency": "JPY", "category": "餐饮", "merchant": "和华维吃饭",
            "note": "聊了新店选品，下次去他店里看看"}
     snip = server.search_snippet(c, row, "新店", str(row.get(c.title)))
     assert "2400" not in snip and "2026-11-04" not in snip and "新店" in snip
     p = domains.COLLECTIONS["people"]
-    long = {"id": 14, "name": "示例联系人", "note": "一" * 120 + "煤炉" + "二" * 50}
-    s2 = server.search_snippet(p, long, "煤炉", "示例联系人")
+    long = {"id": 14, "name": "华维", "note": "一" * 120 + "煤炉" + "二" * 50}
+    s2 = server.search_snippet(p, long, "煤炉", "华维")
     assert s2.startswith("…") and "煤炉" in s2 and len(s2) <= 92
 
 
@@ -423,14 +429,15 @@ async def test_data_sources_report_missing_stale_and_ok(pool, clean, settings):
     data_sources 给每个直接写库的来源报最近时间和 正常 / 过期 / 没接上。"""
     sealer = Sealer(settings.seal_key.get_secret_value())
     async with pool.acquire() as c:
-        await c.execute("INSERT INTO inventory_runs(source, collected_at, ok, error, via) VALUES ('cloud_server', now(), true, '', 'x')")
+        await c.execute("INSERT INTO inventory_runs(source, collected_at, ok, error, via) VALUES ('oci', now(), true, '', 'x')")
         await c.execute("INSERT INTO quota_runs(source, collected_at, ok, error) VALUES ('cpa', now() - interval '5 hours', true, '')")
         got = {x["key"]: x for x in await events.data_sources(c)}
     assert got["inventory"]["state"] == "ok" and got["inventory"]["last"]
     assert got["quotas"]["state"] == "stale"
     assert got["recordings"]["state"] == "missing" and got["recordings"]["how"]
     assert got["calendar"]["state"] == "missing" and "日历" in got["calendar"]["how"]
-    assert list(got)[:2] == ["mail", "calendar"]
+    keys = list(got)
+    assert "mail" in got and "calendar" in got and keys.index("mail") < keys.index("calendar")
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -443,7 +450,7 @@ async def test_nenrin_next_notification_carries_the_content(pool, clean, setting
     long_tail = "，后面还有很多细节" * 40
     fake.changes += [
         _change(2, "next", "抽卡工坊", "2026-11-10 抽卡工坊待办。已做：卡池配置。\n待用户：确认保底次数是 80 还是 90" + long_tail),
-        _change(3, "next", "年轮", "设计说明收件箱之后的待办：蒸馏器没做，Cursor 没接"),      # 提到用户，但没有要用户做的事
+        _change(3, "next", "年轮", "设计约定收件箱之后的待办：蒸馏器没做，Cursor 没接"),      # 提到用户，但没有要用户做的事
         _change(4, "decision", "年轮", "年轮加变更推送"),
     ]
     await events.pull_nenrin(env)
@@ -455,12 +462,13 @@ async def test_nenrin_next_notification_carries_the_content(pool, clean, setting
 
     monkeypatch.setattr(events.notify, "notify", fake_notify)
     await events.route_pending(env)
-    assert [(t, u) for t, _, u in sent] == [("年轮待办 · 抽卡工坊", "urgent")]     # 没写「待用户」的待办和决定都是 quiet，只进收件箱不推
-    urgent_body = sent[0][1]
-    assert urgent_body.startswith("待用户：确认保底次数是 80 还是 90") and len(urgent_body) <= 160 and "\n" not in urgent_body   # 从要用户做的那句起
+    # 2026-11-26：带「待用户」的年轮待办改为 normal（走 30 分钟静默缓冲，不 0 秒 urgent 广播 QQ/手机），正文仍从「待用户」起截断
+    assert [(t, u) for t, _, u in sent] == [("年轮待办 · 抽卡工坊", "normal")]
+    normal_body = sent[0][1]
+    assert normal_body.startswith("待用户：确认保底次数是 80 还是 90") and len(normal_body) <= 160 and "\n" not in normal_body
     async with pool.acquire() as c:
         inbox = await events.inbox(c, env.sealer)
-    assert sorted((x["title"], x["urgency"]) for x in inbox if x["title"].startswith("年轮待办")) == [("年轮待办 · 年轮", "quiet"), ("年轮待办 · 抽卡工坊", "urgent")]
+    assert sorted((x["title"], x["urgency"]) for x in inbox if x["title"].startswith("年轮待办")) == [("年轮待办 · 年轮", "quiet"), ("年轮待办 · 抽卡工坊", "normal")]
     await env.nenrin.aclose()
 
 

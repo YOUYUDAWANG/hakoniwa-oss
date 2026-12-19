@@ -4,89 +4,28 @@
 // 3. 停留点编号锚点（避让防重叠标签）、录音场次信标（点击直跳录音复盘）、照片簇锚点；
 // 4. 连续缩放平移、停留点平滑聚焦飞入，以及底部时间轴回放彗星（尊重 prefers-reduced-motion）。
 
-import { el } from '../lib.js';
+import { el, toast } from '../lib.js';
+import { mountModalDialog } from './cellar-dialog.js';
+import { saveReviewPlaceAnchor, deleteReviewPlaceAnchor } from './review-ops-api.js';
+import {
+  lonToWorldX,
+  latToWorldY,
+  worldXToLon,
+  worldYToLat,
+  metersPerPixel,
+  niceScaleMeters,
+  computeFitView,
+  drawBasemapTiles,
+  roundRectPath,
+} from './map-tiles.js';
 
-const TILE_SIZE = 256;
 const MIN_ZOOM = 9.5;
 const MAX_ZOOM = 18.2;
-
-// 全局内存瓦片缓存（跨切换保留已解码 Image，避免切 Tab 闪烁）
-const TILE_CACHE = new Map();
-const MAX_CACHE_TILES = 240;
-
-function lonToWorldX(lon, zoom) {
-  return ((lon + 180) / 360) * TILE_SIZE * (2 ** zoom);
-}
-
-function latToWorldY(lat, zoom) {
-  const clamped = Math.max(-85.051128, Math.min(85.051128, lat));
-  const sin = Math.sin((clamped * Math.PI) / 180);
-  return (0.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI)) * TILE_SIZE * (2 ** zoom);
-}
-
-function worldXToLon(wx, zoom) {
-  return (wx / (TILE_SIZE * (2 ** zoom))) * 360 - 180;
-}
-
-function worldYToLat(wy, zoom) {
-  const n = Math.PI - (2 * Math.PI * wy) / (TILE_SIZE * (2 ** zoom));
-  return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
-}
-
-function metersPerPixel(lat, zoom) {
-  return (156543.03392 * Math.cos((lat * Math.PI) / 180)) / (2 ** zoom);
-}
 
 function prefersReducedMotion() {
   return typeof window !== 'undefined'
     && typeof window.matchMedia === 'function'
     && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-}
-
-function getTileEntry(z, x, y, onReady, registeredSet) {
-  const maxIdx = 2 ** z;
-  const wrappedX = ((x % maxIdx) + maxIdx) % maxIdx;
-  if (y < 0 || y >= maxIdx) return null;
-  const key = `osm:${z}:${wrappedX}:${y}`;
-  const existing = TILE_CACHE.get(key);
-  if (existing) {
-    if (existing.status === 'pending' && onReady) {
-      existing.waiters.add(onReady);
-      if (registeredSet) registeredSet.add(existing);
-    }
-    return existing;
-  }
-  if (TILE_CACHE.size >= MAX_CACHE_TILES) {
-    const oldestKey = TILE_CACHE.keys().next().value;
-    if (oldestKey) TILE_CACHE.delete(oldestKey);
-  }
-  const url = `https://tile.openstreetmap.org/${z}/${wrappedX}/${y}.png`;
-  const entry = { status: 'pending', img: null, waiters: new Set() };
-  if (onReady) {
-    entry.waiters.add(onReady);
-    if (registeredSet) registeredSet.add(entry);
-  }
-  TILE_CACHE.set(key, entry);
-
-  if (typeof Image !== 'undefined') {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.referrerPolicy = 'no-referrer';
-    img.decoding = 'async';
-    img.onload = () => {
-      entry.status = 'ready';
-      entry.img = img;
-      const list = [...entry.waiters];
-      entry.waiters.clear();
-      list.forEach((fn) => { try { fn(); } catch { /* ignore */ } });
-    };
-    img.onerror = () => {
-      entry.status = 'error';
-      entry.waiters.clear();
-    };
-    img.src = url;
-  }
-  return entry;
 }
 
 function hitKey(hit) {
@@ -96,55 +35,6 @@ function hitKey(hit) {
   if (hit.kind === 'trail') return `trail:${hit.date}`;
   if (hit.kind === 'photo') return `photo:${hit.tip}`;
   return `${hit.kind}:${hit.x}:${hit.y}`;
-}
-
-function computeFitView(bounds, width, height, padding = 54) {
-  if (!bounds || !Number.isFinite(bounds.min_lat) || !Number.isFinite(bounds.max_lat)) {
-    return { lat: 35.706, lon: 139.708, zoom: 14.2 };
-  }
-  const minLat = bounds.min_lat;
-  const maxLat = bounds.max_lat;
-  const minLon = bounds.min_lon;
-  const maxLon = bounds.max_lon;
-  const centerLat = (minLat + maxLat) / 2;
-  const centerLon = (minLon + maxLon) / 2;
-
-  const latSpan = Math.abs(maxLat - minLat);
-  const lonSpan = Math.abs(maxLon - minLon);
-  if (latSpan < 0.0005 && lonSpan < 0.0005) {
-    return { lat: centerLat, lon: centerLon, zoom: 16.0 };
-  }
-
-  const availW = Math.max(120, width - padding * 2);
-  const availH = Math.max(100, height - padding * 2);
-  const wx0 = lonToWorldX(minLon, 0);
-  const wx1 = lonToWorldX(maxLon, 0);
-  const wy0 = latToWorldY(maxLat, 0);
-  const wy1 = latToWorldY(minLat, 0);
-
-  const zx = Math.log2(availW / Math.max(1e-6, Math.abs(wx1 - wx0)));
-  const zy = Math.log2(availH / Math.max(1e-6, Math.abs(wy1 - wy0)));
-  const zoom = Math.max(MIN_ZOOM, Math.min(16.6, Math.min(zx, zy)));
-  return { lat: centerLat, lon: centerLon, zoom };
-}
-
-function roundRectPath(ctx, x, y, w, h, r) {
-  const rad = Math.min(r, w / 2, h / 2);
-  ctx.beginPath();
-  ctx.moveTo(x + rad, y);
-  ctx.arcTo(x + w, y, x + w, y + h, rad);
-  ctx.arcTo(x + w, y + h, x, y + h, rad);
-  ctx.arcTo(x, y + h, x, y, rad);
-  ctx.arcTo(x, y, x + w, y, rad);
-  ctx.closePath();
-}
-
-function niceScaleMeters(rawMeters) {
-  const steps = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
-  for (const s of steps) {
-    if (s >= rawMeters) return s;
-  }
-  return 50000;
 }
 
 function speedToColor(kmh, isLight) {
@@ -165,7 +55,7 @@ export function createFootprintMap({
   dayData = {},
   overlayData = null,
   compact = false,
-  initialMapStyle = 'dark',
+  initialMapStyle = 'auto',
   activeStopIndex = null,
   onSelectStop = null,
   onSelectSession = null,
@@ -174,7 +64,10 @@ export function createFootprintMap({
   overlaySpan = 1,
   onChangeOverlaySpan = null,
 } = {}) {
-  let mapStyle = initialMapStyle === 'light' ? 'light' : 'dark';
+  const resolveHostMapStyle = () => (typeof document !== 'undefined' && document.documentElement?.dataset?.spaceAppearance === 'light' ? 'light' : 'dark');
+  let userPickedMapStyle = initialMapStyle === 'light' || initialMapStyle === 'dark';
+  let mapStyle = initialMapStyle === 'light' ? 'light' : (initialMapStyle === 'dark' ? 'dark' : resolveHostMapStyle());
+  let styleBtnRef = null;
   let colorMode = 'mode'; // 'mode'（步行/乘车） | 'speed'（慢绿→快红渐变）
   let legendEl = null;
   const renderLegend = () => {
@@ -213,6 +106,13 @@ export function createFootprintMap({
 
   // 回放状态
   const replayPts = Array.isArray(dayData?.replay_points) ? dayData.replay_points : [];
+  const segments = Array.isArray(dayData?.segments) ? dayData.segments : [];
+  const replayGaps = segments.flatMap(seg => {
+    if (!seg.is_gap || !Array.isArray(seg.points) || seg.points.length < 2) return [];
+    const start = seg.points[0]?.[2];
+    const end = seg.points.at(-1)?.[2];
+    return Number.isFinite(start) && Number.isFinite(end) && end > start ? [[start, end]] : [];
+  });
   let replayPlaying = false;
   let replayRaf = 0;
   let replayProgress = 1.0; // 1.0 表示展示完整全天轨迹
@@ -315,14 +215,11 @@ export function createFootprintMap({
       'aria-label': mapStyle === 'dark' ? '切换浅色街景底图' : '切换暗色底图',
       'data-fp-style-toggle': '1',
       onclick: () => {
-        mapStyle = mapStyle === 'dark' ? 'light' : 'dark';
-        stage.classList.toggle('is-light-tiles', mapStyle === 'light');
-        styleBtn.textContent = mapStyle === 'dark' ? '街景' : '暗底';
-        styleBtn.setAttribute('aria-label', mapStyle === 'dark' ? '切换浅色街景底图' : '切换暗色底图');
-        tilesDirty = true;
-        scheduleDraw();
+        userPickedMapStyle = true;
+        applyMapStyle(mapStyle === 'dark' ? 'light' : 'dark');
       },
     }, mapStyle === 'dark' ? '街景' : '暗底');
+    styleBtnRef = styleBtn;
 
     const zoomTools = el('div', { class: 'sp-fp-zoom-group' },
       colorBtn,
@@ -378,6 +275,7 @@ export function createFootprintMap({
       max: '1000',
       value: '1000',
       'aria-label': '按时间拖动回放当日轨迹进度',
+      'aria-valuetext': scrubReadout.textContent,
       oninput: (ev) => {
         stopReplayLoop();
         replayProgress = Math.max(0, Math.min(1, Number(ev.currentTarget.value) / 1000));
@@ -457,12 +355,27 @@ export function createFootprintMap({
     animRaf = requestAnimationFrame(step);
   }
 
+  let lastSampleProgress = null;
+  let lastSample = null;
+
   function currentCometSample() {
+    if (lastSampleProgress !== replayProgress) {
+      lastSampleProgress = replayProgress;
+      lastSample = sampleProgress();
+    }
+    return lastSample;
+  }
+
+  function sampleProgress() {
     if (replayPts.length < 2) return null;
     const t0 = replayPts[0].t;
     const t1 = replayPts[replayPts.length - 1].t;
     if (t1 <= t0) return { ...replayPts[replayPts.length - 1], epoch: t1 };
     const curEpoch = t0 + (t1 - t0) * replayProgress;
+    // 虚线/推测路线仍可参考，但不能在无定位的时段标出一个实际位置。
+    if (replayGaps.some(([start, end]) => curEpoch > start && curEpoch < end)) {
+      return { epoch: curEpoch, gap: true };
+    }
     for (let i = 0; i < replayPts.length - 1; i += 1) {
       const a = replayPts[i];
       const b = replayPts[i + 1];
@@ -488,14 +401,24 @@ export function createFootprintMap({
     if (replayProgress >= 0.999 && !replayPlaying) {
       const s0 = replayPts[0].time || '';
       const s1 = replayPts[replayPts.length - 1].time || '';
-      scrubReadout.textContent = `${s0} – ${s1}`;
+      setScrubText(`${s0} – ${s1}`);
       return;
     }
     const sample = currentCometSample();
     if (!sample) return;
+    if (sample.gap) {
+      setScrubText('定位中断 · 此时位置未知');
+      return;
+    }
     const modeWord = sample.mode === 'transit' ? '乘车' : (sample.mode === 'cycling' ? '骑行' : '步行');
     const spdStr = sample.speed_kmh >= 0.6 ? ` · ${sample.speed_kmh.toFixed(1)} km/h` : '';
-    scrubReadout.textContent = `${sample.time} · ${modeWord}${spdStr}`;
+    setScrubText(`${sample.time} · ${modeWord}${spdStr}`);
+  }
+
+  function setScrubText(text) {
+    if (scrubReadout.textContent === text) return;
+    scrubReadout.textContent = text;
+    scrubInput.setAttribute('aria-valuetext', text);
   }
 
   function stopReplayLoop() {
@@ -566,62 +489,16 @@ export function createFootprintMap({
     };
   }
 
-  function drawTiles(tCtx, w, h, cWx, cWy) {
-    // 瓦片层先铺浅纸基底与经纬网（暗底由独立瓦片画布的去饱和暖灰反色滤镜平滑转换，上层彩色轨迹零偏色）
-    tCtx.fillStyle = '#f2efe9';
-    tCtx.fillRect(0, 0, w, h);
-
-    const stepDeg = zoom >= 15 ? 0.005 : (zoom >= 13 ? 0.02 : 0.05);
-    const lonMin = worldXToLon(cWx - w / 2, zoom);
-    const lonMax = worldXToLon(cWx + w / 2, zoom);
-    const latMax = worldYToLat(cWy - h / 2, zoom);
-    const latMin = worldYToLat(cWy + h / 2, zoom);
-
-    tCtx.save();
-    tCtx.strokeStyle = 'rgba(28, 27, 25, 0.065)';
-    tCtx.lineWidth = 1;
-    tCtx.beginPath();
-    const startLon = Math.floor(lonMin / stepDeg) * stepDeg;
-    for (let lo = startLon; lo <= lonMax + stepDeg; lo += stepDeg) {
-      const sx = Math.round(lonToWorldX(lo, zoom) - cWx + w / 2) + 0.5;
-      tCtx.moveTo(sx, 0);
-      tCtx.lineTo(sx, h);
-    }
-    const startLat = Math.floor(latMin / stepDeg) * stepDeg;
-    for (let la = startLat; la <= latMax + stepDeg; la += stepDeg) {
-      const sy = Math.round(latToWorldY(la, zoom) - cWy + h / 2) + 0.5;
-      tCtx.moveTo(0, sy);
-      tCtx.lineTo(w, sy);
-    }
-    tCtx.stroke();
-    tCtx.restore();
-
-    const tileZ = Math.max(3, Math.min(19, Math.round(zoom)));
-    const scale = 2 ** (zoom - tileZ);
-    const scaledSize = TILE_SIZE * scale;
-    const cTileWx = lonToWorldX(centerLon, tileZ);
-    const cTileWy = latToWorldY(centerLat, tileZ);
-
-    const worldLeft = cTileWx - (w / 2) / scale;
-    const worldTop = cTileWy - (h / 2) / scale;
-    const worldRight = cTileWx + (w / 2) / scale;
-    const worldBottom = cTileWy + (h / 2) / scale;
-
-    const txMin = Math.floor(worldLeft / TILE_SIZE);
-    const txMax = Math.floor(worldRight / TILE_SIZE);
-    const tyMin = Math.floor(worldTop / TILE_SIZE);
-    const tyMax = Math.floor(worldBottom / TILE_SIZE);
-
-    for (let ty = tyMin; ty <= tyMax; ty += 1) {
-      for (let tx = txMin; tx <= txMax; tx += 1) {
-        const entry = getTileEntry(tileZ, tx, ty, onTileReady, registeredTileEntries);
-        if (entry && entry.status === 'ready' && entry.img) {
-          const sx = (tx * TILE_SIZE - cTileWx) * scale + w / 2;
-          const sy = (ty * TILE_SIZE - cTileWy) * scale + h / 2;
-          tCtx.drawImage(entry.img, sx, sy, scaledSize + 0.6, scaledSize + 0.6);
-        }
-      }
-    }
+  function drawTiles(tCtx, w, h) {
+    drawBasemapTiles(tCtx, {
+      w,
+      h,
+      centerLat,
+      centerLon,
+      zoom,
+      onTileReady,
+      registeredSet: registeredTileEntries,
+    });
   }
 
   function drawDirectionChevrons(ctx, screenPts, color) {
@@ -707,7 +584,7 @@ export function createFootprintMap({
       if (tCtx) {
         tCtx.save();
         tCtx.scale(dpr, dpr);
-        drawTiles(tCtx, w, h, cWx, cWy);
+        drawTiles(tCtx, w, h);
         tCtx.restore();
         lastTileViewKey = nextTileKey;
         tilesDirty = false;
@@ -766,8 +643,6 @@ export function createFootprintMap({
     // 3. 所选日轨迹分段渲染
     const comet = (!compact && (replayPlaying || replayProgress < 0.999)) ? currentCometSample() : null;
     const cutoffEpoch = comet ? comet.epoch : Infinity;
-    const segments = Array.isArray(dayData?.segments) ? dayData.segments : [];
-
     for (const seg of segments) {
       const rawPts = Array.isArray(seg.points) ? seg.points : [];
       if (rawPts.length < 2) continue;
@@ -1066,7 +941,7 @@ export function createFootprintMap({
     }
 
     // 8. 回放彗星头（时间滑块拖动或自动回放时展示）
-    if (comet) {
+    if (comet && !comet.gap) {
       const cp = projectToScreen(comet.lat, comet.lon, w, h, cWx, cWy);
       ctx.save();
       ctx.fillStyle = 'rgba(245, 184, 81, 0.34)';
@@ -1265,6 +1140,9 @@ export function createFootprintMap({
 
   if (!compact) {
     canvas.addEventListener('wheel', (ev) => {
+      // Keep browser zoom, trackpad pinch, and horizontal page scrolling native.
+      if (ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey
+          || Math.abs(ev.deltaX) >= Math.abs(ev.deltaY)) return;
       ev.preventDefault();
       if (animRaf) { cancelAnimationFrame(animRaf); animRaf = 0; }
       const rect = canvas.getBoundingClientRect();
@@ -1284,6 +1162,7 @@ export function createFootprintMap({
     }, { passive: false });
 
     canvas.addEventListener('keydown', (ev) => {
+      if (ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey || ev.isComposing || ev.keyCode === 229) return;
       const stepPx = 48;
       if (ev.key === '+' || ev.key === '=') {
         ev.preventDefault();
@@ -1332,8 +1211,31 @@ export function createFootprintMap({
     }
   }
 
+  function applyMapStyle(nextStyle) {
+    const clean = nextStyle === 'light' ? 'light' : 'dark';
+    if (mapStyle === clean && stage.classList.contains('is-light-tiles') === (clean === 'light')) return;
+    mapStyle = clean;
+    stage.classList.toggle('is-light-tiles', mapStyle === 'light');
+    if (styleBtnRef) {
+      styleBtnRef.textContent = mapStyle === 'dark' ? '街景' : '暗底';
+      styleBtnRef.setAttribute('aria-label', mapStyle === 'dark' ? '切换浅色街景底图' : '切换暗色底图');
+    }
+    tilesDirty = true;
+    scheduleDraw();
+  }
+
+  const onHostAppearanceChange = () => {
+    if (!userPickedMapStyle && !destroyed) applyMapStyle(resolveHostMapStyle());
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('hk-space-appearance-change', onHostAppearanceChange);
+  }
+
   function destroy() {
     destroyed = true;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('hk-space-appearance-change', onHostAppearanceChange);
+    }
     stopReplayLoop();
     if (animRaf) cancelAnimationFrame(animRaf);
     if (drawRaf) cancelAnimationFrame(drawRaf);
@@ -1352,4 +1254,154 @@ export function createFootprintMap({
     fitBounds: () => fitActiveBounds(true),
     destroy,
   };
+}
+
+const ANCHOR_RADIUS_PRESETS = [45, 65, 90, 120];
+
+export function openPlaceAnchorDialog({
+  stop = null,
+  anchor = null,
+  onChanged = null,
+} = {}) {
+  const isEdit = Boolean(anchor && !anchor.inferred);
+  const initName = anchor?.name || (stop && !stop.is_unnamed ? stop.name : '家');
+  const initHome = anchor ? Boolean(anchor.is_home) : (initName === '家');
+  let radiusM = Number(anchor?.radius_m || 65);
+  const lat = Number(anchor?.lat ?? stop?.lat ?? 0);
+  const lon = Number(anchor?.lon ?? stop?.lon ?? 0);
+  const initAddress = anchor?.address || (stop && !stop.is_unnamed && stop.name !== '家' ? stop.name : '');
+
+  const nameIn = el('input', {
+    type: 'text',
+    class: 'sp-rev-input',
+    value: initName,
+    placeholder: '如：家、早大、工作室',
+    maxlength: '40',
+    required: true,
+  });
+  const homeCheck = el('input', { type: 'checkbox', checked: initHome });
+  homeCheck.addEventListener('change', () => {
+    if (homeCheck.checked && !nameIn.value.trim()) nameIn.value = '家';
+  });
+  const addrIn = el('input', {
+    type: 'text',
+    class: 'sp-rev-input',
+    value: initAddress,
+    placeholder: '可选，用于匹配同地址无坐标记录',
+    maxlength: '120',
+  });
+  const errLine = el('p', { class: 'sp-rev-quiet-line', hidden: true });
+
+  const radBtns = ANCHOR_RADIUS_PRESETS.map((r) => {
+    const b = el('button', {
+      type: 'button',
+      class: `sp-rev-chip-btn${r === radiusM ? ' is-active' : ''}`,
+      'aria-pressed': r === radiusM ? 'true' : 'false',
+      onclick: () => {
+        radiusM = r;
+        radBtns.forEach((btn, idx) => {
+          const active = ANCHOR_RADIUS_PRESETS[idx] === radiusM;
+          btn.classList.toggle('is-active', active);
+          btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
+      },
+    }, `${r}m`);
+    return b;
+  });
+
+  let busy = false;
+  const saveBtn = el('button', { type: 'submit', class: 'sp-rev-primary-btn' }, isEdit ? '保存调整' : '固定此地点');
+  const form = el('form', {
+    class: 'sp-fp-anchor-form',
+    onsubmit: async (ev) => {
+      ev.preventDefault();
+      if (busy) return;
+      const nm = nameIn.value.trim();
+      if (!nm) { nameIn.focus(); return; }
+      busy = true;
+      saveBtn.disabled = true;
+      errLine.hidden = true;
+      try {
+        const nextAddr = addrIn.value.trim();
+        const prevAliases = isEdit && Array.isArray(anchor?.aliases) ? anchor.aliases.filter(Boolean) : [];
+        const mergedAliases = [...new Set([...prevAliases, ...(nextAddr ? [nextAddr] : [])])];
+        await saveReviewPlaceAnchor({
+          id: isEdit ? anchor.id : (homeCheck.checked ? 'home' : ''),
+          name: nm,
+          lat,
+          lon,
+          radius_m: radiusM,
+          is_home: homeCheck.checked,
+          address: nextAddr,
+          aliases: mergedAliases,
+        });
+        toast(`已固定「${nm}」(${radiusM}m 内稳定归拢)`);
+        modal.close();
+        if (typeof onChanged === 'function') await onChanged();
+      } catch (err) {
+        errLine.textContent = err?.message || '保存失败';
+        errLine.hidden = false;
+        busy = false;
+        saveBtn.disabled = false;
+      }
+    },
+  },
+    el('label', { class: 'sp-fp-anchor-field' }, el('span', {}, '地点名称'), nameIn),
+    el('label', { class: 'sp-fp-anchor-check' }, homeCheck, el('span', {}, '设为我的家（复盘与24小时时间块自动归为「在家」）')),
+    el('div', { class: 'sp-fp-anchor-field' },
+      el('span', {}, '漂移稳定半径'),
+      el('div', { class: 'sp-fp-anchor-radii' }, ...radBtns)),
+    el('label', { class: 'sp-fp-anchor-field' }, el('span', {}, '关联地址（可选）'), addrIn),
+    errLine,
+  );
+
+  const delBtn = isEdit ? el('button', {
+    type: 'button',
+    class: 'sp-rev-ghost-btn',
+    onclick: async () => {
+      if (busy) return;
+      busy = true;
+      delBtn.disabled = true;
+      try {
+        await deleteReviewPlaceAnchor(anchor.id);
+        toast(`已取消固定「${anchor.name}」`);
+        modal.close();
+        if (typeof onChanged === 'function') await onChanged();
+      } catch (err) {
+        errLine.textContent = err?.message || '删除失败';
+        errLine.hidden = false;
+        busy = false;
+        delBtn.disabled = false;
+      }
+    },
+  }, '取消固定') : null;
+
+  const modal = mountModalDialog({
+    title: isEdit ? `调整「${anchor.name}」` : '固定为常用地点',
+    subtitle: `${lat.toFixed(5)}, ${lon.toFixed(5)} · 范围内室内 GPS 漂移自动收敛`,
+    bodyNode: form,
+  });
+  form.appendChild(el('div', { class: 'sp-fp-anchor-foot' },
+    delBtn,
+    el('div', { class: 'sp-fp-anchor-foot-right' },
+      el('button', { type: 'button', class: 'sp-rev-ghost-btn', onclick: () => modal.close() }, '取消'),
+      saveBtn),
+  ));
+  nameIn.focus();
+}
+
+export function renderSavedPlaceAnchorsBlock(anchors = [], onEdit = null) {
+  if (!Array.isArray(anchors) || !anchors.length) return null;
+  return el('section', { class: 'sp-rev-block' },
+    el('div', { class: 'sp-rev-block-head' },
+      el('h3', { class: 'sp-rev-h3' }, '已固定地点'),
+      el('span', { class: 'sp-rev-sub-meta' }, '范围内漂移自动归拢')),
+    el('div', { class: 'sp-rev-fp-anchor-list' },
+      ...anchors.map((a) => el('button', {
+        type: 'button',
+        class: 'sp-rev-fp-sess-chip',
+        'data-fp-anchor-id': a.id,
+        onclick: () => onEdit?.(a),
+      }, `${a.name} · ${a.radius_m}m`))),
+  );
 }

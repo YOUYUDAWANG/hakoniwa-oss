@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 import asyncpg
 
+from . import clock, life_state, media_shadow_events
 from .seal import Sealer
 
 MAX_ITEMS = 200
@@ -46,10 +47,54 @@ def _num(v: Any) -> str:
     return "" if v is None or isinstance(v, bool) or not isinstance(v, (int, float)) else f"{float(v):.5f}"
 
 
-async def upsert(conn: asyncpg.Connection, sealer: Sealer, library: str, items: list[dict[str, Any]], tz: str) -> dict[str, int]:
-    """落一批照片元数据。返回 {added, updated, skipped}。"""
+def _safe_open_place(sealer: Sealer, raw: Any) -> str:
+    if not raw:
+        return ""
+    try:
+        return str(sealer.open(str(raw)) or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+async def upsert(
+    conn: asyncpg.Connection,
+    sealer: Sealer,
+    library: str,
+    items: list[dict[str, Any]],
+    tz: str,
+    *,
+    actor: str = "photos",
+) -> dict[str, int]:
+    """落一批照片元数据。返回 {added, updated, skipped}；拍摄日期/废纸篓状态变更时同步标脏新旧日期 life_state。"""
     out = {"added": 0, "updated": 0, "skipped": 0}
-    for it in items[:MAX_ITEMS]:
+    batch = items[:MAX_ITEMS]
+    cand_uuids = [
+        u for it in batch if isinstance(it, dict)
+        and (u := str(it.get("uuid") or "").strip()[:64])
+    ]
+    existing: dict[str, dict[str, Any]] = {}
+    if cand_uuids:
+        old_rows = await conn.fetch(
+            """SELECT uuid, kind, taken_at, on_date, trashed, favorite, duration, place
+               FROM photo_assets WHERE uuid = ANY($1::text[])""",
+            list(dict.fromkeys(cand_uuids)),
+        )
+        existing = {
+            str(r["uuid"]): {
+                "uuid": str(r["uuid"]),
+                "kind": str(r["kind"] or "photo"),
+                "taken_at": r["taken_at"],
+                "on_date": r["on_date"],
+                "trashed": bool(r["trashed"]),
+                "favorite": bool(r["favorite"]),
+                "duration": round(float(r["duration"] or 0.0), 3),
+                "place": _safe_open_place(sealer, r["place"]),
+            }
+            for r in old_rows
+        }
+
+    dirty_days: set[date] = set()
+    for it in batch:
         if not isinstance(it, dict):
             out["skipped"] += 1
             continue
@@ -58,29 +103,86 @@ async def upsert(conn: asyncpg.Connection, sealer: Sealer, library: str, items: 
         if not uuid or taken is None:
             out["skipped"] += 1
             continue
-        tz_offset = it.get("tz_offset") if isinstance(it.get("tz_offset"), int) else None
+        tz_offset = it.get("tz_offset") if isinstance(it.get("tz_offset"), int) and not isinstance(it.get("tz_offset"), bool) else None
+        new_on_date = local_date(taken, tz_offset, tz)
         kind = "video" if str(it.get("kind") or "") == "video" else "photo"
         duration = float(it.get("duration") or 0) if isinstance(it.get("duration"), (int, float)) else 0.0
+        fav_flag = bool(it.get("favorite"))
+        trashed_flag = bool(it.get("trashed"))
+        incoming_place = str(it.get("place") or "")[:120]
+        prev = existing.get(uuid)
         row = await conn.fetchrow(
             """INSERT INTO photo_assets(uuid, library, kind, subtype, live, taken_at, tz_offset, on_date, added_at, modified_at, latitude, longitude, place, place_detail,
                                         favorite, trashed, duration, width, height, camera, filename, uti)
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
                ON CONFLICT (uuid) DO UPDATE SET
-                 favorite = EXCLUDED.favorite, trashed = EXCLUDED.trashed, modified_at = coalesce(EXCLUDED.modified_at, photo_assets.modified_at),
+                 taken_at = EXCLUDED.taken_at,
+                 tz_offset = EXCLUDED.tz_offset,
+                 on_date = EXCLUDED.on_date,
+                 favorite = EXCLUDED.favorite,
+                 trashed = EXCLUDED.trashed,
+                 modified_at = coalesce(EXCLUDED.modified_at, photo_assets.modified_at),
                  place = CASE WHEN EXCLUDED.place <> '' THEN EXCLUDED.place ELSE photo_assets.place END,
                  place_detail = CASE WHEN EXCLUDED.place_detail <> '' THEN EXCLUDED.place_detail ELSE photo_assets.place_detail END,
                  latitude = CASE WHEN EXCLUDED.latitude <> '' THEN EXCLUDED.latitude ELSE photo_assets.latitude END,
                  longitude = CASE WHEN EXCLUDED.longitude <> '' THEN EXCLUDED.longitude ELSE photo_assets.longitude END,
                  updated_at = now()
-               RETURNING (xmax = 0) AS inserted""",
+               RETURNING (xmax = 0) AS inserted, uuid, library, kind, live, taken_at, on_date, favorite, trashed, duration, place""",
             uuid, str(library or "")[:40], kind, int(it.get("subtype") or 0) if isinstance(it.get("subtype"), int) else 0, bool(it.get("live")),
-            taken, tz_offset, local_date(taken, tz_offset, tz), _when(it.get("added_at")), _when(it.get("modified_at")),
+            taken, tz_offset, new_on_date, _when(it.get("added_at")), _when(it.get("modified_at")),
             sealer.seal(_num(it.get("lat"))) if _num(it.get("lat")) else "", sealer.seal(_num(it.get("lon"))) if _num(it.get("lon")) else "",
-            sealer.seal(str(it.get("place") or "")[:120]) if it.get("place") else "", sealer.seal(str(it.get("place_detail") or "")[:120]) if it.get("place_detail") else "",
-            bool(it.get("favorite")), bool(it.get("trashed")), duration,
+            sealer.seal(incoming_place) if incoming_place else "", sealer.seal(str(it.get("place_detail") or "")[:120]) if it.get("place_detail") else "",
+            fav_flag, trashed_flag, duration,
             it.get("width") if isinstance(it.get("width"), int) else None, it.get("height") if isinstance(it.get("height"), int) else None,
             str(it.get("camera") or "")[:10], sealer.seal(str(it.get("filename") or "")[:120]) if it.get("filename") else "", str(it.get("uti") or "")[:60])
-        out["added" if row["inserted"] else "updated"] += 1
+        place_plain = incoming_place if incoming_place else (prev["place"] if prev is not None else _safe_open_place(sealer, row["place"]))
+        new_snap = {
+            "uuid": uuid,
+            "kind": str(row["kind"] or "photo"),
+            "taken_at": row["taken_at"],
+            "on_date": row["on_date"],
+            "trashed": bool(row["trashed"]),
+            "favorite": bool(row["favorite"]),
+            "duration": round(float(row["duration"] or 0.0), 3),
+            "place": place_plain,
+        }
+        changed_shadow = bool(row["inserted"]) or prev is None or new_snap != prev
+        if row["inserted"]:
+            out["added"] += 1
+            if not trashed_flag:
+                dirty_days.add(new_on_date)
+        else:
+            out["updated"] += 1
+            if prev is not None:
+                old_date = prev["on_date"]
+                if old_date != new_on_date:
+                    dirty_days.add(old_date)
+                    dirty_days.add(new_on_date)
+                elif bool(prev["trashed"]) != trashed_flag or bool(prev["favorite"]) != fav_flag:
+                    dirty_days.add(new_on_date)
+            else:
+                dirty_days.add(new_on_date)
+        if changed_shadow:
+            ver_key = None if row["inserted"] else f"v{int(clock.now().astimezone(timezone.utc).timestamp() * 1_000_000)}"
+            await media_shadow_events.emit_photo_observed(
+                conn,
+                uuid=uuid,
+                library=str(row["library"] or ""),
+                kind=str(row["kind"] or "photo"),
+                live=bool(row["live"]),
+                taken_at=row["taken_at"],
+                on_date=row["on_date"],
+                favorite=bool(row["favorite"]),
+                trashed=bool(row["trashed"]),
+                duration=float(row["duration"] or 0.0),
+                place=place_plain,
+                version_key=ver_key,
+                sealer=sealer,
+                actor=actor,
+            )
+        existing[uuid] = new_snap
+    if dirty_days:
+        await life_state.mark_dirty(conn, dirty_days, reason="photos")
     return out
 
 

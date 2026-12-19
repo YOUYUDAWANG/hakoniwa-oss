@@ -16,6 +16,7 @@ import anyio
 from PIL import Image, UnidentifiedImageError
 import pypdfium2 as pdfium
 
+from .pdf_guard import pdf_lock
 from .brain.llm import LLM, LLMError
 
 MAX_BYTES = 10 * 1024 * 1024
@@ -69,7 +70,7 @@ def extract(name: str, raw: bytes) -> list[tuple[str, str]]:
     parts = []
     if ext == '.pdf':
         try:
-            with pdfium.PdfDocument(raw) as doc:
+            with pdf_lock, pdfium.PdfDocument(raw) as doc:
                 if not 0 < len(doc) <= MAX_PAGES:
                     raise AttachmentError('PDF 最多 20 页，请拆分后上传')
                 for i in range(len(doc)):

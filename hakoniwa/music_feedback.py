@@ -3,8 +3,8 @@
 - 红心：在线的歌点了红心，除了在原平台点赞（server 里原有的），这里再送去入库；曲库里已经有同一首的，直接给曲库那首点红心。
   入库要一会儿：记一行「入完点红心」（和「入完加进歌单」同一张等待表，去处写 STAR_WAIT），之后对入库任务时补上红心。
 - 少放这首：网易云来源的歌同时在网易云标「不喜欢」。
-- 曲库里的歌听过大半：在 YouTube Music 上找到同一首，记进账号的收听记录。找到的对应关系存在 music_platform_map，
-  每首歌只找一次；歌名和歌手都对得上才算，对不上就不记（宁可少记，不往收听记录里塞别的歌）。
+- 曲库里的歌听过大半或点/取消红心：在 YouTube Music 上找到同一首，分别记进收听记录或同步点赞/撤回点赞。找到的对应关系存在 music_platform_map，
+  每首歌只找一次；歌名和歌手都对得上才算，对不上就不记（宁可少记，不往平台塞别的歌）。
 都是顺手做的事：哪一步没成都不影响点红心和播放本身。"""
 
 from __future__ import annotations
@@ -66,6 +66,39 @@ async def like_ingest(conn: Any, oc: Any, client: Any, owner: str, song_id: str,
     if not on:
         await conn.execute("""UPDATE music_playlist_waits SET status='cancelled', updated_at=now()
                               WHERE owner=$1 AND playlist_id=$2 AND ref=$3 AND status='waiting'""", owner, STAR_WAIT, ref)
+        lib_id = ""
+        if hasattr(conn, "fetchval"):
+            try:
+                stored_lib = await conn.fetchval(
+                    """SELECT library_id FROM music_playlist_waits
+                        WHERE owner=$1 AND playlist_id=$2 AND ref=$3 AND library_id != ''
+                        ORDER BY updated_at DESC LIMIT 1""",
+                    owner, STAR_WAIT, ref,
+                )
+                lib_id = str(stored_lib or "").strip()
+            except Exception:  # noqa: BLE001
+                lib_id = ""
+        if not lib_id and index is not None:
+            q_title, q_artist = title, artist
+            if not q_title and oc is not None:
+                try:
+                    meta = await oc.candidate_meta(ref)
+                    q_title = str(meta.get("title") or meta.get("name") or "")
+                    q_artist = str(meta.get("artist") or "")
+                except Exception:  # noqa: BLE001
+                    q_title, q_artist = "", ""
+            if q_title:
+                name, performer, _ = clean_labels(q_title, q_artist)
+                hit = index.find(name, performer, duration) or index.find(q_title, q_artist, duration)
+                if hit:
+                    lib_id = str(hit["id"])
+        if lib_id and client is not None:
+            try:
+                await client.star(lib_id, False, "id")
+                music_match.forget()
+                return {"state": "cancelled", "libraryId": lib_id}
+            except music.MusicError as exc:
+                return {"state": "failed", "libraryId": lib_id, "detail": str(exc)[:200] or "曲库取消红心失败"}
         return {"state": "cancelled"}
     if not title:
         try:
@@ -107,14 +140,22 @@ async def like_ingest(conn: Any, oc: Any, client: Any, owner: str, song_id: str,
     return {"state": "submitted"}
 
 
-async def avoid_on_platform(oc: Any, song_id: str) -> bool:
-    """「以后少放这首」：网易云来源的歌在网易云也标不喜欢。别的平台没有这个口子。oc 用完就关。"""
+async def avoid_on_platform(oc: Any, song_id: str, *, on: bool = True, pool: Any = None, song: dict[str, Any] | None = None) -> bool:
+    """「以后少放这首」同步回平台：网易云来源的标不喜欢；YouTube Music 点踩（取消就撤回），曲库的歌先找到 YTM 上同一首。
+    YTM 电台据此少放这类（用户 2026-12-06 选「电台完全用 YTM」）。oc 用完就关。"""
     parts = str(song_id or "").split(":", 2)
     try:
         async with oc:
             if len(parts) == 3 and parts[1] == "netease" and parts[2].isdigit():
-                await oc._call("POST", "/cloud-trash", json={"id": parts[2]}, timeout=12.0)  # noqa: SLF001
-                return True
+                if on:
+                    await oc._call("POST", "/cloud-trash", json={"id": parts[2]}, timeout=12.0)  # noqa: SLF001
+                return on
+            vid = parts[2] if len(parts) == 3 and parts[1] == "youtube" else ""
+            if not vid and pool is not None and song and str(song.get("title") or "").strip():
+                vid = await youtube_id_for(pool, oc, str(song_id), str(song.get("title") or ""), str(song.get("artist") or ""), song.get("duration"))
+            if vid:
+                out = await oc._call("POST", "/ytm-like", json={"id": vid, "liked": False, "disliked": bool(on)}, timeout=15.0)  # noqa: SLF001
+                return bool(out.get("ok"))
     except Exception as exc:  # noqa: BLE001
         log.info("avoid not sent to platform: %s: %s", type(exc).__name__, exc)
     return False
@@ -129,7 +170,7 @@ def _same_song(track: dict[str, Any], title: str, artist: str, duration: Any = N
 
 
 async def youtube_id_for(pool: Any, oc: Any, library_id: str, title: str, artist: str, duration: Any = None) -> str:
-    """曲库里这首歌在 YouTube Music 上的编号。找过的直接用存着的；没找到的记一笔，过几天再找。"""
+    """曲库里（或网易云、QQ 等别处）这首歌在 YouTube Music 上的编号，按 song_id 记。找过的直接用存着的；没找到的记一笔，过几天再找。"""
     async with pool.acquire() as conn:
         row = await conn.fetchrow("""SELECT ref, checked_at > now() - make_interval(days => $3) AS fresh FROM music_platform_map
                                      WHERE library_id=$1 AND provider=$2""", library_id, "youtube", MAP_RETRY_DAYS)
@@ -150,15 +191,36 @@ async def youtube_id_for(pool: Any, oc: Any, library_id: str, title: str, artist
     return ref
 
 
-async def library_listen(pool: Any, oc: Any, song: dict[str, Any]) -> bool:
-    """曲库里的一首歌听过大半：在 YouTube Music 上找到同一首，记进账号的收听记录。oc 用完就关。没找到、没登录、没记成都返回 False。"""
+async def listen_on_ytm(pool: Any, oc: Any, song_id: str, song: dict[str, Any]) -> bool:
+    """听过大半的一首记进账号的 YouTube Music 收听记录，YTM 的推荐和电台才知道他在箱庭里听了什么（用户 2026-11-17 同意回写，
+    2026-12-06 要求同步听歌记录）。YTM 来源直接记；曲库、网易云、QQ 等别处的歌先在 YTM 上找到同一首。oc 用完就关；没找到、没记成返回 False。"""
+    parts = str(song_id or "").split(":", 2)
     try:
         async with oc:
-            vid = await youtube_id_for(pool, oc, str(song.get("id") or ""), str(song.get("title") or ""), str(song.get("artist") or ""), song.get("duration"))
+            if len(parts) == 3 and parts[:2] == ["online", "youtube"]:
+                vid = parts[2]
+            elif str(song.get("title") or "").strip():
+                vid = await youtube_id_for(pool, oc, str(song_id), str(song.get("title") or ""), str(song.get("artist") or ""), song.get("duration"))
+            else:
+                return False
             if not vid:
                 return False
             out = await oc._call("POST", "/ytm-history", json={"id": vid}, timeout=12.0)  # noqa: SLF001
             return bool(out.get("ok"))
     except Exception as exc:  # noqa: BLE001 回写是顺手的事，不成就算了
-        log.info("library listen not reported: %s: %s", type(exc).__name__, exc)
+        log.info("listen not reported to ytm: %s: %s", type(exc).__name__, exc)
+        return False
+
+
+async def library_star(pool: Any, oc: Any, song: dict[str, Any], liked: bool) -> bool:
+    """曲库里的一首歌点红心或取消红心：在 YouTube Music 上找到同一首，同步点赞或撤回点赞。oc 用完就关。没找到、没登录、没同步成都返回 False。"""
+    try:
+        async with oc:
+            vid = await youtube_id_for(pool, oc, str(song.get("id") or ""), str(song.get("title") or ""), str(song.get("artist") or ""), song.get("duration"))
+            if not vid:
+                return False
+            out = await oc._call("POST", "/ytm-like", json={"id": vid, "liked": bool(liked)}, timeout=15.0)  # noqa: SLF001
+            return bool(out.get("ok"))
+    except Exception as exc:  # noqa: BLE001 同步是顺手的事，不成就算了
+        log.info("library star not synced to ytm: %s: %s", type(exc).__name__, exc)
         return False

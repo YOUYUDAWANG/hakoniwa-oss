@@ -163,7 +163,7 @@ async def tidy_pending_sessions(
             except Exception as exc:  # noqa: BLE001
                 log.warning("tidy session %s failed: %s", sid, str(exc)[:160])
             got = hub._load_clean_obj(sealer, await conn.fetchval("SELECT clean_sealed FROM recording_sessions WHERE id = $1", sid))
-            ok = transcript_clean.tidy_complete(got)
+            ok = not session_needs_clean(got, turns, chunk_digest)
             (done if ok else failed).append(sid)
             if limited and not ok:
                 tries[mark] = max(0, int(tries.get(mark, 1)) - 1)
@@ -173,7 +173,7 @@ async def tidy_pending_sessions(
             existing = got
         if (
             auto_analyze_important and not hit_rate_limit and r["on_date"] >= recent_from
-            and existing.get("source") == "llm_clean" and transcript_clean.tidy_complete(existing)
+            and not session_needs_clean(existing, turns, chunk_digest)
         ):
             latest_row = await conn.fetchrow("SELECT id, session_kind, flagged, analysis_sealed FROM recording_sessions WHERE id = $1", sid)
             if latest_row and should_auto_analyze_daytime(latest_row, existing):
@@ -220,7 +220,8 @@ async def auto_review_cycle(
             days=days, limit=limit, settle_minutes=settle_minutes, backlog_days=0,
             auto_analyze_important=True, can_mail=True, llm_transport=llm_transport,
         )
-        target = auto_analyze_target(now, tz) or (logical_review_date(now.astimezone(tz), tz) if force_mentor else None)
+        # 2026-11-26：取消晚间 22:00 自动出导师短评（避免与 22:45 睡前降落跑道冲突），仅在显式 force_mentor 时刷新。
+        target = logical_review_date(now.astimezone(tz), tz) if force_mentor else None
         mentor_refreshed = False
         if target is not None:
             m_key = f"review.auto_analyze:{target.isoformat()}"
@@ -235,7 +236,7 @@ async def auto_review_cycle(
                     except ValueError:
                         has_llm_mentor = False
                 should_check = (
-                    force_mentor or bool(out.get("done") or out.get("analyzed")) or not has_llm_mentor
+                    bool(out.get("done") or out.get("analyzed")) or not has_llm_mentor
                     or (dr_row is not None and dr_row["updated_at"] is not None and dr_row["updated_at"] < now - timedelta(minutes=30))
                 )
                 if should_check:

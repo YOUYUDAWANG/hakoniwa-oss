@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 夹具：助手操纵看图 → 回执 applied → presence「她在…」粘住不被页面 focus 盖掉。
+ * 夹具：虹夏操纵看图 → 回执 applied → presence「她在…」粘住不被页面 focus 盖掉。
  * 不占线上 Hermes / 真账号。用法：node tests/space_presence_control_audit.mjs
  */
 import assert from 'node:assert/strict';
@@ -203,7 +203,7 @@ try {
     return v && !v.hidden;
   }, null, { timeout: 8000 });
 
-  // 等心跳把开图后的 revision 报到夹具会话（助手也会读最新 revision 再下单）
+  // 等心跳把开图后的 revision 报到夹具会话（虹夏也会读最新 revision 再下单）
   await page.evaluate(() => {
     window.dispatchEvent(new CustomEvent('hk-agent-run', { detail: { running: true } }));
   });

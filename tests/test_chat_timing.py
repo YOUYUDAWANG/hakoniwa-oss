@@ -22,10 +22,11 @@ async def test_progress_and_complete_record_timing_and_summarize(pool, clean, se
         )
 
     # 1. 心跳不算进度，不写 first_progress_ms
-    await nijika_bridge.apply_progress(pool, None, {"task_id": task_id, "run_id": run_id})
+    await nijika_bridge.apply_progress(pool, None, {"task_id": task_id, "run_id": run_id, "execution_started": True})
     async with pool.acquire() as conn:
         t0 = json.loads(await conn.fetchval("SELECT timing::text FROM nijika_inbox WHERE id = $1", task_id))
-    assert t0 == {}
+    assert "last_heartbeat_at" in t0
+    assert "first_progress_ms" not in t0 and "execution_started_at" not in t0
 
     # 2. 首次 tool_start 记 first_progress_ms，但不记 first_visible_ms
     await nijika_bridge.apply_progress(

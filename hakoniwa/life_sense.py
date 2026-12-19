@@ -1,4 +1,4 @@
-"""把已经采集的全天生活感知读给助手（2026-11-13）。
+"""把已经采集的全天生活感知读给虹夏（2026-11-13）。
 
 录音转写从 recording_text 读（逐句、说话人按声纹、去掉不是人声的和复盘清洗收起的行；老录音回落到 day_recordings 的整段文字），
 饭耳的整理、时段总结和待办在 fanear_notes，
@@ -135,7 +135,7 @@ def _prior(value: float, on_date: str, pts: list[Any]) -> list[float]:
 
 
 def _recording_item(rec: dict[str, Any], *, full: bool) -> dict[str, Any] | None:
-    """recording_text 整理好的一块录音（声纹判的说话人、去掉不是人声的和清洗收起的行）→ 给助手的一条。"""
+    """recording_text 整理好的一块录音（声纹判的说话人、去掉不是人声的和清洗收起的行）→ 给虹夏的一条。"""
     text = recording_text.as_text(rec["lines"])
     if not text.strip():
         return None
@@ -287,13 +287,13 @@ async def _fanear_file_texts(conn: asyncpg.Connection, sealer: Sealer, *, since:
     return out
 
 
-def _place_item(row: Any, sealer: Sealer) -> dict[str, Any]:
-    name = sealer.open(row["name"]) if row["name"] else ""
-    area = sealer.open(row["area"]) if row["area"] else ""
+def _place_item(row: Any, sealer: Sealer, *, name: str | None = None, area: str | None = None) -> dict[str, Any]:
+    dec_name = name if name is not None else (sealer.open(row["name"]) if row["name"] else "")
+    dec_area = area if area is not None else (sealer.open(row["area"]) if row["area"] else "")
     return {
         "id": row["client_id"],
-        "place_name": name or area,
-        "area": area,
+        "place_name": dec_name or dec_area,
+        "area": dec_area,
         "arrived_at": row["arrived_at"].isoformat(),
         "departed_at": row["departed_at"].isoformat() if row["departed_at"] else None,
         "on_date": row["on_date"].isoformat(),
@@ -307,7 +307,13 @@ async def places_between(conn: asyncpg.Connection, sealer: Sealer, days: list[da
         """SELECT client_id, arrived_at, departed_at, on_date, name, area FROM place_visits
            WHERE on_date = ANY($1::date[]) ORDER BY arrived_at, id""",
         days)
-    return [_place_item(r, sealer) for r in rows if (sealer.open(r["name"]) if r["name"] else "") or (sealer.open(r["area"]) if r["area"] else "")]
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        name = sealer.open(r["name"]) if r["name"] else ""
+        area = sealer.open(r["area"]) if r["area"] else ""
+        if name or area:
+            out.append(_place_item(r, sealer, name=name, area=area))
+    return out
 
 
 async def places_recent(conn: asyncpg.Connection, sealer: Sealer, today_d: date) -> dict[str, Any]:

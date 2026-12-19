@@ -22,14 +22,18 @@ from urllib.parse import urlencode
 
 import asyncpg
 import httpx
+from starlette.responses import HTMLResponse, Response
 
-from . import mail
+from . import google_oauth
 from .config import Settings
 from .seal import Sealer
 
+SCOPE_FULL = "https://www.googleapis.com/auth/drive"
 SCOPE_READ = "https://www.googleapis.com/auth/drive.readonly"
 SCOPE_FILE = "https://www.googleapis.com/auth/drive.file"
-SCOPE = f"{SCOPE_READ} {SCOPE_FILE}"
+ALLOWED_SCOPES = frozenset({SCOPE_FULL, SCOPE_READ, SCOPE_FILE})
+SCOPE = SCOPE_FULL
+SHORTCUT = "application/vnd.google-apps.shortcut"
 API = "https://www.googleapis.com/drive/v3"
 UPLOAD_API = "https://www.googleapis.com/upload/drive/v3"
 PROVIDER = "gdrive"
@@ -83,7 +87,7 @@ async def start(
     mode: str = "primary",
     login_hint: str = "",
 ) -> str:
-    client = await mail.load_client(conn, sealer)
+    client = await google_oauth.load_client(conn, sealer)
     if client is None:
         raise DriveError("先在设置页填 Google OAuth 客户端的 ID 和密钥")
     provider = PROVIDER_ACCOUNT if str(mode or "").strip().lower() == "account" else PROVIDER
@@ -91,13 +95,13 @@ async def start(
     await conn.execute("DELETE FROM oauth_states WHERE created_at < now() - interval '15 minutes'")
     await conn.execute("INSERT INTO oauth_states(state, provider, created_by) VALUES ($1, $2, $3)", state, provider, who)
     params = {
-        "client_id": client.client_id, "redirect_uri": mail.redirect_uri(settings), "response_type": "code", "scope": SCOPE,
+        "client_id": client.client_id, "redirect_uri": google_oauth.redirect_uri(settings), "response_type": "code", "scope": SCOPE,
         "access_type": "offline", "prompt": "consent select_account", "include_granted_scopes": "false", "state": state,
     }
     hint = str(login_hint or "").strip()
     if hint:
         params["login_hint"] = hint
-    return mail.AUTH_URL + "?" + urlencode(params)
+    return google_oauth.AUTH_URL + "?" + urlencode(params)
 
 
 async def is_ours(conn: asyncpg.Connection, state: str) -> bool:
@@ -132,19 +136,27 @@ async def finish(conn: asyncpg.Connection, sealer: Sealer, settings: Settings, h
     if row is None:
         raise DriveError("授权过期了或不是从箱庭发起的，再点一次连接")
     provider = str(row["provider"] or PROVIDER)
-    client = await mail.load_client(conn, sealer)
+    client = await google_oauth.load_client(conn, sealer)
     if client is None:
         raise DriveError("客户端设置不见了")
     try:
-        tok = await mail._post_token(http, {"code": code, "client_id": client.client_id, "client_secret": client.client_secret,   # noqa: SLF001
-                                            "redirect_uri": mail.redirect_uri(settings), "grant_type": "authorization_code"})
-    except mail.MailError as exc:
+        tok = await google_oauth.post_token(
+            http,
+            {
+                "code": code,
+                "client_id": client.client_id,
+                "client_secret": client.client_secret,
+                "redirect_uri": google_oauth.redirect_uri(settings),
+                "grant_type": "authorization_code",
+            },
+        )
+    except google_oauth.GoogleOAuthError as exc:
         raise DriveError(str(exc)) from exc
     granted = set(tok.get("scope", "").split())
-    if SCOPE_READ not in granted:
+    if not (granted & {SCOPE_FULL, SCOPE_READ}):
         raise DriveError("Google 没给查看网盘文件的权限（同意页里那一项要勾上）")
-    if granted - {SCOPE_READ, SCOPE_FILE}:
-        raise DriveError("拿到的权限比要的多（只要查看网盘与自建归档文件），不收；重新连接时别勾别的")
+    if granted - ALLOWED_SCOPES:
+        raise DriveError("拿到的权限比要的多（只要 Google Drive 网盘权限），不收；重新连接时别勾别的")
     if not tok.get("refresh_token"):
         raise DriveError("Google 没给长期授权；到 Google 账号的「第三方应用」里移除箱庭后再连一次")
     try:
@@ -160,7 +172,9 @@ async def finish(conn: asyncpg.Connection, sealer: Sealer, settings: Settings, h
     scopes_str = " ".join(sorted(granted))
     now_dt = datetime.now(timezone.utc)
     has_primary = bool(await conn.fetchval("SELECT value FROM settings WHERE key = $1", KEY_TOKEN))
-    make_primary = (provider == PROVIDER) or (not has_primary)
+    primary_email = str(await conn.fetchval("SELECT value FROM settings WHERE key = $1", KEY_EMAIL) or "").strip().lower()
+    # 主账号走「附加账号」入口重连时也要换掉主副本：后台任务默认读主副本，不换就一直拿旧的失效授权
+    make_primary = (provider == PROVIDER) or (not has_primary) or (email == primary_email)
     if make_primary:
         await _set(conn, KEY_TOKEN, sealed_rt, who)
         await _set(conn, KEY_EMAIL, email, who)
@@ -181,6 +195,20 @@ async def finish(conn: asyncpg.Connection, sealer: Sealer, settings: Settings, h
     return email
 
 
+def scope_flags(raw_scopes: str) -> tuple[bool, bool, str]:
+    """解析账号已授予的 Google Drive 权限档位：(writable, can_share, 给人看的说明)。"""
+    scopes = {s for s in re.split(r"[\s,]+", str(raw_scopes or "")) if s}
+    can_share = SCOPE_FULL in scopes
+    writable = can_share or (SCOPE_FILE in scopes)
+    if can_share:
+        label = "完整读写与共享（不删原件）"
+    elif writable:
+        label = "读写（自建归档/转存，共享需重连升权）"
+    else:
+        label = "只读"
+    return writable, can_share, label
+
+
 async def list_accounts(conn: asyncpg.Connection) -> list[dict[str, Any]]:
     """列出箱庭已绑定的全部谷歌网盘账号（兼容仅存在 settings 里的旧主账号）。"""
     rows = await conn.fetch(
@@ -193,13 +221,13 @@ async def list_accounts(conn: asyncpg.Connection) -> list[dict[str, Any]]:
         if not em or em in seen:
             continue
         seen.add(em)
-        scopes = {s for s in re.split(r"[\s,]+", str(r["scopes"] or "")) if s}
-        writable = SCOPE_FILE in scopes
+        writable, can_share, label = scope_flags(str(r["scopes"] or ""))
         out.append({
             "email": em,
             "is_primary": bool(r["is_primary"]),
             "writable": writable,
-            "scope": "读写（自建归档/转存）" if writable else "只读",
+            "can_share": can_share,
+            "scope": label,
             "connected_at": r["connected_at"].isoformat() if r["connected_at"] else "",
         })
     # 平滑兜底：测试或旧库里只写了 settings['gdrive.refresh_token'] 未写 gdrive_accounts 时也可见
@@ -208,13 +236,13 @@ async def list_accounts(conn: asyncpg.Connection) -> list[dict[str, Any]]:
     )}
     legacy_email = str(srows.get(KEY_EMAIL) or "").strip().lower()
     if srows.get(KEY_TOKEN) and legacy_email and legacy_email not in seen:
-        scopes = {s for s in re.split(r"[\s,]+", srows.get(KEY_SCOPES) or "") if s}
-        writable = SCOPE_FILE in scopes
+        writable, can_share, label = scope_flags(srows.get(KEY_SCOPES) or "")
         out.insert(0, {
             "email": legacy_email,
             "is_primary": True,
             "writable": writable,
-            "scope": "读写（自建归档/转存）" if writable else "只读",
+            "can_share": can_share,
+            "scope": label,
             "connected_at": srows.get(KEY_AT) or "",
         })
     return out
@@ -225,9 +253,10 @@ async def status(conn: asyncpg.Connection) -> dict[str, Any]:
         "SELECT key, value FROM settings WHERE key = ANY($1::text[])", [KEY_TOKEN, KEY_EMAIL, KEY_AT, KEY_SCOPES],
     )}
     connected = bool(rows.get(KEY_TOKEN))
-    scopes = {s for s in re.split(r"[\s,]+", rows.get(KEY_SCOPES) or "") if s}
-    writable = bool(connected and SCOPE_FILE in scopes)
-    scope_label = "读写（自建归档）" if writable else "只读（重连一次可开启自动归档写入）"
+    writable_raw, can_share_raw, label = scope_flags(rows.get(KEY_SCOPES) or "")
+    writable = bool(connected and writable_raw)
+    can_share = bool(connected and can_share_raw)
+    scope_label = label if writable else "只读（重连一次可开启自动归档写入与共享）"
     accounts = await list_accounts(conn)
     return {
         "connected": connected,
@@ -235,6 +264,7 @@ async def status(conn: asyncpg.Connection) -> dict[str, Any]:
         "connected_at": rows.get(KEY_AT) or "",
         "scope": scope_label,
         "writable": writable,
+        "can_share": can_share,
         "accounts": accounts,
     }
 
@@ -246,7 +276,7 @@ async def disconnect(conn: asyncpg.Connection, sealer: Sealer, http: httpx.Async
         if row is None:
             return False
         try:
-            await http.post(mail.REVOKE_URL, data={"token": sealer.open(row["refresh_token"])})
+            await http.post(google_oauth.REVOKE_URL, data={"token": sealer.open(row["refresh_token"])})
         except httpx.HTTPError:
             pass
         await conn.execute("DELETE FROM gdrive_accounts WHERE lower(email) = $1", target)
@@ -260,7 +290,7 @@ async def disconnect(conn: asyncpg.Connection, sealer: Sealer, http: httpx.Async
     if not stored:
         return False
     try:
-        await http.post(mail.REVOKE_URL, data={"token": sealer.open(stored)})      # Google 那边也收回
+        await http.post(google_oauth.REVOKE_URL, data={"token": sealer.open(stored)})      # Google 那边也收回
     except httpx.HTTPError:
         pass
     await conn.execute("DELETE FROM settings WHERE key = ANY($1::text[])", [KEY_TOKEN, KEY_EMAIL, KEY_AT, KEY_SCOPES])
@@ -285,15 +315,15 @@ async def access_token(conn: asyncpg.Connection, sealer: Sealer, http: httpx.Asy
         stored = await conn.fetchval("SELECT value FROM settings WHERE key = $1", KEY_TOKEN)
         if not stored:
             stored = await conn.fetchval("SELECT refresh_token FROM gdrive_accounts ORDER BY is_primary DESC, connected_at ASC LIMIT 1")
-    client = await mail.load_client(conn, sealer)
+    client = await google_oauth.load_client(conn, sealer)
     if not stored or client is None:
         raise DriveError("还没连谷歌网盘")
     try:
-        return await mail.access_token(http, client, sealer.open(stored))
-    except mail.ReauthError as exc:
+        return await google_oauth.access_token(http, client, sealer.open(stored))
+    except google_oauth.GoogleReauthError as exc:
         who_txt = f"（{target}）" if target else ""
         raise DriveError(f"谷歌网盘{who_txt}的授权失效了，要重新连接一次") from exc
-    except mail.MailError as exc:
+    except google_oauth.GoogleOAuthError as exc:
         raise DriveError(str(exc)) from exc
 
 
@@ -503,3 +533,64 @@ async def download(http: httpx.AsyncClient, token: str, file_id: str, size: int 
     if len(r.content) > MAX_AUDIO:
         raise DriveError("文件太大，不像一块录音")
     return r.content
+
+
+async def handle_oauth_callback(
+    q: Any,
+    who: Any,
+    *,
+    state: Any,
+    google_http: Any,
+    audit_fn: Any,
+) -> Response:
+    """处理 Google Drive OAuth 回调（经 google_oauth 回调注册表由公共回调动态派发）。"""
+    def page(ok: bool, msg: str, **kw: str) -> Response:
+        return HTMLResponse(
+            result_page(ok, msg, **kw),
+            headers={"cache-control": "no-store", "referrer-policy": "no-referrer"},
+        )
+
+    if q.get("error"):
+        async with state.pool.acquire() as conn:
+            await conn.execute("DELETE FROM oauth_states WHERE state = $1", q.get("state", ""))
+        return page(
+            False,
+            "在 Google 的同意页上取消了，什么都没存。" if q.get("error") == "access_denied" else f"Google 返回了：{q.get('error')}",
+        )
+    try:
+        async with google_http() as http, state.pool.acquire() as conn:
+            email = await finish(conn, state.sealer, state.settings, http, q.get("code", ""), q.get("state", ""), who.actor)
+            gd_st = await status(conn)
+    except ApiDisabled as exc:
+        await audit_fn(who, "gdrive_connect", {}, {"error": str(exc)}, ok=False)
+        async with state.pool.acquire() as conn:
+            client = await google_oauth.load_client(conn, state.sealer)
+        return page(
+            False,
+            "你在 Google 那边同意了，但这个 Google Cloud 项目还没启用 Google Drive API，箱庭读不了网盘，所以没存授权。点下面的按钮启用，等一两分钟再连一次。",
+            link=enable_url(client.client_id if client else ""),
+            link_text="去启用 Google Drive API",
+        )
+    except DriveError as exc:
+        await audit_fn(who, "gdrive_connect", {}, {"error": str(exc)}, ok=False)
+        return page(False, str(exc))
+    await audit_fn(who, "gdrive_connect", {"account": email, "writable": gd_st["writable"]}, {"ok": True})
+    acc = next((a for a in (gd_st.get("accounts") or []) if a.get("email") == email), None)
+    acc_writable = bool(acc.get("writable")) if acc else bool(gd_st["writable"])
+    mode_note = "已开启读取与自建文件夹写入，可以回到和虹夏的对话继续了。" if acc_writable else "只读权限已就绪。"
+    return page(True, f"账号 {email} 已连上谷歌网盘，{mode_note}")
+
+
+def register_oauth_callback() -> None:
+    google_oauth.register_callback_handler(
+        PROVIDER,
+        is_ours_fn=is_ours,
+        handle_callback_fn=handle_oauth_callback,
+    )
+
+
+def unregister_oauth_callback() -> None:
+    google_oauth.unregister_callback_handler(PROVIDER)
+
+
+register_oauth_callback()

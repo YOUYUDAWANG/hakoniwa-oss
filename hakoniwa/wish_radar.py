@@ -27,7 +27,7 @@ from urllib.parse import urljoin, urlsplit
 import asyncpg
 import httpx
 
-from . import clock
+from . import clock, domain_registry
 from . import confirm_cards as butler_items
 from .brain import plain
 from .seal import Sealer
@@ -602,6 +602,86 @@ def _merge_radar_evidence_refs(
     return [radar_ref, *kept][:8]
 
 
+# 一次检查的可能结果。失败类的几种也记下尝试时间，这样打不开的链接不会永远占着巡检队头。
+CHECK_HIT = "hit"                          # 现价不高于心理价
+CHECK_ABOVE_TARGET = "above_target"        # 看到了价格，但高于心理价
+CHECK_NO_PRICE = "no_price"                # 页面打开了，但里面找不到价格
+CHECK_CURRENCY_MISMATCH = "currency_mismatch"
+CHECK_GATED = "gated"                      # 反爬 / 人机验证 / 限流 / 5xx：不重试、不绕过
+CHECK_ERROR = "error"                      # 网络错误或其它 HTTP 报错
+CHECK_SSRF_BLOCKED = "ssrf_blocked"        # 链接不是公开外网地址，拦下
+
+# 上次是这些结果的归「失败重试」一类；其余（从没查过，或上次正常看到了页面）归「正常公开」一类。
+RETRY_STATUSES = frozenset({CHECK_GATED, CHECK_ERROR, CHECK_SSRF_BLOCKED})
+
+
+def _record_check(
+    conn: asyncpg.Connection,
+    wish_id: int,
+    status: str,
+    *,
+    price: Decimal | None = None,
+    currency: str | None = None,
+) -> Any:
+    """把这一次真实的检查结果写下来。
+
+    不管结果如何都推进「上次检查时间」。打不开的链接也一样：这样它这一拍查过之后就排到队尾，
+    下一拍先轮到排在后面、还没查过的链接，而不是被同一条永远打不开的链接一直挡着。
+    观察到的价格只在真的看到时才写，看不到就保留上一次的，这样能看出价格是不是在靠近心理价。
+    """
+    return conn.execute(
+        """UPDATE wishes
+           SET last_checked_at = now(),
+               last_attempt_at = now(),
+               last_check_status = $2,
+               last_observed_price = COALESCE($3, last_observed_price),
+               last_observed_currency = COALESCE($4, last_observed_currency)
+           WHERE id = $1""",
+        wish_id, status, price, currency,
+    )
+
+
+def _plan_budget(n_healthy: int, n_retry: int, budget: int) -> tuple[int, int]:
+    """这一拍的名额怎么分给两类心愿：返回（正常公开类的名额，失败重试类的名额）。
+
+    每类有一份保底（总预算的一半），某一类的心愿少于保底时，用不掉的名额借给另一类。
+    - 已知打不开的 10 条和没查过的 5 条、预算 10：各 5 条，没查过的不会被一直堵在后面；
+    - 5 条刚恢复的店铺、预算 5、没有别的可查：5 条全部重查，不浪费在用不上的保底上。
+    预算只有一个名额时给正常公开的那一类：名额紧张时先查更有可能看到价格的。
+
+    这里的分类依据是「上一次检查的结果」。一条链接从没查过时算正常公开类——所以打不开的链接
+    要等查过一次、被记下来之后才会受限；在那之前系统无从知道它打不开（见 `check_due_wishes`）。
+    """
+    if budget <= 0:
+        return 0, 0
+    # 正常公开类拿向上取半，失败重试类拿向下取半：budget=1 或奇数预算时余数优先给更有可能看到价格的公开链接；
+    # 一侧用不完的名额再按「优先公开、再补重试」借给另一侧。
+    healthy_floor = (budget + 1) // 2
+    retry_floor = budget // 2
+    healthy_take = min(n_healthy, healthy_floor)
+    retry_take = min(n_retry, retry_floor)
+    rem = budget - healthy_take - retry_take
+    if rem > 0:
+        extra_healthy = min(n_healthy - healthy_take, rem)
+        healthy_take += extra_healthy
+        rem -= extra_healthy
+    if rem > 0:
+        retry_take += min(n_retry - retry_take, rem)
+    return healthy_take, retry_take
+
+
+def _split_budget(rows: list[asyncpg.Record], sealer: Sealer | None, budget: int) -> list[asyncpg.Record]:
+    """挑出这一拍要检查的心愿，两类按「最久没检查的在前」各排各的。
+
+    `rows` 已经按最久没检查排在前面。上次失败或被门禁挡住的归失败重试类，其余归正常公开类；
+    没有公开链接可查的心愿不算在内。两类的名额由 `_plan_budget` 分配，一侧用不完的借给另一侧。
+    """
+    healthy = [r for r in rows if extract_wish_url(r, sealer) and r.get("last_check_status") not in RETRY_STATUSES]
+    retry = [r for r in rows if extract_wish_url(r, sealer) and r.get("last_check_status") in RETRY_STATUSES]
+    n_healthy, n_retry = _plan_budget(len(healthy), len(retry), budget)
+    return [*healthy[:n_healthy], *retry[:n_retry]]
+
+
 async def check_due_wishes(
     conn: asyncpg.Connection,
     env: Any,
@@ -611,8 +691,15 @@ async def check_due_wishes(
 ) -> dict[str, Any]:
     """巡检 `status = 'watching'` 且有公开 `url` 与 `target_price` 的心愿。
 
+    每一拍的预算分给两类：「上次能打开的链接」和「上次失败 / 被门禁挡住的链接」各有一份最小保底，
+    一侧用不完的名额借给另一侧。已知打不开的链接最多占一半名额，后面的好价不会被它一直堵着；
+    打不开的店恢复时，它占的是重试那一半名额，不和别人抢，所以恢复的那一拍就有机会被重查。
+    从没查过的链接按「上次能打开」对待，所以一条打不开的链接要查过一次、被记下来之后才开始受限。
+    每一次尝试都如实写下检查时间和结果（高于心理价、缺价格、门禁、报错、被拦下都算）；
+    看到的价格即使高于心理价也留着，供以后看走势。
+
     当提取到有效 `price <= target_price` 时，在单事务内原子更新心愿为 `status = 'hit'`
-    并幂等写入一条零黑话自然中文 `butler_items` 提醒卡；高于心理价或遇到反爬门禁时静默不打扰。
+    并幂等写入一条自然中文 `butler_items` 提醒卡；其余情况静默，不打扰、不下单、不绕过验证。
     """
     sealer: Sealer = env.sealer if hasattr(env, "sealer") else env
     today_d: date = getattr(env, "today", None) or clock.today()
@@ -636,14 +723,10 @@ async def check_due_wishes(
         "errors": 0,
         "hits": [],
     }
+    stats["skipped_no_url"] = sum(1 for r in rows if not extract_wish_url(r, sealer))
 
-    for row in rows:
-        if stats["checked"] + stats["skipped_gated"] + stats["skipped_ssrf"] + stats["errors"] >= max_checks:
-            break
+    for row in _split_budget(rows, sealer, max_checks):
         url = extract_wish_url(row, sealer)
-        if not url:
-            stats["skipped_no_url"] += 1
-            continue
 
         wish_id = int(row["id"])
         target_dec = Decimal(str(row["target_price"]))
@@ -654,39 +737,48 @@ async def check_due_wishes(
         except SSRFBlockedError as exc:
             log.info("wish radar blocked non-public url for wish %s: %s", wish_id, exc)
             stats["skipped_ssrf"] += 1
+            await _record_check(conn, wish_id, CHECK_SSRF_BLOCKED)
             continue
         except GatedResponseError:
             stats["skipped_gated"] += 1
+            await _record_check(conn, wish_id, CHECK_GATED)
             continue
         except (httpx.HTTPError, TimeoutError, OSError) as exc:
             log.info("wish radar network error for wish %s: %s", wish_id, type(exc).__name__)
             stats["errors"] += 1
+            await _record_check(conn, wish_id, CHECK_ERROR)
             continue
 
         if is_gated_response(status_code, html, headers):
             stats["skipped_gated"] += 1
+            await _record_check(conn, wish_id, CHECK_GATED)
             continue
         if status_code < 200 or status_code >= 400:
             stats["errors"] += 1
+            await _record_check(conn, wish_id, CHECK_ERROR)
             continue
 
         stats["checked"] += 1
         price, detected_currency = extract_public_price(html)
         if price is None:
             stats["skipped_no_price"] += 1
-            await conn.execute("UPDATE wishes SET last_checked_at = now() WHERE id = $1", wish_id)
+            await _record_check(conn, wish_id, CHECK_NO_PRICE)
             continue
 
+        observed = Decimal(str(price))
         if detected_currency and detected_currency.upper() != wish_currency:
+            # 币种对不上就不能拿来比心理价，但看到的价格是真的，照记（连同它自己的币种）
             stats["skipped_currency_mismatch"] += 1
-            await conn.execute("UPDATE wishes SET last_checked_at = now() WHERE id = $1", wish_id)
+            await _record_check(conn, wish_id, CHECK_CURRENCY_MISMATCH, price=observed, currency=detected_currency.upper())
             continue
 
-        price_dec = Decimal(str(price))
-        if price_dec > target_dec:
+        if observed > target_dec:
+            # 高于心理价：不提醒。价格留档，以后能看出是不是在靠近
             stats["above_target"] += 1
-            await conn.execute("UPDATE wishes SET last_checked_at = now() WHERE id = $1", wish_id)
+            await _record_check(conn, wish_id, CHECK_ABOVE_TARGET, price=observed, currency=wish_currency)
             continue
+
+        price_dec = observed
 
         price_str = _fmt_num(price_dec)
         target_str = _fmt_num(target_dec)
@@ -714,12 +806,19 @@ async def check_due_wishes(
                        hit_summary = $2,
                        evidence_refs = $3::jsonb,
                        last_checked_at = now(),
+                       last_attempt_at = now(),
+                       last_check_status = $4,
+                       last_observed_price = $5,
+                       last_observed_currency = $6,
                        hit_at = COALESCE(hit_at, now()),
                        updated_at = now()
                    WHERE id = $1""",
                 wish_id,
                 hit_summary[:200],
                 merged_refs,
+                CHECK_HIT,
+                price_dec,
+                wish_currency,
             )
             existing_card_id = await conn.fetchval(
                 """SELECT id FROM butler_items
@@ -767,3 +866,11 @@ async def check_due_wishes(
         })
 
     return stats
+
+
+domain_registry.register_web_guard(
+    validate_public_url_fn=validate_public_url,
+    is_gated_response_fn=is_gated_response,
+    blocked_error_cls=SSRFBlockedError,
+    max_redirect_hops=MAX_REDIRECT_HOPS,
+)

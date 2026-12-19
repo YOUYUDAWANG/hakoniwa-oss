@@ -2,11 +2,11 @@
 
 饭耳通过 WebDAV 传来的足迹文件存在 fanear_files。原来有两套解析：
 - 复盘（review_hub）认饭耳的 {route, stops, motions}，按 coordinateSystem 把 GCJ-02 纠回 WGS-84，文件上限 4MB；
-- 助手的上下文（life_sense）通用取点，命中第一个键就返回（饭耳的文件只取 route，带地名的 stops 丢了），不纠偏，上限 1.5MB。
-同一天的足迹，复盘页有停留点和纠偏后的路线，助手拿到的是没地名、没纠偏的稀疏点；1.5–4MB 的文件她那边直接没有。
+- 虹夏的上下文（life_sense）通用取点，命中第一个键就返回（饭耳的文件只取 route，带地名的 stops 丢了），不纠偏，上限 1.5MB。
+同一天的足迹，复盘页有停留点和纠偏后的路线，虹夏拿到的是没地名、没纠偏的稀疏点；1.5–4MB 的文件她那边直接没有。
 
 现在都从这里读：load 按日期挑文件、parse 解一个文件。这里只解析，不切日：
-复盘按凌晨 4 点归到哪一天、助手按 0 点归，由调用方拿 at 自己分。
+复盘按凌晨 4 点归到哪一天、虹夏按 0 点归，由调用方拿 at 自己分。
 
 parse 的结果：
   {path, rich（是不是饭耳的 route/stops 格式）, file_date, coord_sys, distance_m, moving_s,
@@ -30,7 +30,7 @@ import asyncpg
 
 from .seal import Sealer
 
-MAX_FILE_BYTES = 4_000_000      # 一个足迹文件最多读多大（原来复盘 4MB、助手 1.5MB）
+MAX_FILE_BYTES = 4_000_000      # 一个足迹文件最多读多大（原来复盘 4MB、虹夏 1.5MB）
 MAX_FILES = 120
 PATH_HINT = r"足迹|路線|路线|track|footprint|gps|geojson|\.gpx$|location|places"
 PATH_HINT_RE = re.compile(PATH_HINT, re.I)
@@ -145,8 +145,10 @@ def _in_china_mainland(lat: float, lon: float) -> bool:
     # 排除台湾与琉球/冲绳（东经 119.5° 以东且北纬 26.2° 以下）
     if lon > 119.5 and lat < 26.2:
         return False
-    # 排除香港与澳门
-    if 113.45 <= lon <= 114.45 and 22.10 <= lat <= 22.56:
+    # 排除香港与澳门（按真实边界分块，避免把深圳福田/南山/罗湖与珠海误排除出大陆）
+    if 113.83 <= lon <= 114.44 and 22.14 <= lat <= 22.505:
+        return False
+    if 113.52 <= lon <= 113.60 and 22.10 <= lat <= 22.22:
         return False
     return True
 
@@ -161,6 +163,8 @@ def to_wgs84(lat: float, lon: float, coord_sys: str) -> tuple[float, float]:
 
 def motion_mode(raw_kind: str, speed_mps: float | None = None) -> str:
     k = (raw_kind or "").strip().lower()
+    if k in ("stationary", "still", "idle", "rest"):
+        return "stationary"
     if k in ("walking", "walk", "on_foot", "running", "run", "hiking"):
         return "walking"
     if k in ("cycling", "bicycle", "bike"):
@@ -168,6 +172,8 @@ def motion_mode(raw_kind: str, speed_mps: float | None = None) -> str:
     if k in ("automotive", "driving", "car", "transit", "train", "subway", "bus", "vehicle"):
         return "transit"
     if speed_mps is not None and speed_mps >= 0:
+        if speed_mps < 0.25:
+            return "stationary"
         if speed_mps < 2.4:
             return "walking"
         if speed_mps < 5.8:
@@ -218,7 +224,7 @@ def _point(obj: dict[str, Any]) -> dict[str, Any] | None:
         lat = None
     if lon is not None and not -180 <= lon <= 180:
         lon = None
-    if lat is None and lon is None and not name:
+    if (lat is None or lon is None) and not name:
         return None
     out: dict[str, Any] = {"place_name": name[:80], "at": at, "departed_at": str(departed) if departed else None}
     if lat is not None and lon is not None:
@@ -374,12 +380,16 @@ def _rich(path: str, obj: dict[str, Any], tz: tzinfo) -> dict[str, Any]:
     out = {"path": path, "rich": True, "file_date": file_d, "coord_sys": csys, "distance_m": 0.0, "moving_s": 0,
            "route": route, "stops": stops, "motions": motions}
     try:
-        out["distance_m"] = float(obj.get("distanceMeters") or 0.0)
-    except (TypeError, ValueError):
+        dm = float(obj.get("distanceMeters") or 0.0)
+        if math.isfinite(dm) and dm >= 0:
+            out["distance_m"] = dm
+    except (TypeError, ValueError, OverflowError):
         pass
     try:
-        out["moving_s"] = int(round(float(obj.get("movingSeconds") or 0)))
-    except (TypeError, ValueError):
+        ms = float(obj.get("movingSeconds") or 0)
+        if math.isfinite(ms) and ms >= 0:
+            out["moving_s"] = int(round(ms))
+    except (TypeError, ValueError, OverflowError):
         pass
     return out
 
@@ -423,7 +433,7 @@ def is_footprint(path: str, body: bytes) -> bool:
 
 
 def points(parsed: dict[str, Any]) -> list[dict[str, Any]]:
-    """一个文件里的点压成一列（给助手的足迹时间线）：路线点和停留点，{at, place_name, lat, lon, departed_at}，按文件里的顺序。"""
+    """一个文件里的点压成一列（给虹夏的足迹时间线）：路线点和停留点，{at, place_name, lat, lon, departed_at}，按文件里的顺序。"""
     out: list[dict[str, Any]] = []
     for p in parsed["route"]:
         out.append({"at": p["at"], "place_name": p.get("name") or "", "lat": p["lat"], "lon": p["lon"], "departed_at": p.get("departed_at")})
@@ -471,7 +481,7 @@ async def load(conn: asyncpg.Connection, sealer: Sealer, days: list[date], tz: t
     # Overland 与刷卡锚点按精确查询窗前后各留 2 小时缓冲，避免单日查 72h / 14 天无上限全量解密
     win_lo = datetime.combine(min(days), datetime.min.time(), tzinfo=tz) - timedelta(hours=2)
     win_hi = datetime.combine(max(days) + timedelta(days=1), datetime.min.time(), tzinfo=tz) + timedelta(hours=2)
-    ov_route, ov_motions = await _load_overland_points(conn, sealer, win_lo, win_hi, tz)
+    ov_route, ov_motions = await load_overland_points(conn, sealer, win_lo, win_hi, tz)
     tap_route = await _load_transit_tap_points(conn, sealer, win_lo, win_hi, tz)
     if ov_route or tap_route:
         out.append({
@@ -492,7 +502,7 @@ async def load(conn: asyncpg.Connection, sealer: Sealer, days: list[date], tz: t
 _MAX_OVERLAND_READ = 12000
 
 
-async def _load_overland_points(
+async def load_overland_points(
     conn: asyncpg.Connection,
     sealer: Sealer,
     win_lo: datetime,

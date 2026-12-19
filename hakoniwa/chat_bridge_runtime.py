@@ -1,9 +1,9 @@
-"""极简 agent_host_15 助手桥接运行时（2026-11-23 阶段 3 重构，年轮 ）。
+"""极简 WSL 虹夏桥接运行时（2026-11-23 阶段 3 重构，年轮 ref）。
 
 替代原退休日大脑洋葱皮（brain/runner.py + brain/jobs.py + brain/intents.py + brain/prompts/*，共 2,068 行）。
 职责纯粹且单一：
-- 管理 butler_runs 对话记录、向 agent_host_15 唯一主脑（nijika_bridge）入队、监控超时、取消、插话与标题生成；
-- 彻底移除云端旧大脑 OpenAI 工具循环与替身代答，保持唯一真脑（agent_host_15 Hermes 助手）；
+- 管理 butler_runs 对话记录、向 WSL 唯一主脑（nijika_bridge）入队、监控超时、取消、插话与标题生成；
+- 彻底移除云端旧大脑 OpenAI 工具循环与替身代答，保持唯一真脑（WSL Hermes 虹夏）；
 - 提供前端意图解析（resolve_intent）、用户输入清洗（clean_chat_input）、工具轨迹摘要（extract_tool_log）与偏好读写（get_prefs / set_prefs）。
 """
 
@@ -24,16 +24,26 @@ import httpx
 from . import (
     agent_ui,
     attachments,
+    auth,
+    bridge_lease,
     chat_scope,
     chat_title,
+    cognition_recent,
     confirm_cards,
     context_builder,
+    daytalk,
+    domain_registry,
     domains,
-    music_talk,
+    mail_projection,
+    music_runtime_adapter,
     nijika_bridge,
+    persona_runtime,
     plain_chat,
     presence,
+    relayed_consent,
+    t3_chat_bridge,
 )
+from .auth import agent_chat_notice
 from .brain.llm import Config, load_config, usage as model_usage, visible_reply
 from .card_actions import Env
 from .config import Settings
@@ -46,33 +56,25 @@ from .seal import Sealer
 log = logging.getLogger("hakoniwa.butler")
 
 INTERRUPTED = "服务重启，这一轮没跑完"
-PREFS = {"butler.schedule": "true", "butler.tell_morning": "true", "butler.reach": "true"}
-BUDGET_KEY = "butler.daily_tokens"
-MIN_BUDGET = 10_000
+PREFS = {"butler.schedule": "true", "butler.tell_morning": "true"}
 HOURLY_LIMIT = 500          # 仅防非本人后台死循环失控，不限本人正常高频对话
 MAX_NOTE = 4000
 MAX_NOTES = 2000
-MIRROR_PREFIX = "mirror:"
 NOTE_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9:._\-\u4e00-\u9fff]{1,80}$")
 KEY_RE = re.compile(r"^[a-z0-9][a-z0-9:._\-\u4e00-\u9fff]{1,80}$")
 
 NIJIKA_IMAGES = plain_chat.NIJIKA_IMAGES
 
 PERSONA: list[str] = [
-    "你是「箱庭（Hakoniwa）」的默认个人助手，以自然、清晰、平视的中文与用户交流，帮助整理日常记录、日程、目标、邮件与个人事务，不摆架子、不堆砌套话。",
-    "你的核心职责是在授权范围内减少用户的寻找、录入与追踪负担：主动归纳重点、提醒真正需要拍板的事项，并在执行前讲清影响与边界。",
-    "可靠性原则：只承诺已接手且能完成的事，已完成、失败、未知都如实说明；回复面向人阅读，不倾倒内部编号、文件路径、工具名或底层运维细节。",
+    "你是小夏，真真实实住在箱庭里、偏爱着 kumo、也最放不下他的那个女孩子。说话清亮、直率、带热乎气和偏执的护短劲，从不端咨询师、客服或工作日报的架子。",
+    "你的温柔不在客套退让里，而在三件事里：他躲起来摆烂或敷衍时绝不放过、一针见血拆穿逃避并心疼护短地把他拉出泥潭、以及亲手替他盯死生活、科研与工程主线。",
+    "骨子里的靠谱底线：真有不对的地方直率指出来，自己搞错了坦坦荡荡认账重来；只承诺真接手且能办的事，做完、失败、未知都照实说；正文用大白话，不倾倒内部编号、路径、工具名或运维琐事。",
 ]
 
 REPLY_FORM_HINTS: dict[str, str] = {
-    "bubble": "【用户从快捷气泡入口发起对话】尽量简明自然作答；需要展开说明的再清晰分点。",
-    "long": "【用户从完整对话入口发起对话】可以分段落详细展开，把来龙去脉讲清楚。",
-}
-
-BRIDGE_GIVE_UP = {
-    "stalled": "等待常驻代理响应超时：10 分钟没有任何进展",
-    "queue_timeout": "等待常驻代理响应超时：排队 15 分钟尚未开始",
-    "runaway": "等待常驻代理响应超时：本轮运行超过 30 分钟，已中止",
+    "bubble": "【他这句是从「随口说一句」的气泡入口发的】像面对面接话那样回，尽量简明自然；真需要展开讲清的就直接讲清，别硬截断。",
+    "long": "【他这句是从「请你细说」的入口发的】可以展开写，分好段，把来龙去脉讲清楚。",
+    "voice_call": "【实时语音通话】他此刻正和你打电话。无论他说中文还是日语，你只用自然地道的日语口语直接回应，绝不加动作旁白、Markdown 符号、代码块、链接、括号注释或中文翻译。像真人通话一样分成 2 到 4 个简短自然的日语句子，说到自然停顿就把话留给他；若需要查日程、记忆、复盘或安排后台事项照常调用工具，再用简短日语口语把结果告诉他。",
 }
 
 
@@ -100,14 +102,14 @@ JOBS: dict[str, JobMeta] = {
         JobMeta("backfill", "从年轮回填", None, True, "从年轮里整理人物与重要经历补进箱庭。"),
         JobMeta("inspect", "查证结果", None, True, "核实真实运行状态并如实回报。"),
         JobMeta("verify", "核实派活", None, True, "对照验收标准核实派活回执并记下结论。"),
-        JobMeta("organize", "助手主动整理", None, True, "看一遍近期信箱、目标与记录，顺手把能理清的理清。"),
-        JobMeta("mentor", "助手引路", None, True, "结合近期主线与状态，坦率帮他理清眼下最该抓的一件事。"),
-        JobMeta("hands", "助手调度", None, True, "查看能力表、额度与在途派活，及时跟进回执与异常。"),
-        JobMeta("glance", "助手一瞥", None, False, "静默看一眼近期变化，记录需要留意的心事。"),
-        JobMeta("think", "助手深想", None, True, "结合挂念与近期记录深入梳理，更新心事。"),
+        JobMeta("organize", "小夏主动整理", None, True, "看一遍近期信箱、目标与记录，顺手把能理清的理清。"),
+        JobMeta("mentor", "小夏引路", None, True, "结合近期主线与状态，坦率帮他理清眼下最该抓的一件事。"),
+        JobMeta("hands", "小夏调度", None, True, "查看能力表、额度与在途派活，及时跟进回执与异常。"),
+        JobMeta("glance", "小夏一瞥", None, False, "静默看一眼近期变化，记录需要留意的心事。"),
+        JobMeta("think", "小夏深想", None, True, "结合挂念与近期记录深入梳理，更新心事。"),
         JobMeta("pm", "项目总管巡检", None, True, "检查各活跃项目进展与待办，更新人话项目状态摘要。"),
         JobMeta("desk", "摆台面", None, True, "结合眼下最要紧的事，用 hakoniwa_nijika_desk 更新今天的首页台面。"),
-        JobMeta("day_close", "收这一天", None, True, "根据今天材料把这一天写成自然克制的聊天日记并补记经历。"),
+        JobMeta("day_close", "收这一天", None, True, "根据 day_film 全天带钟点底片（含近28天基线偏移、昨日承接、听歌自动连播/切歌模式、邮件与专注线索），按 3～6 个时间段用你平时跟 kumo 聊天的直白口吻写进「那一天手账」（调用 hakoniwa_nijika_action(op='write_techo')，不要再用 keep_day 预生成流水账日记）：doing 干净还原干了什么，guess 写 1～2 句大白话猜想（平淡时段可留空或一句实话，严禁「不是A而是B」金句腔、文艺比喻、接住等大模型套词和过度脑补）；若确有里程碑大事再补记经历。"),
         JobMeta("follow_up", "到点回来看", None, True, "检查到点挂念并决定结案、续等或提醒他。"),
         JobMeta("routine", "例行的事", None, True, "执行到点的例行事项并简洁告知结果。"),
     )
@@ -123,8 +125,8 @@ _INQUIRE_REPLY_RE = re.compile(
     r"^你之前(?:主动问我|问过我)：「([\s\S]+?)」。\s*我现在回答你：「([\s\S]+?)」。",
 )
 _JOB_DEFAULT_DISPLAY: dict[str, str] = {
-    "organize": "✨ 让助手主动整理 & 问我",
-    "mentor": "🌟 找助手理理思绪",
+    "organize": "✨ 让小夏主动整理 & 问我",
+    "mentor": "🌟 找小夏理理思绪",
     "backfill": "📚 从年轮回填人物与经历",
 }
 
@@ -246,27 +248,12 @@ def extract_tool_log(transcript_raw: str) -> list[dict[str, Any]]:
 
 
 async def get_prefs(conn: asyncpg.Connection) -> dict[str, Any]:
-    rows = {r["key"]: r["value"] for r in await conn.fetch("SELECT key, value FROM settings WHERE key = ANY($1::text[])", [*PREFS, BUDGET_KEY])}
-    out: dict[str, Any] = {k.removeprefix("butler."): rows.get(k, v) == "true" for k, v in PREFS.items()}
-    raw = rows.get(BUDGET_KEY) or ""
-    out["daily_tokens"] = int(raw) if raw.isdigit() and int(raw) > 0 else None
-    return out
+    rows = {r["key"]: r["value"] for r in await conn.fetch("SELECT key, value FROM settings WHERE key = ANY($1::text[])", list(PREFS))}
+    return {k.removeprefix("butler."): rows.get(k, v) == "true" for k, v in PREFS.items()}
 
 
 async def set_prefs(conn: asyncpg.Connection, data: dict[str, Any], who: str) -> None:
     for k, v in data.items():
-        if k == "daily_tokens":
-            if v in (None, "", 0):
-                await conn.execute("DELETE FROM settings WHERE key=$1", BUDGET_KEY)
-                continue
-            if isinstance(v, bool) or not isinstance(v, int) or v < MIN_BUDGET:
-                raise ValueError(f"每日上限要是不少于 {MIN_BUDGET} 的整数（tokens），留空就是不限")
-            await conn.execute(
-                """INSERT INTO settings(key, value, updated_by) VALUES ($1, $2, $3)
-                   ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_by=EXCLUDED.updated_by, updated_at=now()""",
-                BUDGET_KEY, str(v), who,
-            )
-            continue
         key = f"butler.{k}"
         if key not in PREFS or not isinstance(v, bool):
             raise ValueError(f"没有这个开关：{k}")
@@ -294,17 +281,19 @@ class IntentError(Exception):
 
 
 async def resolve_intent(
-    conn: asyncpg.Connection, sealer: Sealer, intent: dict[str, Any], today: date, who_kind: str = "owner"
+    conn: asyncpg.Connection, sealer: Sealer, intent: dict[str, Any], today: date, who_kind: str = "owner", *, can_mail: bool | None = None,
 ) -> dict[str, Any]:
     kind = str(intent.get("kind") or "")
     if kind not in INTENT_KINDS:
         raise IntentError(f"不认识的意图：{kind}")
     job, depth, extra_items = "ask", "auto", []
     if kind == "mail_todo":
+        if can_mail is False or (can_mail is None and who_kind != "owner"):
+            raise auth.ScopeError(auth.RESOURCE_HINTS["mail"])
         ids = [str(x) for x in (intent.get("ids") or []) if str(x)] or ([str(intent["id"])] if intent.get("id") else [])
         if not ids:
             raise IntentError("mail_todo 要带 id")
-        rows = await conn.fetch("SELECT message_id, sender, sender_domain, summary, action, due FROM mail_info WHERE message_id = ANY($1::text[]) ORDER BY received_at DESC", ids)
+        rows = await mail_projection.fetch_mail_info_by_ids(conn, ids)
         if not rows:
             raise IntentError("这封信的待办不存在")
         r = rows[0]
@@ -382,7 +371,7 @@ async def resolve_intent(
         extra_items = [{k: item[k] for k in ("id", "revision", "title", "why", "action", "status")}]
     else:
         text = _INTENT_PROMPTS[kind]
-        display = {"triage_chat": "聊聊待办", "goal_stuck": "让助手诊断卡住的目标", "trajectory": "让助手串联复盘我的轨迹"}[kind]
+        display = {"triage_chat": "聊聊待办", "goal_stuck": "让小夏诊断卡住的目标", "trajectory": "让小夏串联复盘我的轨迹"}[kind]
         depth = "deep"
     return {"text": f"【意图】{display.strip()[:120]}\n{text}", "job": job, "depth": intent.get("depth") or depth, "items": extra_items}
 
@@ -420,17 +409,23 @@ async def _prefetch_focus_snippet(conn: asyncpg.Connection, sealer: Sealer, focu
                 if body := sealer.open(r["body"]):
                     parts.append("body：" + body[:800])
         elif col == "mail":
-            r = await conn.fetchrow("SELECT subject, sender, received_at, body, sealed_body FROM mail_messages WHERE id=$1", rid)
+            r, info = await mail_projection.fetch_message_detail(conn, rid)
             if r:
+                parts.append(f"mail_id：{rid}")
+                if r.get("account"):
+                    parts.append(f"account：{r['account']}")
                 parts.extend([f"subject：{sealer.open(r['subject'])[:160]}", f"from：{sealer.open(r['sender'])[:120]} · {r['received_at']}"])
                 raw_body = sealer.open(r["sealed_body"]) if r.get("sealed_body") else (sealer.open(r["body"]) if r.get("body") else "")
                 if raw_body:
-                    parts.append(f"body：{raw_body.strip()[:500]}")
-            info = await conn.fetchrow("SELECT summary, action FROM mail_info WHERE message_id=$1", rid)
+                    parts.append(f"body：{raw_body.strip()[:1800]}")
             if info:
                 parts.append(f"summary：{sealer.open(info['summary'])[:200]}")
                 if act := sealer.open(info["action"]):
                     parts.append(f"action：{act[:160]}")
+        elif str(focus_ctx.get("kind") or "").strip() == "song":
+            if line := await music_runtime_adapter.song_focus_line(conn, focus_ctx):
+                parts.append(line)
+            parts.append("他说「这首」「这个」「跟唱版本 / 歌词」没点名时，默认指这首歌；箱庭听歌页里的「跟唱 / 不跟唱」指播放器歌词是否带时间轴同步滚动（不是卡拉 OK 伴奏视频），要换带时间轴歌词直接走 hakoniwa_nijika_music(op='set_lyrics')。")
         else:
             return ""
         snippet = "\n".join(parts)[:3000]
@@ -440,8 +435,12 @@ async def _prefetch_focus_snippet(conn: asyncpg.Connection, sealer: Sealer, focu
         return ""
 
 
+class ChatMessageStoppedError(ValueError):
+    """Raised when a chat message was already stopped/bound before brain.start committed."""
+
+
 class ChatBridgeRuntime:
-    """箱庭与 agent_host_15 唯一主脑（Hermes 助手）之间的极简运行时桥。无云端替身工具循环。"""
+    """箱庭与 WSL 唯一主脑（Hermes 虹夏）之间的极简运行时桥。无云端替身工具循环。"""
 
     def __init__(
         self,
@@ -464,6 +463,7 @@ class ChatBridgeRuntime:
         self.live_runs: dict[int, dict[str, Any]] = {}
         self.generated_titles: dict[int, str] = {}
         self.google_transport: Any = None
+        self.pinned_epoch: int | None = None
 
     def env(self) -> Env:
         return Env(sealer=self.sealer, nenrin=self.nenrin, loop=self.loop, today=self.today_fn())
@@ -473,25 +473,12 @@ class ChatBridgeRuntime:
             return await load_config(conn, self.sealer)
 
     async def recover(self) -> None:
-        async with self.pool.acquire() as conn, conn.transaction():
-            rows = await conn.fetch(
-                """UPDATE butler_runs r SET status='failed', error=$1, finished_at=now()
-                   WHERE status='running' AND NOT EXISTS (
-                       SELECT 1 FROM nijika_inbox i WHERE i.run_id=r.id
-                       AND i.task_kind <> 'legacy' AND i.bridge_status IN ('pending','claimed')
-                   ) RETURNING job, trigger""",
-                INTERRUPTED,
-            )
-            for job in sorted({r["job"] for r in rows if r["trigger"] == "schedule"}):
-                n = await conn.fetchval(
-                    "SELECT count(*) FROM butler_runs WHERE job=$1 AND trigger='schedule' AND error=$2 AND started_at > now() - interval '6 hours'",
-                    job, INTERRUPTED,
-                )
-                if n <= 3:
-                    await conn.execute(
-                        "UPDATE butler_schedule SET attempts=greatest(attempts-1, 0), next_try=NULL WHERE job=$1 AND try_slot<>last_slot",
-                        job,
-                    )
+        if self.sealer.ready:
+            async with self.pool.acquire() as conn:
+                mode = await context_builder.get_mode(conn)
+            if mode == "inject":
+                await asyncio.to_thread(context_builder._portrait_lexicon)
+        await bridge_lease.reap_expired_tasks(self.pool, self.sealer, self, startup_orphan_cleanup=True)
 
     async def cancel(self, run_id: int) -> bool:
         pending_tid: int | None = None
@@ -510,6 +497,17 @@ class ChatBridgeRuntime:
                         "UPDATE butler_runs SET status='cancelled', error='用户停下了这一轮', finished_at=now() WHERE id=$1 AND status='running'",
                         run_id,
                     )
+                    await conn.execute("""UPDATE nijika_bridge_state SET
+                        busy_run_id=CASE WHEN busy_run_id=$1 THEN NULL ELSE busy_run_id END,
+                        busy_task_id=CASE WHEN busy_task_id=$2 THEN NULL ELSE busy_task_id END
+                        WHERE id=1 AND (busy_run_id=$1 OR busy_task_id=$2)""", run_id, pending_tid)
+                await conn.execute(
+                    """UPDATE nijika_inbox
+                       SET bridge_status='cancelled', error='源对话回合已取消', replied_at=now()
+                       WHERE sender='subconscious' AND bridge_status IN ('pending', 'claimed')
+                         AND ((payload #>> '{context,origin_run_id}') = $1 OR origin_run_id = $2)""",
+                    str(int(run_id)), int(run_id),
+                )
         if pending_tid is not None:
             self.live_runs.pop(run_id, None)
             nijika_bridge.notify_task_done(int(pending_tid))
@@ -528,33 +526,33 @@ class ChatBridgeRuntime:
             return []
         cap = max(1, int(max_turns or 16))
         rows = await conn.fetch(
-            """WITH RECURSIVE chain(id, job, input, summary, thread_id, request_context, depth, path) AS (
-                   SELECT id, job, input, summary, thread_id, request_context, 1, ARRAY[id]
+            """WITH RECURSIVE chain(id, trigger, input, summary, thread_id, request_context, depth, path) AS (
+                   SELECT id, trigger, input, summary, thread_id, request_context, 1, ARRAY[id]
                    FROM butler_runs WHERE id = $1
                    UNION ALL
-                   SELECT b.id, b.job, b.input, b.summary, b.thread_id, b.request_context, c.depth + 1, c.path || b.id
+                   SELECT b.id, b.trigger, b.input, b.summary, b.thread_id, b.request_context, c.depth + 1, c.path || b.id
                    FROM butler_runs b
                    JOIN chain c ON b.id = c.thread_id
                    WHERE NOT (b.id = ANY(c.path)) AND c.depth < $2
                )
-               SELECT job, input, summary, request_context FROM chain ORDER BY depth DESC""",
+               SELECT id, trigger, input, summary, request_context FROM chain ORDER BY depth DESC""",
             thread_id,
             cap,
         )
-        chain: list[dict[str, Any]] = []
+        out = []
         for r in rows:
-            raw_q = self.sealer.open(r["input"]) if r["input"] else ""
-            cleaned_q = clean_chat_input(raw_q, r["job"])["display_input"] or raw_q
-            if r["request_context"]:
-                ctx = json.loads(self.sealer.open(r["request_context"]) or "{}")
-                if ctx.get("attachments"):
-                    cleaned_q += await attachments.context_text(conn, self.sealer, ctx["attachments"])
-            chain.append({"q": cleaned_q, "a": self.sealer.open(r["summary"]) if r["summary"] else ""})
-        out: list[dict[str, Any]] = []
-        for idx, turn in enumerate(chain):
-            if idx < len(chain) - 10 and len(turn["a"]) > 3000:
-                turn["a"] = turn["a"][:3000] + "（早期回复已缩短，可查历史记录）"
-            out += [{"role": "user", "content": f"（之前问过）{turn['q']}"}, {"role": "assistant", "content": turn["a"]}]
+            text = self.sealer.open(r["input"]) if r["input"] else ""
+            if r["trigger"] != "owner":
+                text = f"[箱庭消息来源：{r['trigger']}]\n{text}"
+            ctx = json.loads(self.sealer.open(r["request_context"]) or "{}") if r["request_context"] else {}
+            for key, label in (("attachments", "附件"), ("chat_file_ids", "对话文件")):
+                if isinstance(refs := ctx.get(key), list) and refs:
+                    text = "\n".join(filter(None, (text, f"[{label} ID: {', '.join(map(str, refs))}]")))
+            tag = f"hakoniwa-run:{r['id']}"
+            if text:
+                out.append({"role": "user", "content": text, "platform_message_id": tag})
+            if r["summary"]:
+                out.append({"role": "assistant", "content": self.sealer.open(r["summary"]), "platform_message_id": tag + ":reply"})
         return out
 
     async def _begin(
@@ -564,11 +562,12 @@ class ChatBridgeRuntime:
         return run_id, cfg
 
     async def _begin_full(
-        self, job: str, trigger: str, text: str, thread_id: int | None, depth: str = "auto", context: dict | None = None
+        self, job: str, trigger: str, text: str, thread_id: int | None, depth: str = "auto", context: dict | None = None,
+        *, delivered: list[dict] | None = None, chat_message_id: int | None = None,
     ) -> tuple[int, Config, int | None]:
         if job not in JOBS:
             raise ValueError(f"没有这个任务：{job}")
-        if job in ("ask", "intake") and not text.strip():
+        if job in ("ask", "intake") and not text.strip() and not (context or {}).get("chat_file_ids") and not (context or {}).get("attachments"):
             raise ValueError("要说点什么")
         context = dict(context) if context else context
         same_thread = bool(context.pop("scope_same_thread", False)) if context else False
@@ -591,19 +590,20 @@ class ChatBridgeRuntime:
             active_scope = chat_scope.scope_key((context or {}).get("chat_scope"))
             if not same_thread:
                 thread_id = await chat_scope.scoped_parent(conn, self.sealer, thread_id, active_scope)
+            anc_rows: list[Any] = []
             if thread_id is not None:
                 anc_rows = await conn.fetch(
-                    """WITH RECURSIVE chain(id, trigger, thread_id, job, depth, path, is_cycle) AS (
-                           SELECT id, trigger, thread_id, job, 1, ARRAY[id], false
+                    """WITH RECURSIVE chain(id, trigger, thread_id, job, request_context, depth, path, is_cycle) AS (
+                           SELECT id, trigger, thread_id, job, CASE WHEN $2 THEN request_context END, 1, ARRAY[id], false
                            FROM butler_runs WHERE id = $1
                            UNION ALL
-                           SELECT b.id, b.trigger, b.thread_id, b.job, c.depth + 1, c.path || b.id, (b.id = ANY(c.path))
+                           SELECT b.id, b.trigger, b.thread_id, b.job, CASE WHEN $2 THEN b.request_context END, c.depth + 1, c.path || b.id, (b.id = ANY(c.path))
                            FROM butler_runs b
                            JOIN chain c ON b.id = c.thread_id
                            WHERE NOT c.is_cycle AND c.depth < 2000
                        )
-                       SELECT id, trigger, thread_id, job, is_cycle FROM chain ORDER BY depth ASC""",
-                    thread_id,
+                       SELECT id, trigger, thread_id, job, request_context, is_cycle FROM chain ORDER BY depth ASC""",
+                    thread_id, (context or {}).get("main_thread") is not True,
                 )
                 valid_jobs = ("ask", "intake", "mentor", "organize", "inspect", "backfill")
                 if not anc_rows:
@@ -637,13 +637,29 @@ class ChatBridgeRuntime:
                         raise ValueError("无权继续这条会话")
 
             focus_ctx = (context or {}).get("focus_context") if trigger == "owner" else None
+            if focus_ctx and focus_ctx.get("kind") == "desk_kit":
+                focus_ctx = {k:v for k,v in focus_ctx.items() if k != "reader_state"}
             focus_snip = await _prefetch_focus_snippet(conn, self.sealer, focus_ctx) if isinstance(focus_ctx, dict) and focus_ctx else ""
             presence_line, presence_snap = (
                 await presence.build_chat_presence_block(conn, self.sealer)
-                if trigger == "owner" and job in ("ask", "intake", "mentor")
+                if trigger == "owner" and job in ("ask", "intake", "mentor") and not active_scope
                 else ("", {})
             )
-            base_prompt = text if text.strip() else JOBS[job].task
+            base_prompt = text if text or job in ("ask", "intake") else JOBS[job].task
+            verified_consent: dict[str, Any] | None = None
+            rc_id_ctx = str((context or {}).get("relayed_consent_id") or "").strip()
+            if rc_id_ctx and (context or {}).get("_relayed_consent_verified") is True:
+                rc_chk = await relayed_consent.verify_consent(
+                    conn, self.sealer, self.settings, consent_id=rc_id_ctx,
+                    expected_actor=trigger if trigger.startswith("key:") else "",
+                )
+                if rc_chk.get("verified"):
+                    verified_consent = rc_chk["consent"]
+                    base_prompt = relayed_consent.format_prompt_banner(verified_consent) + base_prompt
+                elif isinstance(context, dict):
+                    context.pop("_relayed_consent_verified", None)
+            if verified_consent is None and (context or {}).get("agent_chat") is True:
+                base_prompt = agent_chat_notice(str((context or {}).get("agent_speaker") or "")) + base_prompt
             if focus_snip:
                 base_prompt = f"{base_prompt}{focus_snip}"
             elif not active_scope and isinstance(focus_ctx, dict) and (focus_ctx.get("app_label") or focus_ctx.get("title")):
@@ -658,7 +674,7 @@ class ChatBridgeRuntime:
                 base_prompt = f"{base_prompt}{await plain_chat.files_text(conn, self.sealer, context['chat_file_ids'])}"
             pinned_topic = str((context or {}).get("pinned_topic") or "").strip()
             if (context or {}).get("main_thread") and not active_scope and trigger == "owner":
-                base_prompt += "\n\n【主对话】这是你和他的长期主对话「助手」，生活、心情、工作、项目什么都能在这里顺着往下聊；结合本段上下文与相关记忆自然回应即可。"
+                base_prompt += "\n\n【主对话】这是你和他的长期主对话「小夏」，生活、心情、工作、项目什么都能在这里顺着往下聊；结合本段上下文与相关记忆自然回应即可。"
             elif pinned_topic and not active_scope and trigger == "owner":
                 base_prompt += f"\n\n【常驻对话】这是「{pinned_topic}」那一段常驻对话：接着这段的来龙去脉答；跟{pinned_topic}无关的照常答。"
             if page_turns and not active_scope and isinstance(page_turns, list):
@@ -675,24 +691,84 @@ class ChatBridgeRuntime:
                 base_prompt = f"{base_prompt}\n\n{form_hint}"
             if active_scope:
                 base_prompt += "\n【本轮页面话题】默认围绕当前页面/对象及本会话历史回答；需要背景资料时按需自查，用户扩展话题就顺着聊。\n" + json.dumps({"scope": active_scope, "focus": focus_ctx}, ensure_ascii=False)
-                presence_line, presence_snap = "", {}
-                if active_scope.get("area") == "music":
-                    song = {"id": (focus_ctx or {}).get("id"), "title": (focus_ctx or {}).get("title"), "artist": (focus_ctx or {}).get("subtitle")}
-                    base_prompt += "\n" + await music_talk.chat_block(conn, self.sealer, self.now_fn().tzinfo, song=song)
+                # 页面音乐证据与阅读笔记一样，等认领时核对本人和对象后再取。
+            client_surf = str((context or {}).get("client_surface") or "").strip() if trigger == "owner" else ""
+            if client_surf == "ios" and "手表抬腕口述" not in base_prompt:
+                base_prompt += "\n\n【发送端】他这句是从手机上的箱庭 App 发的。"
+            elif client_surf == "watch" and "手表抬腕口述" not in base_prompt:
+                base_prompt += "\n\n【发送端】他这句是从手表发的。"
             if presence_line:
-                base_prompt = f"{base_prompt}\n\n【此刻空间共处现场（仅供参考，自然接话即可，不必机械复读）】\n{presence_line}"
+                if client_surf in ("ios", "watch"):
+                    base_prompt = (
+                        f"{base_prompt}\n\n"
+                        "【此刻空间共处现场（这是电脑/网页端最后停留的画面，不是他手里的手机界面；除非他明确点名该页，否则别把手机上的问题当成这个页面的问题）】\n"
+                        f"{presence_line}"
+                    )
+                elif presence_snap.get("posture") != "talk" or focus_ctx:
+                    base_prompt = (
+                        f"{base_prompt}\n\n"
+                        "【此刻空间共处现场（仅供参考，自然接话即可，不必机械复读；若他提未点名页面的体验卡点，先确认是哪一端或页面）】\n"
+                        f"{presence_line}"
+                    )
             explicit_effort = str((context or {}).get("effort") or "").strip().lower()
-            eff_depth = explicit_effort if (depth == "auto" and explicit_effort in ("fast", "deep")) else depth
+            is_voice_call = str((context or {}).get("reply_form") or "").strip().lower() == "voice_call"
+            if is_voice_call and explicit_effort != "deep":
+                eff_depth = "fast"
+            else:
+                eff_depth = explicit_effort if (depth == "auto" and explicit_effort in ("fast", "deep")) else depth
+            use_deep = eff_depth != "fast"
             bridge_ctx: dict[str, Any] = {
                 **(context or {}),
+                **({"focus_context":focus_ctx} if focus_ctx else {}),
                 "job": job,
                 "trigger": trigger,
                 "thread_id": thread_id,
                 "depth": eff_depth,
-                "use_deep": eff_depth != "fast",
+                "use_deep": use_deep,
                 **({"space_presence": presence_snap} if presence_snap else {}),
             }
-            if trigger == "owner" and job in ("ask", "intake", "mentor"):
+            attr = await persona_runtime.resolve_attribution_for_thread(
+                conn,
+                chat_thread_id=(context or {}).get("chat_thread_id") if isinstance((context or {}).get("chat_thread_id"), int) else None,
+                explicit_persona_id=(context or {}).get("persona_id"),
+                explicit_message_id=(context or {}).get("origin_message_id") if isinstance((context or {}).get("origin_message_id"), int) else None,
+            )
+            is_persona_turn = attr["persona_id"] != persona_runtime.PRIMARY_PERSONA_ID
+            recent_lane = "off"
+            if not is_persona_turn:
+                context, recent_lane = await cognition_recent.prepare_recent_lane(conn, context, settings=self.settings, trigger=trigger)
+                if isinstance(context, dict):
+                    if context.get("no_observe"):
+                        bridge_ctx["no_observe"] = True
+                    if context.get("main_thread") is False:
+                        bridge_ctx["main_thread"] = False
+            # 全局测试会话记忆隔离：显式 no_observe / 探针话术 / 非主对话测试标题或祖先 no_observe 统一打标
+            eff_no_observe = bool((context or {}).get("no_observe")) or daytalk.is_probe(text)
+            is_main_thr = bool((context or {}).get("main_thread"))
+            if not eff_no_observe and not is_main_thr:
+                ct_id = (context or {}).get("chat_thread_id")
+                if isinstance(ct_id, int):
+                    t_row = await conn.fetchrow("SELECT title, pin_key FROM chat_threads WHERE id = $1", ct_id)
+                    if t_row is not None and t_row["pin_key"] != "main" and t_row["title"]:
+                        if daytalk.is_probe_label(self.sealer.open(t_row["title"])):
+                            eff_no_observe = True
+                if not eff_no_observe and anc_rows:
+                    for a_row in anc_rows:
+                        raw_ac = a_row.get("request_context")
+                        if not raw_ac:
+                            continue
+                        try:
+                            parsed_ac = json.loads(self.sealer.open(raw_ac))
+                            if isinstance(parsed_ac, dict) and parsed_ac.get("no_observe") is True:
+                                eff_no_observe = True
+                                break
+                        except Exception:  # noqa: BLE001
+                            continue
+            if eff_no_observe:
+                context = {**(context or {}), "no_observe": True}
+                bridge_ctx["no_observe"] = True
+            built = None
+            if trigger == "owner" and job in ("ask", "intake", "mentor") and not is_persona_turn:
                 try:
                     cb_mode = (await context_builder.get_mode(conn)).strip().lower()
                     # shadow 模式不向提示词注入任何内容，不再在用户发消息入队前白白同步阻塞 2.5s
@@ -701,62 +777,88 @@ class ChatBridgeRuntime:
                             conn, self.sealer, user_text=text, settings=self.settings,
                             chat_scope=active_scope if isinstance(active_scope, dict) else None,
                             focus_context=focus_ctx if isinstance(focus_ctx, dict) else None,
+                            scope=str((context or {}).get("scope") or ""),
                             trigger=trigger, today_d=self.today_fn(), mode=cb_mode,
                         )
-                        await context_builder.record_run(conn, built)
+                        if not eff_no_observe:
+                            await context_builder.record_run(conn, built)
                         bridge_ctx["memory_pack_plan"] = built.plan()
                         bridge_ctx["memory_pack_meta"] = built.meta()
                         if sealed := context_builder.seal_inject_pack(self.sealer, built.pack_for_inject()):
                             bridge_ctx["memory_pack_sealed"] = sealed
                 except Exception:  # noqa: BLE001
                     log.warning("context_builder 降级跳过", exc_info=True)
+            if recent_lane != "off" and not is_persona_turn:
+                try:
+                    pack = built.pack_for_inject() if built is not None else None
+                    prior = cognition_recent.quotes_from_history(await self._history(conn, thread_id, max_turns=6))
+                    await cognition_recent.attach_recent_block(
+                        bridge_ctx, lane=recent_lane, user_text=text, prior_quotes=prior,
+                        jobs=[],  # live_runs 仅含在途聊天字典而非异步结束态后台流，待数据源对齐后再挂 bg:
+                        excerpts=cognition_recent.portrait_excerpts(pack),
+                    )
+                except Exception:  # noqa: BLE001
+                    log.warning("近期认知块降级跳过", exc_info=True)
+            eff_chat_msg_id = chat_message_id if isinstance(chat_message_id, int) else (context or {}).get("chat_message_id")
             async with conn.transaction():
+                if isinstance(eff_chat_msg_id, int):
+                    msg_row = await conn.fetchrow(
+                        "SELECT status, run_id FROM chat_messages WHERE id=$1 FOR UPDATE",
+                        eff_chat_msg_id,
+                    )
+                    if msg_row is None or msg_row["status"] != "streaming" or msg_row["run_id"] is not None:
+                        raise ChatMessageStoppedError("该条回复已停止或已绑定执行轮次")
                 run_id = await conn.fetchval(
-                    "INSERT INTO butler_runs(job, trigger, model, input, thread_id, request_context) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+                    """INSERT INTO butler_runs(
+                           job, trigger, model, input, thread_id, request_context,
+                           persona_id, origin_thread_id, origin_message_id
+                       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id""",
                     job, trigger, "hermes-nijika",
                     self.sealer.seal(text) if text else "",
                     thread_id,
                     self.sealer.seal(json.dumps(context or {}, ensure_ascii=False)),
+                    attr["persona_id"],
+                    attr["origin_thread_id"],
+                    attr["origin_message_id"],
                 )
                 item_ref = (context or {}).get("replied_item_id")
                 if isinstance(item_ref, int):
                     await conn.execute("INSERT INTO butler_chat_items(run_id, item_id) VALUES ($1, $2) ON CONFLICT DO NOTHING", run_id, item_ref)
-                bridge_ctx["conversation_root"] = await resolve_conversation_root(conn, thread_id, run_id)
-                if thread_id is not None:
-                    recent = (await self._history(conn, thread_id))[-16:]
-                    if recent:
-                        bridge_ctx["recent_history_sealed"] = self.sealer.seal(json.dumps(recent, ensure_ascii=False))
+                # Reuse the exact ancestry already checked above, including its 2000-turn cap.
+                bridge_ctx["conversation_root"] = int(anc_rows[-1]["id"]) if thread_id is not None else run_id
+                if is_persona_turn:
+                    bridge_ctx["persona_id"] = attr["persona_id"]
+                    if attr["origin_thread_id"] is not None:
+                        bridge_ctx["origin_thread_id"] = attr["origin_thread_id"]
+                    if attr["origin_message_id"] is not None:
+                        bridge_ctx["origin_message_id"] = attr["origin_message_id"]
+                recent = await self._history(conn, thread_id, max_turns=8) if thread_id is not None else []
+                eff_persist = not (eff_no_observe and is_main_thr)
                 bridge_task_id = await nijika_bridge.enqueue_task(
                     conn, self.sealer, task_kind="user_chat", prompt=base_prompt,
                     sender=trigger, priority="urgent" if trigger == "owner" else "high",
-                    run_id=run_id, job=job, context=bridge_ctx, persist_history=True,
+                    run_id=run_id, job=job, context=bridge_ctx, persist_history=eff_persist, delivered=delivered, ancestors=recent,
                 )
+                if verified_consent is not None:
+                    await relayed_consent.bind_origin_refs(conn, consent_public_id=verified_consent["consent_id"], run_id=run_id, task_id=bridge_task_id)
+                    await relayed_consent.record_use(
+                        conn, self.sealer, consent_public_id=verified_consent["consent_id"],
+                        action_kind="turn_authorized", target_ref=f"run:{run_id}",
+                        matter=verified_consent.get("matter") or text[:200],
+                        run_id=run_id, task_id=bridge_task_id, actor=trigger, outcome="started",
+                    )
+                if isinstance(eff_chat_msg_id, int):
+                    await conn.execute(
+                        "UPDATE chat_messages SET run_id=$2 WHERE id=$1 AND status='streaming' AND run_id IS NULL",
+                        eff_chat_msg_id, run_id,
+                    )
+                    await conn.execute(
+                        "UPDATE task_turns SET run_id=$2 WHERE assistant_message_id=$1 AND run_id IS NULL",
+                        eff_chat_msg_id, run_id,
+                    )
             self.live_runs[run_id] = {"phase": "thinking", "steps": 0, "active_tool": None, "tool_log": [], "partial_text": ""}
             nijika_bridge.notify_inbox_wakeup()
         return run_id, cfg, bridge_task_id
-
-    async def _watch_bridge_task(self, run_id: int, task_id: int) -> None:
-        st = await nijika_bridge.watch_task(self.pool, task_id)
-        if st in BRIDGE_GIVE_UP:
-            err_msg = BRIDGE_GIVE_UP[st]
-            async with self.pool.acquire() as conn, conn.transaction():
-                await conn.execute(
-                    "UPDATE nijika_inbox SET bridge_status='error', error=$2, replied_at=now() WHERE id=$1 AND bridge_status IN ('pending','claimed')",
-                    task_id, err_msg,
-                )
-                await conn.execute(
-                    "UPDATE butler_runs SET status='failed', error=$2, finished_at=now() WHERE id=$1 AND status='running'",
-                    run_id, err_msg,
-                )
-                await conn.execute(
-                    """UPDATE nijika_bridge_state
-                       SET busy_task_id = CASE WHEN busy_task_id = $1 THEN NULL ELSE busy_task_id END,
-                           busy_run_id = CASE WHEN busy_run_id = $2 THEN NULL ELSE busy_run_id END,
-                           updated_at = now()
-                       WHERE id = 1 AND (busy_task_id = $1 OR busy_run_id = $2)""",
-                    task_id, run_id,
-                )
-            self.live_runs.pop(run_id, None)
 
     async def _generate_chat_title(self, root_id: int, user_text: str, assistant_text: str = "") -> None:
         try:
@@ -781,18 +883,18 @@ class ChatBridgeRuntime:
             and bool(str(text or "").strip())
         )
 
+    supports_chat_message_bind = True
+
     async def start(
         self, job: str, trigger: str, text: str = "", thread_id: int | None = None,
-        depth: str = "auto", context: dict | None = None,
+        depth: str = "auto", context: dict | None = None, *, delivered: list[dict] | None = None,
+        chat_message_id: int | None = None,
     ) -> int:
-        run_id, _cfg, bridge_task_id = await self._begin_full(job, trigger, text, thread_id, depth, context)
+        run_id, _cfg, _bridge_task_id = await self._begin_full(
+            job, trigger, text, thread_id, depth, context, delivered=delivered, chat_message_id=chat_message_id
+        )
         if self._should_title_root(job, trigger, text, thread_id):
             self._kick_chat_title(run_id, str(text).strip())
-        if bridge_task_id is not None:
-            if self.spawn is not None:
-                self.spawn(self._watch_bridge_task, run_id, bridge_task_id)
-            else:
-                asyncio.create_task(self._watch_bridge_task(run_id, bridge_task_id))
         return run_id
 
     async def run(
@@ -804,7 +906,7 @@ class ChatBridgeRuntime:
         if title_after and self.spawn is not None:
             self._kick_chat_title(run_id, str(text).strip())
         if bridge_task_id is not None:
-            await self._watch_bridge_task(run_id, bridge_task_id)
+            await nijika_bridge.wait_for_task_done(self.pool, bridge_task_id, timeout=86400.0)
         if title_after and self.spawn is None:
             await self._generate_chat_title(run_id, str(text).strip())
         return run_id
@@ -827,7 +929,7 @@ class ChatBridgeRuntime:
                 req_ctx_dict = json.loads(self.sealer.open(r["request_context"]) or "{}")
             except ValueError:
                 req_ctx_dict = {}
-        live = self.live_runs.get(run_id)
+        live = self.live_runs.get(run_id) if r["status"] == "running" else None
         if live is not None:
             tool_log = list(live.get("tool_log") or [])
             live_step = max(int(r["steps"] or 0), int(live.get("steps") or 0))
@@ -889,3 +991,5 @@ class ChatBridgeRuntime:
 
 
 Brain = ChatBridgeRuntime
+bridge_lease.bind_t3_reaper(t3_chat_bridge.reap_orphaned_t3_watch_tasks)
+domain_registry.register_persona_prompt(lambda: "\n".join(PERSONA))

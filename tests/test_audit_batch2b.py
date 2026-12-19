@@ -27,7 +27,7 @@ def test_legacy_os_and_classic_views_physically_removed():
 def test_space_shell_locks_sunlit_offers_desk_patch_and_collapses_secondary_tabs():
     shell = (STATIC / "space" / "space-shell.js").read_text(encoding="utf-8")
     assert "let activeCartridgeId = SINGLE_THEME;" in shell
-    assert "PRIMARY_POSTURE_IDS" in shell and "createLaunchpad(" in shell   # 2026-11-22：二级页签收进启动台，原来的下拉菜单没有了
+    assert "launchGroups(onPhone())" in shell and "createLaunchpad(" in shell   # 2026-11-22：二级页签收进启动台，原来的下拉菜单没有了
     assert "offerHerSurface('desk'" in shell
     css = (STATIC / "space" / "space.css").read_text(encoding="utf-8")
     assert ".sp-posture-tab.is-secondary-tab { display: none; }" in css   # 不分宽窄都收着

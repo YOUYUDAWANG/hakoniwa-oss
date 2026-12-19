@@ -25,7 +25,7 @@ async def test_watch_alerts_once_skips_opted_out_and_reports_recovery(pool, clea
     s = settings.model_copy(update={"loop_url": "http://hub.test", "loop_source_key": SecretStr("src"), "loop_channel_key": SecretStr("ch")})
     client = loop.LoopClient(s, transport=httpx.MockTransport(hub.handler))
     nen = NenrinClient(s, transport=httpx.MockTransport(fake.handler))
-    state = {"nenrin.example.com": "down", "host_8.example.com": "down", "cpa.example.com": "up"}
+    state = {"nenrin.example.com": "down", "comfy.example.com": "down", "cpa.example.com": "up"}
 
     async def probe(values, **kw):
         return {v: {"state": state[v], "status": 502 if state[v] == "down" else 200} for v in values}
@@ -152,7 +152,7 @@ async def test_ask_once_opens_an_answerable_card_through_a_rule_or_falls_back_to
     r = await loop.ask_once(pool, client, "inquire-ask:m3-2026-11-10", "日语口语近 30 天没有记录", "想知道有没有练", ["练了没记", "没练"])
     assert r["mode"] == "notice"
     [told] = hub.posts("/v1/tell")
-    assert "【助手问你】日语口语近 30 天没有记录" in told["text"] and "1. 练了没记" in told["text"] and "2. 没练" in told["text"] and "回编号" in told["text"]
+    assert "【虹夏问你】日语口语近 30 天没有记录" in told["text"] and "1. 练了没记" in told["text"] and "2. 没练" in told["text"] and "回编号" in told["text"]
     await client.aclose()
 
 
@@ -165,3 +165,73 @@ async def test_archive_noise_closes_old_open_notices_only(pool, clean):
     assert await loop.archive_noise(pool, days=3) == 0   # 幂等
     async with pool.acquire() as c:
         assert {r["id"]: r["state"] for r in await c.fetch("SELECT id, state FROM loop_cards")} == {1: "closed", 2: "open", 3: "open", 4: "closed"}
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_watch_once_silences_exact_quiet_host_clears_watch_state_and_keeps_peers_alerting(pool, clean, settings):
+    graph = [
+        {
+            "id": 101,
+            "name": "moss-asr",
+            "type": "service",
+            "cur": {
+                "service.endpoint": [
+                    {"value": ep, "entity": None, "entity_id": None, "entity_type": None,
+                     "scope": "", "fact_id": 1, "evidence_date": "2026-12-04", "others": []}
+                    for ep in ("asr.example.com", "asr.example.com/healthz", "127.0.0.1:7998")
+                ],
+            },
+        },
+        {
+            "id": 102,
+            "name": "箱庭",
+            "type": "service",
+            "cur": {
+                "service.endpoint": [
+                    {"value": ep, "entity": None, "entity_id": None, "entity_type": None,
+                     "scope": "", "fact_id": 2, "evidence_date": "2026-12-04", "others": []}
+                    for ep in ("hakoniwa.example.com", "sub.asr.example.com")
+                ],
+            },
+        },
+    ]
+    hub, fake = FakeHub(), FakeNenrin(graph=graph)
+    s = settings.model_copy(update={
+        "loop_url": "http://hub.test",
+        "loop_source_key": SecretStr("src"),
+        "loop_channel_key": SecretStr("ch"),
+        "watch_quiet_hosts": "asr.example.com",
+    })
+    client = loop.LoopClient(s, transport=httpx.MockTransport(hub.handler))
+    nen = NenrinClient(s, transport=httpx.MockTransport(fake.handler))
+    probed: list[list[str]] = []
+
+    async def probe(values, **_kw):
+        probed.append(list(values))
+        return {
+            v: ({"state": "skip"} if v == "127.0.0.1:7998" else {"state": "down", "status": 530})
+            for v in values
+        }
+
+    async with pool.acquire() as c:
+        await c.execute(
+            "INSERT INTO watch_state(key, fails, since, card_id) VALUES "
+            "('asr.example.com', 18, now(), 321), ('asr.example.com/healthz', 5, now(), -2)"
+        )
+
+    t0 = datetime(2026, 12, 4, 0, 0, tzinfo=timezone.utc)
+    first = await loop.watch_once(pool, client, nen, s, TODAY, probe=probe, now=t0)
+    second = await loop.watch_once(pool, client, nen, s, TODAY, probe=probe, now=t0 + timedelta(minutes=10))
+
+    assert first["down"] == []
+    assert sorted(second["down"]) == ["hakoniwa.example.com", "sub.asr.example.com"]
+    assert all("asr.example.com" not in batch and "asr.example.com/healthz" not in batch for batch in probed)
+    assert all("127.0.0.1:7998" in batch for batch in probed)
+
+    async with pool.acquire() as c:
+        keys = {r["key"] for r in await c.fetch("SELECT key FROM watch_state")}
+    assert "asr.example.com" not in keys and "asr.example.com/healthz" not in keys
+    assert keys == {"hakoniwa.example.com", "sub.asr.example.com"}
+
+    await client.aclose()
+    await nen.aclose()

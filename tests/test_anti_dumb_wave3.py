@@ -56,7 +56,7 @@ async def test_cellar_multiword_extended_search_and_sheets(pool, clean, settings
     async with pool.acquire() as c:
         ctx_id = await c.fetchval(
             """INSERT INTO transactions(on_date, direction, amount, currency, category, merchant, owner, book, note, created_by)
-               VALUES ($1, '支出', 12800, 'JPY', '其他', '示例公司包装', '公司', '合伙卡牌', $2, $3) RETURNING id""",
+               VALUES ($1, '支出', 12800, 'JPY', '其他', '緑華包装', '公司', '合伙卡牌', $2, $3) RETURNING id""",
             today_, sealer.seal("采购纸箱与气泡膜"), OWNER,
         )
         sh_res = await event_coalescer.ingest_event(
@@ -64,7 +64,7 @@ async def test_cellar_multiword_extended_search_and_sheets(pool, clean, settings
             source="ops",
             kind="health.fail",
             title="节点磁盘告警",
-            summary="cloud_server 根分区使用率 91%",
+            summary="OCI 根分区使用率 91%",
             urgency="urgent",
         )
         sh_id = sh_res["shield_event_id"]
@@ -74,8 +74,8 @@ async def test_cellar_multiword_extended_search_and_sheets(pool, clean, settings
             today_,
             datetime(2026, 11, 24, 1, 0, tzinfo=timezone.utc),
             datetime(2026, 11, 24, 1, 30, tzinfo=timezone.utc),
-            sealer.seal("示例大学例会"),
-            sealer.seal("示例大学"),
+            sealer.seal("及川研究室例会"),
+            sealer.seal("早稻田大学"),
             sealer.seal(json.dumps({"usable_summary": "讨论论文第三章消融实验设计"}, ensure_ascii=False)),
         )
         await c.execute(
@@ -89,16 +89,16 @@ async def test_cellar_multiword_extended_search_and_sheets(pool, clean, settings
         )
         await c.execute(
             """INSERT INTO mail_messages(id, account, received_at, sender_domain, subject, sender, sealed_body, box)
-               VALUES ('m-w3-1', 'me@example.com', now(), 'example.edu', $1, $2, $3, 'inbox')""",
+               VALUES ('m-w3-1', 'me@example.com', now(), 'example.com', $1, $2, $3, 'inbox')""",
             sealer.seal("奖学金审核通知"),
             sealer.seal("admin@example.com"),
             sealer.seal("请在周五前提交在学证明与成绩单"),
         )
         await c.execute(
             """INSERT INTO mail_info(message_id, account, received_at, sender, sender_domain, kind, summary, action, needs_action, action_kind, can_agent_act)
-               VALUES ('m-w3-1', 'me@example.com', now(), $1, 'example.edu', 'school', $2, $3, true, 'human_only', false)""",
+               VALUES ('m-w3-1', 'me@example.com', now(), $1, 'example.com', 'school', $2, $3, true, 'human_only', false)""",
             sealer.seal("admin@example.com"),
-            sealer.seal("示例大学学务课发来材料补交要求"),
+            sealer.seal("早稻田学务课发来材料补交要求"),
             sealer.seal("提交在学证明"),
         )
 
@@ -106,10 +106,10 @@ async def test_cellar_multiword_extended_search_and_sheets(pool, clean, settings
         res_mail = await cellar.search_cellar(c, sealer, query="奖学金 成绩单", kind="mail")
         assert any(it["id"] == "m-w3-1" for it in res_mail["items"])
 
-        res_co = await cellar.search_cellar(c, sealer, query="示例公司 气泡膜", kind="all")
+        res_co = await cellar.search_cellar(c, sealer, query="緑華 气泡膜", kind="all")
         assert any(it["kind"] == "company_finance" and it["id"] == str(ctx_id) for it in res_co["items"])
 
-        res_rec = await cellar.search_cellar(c, sealer, query="示例实验室 消融实验", kind="all")
+        res_rec = await cellar.search_cellar(c, sealer, query="及川 消融实验", kind="all")
         assert any(it["kind"] == "recording_session" for it in res_rec["items"])
 
         res_note = await cellar.search_cellar(c, sealer, query="浅烘 耶加雪菲", kind="all")
@@ -132,7 +132,7 @@ async def test_cellar_multiword_extended_search_and_sheets(pool, clean, settings
         # 5) decision 核对单优先调用年轮 search_facts 命中深层决策并带 source_quote
         class _FakeNenrin:
             async def call_tool(self, name, **kwargs):
-                assert name == "search_facts" and "" in kwargs["query"]
+                assert name == "search_facts" and "ref" in kwargs["query"]
                 return {"facts": [{
                     "id": 99999, "project": "箱庭", "category": "decision",
                     "text": "严禁防御性打补丁", "source_quote": "不要用新墙治旧墙",
@@ -186,7 +186,7 @@ async def test_coalescer_night_fault_only_and_school_urgency(pool, clean, settin
             c, sealer,
             message_id="m-school-plain",
             sender="notice@example.com",
-            subject="示例大学 教务常规通知",
+            subject="早稻田大学 教务常规通知",
             summary="下月选课说明已发布",
             mail_kind="school",
             due=None,
@@ -245,7 +245,7 @@ async def test_route_pending_skips_double_push_when_bridge_online(pool, clean, s
         pushed.append(f"{key}:{title}")
         return {"push": {"sent": 1}}
 
-    async def _fake_wake(conn, s, *, event_id, source, kind, title, body, urgency):
+    async def _fake_wake(conn, s, *, event_id, source, kind, title, body, urgency, nenrin_fact_id=None):
         return {"ok": True, "inbox_task_id": 1}
 
     monkeypatch.setattr(events.notify, "notify", _fake_notify)
@@ -257,7 +257,7 @@ async def test_route_pending_skips_double_push_when_bridge_online(pool, clean, s
             c, sealer, source="mail", kind="mail.notice", external_id="ext-w3-on",
             title="在线测试事件", payload={}, urgency="normal", actor="mail",
         )
-    # 在线：已交给助手的 inbox 事件不再叠加直推
+    # 在线：已交给虹夏的 inbox 事件不再叠加直推
     async def _online(_conn):
         return True
     monkeypatch.setattr(nijika_bridge, "bridge_is_online", _online)
@@ -360,8 +360,8 @@ async def test_offers_and_follow_quality_guards(pool, clean, settings):
     today_ = date(2026, 11, 24)
     async with pool.acquire() as c:
         g = await domains.create(c, domains.COLLECTIONS["goals"], {"title": "论文推进", "status": "进行中"}, sealer, OWNER, "test")
-        ev = await domains.create(c, domains.COLLECTIONS["life_events"], {"title": "逛示例街区", "on_date": today_.isoformat()}, sealer, OWNER, "test")
-        p = await domains.create(c, domains.COLLECTIONS["people"], {"name": "示例联系人"}, sealer, OWNER, "test")
+        ev = await domains.create(c, domains.COLLECTIONS["life_events"], {"title": "逛下北泽", "on_date": today_.isoformat()}, sealer, OWNER, "test")
+        p = await domains.create(c, domains.COLLECTIONS["people"], {"name": "华维"}, sealer, OWNER, "test")
 
         # 1) goal.log_progress 尊重传入的具体进展文案
         of_g = await offers.log(
@@ -395,7 +395,7 @@ async def test_offers_and_follow_quality_guards(pool, clean, settings):
 
         # 4) follow.sync_goal_facts：冒号状态关闭目标；3 字短目标防误撞但引号命中
         g_short = await domains.create(c, domains.COLLECTIONS["goals"], {"title": "学英语", "status": "进行中"}, sealer, OWNER, "test")
-        g_linked = await domains.create(c, domains.COLLECTIONS["goals"], {"title": "示例大学学位申请", "status": "进行中"}, sealer, OWNER, "test")
+        g_linked = await domains.create(c, domains.COLLECTIONS["goals"], {"title": "早稻田学位申请", "status": "进行中"}, sealer, OWNER, "test")
         await c.execute("UPDATE goals SET nenrin_fact = 8801 WHERE id = $1", g_linked["id"])
         synced = await follow.sync_goal_facts(c, [], [
             {"id": 8801, "category": "decision", "text": "学位申请状态：完成", "created_by": "claude"},
@@ -405,7 +405,7 @@ async def test_offers_and_follow_quality_guards(pool, clean, settings):
         assert synced == 2
         assert await c.fetchval("SELECT status FROM goals WHERE id=$1", g_linked["id"]) == "完成"
         notes = [r["note"] for r in await c.fetch("SELECT note FROM goal_logs WHERE goal_id=$1", g_short["id"])]
-        assert len(notes) == 1 and "" in notes[0]
+        assert len(notes) == 1 and "ref" in notes[0]
 
 
 @pytest.mark.asyncio(loop_scope="session")

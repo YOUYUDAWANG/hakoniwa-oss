@@ -1,0 +1,5 @@
+ShuxiMac.xcodeproj
+Config/Secrets.xcconfig
+build/
+.DS_Store
+*.xcresult

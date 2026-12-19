@@ -235,14 +235,14 @@ async def test_hour_comes_from_window_start_not_from_event_time(pool, clean, set
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_presence_line_for_nijika_uses_names_the_user_sees(pool, clean):
-    """助手拿到的「用户在看哪」：听歌页要认得；只用界面上的名字，不带 sunlit、overview 这类代号。"""
+    """虹夏拿到的「用户在看哪」：听歌页要认得；只用界面上的名字，不带 sunlit、overview 这类代号。"""
     from hakoniwa import music_control
     async with pool.acquire() as conn:
         # 在不在放以播放器心跳为准：播放器正报着这首歌
         await music_control.heartbeat(conn, "0a0a0a0a-0000-4000-8000-00000000aaaa", "owner:test",
-                                      {"revision": 1, "status": "playing", "song": {"id": "1", "title": "フラッシュバッカー", "artist": "示例乐队"}}, False)
+                                      {"revision": 1, "status": "playing", "song": {"id": "1", "title": "フラッシュバッカー", "artist": "結束バンド"}}, False)
         snap = await presence.update_presence(conn, {"posture": "music", "cartridge": "midnight",
-                                                     "song": {"id": "1", "title": "フラッシュバッカー", "artist": "示例乐队"}})
+                                                     "song": {"id": "1", "title": "フラッシュバッカー", "artist": "結束バンド"}})
         assert snap["posture"] == "music" and snap["posture_label"] == "听歌"
         line, _ = await presence.build_chat_presence_block(conn)
         assert "「听歌」" in line and "フラッシュバッカー" in line
@@ -252,7 +252,7 @@ async def test_presence_line_for_nijika_uses_names_the_user_sees(pool, clean):
         await presence.update_presence(conn, {"posture": "observatory", "lens": "rhythm"})
         line2, _ = await presence.build_chat_presence_block(conn)
         assert "全景视界" in line2 and "身心节律" in line2 and "rhythm" not in line2
-        # 2026-11-13 顶部导航拆开后，页面直接报五块的名字：助手听到的就是用户在图标上看到的名字
+        # 2026-11-13 顶部导航拆开后，页面直接报五块的名字：虹夏听到的就是用户在图标上看到的名字
         for posture, label in (("economy", "经济"), ("mercari", "经济"), ("ledger", "经济"), ("rhythm", "身心节律"),
                                ("projects", "项目"), ("fleet", "机器")):
             snap = await presence.update_presence(conn, {"posture": posture, "finance_track": "personal"})
@@ -282,11 +282,11 @@ async def test_presence_line_for_nijika_uses_names_the_user_sees(pool, clean):
 @pytest.mark.asyncio(loop_scope="session")
 async def test_presence_expires_and_listening_follows_the_player_heartbeat(pool, clean):
     """回归（2026-11-15 后端审查）：注释写「仅 30 分钟内活跃才返回」，条件却是三个「不」用 and 连着，
-    页面只要报过一次歌名，助手的上下文里就一直是「用户正在看…；正在听：《…》」，关了播放器、过了一夜也一样。
+    页面只要报过一次歌名，虹夏的上下文里就一直是「用户正在看…；正在听：《…》」，关了播放器、过了一夜也一样。
     另一条路（music_talk）按播放器 30 秒心跳判断在不在放，两套口径同时进她的上下文。
     现在：正在看 30 分钟过期；正在听只认播放器心跳。"""
     from hakoniwa import music_control
-    song = {"id": "s1", "title": "星座になれたら", "artist": "示例乐队"}
+    song = {"id": "s1", "title": "星座になれたら", "artist": "結束バンド"}
     async with pool.acquire() as conn:
         # 页面报过歌名，但播放器没在报告：不算正在听（原来只要存过歌名就一直说在听）
         snap = await presence.update_presence(conn, {"posture": "music", "song": song, "focus_card": {"kind": "song", "id": "s1", "title": "星座になれたら"}})
@@ -298,12 +298,12 @@ async def test_presence_expires_and_listening_follows_the_player_heartbeat(pool,
         # 播放器在放：正在听跟着心跳走
         await music_control.heartbeat(conn, "0b0b0b0b-0000-4000-8000-00000000bbbb", "owner:test", {"revision": 1, "status": "playing", "song": song}, False)
         line, got = await presence.build_chat_presence_block(conn)
-        assert "正在听：《星座になれたら》 - 示例乐队" in line and got["song"]["title"] == "星座になれたら"
+        assert "正在听：《星座になれたら》 - 結束バンド" in line and got["song"]["title"] == "星座になれたら"
 
         # 页面 31 分钟没有新的上报：不再说正在看、眼前这张卡；播放器还在放，只剩正在听
         await conn.execute("UPDATE space_presence SET updated_at = now() - interval '31 minutes' WHERE id = 1")
         line, got = await presence.build_chat_presence_block(conn)
-        assert line == "用户正在听：《星座になれたら》 - 示例乐队。", line
+        assert line == "用户正在听：《星座になれたら》 - 結束バンド。", line
         assert got["stale"] is True and got["focus_card"] == {"kind": "", "id": "", "title": ""}
 
         # 暂停了：不算正在听
@@ -347,6 +347,34 @@ def test_machine_metrics_parsers_extract_real_linux_macos_and_windows_5070ti_vit
         '{"cpu_pct":9.4,"mem_total_gb":31.1,"mem_used_gb":17.1,"mem_pct":55.0,"disk_pct":61.2,"gpu_pct":4.0,"vram_used_gb":11.35,"vram_total_gb":15.92,"vram_pct":71.3,"gpu_temp_c":31.0}'
     )
     assert win["cpu_pct"] == 9.4 and win["vram_pct"] == 71.3 and win["gpu_temp_c"] == 31.0
+
+
+@pytest.mark.asyncio
+async def test_project_cards_summarize_nenrin_without_showing_original_records(monkeypatch):
+    from unittest.mock import AsyncMock
+    from hakoniwa import project_pulse, t3_dispatch
+
+    now = datetime(2026, 11, 28, 8, tzinfo=UTC)
+    conn = AsyncMock()
+    conn.fetch.side_effect = [
+        [{"project": "箱庭", "stage_summary": "正在核对日常操作", "status": "active", "updated_at": now}],
+        [], [], [], [],
+    ]
+    monkeypatch.setattr(t3_dispatch, "awaiting_by_project", AsyncMock(return_value={}))
+    original = "年轮原始记录：一手证据和内部路径"
+    monkeypatch.setattr(project_pulse, "fetch", AsyncMock(return_value={"projects": [
+        {"project": "箱庭", "open_failures": [{"text": original}]},
+        {"project": "年轮", "open_next": [{"text": original}]},
+    ]}))
+
+    rows = await observatory._build_projects_momentum(conn, None, now.date())
+    by_name = {row["name"]: row for row in rows}
+    assert by_name["箱庭"]["milestone"] == "正在核对日常操作"
+    assert by_name["箱庭"]["open_failures_count"] == 1
+    assert by_name["年轮"]["open_next_count"] == 1
+    assert by_name["年轮"]["milestone"] == ""
+    assert all(original not in row["milestone"] for row in rows)
+    assert by_name["箱庭"]["failures_preview"] == [original]
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -475,7 +503,7 @@ async def test_fleet_telemetry_attaches_real_machine_series_and_honest_quotas(po
                     "gpu_temp_c": 32.0,
                 },
                 {
-                    "node_id": "cloud_server",
+                    "node_id": "oci",
                     "sampled_at": (now - timedelta(minutes=2)).isoformat(),
                     "ok": True,
                     "cpu_pct": 6.4,
@@ -505,14 +533,14 @@ async def test_fleet_telemetry_attaches_real_machine_series_and_honest_quotas(po
                       ('Antigravity', 'ni…@example.com · 模型额度', '%', 2.2, 100.0, '不重置', $1, 'collector', 'auto:hg', 'hg:antigravity:a1:model', 0)""",
             now,
         )
-        await conn.execute("INSERT INTO quota_runs (source, collected_at, ok, items, via) VALUES ('hg', $1, true, 1, 'workstation_3 每 5 分钟推送')", now)
+        await conn.execute("INSERT INTO quota_runs (source, collected_at, ok, items, via) VALUES ('hg', $1, true, 1, 'Mac mini 每 5 分钟推送')", now)
 
         fleet = await observatory._build_fleet_telemetry(conn, today_d, now)
         nodes_by_id = {n["id"]: n for n in fleet["nodes"]}
-        assert len(nodes_by_id["agent_host_15-nijika"]["samples"]) == 2
-        assert nodes_by_id["agent_host_15-nijika"]["latest"]["vram_pct"] == 71.3
-        assert "RTX 5070 Ti" in nodes_by_id["agent_host_15-nijika"]["spec_summary"]
-        assert len(nodes_by_id["cloud_server"]["samples"]) == 1
+        assert len(nodes_by_id["wsl-nijika"]["samples"]) == 2
+        assert nodes_by_id["wsl-nijika"]["latest"]["vram_pct"] == 71.3
+        assert "RTX 5070 Ti" in nodes_by_id["wsl-nijika"]["spec_summary"]
+        assert len(nodes_by_id["oci"]["samples"]) == 1
 
         class _FakeLive:
             async def snapshot(self, force: bool = False):
@@ -546,7 +574,7 @@ async def test_fleet_telemetry_attaches_real_machine_series_and_honest_quotas(po
                             "day": [],
                         },
                         {
-                            "name": "cloud_server Tokyo A1",
+                            "name": "OCI Tokyo A1",
                             "status": "up",
                             "age_s": 30,
                             "cpu": 7.0,
@@ -558,16 +586,16 @@ async def test_fleet_telemetry_attaches_real_machine_series_and_honest_quotas(po
 
         fleet_live = await observatory._build_fleet_telemetry(conn, today_d, now, live_reader=_FakeLive())
         by_live = {n["id"]: n for n in fleet_live["nodes"]}
-        assert {"agent_host_15-nijika", "cloud_server", "macbook", "workstation_4", "tx", "s10"} <= set(by_live)
+        assert {"wsl-nijika", "oci", "macbook", "macmini", "tx", "s10"} <= set(by_live)
         assert by_live["tx"]["online"] is True and len(by_live["tx"]["samples"]) >= 2
         # Beszel 说掉线的机器：不亮灯，状态写最后那个读数是多久以前的（原来写「监控离线」，不带时间）
         assert by_live["s10"]["online"] is False and by_live["s10"]["status_label"] == "2 小时前的读数"
         assert by_live["s10"]["stale"] is True and by_live["s10"]["reading_note"] == "2 小时前"
-        assert len(fleet_live["nodes"]) >= 6  # 原四台 + tx + s10；cloud_server 不重复
+        assert len(fleet_live["nodes"]) >= 6  # 原四台 + tx + s10；OCI 不重复
         # 本机采样仍优先：书房显存点不被 Beszel 盖掉
-        assert by_live["agent_host_15-nijika"]["latest"]["vram_pct"] == 71.3
+        assert by_live["wsl-nijika"]["latest"]["vram_pct"] == 71.3
 
-        msheet = await cellar.get_cellar_sheet(conn, sealer, kind="machine", ident="agent_host_15-nijika")
+        msheet = await cellar.get_cellar_sheet(conn, sealer, kind="machine", ident="wsl-nijika")
         assert msheet is not None and msheet["id"] == "home"
         assert any("RTX 5070 Ti" in f["value"] for f in msheet["fields"])
         assert len(msheet["items"]) == 2
@@ -579,7 +607,7 @@ async def test_fleet_telemetry_attaches_real_machine_series_and_honest_quotas(po
         assert hands[0]["tone"] == "danger" and hands[0]["usage_pct"] == 98
         assert fleet["quota_sync"]["ok"] is True
 
-        m_sheet = await cellar.get_cellar_sheet(conn, sealer, kind="machine", ident="agent_host_15-nijika")
+        m_sheet = await cellar.get_cellar_sheet(conn, sealer, kind="machine", ident="wsl-nijika")
         assert m_sheet is not None and len(m_sheet["items"]) == 2
         assert "显存 71%" in m_sheet["items"][0]["subtitle"]
 
@@ -602,15 +630,15 @@ async def test_machine_dot_follows_the_sample_time_not_the_last_inventory_run(po
     """机器在线灯看读数的采样时间（2026-11-15 审查）。
 
     原来：绿灯只表示上一次清单采集成功，不管那是多久以前；MacBook 合盖后四台的负载样本都停更，
-    页面照样显示最后一个样本的数、不带时间；cloud_server 写死在线；24 小时内有 2 个以上旧样本就不看 Beszel 的实时数。"""
+    页面照样显示最后一个样本的数、不带时间；OCI 写死在线；24 小时内有 2 个以上旧样本就不看 Beszel 的实时数。"""
     now = datetime(2026, 11, 12, 9, 0, tzinfo=UTC)
     today_d = now.astimezone(observatory.JST).date()
     async with pool.acquire() as conn:
         # 清单采集都成功过（原来这就够亮绿灯了）
-        for src in ("cloud_server", "macbook", "workstation_4", "home"):
+        for src in ("oci", "macbook", "macmini", "home"):
             await conn.execute("INSERT INTO inventory_runs (source, collected_at, ok) VALUES ($1, $2, true)", src, now - timedelta(hours=3))
-        # MacBook 三小时前合盖：cloud_server / macbook 的样本停在三小时前；workstation_4 14 分钟前还有（没过期）；home 一个样本都没有
-        await _seed_machine_samples(conn, now, {"cloud_server": [190, 185, 180], "macbook": [190, 185, 180], "workstation_4": [19, 14]})
+        # MacBook 三小时前合盖：oci / macbook 的样本停在三小时前；macmini 14 分钟前还有（没过期）；home 一个样本都没有
+        await _seed_machine_samples(conn, now, {"oci": [190, 185, 180], "macbook": [190, 185, 180], "macmini": [19, 14]})
 
         fleet = await observatory._build_fleet_telemetry(conn, today_d, now)
         by_id = {n["id"]: n for n in fleet["nodes"]}
@@ -621,28 +649,28 @@ async def test_machine_dot_follows_the_sample_time_not_the_last_inventory_run(po
         assert mac["sampled_at"] == mac["latest"]["at"]            # 页面上那组数是什么时候采的
         assert mac["latest"]["cpu_pct"] == 6.0                     # 旧读数照给，页面带着时间淡显示
 
-        # cloud_server 不写死在线：和别的机器一样看读数
-        assert by_id["cloud_server"]["online"] is False and by_id["cloud_server"]["status_label"] == "3 小时前的读数"
+        # OCI 不写死在线：和别的机器一样看读数
+        assert by_id["oci"]["online"] is False and by_id["oci"]["status_label"] == "3 小时前的读数"
 
-        mini = by_id["workstation_4"]
+        mini = by_id["macmini"]
         assert mini["online"] is True and mini["stale"] is False and mini["status_label"] == "在线" and mini["reading_note"] == ""
 
         # 一个样本都没有：读不到，不是「按需待机」「采集正常」
-        home = by_id["agent_host_15-nijika"]
+        home = by_id["wsl-nijika"]
         assert home["latest"] is None and home["stale"] is True and home["online"] is False
         assert home["status_label"] == "她不在线 · 电脑读不到"
 
         # 样本刚好卡在阈值两边：15 分钟内算新鲜，过了就不算
         assert observatory.MACHINE_SAMPLE_STALE == timedelta(minutes=15)
         edge = await observatory._build_fleet_telemetry(conn, today_d, now + timedelta(minutes=2))
-        assert {n["id"]: n for n in edge["nodes"]}["workstation_4"]["online"] is False
+        assert {n["id"]: n for n in edge["nodes"]}["macmini"]["online"] is False
 
         # Beszel 那边有新鲜读数：自己采的样本过期了就用 Beszel 的，不再因为「24 小时内有 2 个以上旧样本」挡掉
         class _Live:
             async def snapshot(self, force: bool = False):
                 del force
                 return {"systems": [
-                    {"name": "cloud_server Tokyo A1", "status": "up", "age_s": 40, "cpu": 7.0, "mem_pct": 40.0,
+                    {"name": "OCI Tokyo A1", "status": "up", "age_s": 40, "cpu": 7.0, "mem_pct": 40.0,
                      "day": [["2026-11-12 08:40:00.000Z", 6.0, 39.0, 0, 0], ["2026-11-12 08:50:00.000Z", 7.5, 40.0, 0, 0]]},
                     # Beszel 自己都说这台掉线了：读数也是旧的，不拿来顶替
                     {"name": "MacBook Air", "status": "down", "age_s": 10900, "cpu": 3.0, "mem_pct": 50.0, "day": []},
@@ -650,9 +678,9 @@ async def test_machine_dot_follows_the_sample_time_not_the_last_inventory_run(po
 
         live = await observatory._build_fleet_telemetry(conn, today_d, now, live_reader=_Live())
         by_live = {n["id"]: n for n in live["nodes"]}
-        assert by_live["cloud_server"]["online"] is True and by_live["cloud_server"]["stale"] is False
-        assert by_live["cloud_server"]["latest"]["cpu_pct"] == 7.0
-        assert by_live["cloud_server"]["sampled_at"] == (now - timedelta(seconds=40)).isoformat()
+        assert by_live["oci"]["online"] is True and by_live["oci"]["stale"] is False
+        assert by_live["oci"]["latest"]["cpu_pct"] == 7.0
+        assert by_live["oci"]["sampled_at"] == (now - timedelta(seconds=40)).isoformat()
         assert by_live["macbook"]["online"] is False and by_live["macbook"]["status_label"] == "3 小时前的读数"
 
         # 曲线（近 24 小时）里没有点、但库里更早有过样本：说上次是什么时候
@@ -665,7 +693,7 @@ async def test_machine_dot_follows_the_sample_time_not_the_last_inventory_run(po
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_nijika_room_is_online_only_by_the_bridge_heartbeat(pool, clean):
-    """「助手书房」在不在线用桥的口径（对话路由同一个函数：25 秒内有心跳），不拿「Windows 开着」凑。
+    """「虹夏书房」在不在线用桥的口径（对话路由同一个函数：25 秒内有心跳），不拿「Windows 开着」凑。
 
     原来：桥在线 / 有长轮询 / Windows 主机 25 分钟内有样本 / Beszel 里 home 是 up，任一成立就显示在线；
     「思考中」只看 busy_run_id 非空，一轮对话超时后那个标记可能一直留着。"""
@@ -676,7 +704,7 @@ async def test_nijika_room_is_online_only_by_the_bridge_heartbeat(pool, clean):
 
     async def room(conn, live_reader=None):
         fleet = await observatory._build_fleet_telemetry(conn, today_d, now, live_reader=live_reader)
-        return next(n for n in fleet["nodes"] if n["id"] == "agent_host_15-nijika")
+        return next(n for n in fleet["nodes"] if n["id"] == "wsl-nijika")
 
     class _HomeUp:
         async def snapshot(self, force: bool = False):
@@ -713,7 +741,8 @@ async def test_nijika_room_is_online_only_by_the_bridge_heartbeat(pool, clean):
         assert on["online"] is True and on["status_label"] == "在线" and on["reading_note"] == ""
 
         # 桥有心跳、正在跑一轮：思考中
-        await conn.execute("UPDATE nijika_bridge_state SET last_seen_at = now(), busy_run_id = 78 WHERE id = 1")
+        rid = await conn.fetchval("INSERT INTO butler_runs(job,trigger,status) VALUES('ask','owner','running') RETURNING id")
+        await conn.execute("UPDATE nijika_bridge_state SET last_seen_at = now(), busy_run_id = $1 WHERE id = 1", rid)
         busy = await room(conn)
         assert busy["online"] is True and busy["status_label"] == "思考中" and busy["reading_note"] == "思考中"
 
@@ -1881,3 +1910,313 @@ def test_space_economy_subscriptions_browser_behavior():
     script = Path(__file__).parent / "space_economy_subscriptions_behavior.mjs"
     r = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=90)
     assert r.returncode == 0, (r.stdout + r.stderr)[-4000:]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_business_book_cellar_drilldown_matches_shop_orders_and_income_summary(pool, clean, settings):
+    """合伙卡牌 / 自营生意钻取核验单必须与经济页每日实收图共用 shop_orders 口径，且纯收入流水不再假报「支出合计 ¥0」。"""
+    from hakoniwa import cellar, shop
+    from hakoniwa.seal import Sealer
+
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    today = date(2026, 12, 1)
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO shop_orders(source, ext_id, marketplace, item_id, title, sold_on, gross_jpy, net_jpy, cost_fen, membership)
+               VALUES
+                 ('yahoo_mail_ledger', 'y:1201', 'Yahoo!フリマ', 'z1201', '自营当日完结单', $1, 9500, 8866, NULL, 'own'),
+                 ('mercari_system', 'm:1126', 'メルカリ', 'm1126', '自营1126实收单', $2, 3500, 2950, 5000, 'own'),
+                 ('mercari_system', 'm:1130a', 'メルカリ', 'm1130a', '合伙卡牌已结算', $3, 2999, 2550, 7500, 'shared'),
+                 ('mercari_system', 'm:1130b', 'Yahoo!フリマ', 'z1130b', '合伙卡牌待结算', $3, 4500, NULL, NULL, 'shared')""",
+            date(2026, 12, 1),
+            date(2026, 11, 26),
+            date(2026, 11, 30),
+        )
+        # 11/26 流水表里有错位的收入（9500）与一笔真实支出（500）；12/01 在流水表里没有记录
+        await conn.execute(
+            """INSERT INTO transactions(on_date, direction, amount, currency, category, merchant, owner, book, book_by, source, ext_id, note, created_by)
+               VALUES
+                 ($1, '收入', 9500, 'JPY', '收入', 'Yahoo!フリマ：错位流水', '公司', '自营生意', 'rule', 'mercari_system', 'mrm:z9999', '', 'test'),
+                 ($1, '支出', 500, 'JPY', '公司经营', '便利店寄件', '公司', '自营生意', 'manual', 'manual', '', '', 'test'),
+                 ($2, '收入', 2550, 'JPY', '收入', 'メルカリ：合伙卡牌已结算', '公司', '合伙卡牌', 'rule', 'mercari_system', 'm:1130a', '', 'test')""",
+            date(2026, 11, 26),
+            date(2026, 11, 30),
+        )
+
+        summary = await shop.digest(conn, today - timedelta(days=29), today, sealer=sealer)
+        own_book = await observatory._build_business_book(conn, today, "自营生意", summary, sealer=sealer)
+        partner_book = await observatory._build_business_book(conn, today, "合伙卡牌", summary, sealer=sealer)
+
+        pt_1201 = next(p for p in own_book["series"] if p["date"] == "2026-12-01")
+        assert pt_1201["revenue"] == 8866.0 and pt_1201["count"] == 1
+
+        # 1. 按日钻取 12/01：必须返回 shop_orders 里那笔 ¥8,866，不再是 0 笔 / 支出合计 ¥0
+        sheet_1201 = await cellar.get_cellar_sheet(conn, sealer, kind="book_own", ident="2026-12-01", today_d=today)
+        assert sheet_1201 is not None
+        assert len(sheet_1201["items"]) == 1
+        assert sheet_1201["items"][0]["amount"] == 8866.0 and sheet_1201["items"][0]["signed"] is True
+        fields_1201 = {f["label"]: f["value"] for f in sheet_1201["fields"]}
+        assert fields_1201["成交单数"] == "1 单"
+        assert fields_1201["实收合计"] == "¥8,866"
+        assert "支出合计" not in fields_1201
+
+        # 2. 按日钻取 11/26：实收按 shop_orders 计 ¥2,950（不混入流水表错位收入 9500），并附上当日支出 ¥500
+        sheet_1126 = await cellar.get_cellar_sheet(conn, sealer, kind="book_own", ident="2026-11-26", today_d=today)
+        assert sheet_1126 is not None
+        fields_1126 = {f["label"]: f["value"] for f in sheet_1126["fields"]}
+        assert fields_1126["成交单数"] == "1 单"
+        assert fields_1126["实收合计"] == "¥2,950"
+        assert fields_1126["当日支出"] == "¥500"
+        assert len(sheet_1126["items"]) == 2
+        assert sheet_1126["items"][0]["amount"] == 2950.0
+        assert sheet_1126["items"][1]["amount"] == -500.0 and sheet_1126["items"][1]["record"]["merchant"] == "便利店寄件"
+
+        # 3. 近 30 日实收钻取：按账本物理隔离，总额与经济页 KPI 完全一致
+        own_30d = await cellar.get_cellar_sheet(conn, sealer, kind="book_own", ident="orders-30d", today_d=today)
+        partner_30d = await cellar.get_cellar_sheet(conn, sealer, kind="book_partner", ident="orders-30d", today_d=today)
+        assert own_30d is not None and partner_30d is not None
+        assert own_book["received_30d"] == 11816.0 and own_book["orders_30d"] == 2
+        assert {f["label"]: f["value"] for f in own_30d["fields"]}["实收合计"] == "¥11,816"
+        assert {f["label"]: f["value"] for f in own_30d["fields"]}["成交单数"] == "2 单"
+        assert partner_book["received_30d"] == 7050.0 and partner_book["orders_30d"] == 2
+        assert {f["label"]: f["value"] for f in partner_30d["fields"]}["实收合计"] == "¥7,050"
+        assert {f["label"]: f["value"] for f in partner_30d["fields"]}["成交单数"] == "2 单"
+
+        # 4. 近期流水（transactions）含收入时如实显示收入合计，不再对纯收入列表显示「支出合计 ¥0」
+        partner_recent = await cellar.get_cellar_sheet(conn, sealer, kind="book_partner", ident="recent", today_d=today)
+        assert partner_recent is not None
+        p_fields = {f["label"]: f["value"] for f in partner_recent["fields"]}
+        assert p_fields["收入合计"] == "¥2,550"
+        assert "支出合计" not in p_fields
+        assert "收入合计 ¥2,550" in partner_recent["summary"]
+
+        own_recent = await cellar.get_cellar_sheet(conn, sealer, kind="book_own", ident="recent", today_d=today)
+        assert own_recent is not None
+        o_fields = {f["label"]: f["value"] for f in own_recent["fields"]}
+        assert o_fields["收入合计"] == "¥9,500"
+        assert o_fields["支出合计"] == "¥500"
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_business_drilldown_totals_include_rows_outside_display_limits(pool, clean, settings):
+    from hakoniwa import cellar
+    from hakoniwa.seal import Sealer
+
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    today = date(2026, 12, 1)
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO shop_orders(source, ext_id, title, sold_on, gross_jpy, net_jpy, membership)
+               SELECT 'test', 'order-' || i, '成交单', $1, 300, CASE WHEN i > 1 THEN 200 END, 'own'
+               FROM generate_series(1, 101) AS g(i) ORDER BY i""", today)
+        await conn.execute(
+            """INSERT INTO transactions(on_date, direction, amount, currency, owner, book, merchant, void_reason, created_by)
+               SELECT $1, '支出', i, 'JPY', '公司', '自营生意', '进货', CASE WHEN i = 51 THEN '退货' ELSE '' END, 'test'
+               FROM generate_series(1, 51) AS g(i) ORDER BY i""", today)
+        chart = await observatory._build_business_book(conn, today, "自营生意", {})
+        point = chart["series"][-1]
+        sheet = await cellar.get_cellar_sheet(conn, sealer, kind=point["ref"]["kind"], ident=point["ref"]["id"], today_d=today)
+
+    assert (point["count"], point["revenue"], chart["spent_30d"]) == (101, 20300, 1275)
+    fields = {field["label"]: field["value"] for field in sheet["fields"]}
+    assert fields["成交单数"] == "101 单" and fields["实收合计"] == "¥20,300" and fields["当日支出"] == "¥1,275"
+    assert len(sheet["items"]) == 150
+    assert "100" in sheet["subtitle"] and "50" in sheet["subtitle"] and "51" in sheet["subtitle"]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_batch1_cellar_search_empty_tabs_daigou_butler_and_expense30d(pool, clean, settings):
+    """回归：空关键词筛选对话/日程/生活有结果；代购账本可钻取不 404；butler_item 可钻取；expense30d 按全量统计不截断。"""
+    from hakoniwa import cellar, plain_chat
+    from hakoniwa.seal import Sealer
+
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    today = date(2026, 12, 1)
+    async with pool.acquire() as conn:
+        tid = await plain_chat.her_thread(conn, sealer)
+        await plain_chat.post_from_her(conn, sealer, text="今天想把箱庭的假开关清干净", thread_id=tid)
+        await conn.execute(
+            """INSERT INTO calendar_events(id, account, calendar_id, event_id, status, summary, start_at, end_at, all_day, source_kind)
+               VALUES ('local/ev-empty-q', 'local', 'local', 'ev-empty-q', 'confirmed', $1, $2, $3, false, 'local')""",
+            sealer.seal("下北泽排练"),
+            datetime(2026, 12, 1, 14, 0, tzinfo=observatory.JST),
+            datetime(2026, 12, 1, 15, 0, tzinfo=observatory.JST),
+        )
+        b_id = await conn.fetchval(
+            """INSERT INTO butler_items(key, mode, kind, title, why, status)
+               VALUES ('todo:ship-stand', 'suggested', '待办', $1, $2, 'open') RETURNING id""",
+            sealer.seal("寄出亚克力立牌"),
+            sealer.seal("买家下午刚下单，明天中午寄出刚好"),
+        )
+        dg_id = await conn.fetchval(
+            """INSERT INTO transactions(on_date, direction, amount, currency, category, merchant, owner, book, book_by, source, created_by)
+               VALUES ($1, '支出', 3200, 'JPY', '其他', 'Animate代购', '个人', '代购', 'manual', 'manual', 'test') RETURNING id""",
+            today,
+        )
+        await conn.execute(
+            """INSERT INTO manual_subscriptions(service, plan, amount, currency, period, next_renewal, owner, active)
+               VALUES ('公司测试订阅', 'Pro', 5000, 'JPY', 'month', $1, '公司', true),
+                      ('个人测试订阅', 'Plus', 1000, 'JPY', 'month', $1, '个人', true)""",
+            today,
+        )
+        # 插入 125 笔近 30 日自营支出，验证 expense30d 真实总额超过 LIMIT 120
+        await conn.execute(
+            """INSERT INTO transactions(on_date, direction, amount, currency, category, merchant, owner, book, book_by, source, created_by)
+               SELECT $1, '支出', 100, 'JPY', '公司经营', '批发商' || i, '公司', '自营生意', 'manual', 'manual', 'test'
+               FROM generate_series(1, 125) AS g(i)""",
+            today,
+        )
+        await conn.execute(
+            """INSERT INTO transactions(on_date, direction, amount, currency, category, merchant, owner, book, book_by, source, created_by)
+               VALUES ($1, '支出', 50, 'USD', '公司经营', '海外进货', '公司', '自营生意', 'manual', 'manual', 'test'),
+                      ($1, '收入', 500, 'JPY', '收入', 'メルカリ退款', '公司', '自营生意', 'rule', 'mail', 'test')""",
+            today,
+        )
+
+        chat_res = await cellar.search_cellar(conn, sealer, query="", kind="chat")
+        assert len(chat_res["items"]) >= 1
+        cal_res = await cellar.search_cellar(conn, sealer, query="", kind="calendar")
+        assert len(cal_res["items"]) >= 1
+
+        dg_res = await cellar.search_cellar(conn, sealer, query="Animate代购")
+        dg_hit = next(it for it in dg_res["items"] if it["id"] == str(dg_id))
+        assert dg_hit["kind"] == "daigou"
+        dg_sheet = await cellar.get_cellar_sheet(conn, sealer, kind=dg_hit["kind"], ident=dg_hit["id"], today_d=today)
+        assert dg_sheet is not None and dg_sheet["title"]
+
+        b_sheet = await cellar.get_cellar_sheet(conn, sealer, kind="butler_item", ident=str(b_id), today_d=today)
+        assert b_sheet is not None and "寄出亚克力立牌" in b_sheet["title"]
+
+        pf_sub_res = await cellar.search_cellar(conn, sealer, query="测试订阅", kind="personal_finance")
+        titles = [it["title"] for it in pf_sub_res["items"]]
+        assert any("个人测试订阅" in t for t in titles)
+        assert not any("公司测试订阅" in t for t in titles)
+
+        exp_sheet = await cellar.get_cellar_sheet(conn, sealer, kind="book_own", ident="expense30d", today_d=today)
+        assert exp_sheet is not None
+        assert len(exp_sheet["items"]) == 100
+        assert "126 笔" in exp_sheet["subtitle"] and "下示最近 100 笔" in exp_sheet["subtitle"]
+        exp_fields = {f["label"]: f["value"] for f in exp_sheet["fields"]}
+        assert "12,500" in exp_fields["支出合计"] and "50 美元" in exp_fields["支出合计"]
+
+        own_book = await observatory._build_business_book(conn, today, "自营生意", {})
+        assert own_book["spent_30d"] == 12000.0  # 12500 - 500 退款
+        assert any("非日元支出" in g for g in own_book["gaps"])
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_projects_momentum_alias_awaiting_and_honest_idle_label(pool, clean, settings):
+    """回归：工坊别名「煤炉管家」的待点头数归到同一项目卡；无动态项目不再编「在护航」。"""
+    from hakoniwa import t3_dispatch
+    from hakoniwa.seal import Sealer
+
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    today = date(2026, 12, 1)
+    async with pool.acquire() as conn:
+        await t3_dispatch.handle_dev_report_payload(
+            conn,
+            {"kind": "dev_deliverable", "event_id": "evt-alias-mercari-1", "project": "煤炉管家", "title": "修对账",
+             "summary": "改好了", "branch": "wt/alias-1", "head_sha": "a" * 40, "base_sha": "b" * 40,
+             "coder_hand": "agy", "touches_ui": False, "test_passed": 3, "test_failed": 0, "test_skipped": 0,
+             "files_changed": ["a.py"]},
+            sealer=sealer, loop_client=None,
+        )
+        await conn.execute("UPDATE dev_deliverables SET state='ready' WHERE event_id='evt-alias-mercari-1'")
+        board = await observatory._build_projects_momentum(conn, sealer, today)
+        by_name = {r["name"]: r for r in board}
+        mercari_row = by_name.get("Mercari补货与经营系统") or by_name.get("煤炉管家")
+        assert mercari_row is not None and mercari_row["awaiting_count"] == 1
+        assert all(r["status_label"] != "在护航" for r in board)
+
+
+@pytest.mark.asyncio
+async def test_projects_momentum_no_fake_8_no_fake_today_no_contradiction_and_merges_t3(monkeypatch):
+    """回归（任务 3）：年轮截断 8 改 8+、不吃 project_digests 假今天更新、消除近期在推进与无新进展矛盾、并入活跃 T3 手动会话。"""
+    from unittest.mock import AsyncMock
+    from hakoniwa import project_pulse, t3_dispatch
+
+    today_d = date(2026, 12, 1)
+    now_utc = datetime(2026, 12, 1, 7, 0, tzinfo=UTC)  # JST 16:00
+    old_12d = datetime(2026, 11, 19, 3, 0, tzinfo=UTC)
+
+    conn = AsyncMock()
+    conn.fetchval.return_value = True  # public.t3_threads 存在
+    conn.fetch.side_effect = [
+        # 1. project_digests（全部今天被定时任务批量回写 updated_at）
+        [
+            {"project": "中国代行网站", "status": "active", "stage_summary": "最近没有新进展，仍停在规划阶段", "updated_at": now_utc},
+            {"project": "Buyna", "status": "active", "stage_summary": "官网架构稳定", "updated_at": now_utc},
+            {"project": "年轮", "status": "active", "stage_summary": "共同记忆正常运行", "updated_at": now_utc},
+        ],
+        # 2. project_repos
+        [{"project": "Buyna", "repo_path": "/srv/buyna", "updated_at": now_utc}],
+        # 3. dev_daily_rows
+        [],
+        # 4. dev_meta_rows
+        [],
+        # 5. goal_rows
+        [],
+        # 6. t3_threads（音栖有一条开在随手对话里的活跃手动会话）
+        [
+            {
+                "project": "随手对话",
+                "title_sealed": "音栖 网易云歌词同步与缓存优化",
+                "branch": "feat/lyric",
+                "worktree_path": "/path/to/user/.t3/scratch/2026-12-01-a",
+                "status": "running",
+                "updated_at": now_utc,
+            },
+        ],
+    ]
+    monkeypatch.setattr(t3_dispatch, "awaiting_by_project", AsyncMock(return_value={}))
+    monkeypatch.setattr(project_pulse, "fetch", AsyncMock(return_value={
+        "ok": True,
+        "sampled_at": now_utc.isoformat(),
+        "projects": [
+            {
+                "project": "年轮",
+                "status": "active",
+                "last_activity_at": now_utc.isoformat(),
+                "open_next": [{"id": i, "text": f"待办 {i}"} for i in range(8)],
+                "recent_arcs": [{"id": i, "at": "2026-11-30T10:00:00+09:00", "user_said": f"轮次 {i}"} for i in range(8)],
+                "recent_verified": [],
+                "open_failures": [],
+            },
+            {
+                "project": "中国代行网站",
+                "status": "active",
+                "last_activity_at": old_12d.isoformat(),
+                "open_next": [],
+                "recent_arcs": [{"id": 1, "at": old_12d.isoformat(), "user_said": "旧规划讨论"}],
+                "recent_verified": [],
+                "open_failures": [],
+            },
+        ],
+    }))
+
+    rows = await observatory._build_projects_momentum(conn, None, today_d)
+    by_name = {r["name"]: r for r in rows}
+
+    # 1) 年轮命中截断上限 8 -> 显示 8+ 项待推进 / 近期 8+ 轮对话
+    nr = by_name["年轮"]
+    assert nr["status_label"] == "8+ 项待推进"
+    assert nr["activity_label"] == "近期 8+ 轮对话"
+    assert nr["open_next_capped"] is True and nr["recent_arcs_capped"] is True
+
+    # 2) 中国代行网站 7 天无真实进展且摘要写「没有新进展 / 停在规划」-> 降为静置中，时间按 12 天前旧 arc 算，绝不显示「今天更新」或「近期在推进」
+    cn = by_name["中国代行网站"]
+    assert cn["status_label"] in ("静置中", "待恢复")
+    assert cn["status_label"] != "近期在推进"
+    assert cn["activity_label"] == "12 天前更新"
+
+    # 3) Buyna 只有 project_digests / project_repos 的今天回写时间 -> 不冒充「今天更新」
+    bn = by_name["Buyna"]
+    assert bn["updated_at"] is None
+    assert bn["activity_label"] == "暂无近期记录"
+
+    # 4) 音栖通过 T3 手动会话反推自动浮现，带真实 7 日脉搏与工坊进行中展示
+    yq = by_name["音栖"]
+    assert yq["t3_active_count"] == 1
+    assert yq["t3_sessions_7d"] == 1
+    assert yq["series"][-1] == 1
+    assert "工坊" in yq["status_label"] and "进行中" in yq["status_label"]

@@ -1,60 +1,53 @@
 // 箱庭新空间 · 快捷键设置（space-shortcuts.js，2026-11-14）
-// 设计说明：「想要有一个快捷键的设置功能」。
+// 设计约定：「想要有一个快捷键的设置功能」。
 // 默认跟顶栏数字键 / ⌘K / / 一致；改动能落本地，顶栏角标与按键行为一起变。
 
 import { el, toast } from '../lib.js';
+import { isImeEvent, isTypingTarget } from './space-back.js';
+import { POSTURES, postureNavIndex } from './space-postures.js';
+import { isShortcutSfxEnabled, setShortcutSfxEnabled } from './space-sfx.js';
 
 const STORAGE_KEY = 'hk.space.shortcuts.v1';
+
+// 工坊内的输入框和浮层保留原生快捷键，跨页组合键交给外壳。
+export function bridgeWorkshopShortcut(e, doc) {
+  if (isImeEvent(e)) return false;
+  if (['chat', 'settings', 'cellar', 'fullscreen', 'appearance']
+      .some(k => eventMatchesChord(e, getBinding('global.' + k)))) return true;
+  if (isTypingTarget(e.target) || isTypingTarget(doc?.activeElement)) return false;
+  if (doc?.querySelector?.(
+    '[data-slot="dialog-popup"], [data-slot="menu-popup"], [data-slot="popover-popup"], dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [data-radix-popper-content-wrapper]',
+  )) return false;
+  return e.key === 'ArrowLeft' || e.key === 'ArrowRight'
+    || e.key === 'ArrowUp' || e.key === 'ArrowDown'
+    || eventMatchesChord(e, getBinding('global.launchpad')) || eventMatchesChord(e, getBinding('global.back'))
+    || POSTURES.some(([id]) => { const chord = postureChord(id); return chord && eventMatchesChord(e, chord); });
+}
 
 /** @typedef {{ id: string, group: string, label: string, hint?: string, defaultChord: string, fixed?: boolean }} ShortcutDef */
 
 /** @type {ShortcutDef[]} */
 export const SHORTCUT_DEFS = [
   { id: 'global.chat', group: '全局', label: '打开对话', hint: '叫出 / 收起对话栏', defaultChord: 'mod+k' },
-  { id: 'global.launchpad', group: '全局', label: '启动台', hint: '顶栏之外的页都收在这里；打字就是找', defaultChord: '0' },
-  // `/` 在听歌/看图页是页内搜；底册总入口用 ⌘/（点右上角放大镜也是底册）。以前只有一个绑定，听歌页按 / 永远进不了底册。
-  { id: 'global.search', group: '全局', label: '本页搜索', hint: '听歌搜歌、看图搜图、放映厅搜片；其它页面和右上「搜索」相同', defaultChord: '/' },
-  { id: 'global.cellar', group: '全局', label: '搜索', hint: '任何页面都能搜聊过的事、日程、日记、决定、信和账（和右上角「搜索」是同一个）', defaultChord: 'mod+/' },
-  // 2026-11-14 需求说明：「我希望esc键可以退出到上一层」「全局都想要有」。
+  { id: 'global.settings', group: '全局', label: '打开设置', hint: '随时打开箱庭设置（macOS 通用 ⌘,）', defaultChord: 'mod+,' },
+  { id: 'global.launchpad', group: '全局', label: '启动台', hint: '打开其它页面；打字就是找', defaultChord: '0' },
+  // `/` 呼出本页搜索或底册；底册总入口用 ⌘/（点右上角放大镜也是底册）。
+  { id: 'global.search', group: '全局', label: '本页搜索', hint: '呼出搜索（和右上「搜索」相同）', defaultChord: '/' },
+  { id: 'global.cellar', group: '全局', label: '搜索', hint: '任何页面都能搜聊过的事、日程、日记、决定和账（和右上角「搜索」是同一个）', defaultChord: 'mod+/' },
+  // 2026-11-14 需求：「我希望esc键可以退出到上一层」「全局都想要有」。
   // 默认 Esc。已打开的层先收，没有了再回到进来之前的那一页。
   // 改键时 Esc 仍是取消捕获（chordFromEvent 返回 null），要改回 Esc 点这一行的「默认」。
   { id: 'global.back', group: '全局', label: '回到上一层', hint: '先关掉打开的这一层，再回到进来之前的那一页', defaultChord: 'Escape' },
-  { id: 'global.review_quick', group: '全局', label: '速开复盘', hint: '随时切到复盘页（5）；看图页里 R 留给相关图', defaultChord: 'r' },
-  // 2026-11-16 需求说明：「做一个全屏模式吧 最好顶上的刘海栏都能利用上」。默认 ⌘⇧F / Ctrl+Shift+F；浏览器自己的 F11 另算。
+  { id: 'global.review_quick', group: '全局', label: '速开复盘', hint: '随时切到复盘页', defaultChord: 'r' },
+  // 2026-11-16 需求：「做一个全屏模式吧 最好顶上的刘海栏都能利用上」。默认 ⌘⇧F / Ctrl+Shift+F；浏览器自己的 F11 另算。
   { id: 'global.fullscreen', group: '全局', label: '全屏', hint: '进出全屏；壁纸铺进顶部刘海，控件避开安全区', defaultChord: 'mod+shift+f' },
+  { id: 'global.appearance', group: '全局', label: '切换浅色 / 画境', hint: '在现代浅色与画境深色之间切换；设置里可开跟随系统', defaultChord: '' },
 
-  { id: 'posture.desk', group: '顶栏姿态', label: '台面', defaultChord: '1' },
-  { id: 'posture.music', group: '顶栏姿态', label: '听歌', defaultChord: '2' },
-  { id: 'posture.talk', group: '顶栏姿态', label: '对话', defaultChord: '3' },
-  { id: 'posture.economy', group: '顶栏姿态', label: '经济', defaultChord: '4' },
-  { id: 'posture.mercari', group: '顶栏姿态', label: '经济 · 煤炉（旧）', defaultChord: '', hidden: true },
-  { id: 'posture.ledger', group: '顶栏姿态', label: '经济 · 个人（旧）', defaultChord: '', hidden: true },
-  { id: 'posture.review', group: '顶栏姿态', label: '复盘', hint: '一日总览、身心节律与录音复盘', defaultChord: '5' },
-  { id: 'posture.projects', group: '顶栏姿态', label: '项目', defaultChord: '6' },
-  { id: 'posture.fleet', group: '顶栏姿态', label: '机器', defaultChord: '7' },
-  { id: 'posture.sanctuary', group: '顶栏姿态', label: '自留地', defaultChord: '8' },
-  { id: 'posture.calendar', group: '顶栏姿态', label: '日历', defaultChord: '9' },
-  { id: 'posture.mail', group: '顶栏姿态', label: '邮箱', hint: '默认未绑；可自行指定', defaultChord: '' },
-  { id: 'posture.gallery', group: '顶栏姿态', label: '看图', hint: '默认未绑；可自行指定', defaultChord: '' },
-  { id: 'posture.atelier', group: '顶栏姿态', label: '画桌', hint: '默认未绑；可自行指定', defaultChord: '' },
-  { id: 'posture.cinema', group: '顶栏姿态', label: '放映厅', hint: '默认未绑；可自行指定', defaultChord: '' },
-  { id: 'posture.growth', group: '顶栏姿态', label: '成长', hint: '默认未绑；可自行指定', defaultChord: '' },
-
-  { id: 'music.play', group: '听歌页', label: '播放 / 暂停', defaultChord: ' ' },
-  { id: 'music.seek_back', group: '听歌页', label: '退 5 秒', defaultChord: 'ArrowLeft' },
-  { id: 'music.seek_fwd', group: '听歌页', label: '进 5 秒', defaultChord: 'ArrowRight' },
-  { id: 'music.lyrics', group: '听歌页', label: '歌词', defaultChord: 'l' },
-  { id: 'music.queue', group: '听歌页', label: '接下来', defaultChord: 'q' },
-
-  // 看图页键位照  / ：设置里可查看；fixed 不参与改绑与冲突检测（与听歌空格等同键位但场景不同）
-  { id: 'gallery.preview', group: '看图页', label: '预览大图', hint: '按住像 Mac 预览；点按打开，再按或 Esc 回网格', defaultChord: ' ', fixed: true },
-  { id: 'gallery.move', group: '看图页', label: '移动选框 / 翻图', hint: '网格移选框；大图左右翻', defaultChord: 'ArrowLeft', fixed: true },
-  { id: 'gallery.related', group: '看图页', label: '相关图', hint: '大图里按 R；看图页时不触发「速开复盘」', defaultChord: 'r', fixed: true },
-  { id: 'gallery.fav', group: '看图页', label: '收藏', defaultChord: 'f', fixed: true },
-  { id: 'gallery.download', group: '看图页', label: '下载', defaultChord: 'd', fixed: true },
+  ...POSTURES.map(([id, label, , , , parent]) => {
+    const index = postureNavIndex(id);
+    return { id: `posture.${id}`, group: '页面', label, defaultChord: !parent && index < 9 ? String(index + 1) : '' };
+  }),
 ];
-
-const DEFAULT_MAP = Object.fromEntries(SHORTCUT_DEFS.map((d) => [d.id, d.defaultChord]));
 
 function isMacLike() {
   try {
@@ -69,6 +62,8 @@ function isMacLike() {
 export function formatChord(chord) {
   if (chord == null || chord === '') return '未设置';
   if (chord === ' ') return '空格';
+  if (chord === 'Backspace') return '⌫';
+  if (chord === 'Delete') return '⌦';
   if (chord === 'ArrowLeft') return '←';
   if (chord === 'ArrowRight') return '→';
   if (chord === 'ArrowUp') return '↑';
@@ -140,17 +135,18 @@ function writeStored(map) {
   window.dispatchEvent(new CustomEvent('hk-shortcuts-change'));
 }
 
-/** 当前生效绑定（缺省用默认） */
+// 方案 A 可能把一个数字分给新页面。已存的改绑优先，原来的设置键名和值继续有效。
+function resolveBindings(stored) {
+  const custom = new Map(SHORTCUT_DEFS.filter((def) => !def.fixed && typeof stored[def.id] === 'string')
+    .map((def) => [def.id, stored[def.id]]));
+  const taken = new Set(custom.values());
+  return Object.fromEntries(SHORTCUT_DEFS.map(({ id, fixed, defaultChord }) => [
+    id, custom.get(id) ?? (!fixed && taken.has(defaultChord) ? '' : defaultChord),
+  ]));
+}
+
 export function getBindings() {
-  const stored = readStored();
-  const out = { ...DEFAULT_MAP };
-  for (const def of SHORTCUT_DEFS) {
-    if (Object.prototype.hasOwnProperty.call(stored, def.id)) {
-      const v = stored[def.id];
-      out[def.id] = typeof v === 'string' ? v : def.defaultChord;
-    }
-  }
-  return out;
+  return resolveBindings(readStored());
 }
 
 export function getBinding(id) {
@@ -176,13 +172,12 @@ export function setBinding(id, chord) {
   if (!def) return { ok: false, error: '没有这项快捷键' };
   if (def.fixed) return { ok: false, error: '这项是页内固定键，不能改' };
   const next = { ...readStored() };
-  if (chord === def.defaultChord) delete next[id];
-  else next[id] = chord;
-  const trial = { ...DEFAULT_MAP, ...next };
   if (chord) {
-    const clash = findConflict(chord, id, trial);
+    const clash = findConflict(chord, id, resolveBindings(next));
     if (clash) return { ok: false, error: `已占用：${clash.label}`, conflict: clash };
   }
+  if (chord === def.defaultChord) delete next[id];
+  else next[id] = chord;
   writeStored(next);
   return { ok: true };
 }
@@ -195,7 +190,7 @@ export function resetBindings() {
 export function isModified(id) {
   const def = SHORTCUT_DEFS.find((d) => d.id === id);
   if (!def) return false;
-  return getBinding(id) !== def.defaultChord;
+  return typeof readStored()[id] === 'string';
 }
 
 /**
@@ -299,7 +294,8 @@ export function renderShortcutsPanel(opts = {}) {
               'aria-label': `恢复「${def.label}」默认快捷键`,
               onclick: () => {
                 stopCapture();
-                setBinding(def.id, def.defaultChord);
+                const result = setBinding(def.id, def.defaultChord);
+                if (!result.ok) { toast(result.error, 'error'); return; }
                 opts.onChange?.();
                 paint();
               },
@@ -329,9 +325,30 @@ export function renderShortcutsPanel(opts = {}) {
         })),
     ));
 
+    const sfxOn = isShortcutSfxEnabled();
+    const sfxSection = el('section', { class: 'sp-hk-sec' },
+      el('h3', { class: 'sp-hk-sec-title' }, '音效'),
+      el('div', { class: 'sp-hk-rows' },
+        el('div', { class: 'sp-hk-row' },
+          el('div', { class: 'sp-hk-copy' },
+            el('span', { class: 'sp-hk-label' }, '快捷键音效'),
+            el('span', { class: 'sp-hk-hint' }, '温润圆木；听歌时自动轻一档')),
+          el('div', { class: 'sp-hk-acts' },
+            el('button', {
+              type: 'button',
+              class: `sp-hk-chord${sfxOn ? '' : ' is-empty'}`,
+              'aria-pressed': String(sfxOn),
+              'aria-label': `切换快捷键音效，当前${sfxOn ? '已开启' : '已关闭'}`,
+              onclick: () => {
+                setShortcutSfxEnabled(!sfxOn);
+                paint();
+              },
+            }, sfxOn ? '已开启' : '已关闭')))));
+
     root.replaceChildren(
       el('p', { class: 'sp-hk-lead' },
         '点右侧键位按新键即可修改，Esc 取消；仅保存在当前浏览器。'),
+      sfxSection,
       ...sections,
       el('div', { class: 'sp-hk-foot' },
         el('button', {

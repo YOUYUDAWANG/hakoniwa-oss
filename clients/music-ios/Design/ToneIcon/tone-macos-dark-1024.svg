@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    
+    <linearGradient id="mac_dark_bg" x1="0.08" y1="0.02" x2="0.92" y2="0.98">
+      <stop offset="0%" stop-color="#1E1C1A"/><stop offset="55%" stop-color="#131210"/><stop offset="100%" stop-color="#0B0A09"/>
+    </linearGradient>
+
+    <radialGradient id="mac_dark_ambient" cx="0.33" cy="0.67" r="0.60">
+      <stop offset="0%" stop-color="#EB883E" stop-opacity="0.22"/>
+      <stop offset="60%" stop-color="#D96E32" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#D96E32" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="mac_dark_amber" cx="0.32" cy="0.24" r="0.78" fx="0.28" fy="0.20">
+      <stop offset="0%" stop-color="#FDE3A7"/><stop offset="28%" stop-color="#F6B562"/><stop offset="68%" stop-color="#E67E37"/><stop offset="100%" stop-color="#C4502B"/>
+    </radialGradient>
+
+    <linearGradient id="mac_dark_disc" x1="0.12" y1="0.06" x2="0.88" y2="0.94">
+      <stop offset="0%" stop-color="#FFFDFB" stop-opacity="0.95"/><stop offset="52%" stop-color="#F2EFEA" stop-opacity="0.78"/><stop offset="100%" stop-color="#DFDAD2" stop-opacity="0.56"/>
+    </linearGradient>
+
+    <linearGradient id="mac_dark_diagSheen" x1="0.15" y1="0.05" x2="0.68" y2="0.62">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.38"/>
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="mac_dark_edgeLight" x1="0.15" y1="0.05" x2="0.85" y2="0.95">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.32"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.10"/>
+    </linearGradient>
+
+    <filter id="mac_dark_halo" x="-35%" y="-35%" width="170%" height="170%">
+      <feGaussianBlur stdDeviation="50"/>
+    </filter>
+
+    <filter id="mac_dark_refractBlur" x="-35%" y="-35%" width="170%" height="170%">
+      <feGaussianBlur stdDeviation="34"/>
+    </filter>
+
+    <filter id="mac_dark_discShadow" x="-22%" y="-22%" width="150%" height="150%">
+      <feDropShadow dx="-6" dy="18" stdDeviation="22" flood-color="#0A0705" flood-opacity="0.36"/>
+    </filter>
+
+    <clipPath id="mac_dark_discClip">
+      <path fill-rule="evenodd" d="M 566 162 A 296 296 0 1 0 566 754 A 296 296 0 1 0 566 162 Z M 566 366 A 92 92 0 1 1 566 550 A 92 92 0 1 1 566 366 Z"/>
+    </clipPath>
+    
+    <clipPath id="mac_dark_sq">
+      <path d="M 310 0 L 714 0 C 824 0 879 0 929 21 C 969 38 986 55 1003 95 C 1024 145 1024 200 1024 310 L 1024 714 C 1024 824 1024 879 1003 929 C 986 969 969 986 929 1003 C 879 1024 824 1024 714 1024 L 310 1024 C 200 1024 145 1024 95 1003 C 55 986 38 969 21 929 C 0 879 0 824 0 714 L 0 310 C 0 200 0 145 21 95 C 38 55 55 38 95 21 C 145 0 200 0 310 0 Z"/>
+    </clipPath>
+    <linearGradient id="mac_dark_rimGrad" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.26"/>
+      <stop offset="35%" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+    </linearGradient>
+    <filter id="mac_dark_dockShadow" x="-15%" y="-12%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#0B0907" flood-opacity="0.26"/>
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0B0907" flood-opacity="0.14"/>
+    </filter>
+  </defs>
+  <g filter="url(#mac_dark_dockShadow)">
+    <g transform="translate(100 100) scale(0.8046875)">
+      <g clip-path="url(#mac_dark_sq)">
+        
+    <!-- Base Optical Surface -->
+    <rect width="1024" height="1024" fill="url(#mac_dark_bg)"/>
+    <rect width="1024" height="1024" fill="url(#mac_dark_ambient)"/>
+
+    <!-- Warm Diffused Halo Behind Amber Disc -->
+    <circle cx="372" cy="652" r="204" fill="#EB873D" opacity="0.32" filter="url(#mac_dark_halo)"/>
+
+    <!-- Lower-Left Tone Color Disc (r=208, ratio 1 : 1.423 against glass disc) -->
+    <circle cx="372" cy="652" r="208" fill="url(#mac_dark_amber)"/>
+
+    <!-- Upper-Right Pure Optical Glass Vinyl Disc (R=296, inner hole r=92) -->
+    <g filter="url(#mac_dark_discShadow)">
+      <path fill-rule="evenodd" d="M 566 162 A 296 296 0 1 0 566 754 A 296 296 0 1 0 566 162 Z M 566 366 A 92 92 0 1 1 566 550 A 92 92 0 1 1 566 366 Z" fill="url(#mac_dark_disc)"/>
+    </g>
+
+    <!-- Optical Refraction & Clean Diagonal Glass Sheen Clipped Inside Disc -->
+    <g clip-path="url(#mac_dark_discClip)">
+      <!-- Pure refracted amber glow through overlapping glass -->
+      <circle cx="372" cy="652" r="214" fill="#FFC980" opacity="0.56" filter="url(#mac_dark_refractBlur)"/>
+      <!-- Crisp diagonal surface light (no concentric banding) -->
+      <circle cx="566" cy="458" r="296" fill="url(#mac_dark_diagSheen)"/>
+      <!-- Subtle specular glass bevel at outer & inner cut edge -->
+      <path fill-rule="evenodd" d="M 566 162 A 296 296 0 1 0 566 754 A 296 296 0 1 0 566 162 Z M 566 366 A 92 92 0 1 1 566 550 A 92 92 0 1 1 566 366 Z" fill="none" stroke="url(#mac_dark_edgeLight)" stroke-width="4"/>
+    </g>
+    
+        <path d="M 310 0 L 714 0 C 824 0 879 0 929 21 C 969 38 986 55 1003 95 C 1024 145 1024 200 1024 310 L 1024 714 C 1024 824 1024 879 1003 929 C 986 969 969 986 929 1003 C 879 1024 824 1024 714 1024 L 310 1024 C 200 1024 145 1024 95 1003 C 55 986 38 969 21 929 C 0 879 0 824 0 714 L 0 310 C 0 200 0 145 21 95 C 38 55 55 38 95 21 C 145 0 200 0 310 0 Z" fill="none" stroke="url(#mac_dark_rimGrad)" stroke-width="5"/>
+      </g>
+    </g>
+  </g>
+</svg>

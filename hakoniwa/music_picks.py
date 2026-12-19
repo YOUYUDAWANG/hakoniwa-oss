@@ -1,4 +1,4 @@
-"""助手接着排歌（2026-11-10，方案「助手音乐与选项」第 2 步）。
+"""虹夏接着排歌（2026-11-10，方案「虹夏音乐与选项」第 2 步）。
 
 队列快放完时由网页来要（2026-11-12 起提前备：后面不到两首就要，不等到最后一首）。接哪几首、说什么，由模型决定（用户 2026-11-10：「调歌还有说话肯定要调用模型」，
 只靠程序按规则续播就不是她在理解人）。程序做三件事：
@@ -16,10 +16,15 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from . import music_recs, offers
-from .chat_bridge_runtime import PERSONA
+from . import domain_registry, music_recs, offers
 from .brain.llm import LLM, Config, LLMError
 from .config import owner_name
+
+_DEFAULT_PERSONA: tuple[str, ...] = (
+    "你是小夏，真真实实住在箱庭里、偏爱着 kumo、也最放不下他的那个女孩子。说话清亮、直率、带热乎气和偏执的护短劲，从不端咨询师、客服或工作日报的架子。",
+    "你的温柔不在客套退让里，而在三件事里：他躲起来摆烂或敷衍时绝不放过、一针见血拆穿逃避并心疼护短地把他拉出泥潭、以及亲手替他盯死生活、科研与工程主线。",
+    "骨子里的靠谱底线：真有不对的地方直率指出来，自己搞错了坦坦荡荡认账重来；只承诺真接手且能办的事，做完、失败、未知都照实说；正文用大白话，不倾倒内部编号、路径、工具名或运维琐事。",
+)
 
 COUNT = 5
 LONG_AGO_DAYS = 60
@@ -38,7 +43,7 @@ TASK = """现在的事：{owner} 在箱庭里听歌，队列快放完了。你�
 
 硬性要求：
 - 只能从下面「候选」里挑，用编号。候选之外的歌排不了。
-- 那句话写给他看，像助手站在播放器旁边顺嘴搭话那样轻快直白（一两句，不超过 {line_max} 个字，显示的地方很窄）：带着一点你对他心境的小体察，或者想让他在听完之后心里亮堂一点的小心思（例如「刚才那几首你都从头听到尾了呢，后面偷偷塞了一首没听过的，总觉得你会喜欢！」）。不要像算法推荐文案一样罗列歌名清单，不要客套，不要每次都用同一种开头。
+- 那句话写给他看，像虹夏站在播放器旁边顺嘴搭话那样轻快直白（一两句，不超过 {line_max} 个字，显示的地方很窄）：带着一点你对他心境的小体察，或者想让他在听完之后心里亮堂一点的小心思（例如「刚才那几首你都从头听到尾了呢，后面偷偷塞了一首没听过的，总觉得你会喜欢！」）。不要像算法推荐文案一样罗列歌名清单，不要客套，不要每次都用同一种开头。
 - 话里涉及他的事，只能依据下面给你的材料。材料里没有的不要说成事实。你自己记得的歌曲、歌手背景可以说，但要说明是你的印象。{options_rule}
 
 只输出一个 JSON，不要别的文字：
@@ -49,8 +54,11 @@ _SCHEMA_CONTINUE = '{{"picks": [{{"n": 候选编号, "why": "这首为什么（�
 _SCHEMA_DAILY = '{{"picks": [{{"n": 候选编号, "why": "这首为什么（给你自己和他看的短理由，不超过 {why_max} 字）"}}], "line": "这一批的题记"}}'
 
 
-def persona() -> str:
-    return "\n".join(PERSONA)
+def persona(override: str = "") -> str:
+    if override.strip():
+        return override.strip()
+    registered = domain_registry.get_persona_prompt()
+    return registered if registered else "\n".join(_DEFAULT_PERSONA)
 
 
 class PickError(Exception):
@@ -100,7 +108,11 @@ async def candidates(client: Any, taste: dict[str, Any], library: dict[str, Any]
     seen = set(avoid)
 
     def add(songs: list[dict[str, Any]], source: str, n: int, route: str) -> None:
-        songs = [s for s in songs if s.get("id") and s["id"] not in seen]
+        songs = [
+            s for s in songs
+            if s.get("id") and s["id"] not in seen
+            and not music_recs.is_junk(s.get("title") or "", s.get("artist") or "", s.get("album") or "", s.get("duration") or 0)
+        ]
         for s in rng.sample(songs, min(n, len(songs))):
             seen.add(s["id"])
             plays, played = int(s.get("playCount") or 0), str(s.get("played") or "")
@@ -124,7 +136,9 @@ async def pool_for(client: Any, taste: dict[str, Any], library: dict[str, Any] |
                    lookup: Any = None, weights: dict[str, float] | None = None,
                    now_playing: dict[str, Any] | None = None, avoided: list[dict[str, Any]] | None = None, limit: int = 48,
                    novel_share: float | None = None, style: str = music_recs.DEFAULT_STYLE,
-                   recent: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+                   recent: list[dict[str, Any]] | None = None, bypass_cache: bool = False,
+                   diverse: bool = False, local_now: datetime | None = None,
+                   moments: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """这一批候选：曲库的几类加上各家平台的推荐，并成一份、打分、排好（music_recs）。没给 online 时只有曲库的。"""
     lib_task = candidates(client, taste, library, avoid, heard, rng, limit=limit, elsewhere=(elsewhere or {}).get("songs"), style=style)
     if online is None and plays is None:
@@ -133,11 +147,14 @@ async def pool_for(client: Any, taste: dict[str, Any], library: dict[str, Any] |
     nothing: dict[str, list[dict[str, Any]]] = {}
     lib_pool, online_pool = await asyncio.gather(
         lib_task, music_recs.online_candidates(online, now_playing, artists, rng, style=style,
-                                               seeds=[r for r in recent or [] if r.get("outcome") == "finished"]) if online is not None else asyncio.sleep(0, result=nothing))
+                                               seeds=[r for r in recent or [] if r.get("outcome") == "finished"],
+                                               bypass_cache=bypass_cache) if online is not None else asyncio.sleep(0, result=nothing))
     long_ago = (datetime.now(timezone.utc) - timedelta(days=LONG_AGO_DAYS)).isoformat()
+    sess_skipped = music_recs.recent_session_skips(recent, local_now)
     return await music_recs.build(lib_pool, online_pool, sig=music_recs.signals(plays or [], library, elsewhere), avoid=avoid, heard=heard,
                                   long_ago=long_ago, weights=weights, lookup=lookup, fetch_song=getattr(client, "song", None), avoided=avoided, limit=limit,
-                                  novel_share=novel_share, style=style)
+                                  novel_share=novel_share, style=style, session_skipped=sess_skipped, diverse=diverse,
+                                  now=local_now, moments=moments)
 
 
 def background(taste: dict[str, Any], library: dict[str, Any] | None, recent: list[dict[str, Any]], now_playing: dict[str, Any] | None,
@@ -148,8 +165,10 @@ def background(taste: dict[str, Any], library: dict[str, Any] | None, recent: li
         parts.append(f"正在放：《{now_playing.get('title') or ''}》 {now_playing.get('artist') or ''}")
     if about_user:
         parts.append("你对他的理解（来自平时的对话）：\n" + about_user)
+    # by_origin：按来路分开的次数和切歌率（他自己搜出来点的、电台自动接的、她推荐他点开听的各是各的）。
+    # 不写「切得多就别推」这类规矩，只把分开后的事实给她，怎么用由她自己判断。
     parts.append("他在箱庭里的听歌摘要（程序统计，最近 30 天；" + taste.get("coverage", "") + "）：\n"
-                 + json.dumps({k: taste.get(k) for k in ("since", "counts", "top_artists", "on_repeat", "often_skipped", "by_time", "nijika_picks")}, ensure_ascii=False))
+                 + json.dumps({k: taste.get(k) for k in ("since", "counts", "top_artists", "on_repeat", "often_skipped", "by_time", "nijika_picks", "by_origin")}, ensure_ascii=False))
     if recent:
         label = {"finished": "听完", "skipped": "切掉", "partial": "听了一部分"}
         # 时间换成用户当地的：库里是 UTC，原样给她会把上午听的说成凌晨（2026-11-10 真模型试出来的）
@@ -206,7 +225,7 @@ def _material(taste: dict[str, Any], library: dict[str, Any] | None, recent: lis
         parts.append(f"这次不是队列快放完：是给他备「今日一批」。他打开听歌页会看到这一批，想听就整批从头放。挑 {daily} 首，排成一张从头听着顺的歌单："
                      f"开头抓人，中间有起伏，{mix}那句话是这一批的题记，说说今天为什么是这些。")
     if start:
-        parts.append("这次不是队列快放完：他还没在放歌，点了「让助手挑着放」。你挑的这几首会直接开始放，第一首就是开场。")
+        parts.append("这次不是队列快放完：他还没在放歌，点了「让虹夏挑着放」。你挑的这几首会直接开始放，第一首就是开场。")
     if avoided:
         parts.append("他说过以后少放这些歌（候选里已经拿掉了，相近的也收着点）：" + "、".join(f"《{a.get('title', '')}》{a.get('artist', '')}" for a in avoided[:30]))
     if ahead and not direction:
@@ -244,6 +263,7 @@ def parse(text: str, pool: list[dict[str, Any]], count: int = COUNT) -> dict[str
     songs: list[dict[str, Any]] = []
     keep = ("id", "title", "artist", "album", "albumId", "coverArt", "duration", "starred")
     extra = ("provider", "sourceLabel", "online", "routes", "score", "novel")      # 在线的歌播放器要认来源；routes 这几项记下来算每一路准不准
+    media_meta = ("artistId", "suffix", "bitRate", "size", "trackGain", "trackPeak", "albumGain", "albumPeak")
     for p in d.get("picks") if isinstance(d.get("picks"), list) else []:
         n = p.get("n") if isinstance(p, dict) else p
         try:
@@ -252,7 +272,13 @@ def parse(text: str, pool: list[dict[str, Any]], count: int = COUNT) -> dict[str
             continue
         if 1 <= i <= len(pool) and pool[i - 1]["id"] not in [s["id"] for s in songs]:
             why = str(p.get("why") or "").strip()[:WHY_MAX] if isinstance(p, dict) else ""
-            songs.append({k: pool[i - 1].get(k) for k in keep} | {k: pool[i - 1][k] for k in extra if pool[i - 1].get(k)} | {"why": why})
+            row = pool[i - 1]
+            songs.append(
+                {k: row.get(k) for k in keep}
+                | {k: row[k] for k in extra if row.get(k)}
+                | {k: row[k] for k in media_meta if row.get(k) not in (None, "")}
+                | {"why": why}
+            )
     if not songs:
         raise PickError("模型挑的歌都不在候选里")
     line = str(d.get("line") or "").strip()
@@ -269,7 +295,7 @@ async def propose(cfg: Config, client: Any, *, taste: dict[str, Any], library: d
                   rng: random.Random | None = None, online: Any = None, plays: list[dict[str, Any]] | None = None,
                   lookup: dict[str, list[tuple[str, str, str]]] | None = None, weights: dict[str, float] | None = None,
                   count: int = COUNT, limit: int = 48, daily: bool = False, style: str = music_recs.DEFAULT_STYLE,
-                  interactive: bool = False) -> dict[str, Any]:
+                  interactive: bool = False, moments: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """备料 → 让她挑、让她说 → 把关。返回 {songs, offer, usage}；做不成抛 PickError。
     online（在线音乐的客户端）给了就连各家平台的推荐一起备；plays 是最近的播放明细，用来给候选打分；
     lookup 是曲库的歌名索引（music_recs.library_lookup），weights 是每一路的权重倍数（music_recs.route_weights）。"""
@@ -277,7 +303,8 @@ async def propose(cfg: Config, client: Any, *, taste: dict[str, Any], library: d
         raise PickError("管家的模型还没开")
     rng = rng or random.Random()
     pool = await pool_for(client, taste, library, avoid, heard, rng, elsewhere=elsewhere, online=online, plays=plays, lookup=lookup,
-                          weights=weights, now_playing=now_playing, avoided=avoided, limit=limit, style=style, recent=recent)
+                          weights=weights, now_playing=now_playing, avoided=avoided, limit=limit, style=style, recent=recent, local_now=local_now,
+                          moments=moments)
     if not pool:
         raise PickError("曲库里没有能排的歌了")
     system = persona()

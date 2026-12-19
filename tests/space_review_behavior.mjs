@@ -55,7 +55,7 @@ const TYPES = {
 };
 
 const mockBindCalls = [];
-const mockPeople = [{ id: 11, name: '导师', relation: '示例大学指导教授' }];
+const mockPeople = [{ id: 11, name: '及川先生', relation: '早稻田指导教授' }];
 const mockSession201 = {
   id: 201,
   session_key: '2026-11-14:rec-unbind-mock',
@@ -68,7 +68,7 @@ const mockSession201 = {
   session_kind: 'substantive',
   chunk_count: 1,
   char_count: 240,
-  place: '示例校区 A 号楼',
+  place: '西早稻田 63 号馆',
   title: '声纹候选与本人推断解绑验证场次',
   review_state: 'ready',
   analysis_source: 'llm_verified',
@@ -77,7 +77,7 @@ const mockSession201 = {
   applied_items: {},
   speakers: [
     { raw_speaker: '说话人1', speaker_label: '说话人1', person_id: null, is_self: false },
-    { raw_speaker: '说话人2', speaker_label: '说话人2', person_id: null, is_self: false, hint_person_id: 11, hint_name: '导师' },
+    { raw_speaker: '说话人2', speaker_label: '说话人2', person_id: null, is_self: false, hint_person_id: 11, hint_name: '及川先生' },
   ],
   speaker_stats: [
     { raw_speaker: '说话人1', speaker_label: '说话人1', person_id: null, is_self: false, turn_count: 1, char_count: 42, share_pct: 50 },
@@ -176,8 +176,8 @@ try {
   const bootErr = await page.evaluate(() => document.documentElement.dataset.spaceError || '');
   assert.equal(bootErr, '', bootErr);
 
-  // 1. 按数字键 5 进入复盘页；Esc 退回台面后按 R 键也能直达复盘页
-  await page.keyboard.press('5');
+  // 1. 按数字键 7 进入复盘页；Esc 退回台面后按 R 键也能直达复盘页
+  await page.keyboard.press('7');
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'review');
   await page.waitForSelector('.sp-rev-kpi-strip');
   await page.keyboard.press('Escape');
@@ -217,6 +217,24 @@ try {
   assert.ok(tabState.timelineCount >= 4, '一日总览应渲染全天实况时间线');
   assert.equal(tabState.hasMiniMapExpand, true, '一日总览在有 GPS 轨迹时应内嵌紧凑轨迹地图预览');
 
+  // 1b. 验证「那一天手账」：分时段还原 + 时段物证胶囊 + 校准清单 + 30天规律 + 就地纠偏闭环 + 零碎原话默认收起
+  assert.ok(await page.locator('[data-day-page="techo"] .sp-rev-techo-row').count() >= 2, '那一天手账应展示分时段轨迹还原与猜测章节');
+  assert.ok(await page.locator('[data-techo-artifacts="1"] .sp-rev-techo-song-chip').count() >= 1, '时段内应展示现场歌曲播放胶囊');
+  await page.waitForSelector('.sp-rev-techo-cal-btn');
+  await page.locator('.sp-rev-techo-cal-btn').click();
+  await page.waitForFunction(() => document.querySelector('[data-techo-calibration="1"]')?.hidden === false);
+  assert.ok(await page.locator('[data-techo-calibration="1"] .sp-rev-techo-cal-item').count() >= 1, '展开校准面板应列出已有误判校准备忘');
+  await page.locator('.sp-rev-techo-cal-btn').click();
+  assert.ok(await page.locator('[data-techo-patterns="1"] .sp-rev-techo-pattern-item').count() >= 1, '有统计样本时应展示近 30 天跨天规律');
+  assert.equal(await page.evaluate(() => Boolean(document.querySelector('[data-day-page="words"]')?.open)), false, '当日零碎原话应默认折叠收起，不刷屏');
+  await page.locator('[data-techo-target="ch-2"] .sp-rev-techo-fb-btn').first().click();
+  await page.waitForFunction(() => document.querySelector('[data-techo-target="ch-2"] .sp-rev-techo-fb-btn.is-spot-on')?.textContent?.includes('猜中了'));
+  await page.locator('[data-techo-target="ch-1"] .sp-rev-techo-fb-btn').nth(1).click();
+  await page.waitForFunction(() => document.querySelector('[data-techo-target="ch-1"] .sp-rev-techo-editor')?.hidden === false);
+  await page.locator('[data-techo-target="ch-1"] .sp-rev-techo-textarea').fill('其实早上只是顺手跑批处理，没有紧绷');
+  await page.locator('[data-techo-target="ch-1"] .sp-rev-techo-save-btn').click();
+  await page.waitForFunction(() => document.querySelector('[data-techo-truth="ch-1"]')?.textContent?.includes('其实早上只是顺手跑批处理'));
+
   // 桌面端「一日总览」首屏与账本下卷截图
   await page.waitForTimeout(220);
   await page.screenshot({ path: path.join(SHOTS, '01-daily-desktop-1440.png') });
@@ -231,25 +249,30 @@ try {
     if (scroller) scroller.scrollTop = 0;
   });
 
-  // 2. 验证一日总览 30 秒收口可撤销动作：点击入库 → 翻转「已入库 · 撤销」→ 点击撤销还原
-  const postponeBtn = page.locator('[data-rev-action="daily_postpone_promise:51:2026-11-15"]');
-  assert.equal(await postponeBtn.count(), 1);
-  assert.equal((await postponeBtn.textContent()).trim(), '记下');   // 11-15 起不写「核准入库」
-  await postponeBtn.click();
+  // 2. 验证一日总览 30 秒收口可撤销动作（已移除自动顺延挂账，验证录音约定批量记下与撤销）
+  assert.equal(await page.locator('.sp-rev-tag.is-danger').count(), 0, '一日总览不再显示自动顺延红签');
+  const batchBtn = page.locator('[data-rev-action="daily_batch_promises:2026-11-14"]');
+  assert.equal(await batchBtn.count(), 1);
+  assert.equal((await batchBtn.textContent()).trim(), '记下');   // 11-15 起不写「核准入库」
+  await batchBtn.click();
   await page.waitForFunction(() => {
-    const el = document.querySelector('[data-rev-action="daily_postpone_promise:51:2026-11-15"]');
+    const el = document.querySelector('[data-rev-action="daily_batch_promises:2026-11-14"]');
     return el && el.textContent.includes('已记下 · 撤销');
   });
-  await page.locator('[data-rev-action="daily_postpone_promise:51:2026-11-15"]').click();
+  await page.locator('[data-rev-action="daily_batch_promises:2026-11-14"]').click();
   await page.waitForFunction(() => {
-    const el = document.querySelector('[data-rev-action="daily_postpone_promise:51:2026-11-15"]');
+    const el = document.querySelector('[data-rev-action="daily_batch_promises:2026-11-14"]');
     return el && el.textContent.trim() === '记下';
   });
 
   // 2.5 点击一日总览内嵌紧凑轨迹地图上的「展开足迹地图 →」，直达「足迹轨迹」全画幅交互地图
   await page.locator('[data-fp-expand="1"]').click();
   await page.waitForFunction(() => document.getElementById('sp-rev-tab-map')?.getAttribute('aria-selected') === 'true');
-  await page.waitForSelector('.sp-rev-fp-grid .sp-fp-map-canvas');
+  // 布局完成后下一帧才设置画布像素尺寸，节点可见时仍可能是默认的 300×150。
+  await page.waitForFunction(() => {
+    const cv = document.querySelector('.sp-rev-fp-grid .sp-fp-map-canvas');
+    return cv?.width > 400 && cv.height > 300;
+  }, null, { timeout: 5000 });
   const mapCanvasCheck = await page.evaluate(() => {
     const cv = document.querySelector('.sp-rev-fp-grid .sp-fp-map-canvas');
     if (!cv) return { ok: false };
@@ -263,7 +286,7 @@ try {
   assert.equal(mapCanvasCheck.stopCount, 3, '右侧停留与移动明细应列出 3 个停留点');
   assert.equal(mapCanvasCheck.itineraryRole, 'list', 'Safari list-style:none 需显式带 role="list"');
 
-  // 点击停留点 #2（示例校区 A 号楼研究室）高亮并飞入聚焦
+  // 点击停留点 #2（西早稻田 63 号馆研究室）高亮并飞入聚焦
   await page.locator('[data-fp-stop="2"]').click();
   await page.waitForFunction(() => document.querySelector('[data-fp-stop="2"]')?.getAttribute('aria-current') === 'step');
 
@@ -322,6 +345,28 @@ try {
   await page.locator('[data-brief-kind="全部"]').click();
   await page.waitForFunction(() => document.querySelectorAll('.sp-rev-brief-item').length >= 2);
 
+  // 3c. 1024px 窄桌面展开/收起并排小夏：页签不与右上胶囊重叠，且指示下划线经 ResizeObserver 精确对齐末位页签
+  await page.setViewportSize({ width: 1024, height: 800 });
+  await page.locator('.sp-sidechat-pill').click();
+  await page.waitForFunction(() => document.querySelector('.hk-space-root')?.classList.contains('is-chat-summoned'));
+  await page.waitForTimeout(280);
+  const narrowDockCheck = await page.evaluate(() => {
+    const tab = document.getElementById('sp-rev-tab-briefs')?.getBoundingClientRect();
+    const glider = document.querySelector('.sp-rev-glider')?.getBoundingClientRect();
+    const pill = document.querySelector('.sp-sidechat-pill')?.getBoundingClientRect();
+    const list = document.querySelector('.sp-rev-tablist')?.getBoundingClientRect();
+    return { tab, glider, pill, list };
+  });
+  assert.ok(narrowDockCheck.list.top >= narrowDockCheck.pill.bottom - 1, `1024px 展开并排小夏后页签栏不得与右上胶囊重叠: ${JSON.stringify(narrowDockCheck)}`);
+  assert.ok(
+    Math.abs((narrowDockCheck.glider.left + narrowDockCheck.glider.width / 2) - (narrowDockCheck.tab.left + narrowDockCheck.tab.width / 2)) <= 3,
+    `1024px 展开并排小夏后复盘下划线应随容器宽度重新对齐激活页签: ${JSON.stringify(narrowDockCheck)}`,
+  );
+  await page.locator('.sp-sidechat-pill').click();
+  await page.waitForFunction(() => !document.querySelector('.hk-space-root')?.classList.contains('is-chat-summoned'));
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.waitForTimeout(120);
+
   // 验证旧链接 #/space?posture=rhythm 自动重定向进「复盘 · 身心节律」子页
   await page.goto(`http://127.0.0.1:${port}/hk-harness.html?fixture=1#/space?posture=rhythm`, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => (
@@ -349,12 +394,23 @@ try {
   const jaOpenAfter = await page.evaluate(() => document.querySelector('[data-ja-correction="ja_expr_0_8a91f2"]')?.open);
   assert.equal(jaOpenAfter, true);
 
+  await page.emulateMedia({reducedMotion: 'reduce'});
+  await page.evaluate(() => {
+    const original = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function (opts) {
+      if (this.matches('.sp-rev-turn')) window.transcriptScrollBehavior = opts?.behavior;
+      return original.call(this, opts);
+    };
+  });
   // 6. 点击左侧「跨期前后矛盾」，右侧剧本第 1 句聚焦高亮且标出原话锚点
   await page.locator('[data-cp-gap="cp_gap_0_7f40d1"]').click();
   await page.waitForFunction(() => {
     const row = document.querySelector('.sp-rev-transcript [data-turn-idx="1"]');
     return row && row.classList.contains('is-focused') && Boolean(row.querySelector('mark.sp-rev-quote-mark'));
   });
+
+  assert.equal(await page.evaluate(() => window.transcriptScrollBehavior), 'auto', '减少动态效果时原话锚点应直接定位');
+  await page.emulateMedia({reducedMotion: 'no-preference'});
 
   // 桌面端「录音复盘（已四维剖析）」截图
   await page.waitForTimeout(180);
@@ -386,11 +442,11 @@ try {
   await page.locator('.sp-rev-spk-popover [data-spk-action="unbind"]').click();
   await page.waitForFunction(() => [...document.querySelectorAll('.sp-rev-transcript [data-spk-btn="说话人A"]')].some((n) => n.textContent.trim() === '说话人A'));
   assert.equal(await page.locator('.sp-rev-spk-popover').count(), 0, '解除绑定后行内弹层应收起');
-  // 恢复绑定回导师，保持后续步骤一致
+  // 恢复绑定回及川先生，保持后续步骤一致
   await page.locator('.sp-rev-transcript [data-spk-btn="说话人A"]').first().click();
   await page.locator('.sp-rev-spk-popover .sp-rev-select').selectOption('11');
   await page.locator('.sp-rev-spk-popover [data-spk-action="save-bind"]').click();
-  await page.waitForFunction(() => [...document.querySelectorAll('.sp-rev-transcript [data-spk-btn="说话人A"]')].some((n) => n.textContent.trim() === '导师'));
+  await page.waitForFunction(() => [...document.querySelectorAll('.sp-rev-transcript [data-spk-btn="说话人A"]')].some((n) => n.textContent.trim() === '及川先生'));
 
   // 6b. 原话区默认是整理稿（加了标点、去了口头禅），整行应声的收起；带原话片段定位的那一行换回原话；「全部原话」切回机器听写的原样
   const turnText = (i) => page.evaluate((n) => document.querySelector(`.sp-rev-transcript [data-turn-idx="${n}"] .sp-rev-turn-text`)?.textContent ?? null, i);
@@ -446,7 +502,7 @@ try {
   assert.equal(await clip.getAttribute('aria-pressed'), 'true');
   await clip.click();
   assert.equal(await clip.getAttribute('aria-pressed'), 'false');
-  // 像认过的人：点「是导师」，这个声音收进「认过的」，入口上的数字跟着少一个
+  // 像认过的人：点「是及川先生」，这个声音收进「认过的」，入口上的数字跟着少一个
   await page.locator('.sp-rev-voice[data-voice-id="13"] .sp-rev-voice-pick.is-lead').click();
   await page.waitForFunction(() => document.querySelectorAll('.sp-rev-voice-list:not(.is-known) > .sp-rev-voice').length === 1);
   assert.equal((await page.locator('[data-voice-entry]').textContent()).trim(), '1 个声音等你认');
@@ -456,7 +512,7 @@ try {
   await page.waitForFunction(() => document.querySelector('.sp-rev-voices-head h3')?.textContent === '声音都认过了');
   assert.equal((await page.locator('[data-voice-entry]').textContent()).trim(), '认过的声音');
   const knownNames = await page.locator('.sp-rev-voice.is-known strong').allTextContents();
-  assert.ok(knownNames.includes('华总') && knownNames.includes('导师') && knownNames.includes('我'), `认过的名单不对：${knownNames.join('、')}`);
+  assert.ok(knownNames.includes('华总') && knownNames.includes('及川先生') && knownNames.includes('我'), `认过的名单不对：${knownNames.join('、')}`);
   // 认错了能改：点「改」重新给出选项
   await page.locator('.sp-rev-voice.is-known[data-voice-id="12"] .sp-rev-voices-back').click();
   await page.waitForSelector('.sp-rev-voice[data-voice-id="12"] .sp-rev-voice-ask');
@@ -482,7 +538,7 @@ try {
   await page.locator('[data-audio-trends-btn="1"]').click();
 
   // 7. 从日历页点击「随身录音归档 2 段」跳回复盘页
-  await page.keyboard.press('9');
+  await page.keyboard.press('4');
   await page.waitForFunction(() => document.querySelector('.hk-space-root')?.dataset.posture === 'calendar');
   await page.waitForSelector('[data-cal-review-audio="2026-11-14"]');
   await page.locator('[data-cal-review-audio="2026-11-14"]').click();
@@ -519,6 +575,20 @@ try {
   await page.waitForTimeout(150);
   const overflowDaily = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   assert.ok(overflowDaily <= 1, `移动端一日复盘存在横向溢出: ${overflowDaily}px`);
+  const mobileTitleMetrics = await page.evaluate(() => {
+    const titleEl = document.querySelector('.sp-rev-date-title');
+    const wkEl = document.querySelector('.sp-rev-wk');
+    const cutoffEl = document.querySelector('.sp-rev-cutoff-note');
+    return {
+      text: (titleEl?.textContent || '').trim(),
+      titleHeight: titleEl ? Math.round(titleEl.getBoundingClientRect().height) : 0,
+      wkLines: wkEl ? wkEl.getClientRects().length : 0,
+      cutoffHidden: cutoffEl ? cutoffEl.hidden : true,
+    };
+  });
+  assert.equal(mobileTitleMetrics.cutoffHidden, true, '默认全天 00:00 – 24:00 冗余副标应隐藏');
+  assert.equal(mobileTitleMetrics.wkLines, 1, `390px 手机宽度下星期词组不得被劈成两行: ${JSON.stringify(mobileTitleMetrics)}`);
+  assert.ok(mobileTitleMetrics.titleHeight <= 34, `390px 手机宽度下复盘标题应单行舒展排开: ${JSON.stringify(mobileTitleMetrics)}`);
   await page.screenshot({ path: path.join(SHOTS, '03-daily-mobile-390.png') });
   await page.evaluate(() => {
     const scroller = document.querySelector('.sp-rev-posture') || document.scrollingElement;

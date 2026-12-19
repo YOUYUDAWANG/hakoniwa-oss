@@ -42,7 +42,7 @@ def _vault(tmp_path: Path) -> Path:
     (v / "0-长期记忆").mkdir()
     (v / ".obsidian").mkdir()
     (v / "copilot" / "skills").mkdir(parents=True)
-    (v / "diary" / "2022-05-06.md").write_text("今天的时间利用不是很好，下午先是打麻将打到了三点，和示例联系人一起吃了炒饭。", encoding="utf-8")
+    (v / "diary" / "2022-05-06.md").write_text("今天的时间利用不是很好，下午先是打麻将打到了三点，和华维一起吃了炒饭。", encoding="utf-8")
     (v / "diary" / "2026" / "04" / "27.md").write_text("今天去了京都，看了金阁寺，和妈妈打了电话，她说家里一切都好，让我别担心。", encoding="utf-8")
     (v / "diary" / "7.23.md").write_text("最近的事情越来越多，心非常累，翻出家里小猫的照片哭了很久，五年前后变化太多了。", encoding="utf-8")
     (v / "diary" / "空.md").write_text("太短", encoding="utf-8")
@@ -72,7 +72,7 @@ def test_scan_obsidian_kinds_and_dates(tmp_path):
 
 
 FAKE_EXTRACT = {
-    "diary/2022-05-06.md": {"people": [{"name": "示例联系人", "relation": "朋友", "note": "一起吃炒饭", "quote": "和示例联系人一起吃了炒饭"}],
+    "diary/2022-05-06.md": {"people": [{"name": "华维", "relation": "朋友", "note": "一起吃炒饭", "quote": "和华维一起吃了炒饭"}],
                             "events": [], "conclusions": [{"title": "我的精力无法同时支撑很多事", "domain": "综合", "body": "打麻将练打字一下午就没了", "quote": "时间利用不是很好"}]},
     "diary/2026/04/27.md": {"people": [{"name": "妈妈", "relation": "家人", "note": "说家里一切都好", "quote": "和妈妈打了电话"}, {"name": "", "relation": "朋友"}],
                             "events": [{"on_date": "2026-04-27", "title": "去京都看金阁寺", "kind": "旅行", "place": "京都", "people": "", "detail": "看了金阁寺", "quote": "今天去了京都"},
@@ -104,8 +104,8 @@ async def test_stage_apply_extract_undo(pool, clean, settings, tmp_path):
     vault = _vault(tmp_path)
     docs = backfill.scan_obsidian(vault)
     async with pool.acquire() as c:
-        # 库里已经有一个示例联系人（手工建的），抽取时要认出来，不重复建
-        await domains.create(c, domains.COLLECTIONS["people"], {"name": "刘示例联系人", "aka": "示例联系人", "relation": "合伙人"}, sealer, "owner:test", "web")
+        # 库里已经有一个华维（手工建的），抽取时要认出来，不重复建
+        await domains.create(c, domains.COLLECTIONS["people"], {"name": "刘华维", "aka": "华维", "relation": "合伙人"}, sealer, "owner:test", "web")
         assert await backfill.stage(c, sealer, docs) == {"new": 5, "changed": 0, "same": 0, "pruned": 0}
         assert await backfill.stage(c, sealer, docs) == {"new": 0, "changed": 0, "same": 5, "pruned": 0}   # 幂等
         assert (await c.fetchval("SELECT body FROM backfill_docs WHERE ref='diary/2022-05-06.md'")).startswith("enc:v1:")  # 暂存正文也加密
@@ -122,7 +122,7 @@ async def test_stage_apply_extract_undo(pool, clean, settings, tmp_path):
         assert await backfill.apply_direct(c, sealer, "obsidian", "cli:test") == {"journal": 0, "excerpts": 0, "updated": 0, "skipped_no_date": 0}  # 幂等
 
         # 文件改了：重新 stage 后 apply 更新同一行，不新建
-        (vault / "diary" / "2022-05-06.md").write_text("今天的时间利用不是很好，下午先是打麻将打到了三点，和示例联系人一起吃了炒饭。晚上补了一句。", encoding="utf-8")
+        (vault / "diary" / "2022-05-06.md").write_text("今天的时间利用不是很好，下午先是打麻将打到了三点，和华维一起吃了炒饭。晚上补了一句。", encoding="utf-8")
         assert (await backfill.stage(c, sealer, backfill.scan_obsidian(vault)))["changed"] == 1
         assert (await backfill.apply_direct(c, sealer, "obsidian", "cli:test"))["updated"] == 1
         assert await c.fetchval("SELECT count(*) FROM journal") == 4
@@ -136,7 +136,7 @@ async def test_stage_apply_extract_undo(pool, clean, settings, tmp_path):
         assert out["people"] == 1 and out["life_events"] == 2 and out["conclusions"] == 1 and out["tokens_in"] == 3000
         assert all("<<<" in u and ">>>" in u for u in calls)
         people = await domains.list_items(c, domains.COLLECTIONS["people"], sealer)
-        assert sorted(p["name"] for p in people) == ["刘示例联系人", "妈妈"]            # 示例联系人认出来了（别名），空名字丢掉
+        assert sorted(p["name"] for p in people) == ["刘华维", "妈妈"]            # 华维认出来了（别名），空名字丢掉
         mama = next(p for p in people if p["name"] == "妈妈")
         assert mama["relation"] == "家人" and "2026-04-27 的日记" in mama["note"]
         events = await domains.list_items(c, domains.COLLECTIONS["life_events"], sealer)
@@ -165,12 +165,12 @@ async def test_stage_apply_extract_undo(pool, clean, settings, tmp_path):
         assert s["applied"] == 4 and s["extracted"] == 4 and s["failed"] == 0 and s["first"] == "2022-05-06"
         assert s["rows"] == {"journal": 4, "people": 1, "life_events": 2, "conclusions": 1}
 
-        # 用户改过的一条留着；其余整批删掉；手工建的示例联系人不动
+        # 用户改过的一条留着；其余整批删掉；手工建的华维不动
         await c.execute("UPDATE life_events SET place='京都市', updated_at = now() + interval '1 minute' WHERE title='去京都看金阁寺'")
         out = await backfill.undo(c, "obsidian")
         assert out["deleted"] == {"journal": 4, "people": 1, "life_events": 1, "conclusions": 1, "excerpts": 0}
         assert out["kept_edited"] == {"journal": 0, "people": 0, "life_events": 1, "conclusions": 0, "excerpts": 0}
-        assert await c.fetchval("SELECT count(*) FROM people") == 1 and await c.fetchval("SELECT name FROM people") == "刘示例联系人"
+        assert await c.fetchval("SELECT count(*) FROM people") == 1 and await c.fetchval("SELECT name FROM people") == "刘华维"
         assert await c.fetchval("SELECT count(*) FROM backfill_docs WHERE applied IS NOT NULL OR extracted IS NOT NULL") == 0  # 可以重跑
         assert await c.fetchval("SELECT count(*) FROM backfill_docs") == 5
         assert (await backfill.undo(c, "obsidian", purge=True))["purged_docs"] == 5
@@ -238,7 +238,7 @@ async def test_cli_connection_has_jsonb_codec(pool, clean, settings):
 
 def test_family_names_normalize():
     assert backfill.canonical_name("我妈") == "妈妈" and backfill.canonical_name("母亲") == "妈妈" and backfill.canonical_name("爸") == "爸爸"
-    assert backfill.canonical_name("示例联系人") == "示例联系人"
+    assert backfill.canonical_name("华维") == "华维"
     k = backfill._Known([{"id": 7, "name": "妈妈", "aka": ""}], [], [])
     assert k.person("我妈") == 7 and k.person("母亲") == 7 and k.person("妈") == 7 and k.person("爸") is None
 
@@ -276,7 +276,7 @@ async def test_prune_and_undo_only_extract(pool, clean, settings, tmp_path):
         assert await c.fetchval("SELECT count(*) FROM journal") == 3
         assert await c.fetchval("SELECT count(*) FROM backfill_docs") == 4
         assert await c.fetchval("SELECT count(*) FROM life_events") == 0            # 两件经历都来自 27.md
-        assert sorted(r["name"] for r in await c.fetch("SELECT name FROM people")) == ["示例联系人"]   # 妈妈来自 27.md 被删；示例联系人来自 2022-05-06.md 留着
+        assert sorted(r["name"] for r in await c.fetch("SELECT name FROM people")) == ["华维"]   # 妈妈来自 27.md 被删；华维来自 2022-05-06.md 留着
 
 
 def _onenote_page(title: str, created: str, body: str) -> str:
@@ -348,7 +348,7 @@ def test_scan_flomo_memos(tmp_path):
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_understanding_from_old_diaries_needs_two_diaries_a_month_apart(pool, clean, settings):
-    """用户 2026-11-10：助手也要能从旧日记里理解他。防线：依据出自真有日记的日子（原话或那天的意思都行）、至少两篇相隔一个月以上、
+    """用户 2026-11-10：虹夏也要能从旧日记里理解他。防线：依据出自真有日记的日子（原话或那天的意思都行）、至少两篇相隔一个月以上、
     只能是不会过期的类别、只是提议、不占晚间整理每天 3 条的名额。"""
     from hakoniwa import portrait
     sealer = Sealer(settings.seal_key.get_secret_value())
@@ -390,7 +390,7 @@ async def test_understanding_from_old_diaries_needs_two_diaries_a_month_apart(po
         # 重跑不会重复提同一条
         again = await backfill.understand(c, sealer, ask, today, limit=8)
         assert again["proposed"] == [] and any("已经有一样的" in r["why"] for r in again["rejected"])
-        # 需求说明对之后才算数
+        # 预期对之后才算数
         done = await portrait.decide(c, sealer, items[0]["id"], "confirm", "", today, "owner")
         assert done["status"] == "confirmed" and "用户确认过的" in await portrait.block(c, sealer, today)
 
@@ -833,7 +833,7 @@ async def test_merge_same_day_journal_loses_nothing_is_reversible_and_idempotent
     sealer = Sealer(settings.seal_key.get_secret_value())
     async with pool.acquire() as c:
         a1 = await _journal(c, sealer, "2022-05-06", "OneNote 写的：今天打麻将到三点。", "onenote:a", tags="麻将")
-        a2 = await _journal(c, sealer, "2022-05-06", "Obsidian 写的：下午和示例联系人吃了炒饭。", "obsidian:a", tags="朋友,麻将", mood=4)
+        a2 = await _journal(c, sealer, "2022-05-06", "Obsidian 写的：下午和华维吃了炒饭。", "obsidian:a", tags="朋友,麻将", mood=4)
         b1 = await _journal(c, sealer, "2022-05-07", "同一句话。", "onenote:b")
         b2 = await _journal(c, sealer, "2022-05-07", "同一句话。", "obsidian:b")
         t1 = await _journal(c, sealer, "2022-05-08", "手写的那篇。", "obsidian:t")
@@ -842,7 +842,7 @@ async def test_merge_same_day_journal_loses_nothing_is_reversible_and_idempotent
         for ref, jid in (("a", a1), ("b", b2)):
             await c.execute("INSERT INTO backfill_docs(source, ref, kind, on_date, body, sha256, applied) VALUES ('onenote', $1, 'diary', '2022-05-06', 'x', 'h' || $1, jsonb_build_object('journal', $2::bigint, 'sha', 'h' || $1))", ref, jid)
         await c.execute("INSERT INTO backfill_docs(source, ref, kind, on_date, body, sha256, applied) VALUES ('obsidian', 'a', 'diary', '2022-05-06', 'x', 'ha', jsonb_build_object('journal', $1::bigint, 'sha', 'ha'))", a2)
-        quotes = sealer.seal(json.dumps([{"quote": "和示例联系人吃了炒饭", "kind": "journal", "date": "2022-05-06", "journal_id": a2}, {"quote": "累", "kind": "journal", "date": "2022-05-08", "journal_id": t1}], ensure_ascii=False))
+        quotes = sealer.seal(json.dumps([{"quote": "和华维吃了炒饭", "kind": "journal", "date": "2022-05-06", "journal_id": a2}, {"quote": "累", "kind": "journal", "date": "2022-05-08", "journal_id": t1}], ensure_ascii=False))
         await c.execute("INSERT INTO portrait_items(facet, text, quotes, seen_at, created_on) VALUES ('want', $1, $2, '2022-05-06', '2022-05-06')", sealer.seal("想"), quotes)
         talk_before = await c.fetchrow("SELECT * FROM journal WHERE id=$1", t2)
 
@@ -854,7 +854,7 @@ async def test_merge_same_day_journal_loses_nothing_is_reversible_and_idempotent
         left = {r["on_date"].isoformat(): r for r in await c.fetch("SELECT * FROM journal ORDER BY id")}
         assert await c.fetchval("SELECT count(*) FROM journal") == 5     # 7 行 → 5 行：被并入的两行没了，日谈那天仍是两行
         merged = sealer.open(left["2022-05-06"]["body"])
-        assert "今天打麻将到三点" in merged and "下午和示例联系人吃了炒饭" in merged and "来自 obsidian:a" in merged       # 两份原文都在
+        assert "今天打麻将到三点" in merged and "下午和华维吃了炒饭" in merged and "来自 obsidian:a" in merged       # 两份原文都在
         assert left["2022-05-06"]["tags"] == "麻将,朋友" and left["2022-05-06"]["mood"] == 4 and left["2022-05-06"]["id"] == a1
         assert sealer.open(left["2022-05-07"]["body"]) == "同一句话。"                                                # 完全相同的只留一份
         # 日谈那行一个字没动（updated_at 也没变，不会被当成「被人改过」）；手写那篇也在
@@ -864,13 +864,13 @@ async def test_merge_same_day_journal_loses_nothing_is_reversible_and_idempotent
         assert await c.fetchval("SELECT count(*) FROM row_history WHERE tbl='journal' AND op='update' AND row_id = ANY($1::bigint[])", [a1, b1]) == 2
         assert sorted(r["row_id"] for r in await c.fetch("SELECT row_id FROM row_history WHERE tbl='journal' AND op='delete'")) == sorted([a2, b2])
         restored = await domains.restore(c, domains.COLLECTIONS["journal"], a2, sealer)
-        assert "下午和示例联系人吃了炒饭" in restored["body"]
+        assert "下午和华维吃了炒饭" in restored["body"]
         await c.execute("DELETE FROM journal WHERE id=$1", a2)   # 测完放回去，继续测后面
         # 暂存表里被并入那份指向主行并标了 merged；apply_direct 不会拿暂存正文去覆盖合并后的正文
         ap = {r["source"] + ":" + r["ref"]: r["applied"] for r in await c.fetch("SELECT source, ref, applied FROM backfill_docs")}
         assert ap["obsidian:a"]["journal"] == a1 and ap["obsidian:a"]["merged"] is True and ap["onenote:b"]["journal"] == b1 and ap["onenote:a"]["merged"] is True and ap["onenote:a"]["journal"] == a1
         await c.execute("UPDATE backfill_docs SET sha256='changed' WHERE source='obsidian' AND ref='a'")
-        assert (await backfill.apply_direct(c, sealer, "obsidian", "t")).get("skipped_merged") == 1 and "下午和示例联系人吃了炒饭" in sealer.open(await c.fetchval("SELECT body FROM journal WHERE id=$1", a1))
+        assert (await backfill.apply_direct(c, sealer, "obsidian", "t")).get("skipped_merged") == 1 and "下午和华维吃了炒饭" in sealer.open(await c.fetchval("SELECT body FROM journal WHERE id=$1", a1))
         # 用户确认过的理解引的日记编号跟着改
         q = json.loads(sealer.open(await c.fetchval("SELECT quotes FROM portrait_items")))
         assert [x["journal_id"] for x in q] == [a1, t1] and out["portrait_quotes_remapped"] == 1

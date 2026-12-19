@@ -1,0 +1,4 @@
+Mozilla PDF.js 5.5.207 generic distribution (Apache-2.0; see LICENSE).
+https://github.com/mozilla/pdf.js/releases/download/v5.5.207/pdfjs-5.5.207-dist.zip
+Unmodified runtime, viewer and resources. Source maps and demo document excluded.
+Integration lives in space/books-pdf.js. The app supplies the book URL and disables PDF scripting.

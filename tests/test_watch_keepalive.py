@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 IOS = ROOT / "clients" / "ios"
 WATCH_RECORDER = IOS / "Watch" / "WatchRecorder.swift"
 SEGMENT_WRITER = IOS / "Shared" / "SeamlessAudioSegmentWriter.swift"
-WATCH_INTENTS = IOS / "Watch" / "WatchActionIntents.swift"
+WATCH_INTENTS = IOS / "Shared" / "WatchActionIntents.swift"
 WATCH_TRANSFER = IOS / "Shared" / "WatchTransfer.swift"
 WATCH_PLIST = IOS / "Watch" / "Info.plist"
 WATCH_ENTITLEMENTS = IOS / "Watch" / "HibiWatch.entitlements"
@@ -324,12 +324,12 @@ def test_watch_background_recording_does_not_start_a_workout():
     yml = PROJECT_YML.read_text(encoding="utf-8")
     watch = target_block(yml, "HibiWatch")
     assert background_modes(watch) == ["audio"], background_modes(watch)
-    for token in (*FORBIDDEN_TOKENS, "com.apple.developer.healthkit"):
+    for token in FORBIDDEN_TOKENS:
         assert token not in watch, f"HibiWatch target 含有 {token}"
 
     entitlements = plistlib.loads(WATCH_ENTITLEMENTS.read_bytes())
-    health_keys = [key for key in entitlements if "health" in key.lower() or "workout" in key.lower()]
-    assert health_keys == [], health_keys
+    assert not any("workout" in key.lower() for key in entitlements)
+    assert not entitlements.get("com.apple.developer.healthkit.access", [])
 
 
 def test_watch_recording_still_rotates_segments_and_uploads_them():

@@ -186,7 +186,7 @@ async def test_understanding_correct_passes_request_text_as_source_quote(pool, c
     assert len(mine) == 1
     w = mine[0]
     assert w["source_kind"] == "user_decision" and w["source_quote"] == words[:300] and w["text"] == words
-    assert w["source_quote"] != f"需求说明：{words}"
+    assert w["source_quote"] != f"预期：{words}"
     assert all(x.get("supersedes") != 5000 for x in fake.writes)
     assert fake.kinds[5000] == "user_decision"
 

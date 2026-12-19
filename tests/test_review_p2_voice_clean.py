@@ -41,10 +41,10 @@ def test_v3_dialogue_clean_splits_mixed_speakers_and_folds_chitchat():
     ]
     plan = {
         "title": "eBay合作与外包报价",
-        "summary": "我和示例联系人边吃烤串边聊 eBay 合作和小程序外包报价。",
+        "summary": "我和唐延边吃烤串边聊 eBay 合作和小程序外包报价。",
         "participants": [
             {"label": "我（推断）", "is_self": True, "clues": "聊 eBay"},
-            {"label": "示例联系人", "is_self": False, "clues": "聊外包"},
+            {"label": "唐延", "is_self": False, "clues": "聊外包"},
         ],
         "fixes": [{"heard": "EBAY", "should": "eBay", "certain": True}],
         "sections": [
@@ -59,26 +59,26 @@ def test_v3_dialogue_clean_splits_mixed_speakers_and_folds_chitchat():
             "from": 1,
             "to": 2,
             "entries": [
-                {"speaker": "示例联系人（推断）", "is_self": False, "inferred": True, "time": "17:25", "idxs": [1], "text": "是亚马逊的店？什么店？"},
+                {"speaker": "唐延（推断）", "is_self": False, "inferred": True, "time": "17:25", "idxs": [1], "text": "是亚马逊的店？什么店？"},
                 {"speaker": "我", "is_self": True, "inferred": True, "time": "17:25", "idxs": [1], "text": "eBay，美国那个。"},
-                {"speaker": "示例联系人", "is_self": False, "inferred": True, "time": "17:26", "idxs": [2], "text": "一个三千块钱，一个五千块钱。"},
+                {"speaker": "唐延", "is_self": False, "inferred": True, "time": "17:26", "idxs": [2], "text": "一个三千块钱，一个五千块钱。"},
             ],
         }],
         "_model": "m-deep",
         "batches": 1,
         "failed_batches": 0,
     }
-    clean = tc.build_v3_clean(turns, plan, dialogue_raw, user_note="我和示例联系人在西池袋吃烤串")
+    clean = tc.build_v3_clean(turns, plan, dialogue_raw, user_note="我和唐延在西池袋吃烤串")
     assert tc.dialogue_ready(clean) is True and tc.tidy_complete(clean) is True
     assert tc.derive_clean_title(clean) == "eBay合作与外包报价"
     dlg = clean["dialogue"]
     assert dlg["participants"][0]["label"] == "我"             # 去掉括号后缀
-    assert dlg["sections"][0]["entries"][0]["speaker"] == "示例联系人"
+    assert dlg["sections"][0]["entries"][0]["speaker"] == "唐延"
     assert len(dlg["dropped"]) == 1 and dlg["dropped"][0]["scene"] == "chitchat"
     assert clean["turns"][0]["keep"] is False and clean["turns"][1]["keep"] is True
-    assert "示例联系人：是亚马逊的店？什么店？\n我：eBay，美国那个。" == clean["turns"][1]["tidy"]
+    assert "唐延：是亚马逊的店？什么店？\n我：eBay，美国那个。" == clean["turns"][1]["tidy"]
     lines = tc.script_lines_from_dialogue(clean, turns)
-    assert lines and any("[1] (17:25) 示例联系人 [推断]：是亚马逊的店？什么店？" in ln for ln in lines)
+    assert lines and any("[1] (17:25) 唐延 [推断]：是亚马逊的店？什么店？" in ln for ln in lines)
 
 
 def test_tidy_complete_requires_brief_for_long_session_and_preserves_existing():

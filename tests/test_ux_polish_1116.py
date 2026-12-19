@@ -71,9 +71,9 @@ async def test_chat_threads_hide_probe_sessions(pool, clean, settings):
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_her_thread_and_threads_he_spoke_in_are_not_hidden_as_probe(pool, clean, settings):
-    """回归（2026-11-22）：「助手找你」那一段最早的一句碰巧是 agent 的【验收】，整段被当成验收会话藏了：
+    """回归（2026-11-22）：「虹夏找你」那一段最早的一句碰巧是 agent 的【验收】，整段被当成验收会话藏了：
     她先开口的话他在列表和搜索里都找不到，顶栏却亮着「她有新话」。
-    只有他本人一句都没说过的才算验收会话；「助手找你」那一段任何时候都不藏。"""
+    只有他本人一句都没说过的才算验收会话；「虹夏找你」那一段任何时候都不藏。"""
     from hakoniwa import plain_chat
     sealer = Sealer(settings.seal_key.get_secret_value())
 

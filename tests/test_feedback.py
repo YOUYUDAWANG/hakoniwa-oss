@@ -1,6 +1,6 @@
 """「他怎么接的你」反馈包（hakoniwa/feedback.py）进 nijika_context。
 
-2026-11-13 给助手出复盘题时，她要翻几十次工具、去读落盘的原始输出才拼出用户对她的反应，
+2026-11-13 给虹夏出复盘题时，她要翻几十次工具、去读落盘的原始输出才拼出用户对她的反应，
 而且程序批量清理掉的卡片和「他没理」看起来一样。这里验证：上下文里直接有这一包，
 他亲手定的、没回应过期的、系统清理的分开数；同学群的话不算他对她说的；纠正过的理解带着他的纠正。
 """
@@ -13,12 +13,57 @@ from types import SimpleNamespace
 
 import pytest
 
-from hakoniwa import feedback, nijika_mcp
+from hakoniwa import feedback, mcp_tool_output, nijika_mcp
 from hakoniwa import offers
 from hakoniwa.seal import Sealer
 
 NOW = datetime(2026, 11, 13, 1, 0, tzinfo=UTC)          # 东京 10:00
 TODAY = date(2026, 11, 13)
+
+
+def test_lesson_method_only_shares_a_complete_sourced_summary():
+    def method(summary="先查原件", title="邮件", evidence="回读记录"):
+        body = feedback.lesson_body(summary, evidence, "留给复盘看", title)
+        assert "留给复盘看" in body
+        return feedback.lesson_method(body)
+
+    assert method() == ("邮件", "先查原件")
+    assert method(evidence="原件\n附录") == ("邮件", "先查原件")
+    assert method(summary="查" * 180) == ("邮件", "查" * 180)
+    for text in ("", "两行\n提示", "查" * 181):
+        assert method(summary=text) is None
+    assert method(title="") is None
+    assert method(title="话题\n另起一行") is None
+    assert method(evidence="") is None
+    assert feedback.lesson_method("经验假设（不是用户决定）：老笔记\n来源与结果：过往记录") is None
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_review_in_mcp_preview_keeps_mark_and_how_to_revisit_it(pool, clean, settings, tmp_path):
+    from hakoniwa.auth import Principal
+
+    seal = Sealer(settings.seal_key.get_secret_value())
+    who = Principal("key", "test", frozenset({"read", "write", "sealed", "nijika"}), "test")
+    ctx = await nijika_mcp.nijika_context_op(_state(pool, seal), who, sections="portrait")
+    review = ctx["his_response"]
+    key = "lesson:mail:practice"
+    review["message_marks"]["not_landed"] = [{"i_said": "上次的答复", "lesson_at_claim": key}]
+    review["his_words"] = [{"text": "原话" * 150} for _ in range(30)]
+    for size in (1, 3, 8):
+        ctx["portrait"] = {"items": [
+            {f"field{n}": "材料" * 400 for n in range(size)} for _ in range(7)
+        ]}
+        preview = mcp_tool_output.bound_mcp_tool_output(
+            ctx, tool_name="hakoniwa_nijika_context", owner_actor="key:test", policy_id="nijika",
+            blob_dir=tmp_path, sealer=seal,
+        )
+        assert preview["_artifact_overflow"]["persisted"]
+        visible = preview["his_response"]
+        assert visible["message_marks"]["not_landed"][0]["lesson_at_claim"] == key
+        if size == 1:
+            assert visible["how_to_read"] == feedback.HOW_TO_READ
+        for term in ("lesson_at_claim", "op='learn'", "title", "summary", "evidence"):
+            assert term in visible["how_to_read"]
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -158,7 +203,7 @@ async def test_pack_shows_which_of_her_songs_he_cut_short_desk_marks_and_unshipp
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_reading_seen_sanctuary_feedback_and_cellar_brief_sheet(pool, clean, settings):
-    """第三版：消除 2026-11-13 助手自己复盘指出的盲区——早报与阅读台制物点开记录 seen_at、自留地打开与点心反馈，以及新空间底册直接调取简报/笔记原件。"""
+    """第三版：消除 2026-11-13 虹夏自己复盘指出的盲区——早报与阅读台制物点开记录 seen_at、自留地打开与点心反馈，以及新空间底册直接调取简报/笔记原件。"""
     from hakoniwa import cellar
 
     sealer = Sealer(settings.seal_key.get_secret_value())
@@ -211,7 +256,7 @@ async def test_reading_seen_sanctuary_feedback_and_cellar_brief_sheet(pool, clea
         "hearted": True,
     }]
     assert hr["sanctuary"][0]["seen_at"] is not None
-    assert "insight_hint" in ctx and "lesson:care:*" in ctx["learning"]["workflow"]
+    assert "insight_hint" in ctx and "dispatch(op='learn')" in ctx["learning"]["workflow"]
 
     # 若同一日期早报正文重写了，seen_at 重置为未读；正文未变则保留 seen_at
     async with pool.acquire() as conn:
@@ -231,3 +276,221 @@ async def test_reading_seen_sanctuary_feedback_and_cellar_brief_sheet(pool, clea
     )
     async with pool.acquire() as conn:
         assert await conn.fetchval("SELECT seen_at FROM briefs WHERE id = $1", mbid) is None
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_evolve_signals_incremental_window_and_triggers(pool, clean, settings):
+    """自进化增量信号包：保留设计约定、命中真实摩擦/故障/虹夏经验，无新活动时 has_new 为 False。"""
+    from zoneinfo import ZoneInfo
+    from hakoniwa import ops_health
+
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    tz = ZoneInfo("Asia/Tokyo")
+    now = datetime.now(UTC)
+    since = now - timedelta(hours=2)
+
+    async with pool.acquire() as conn:
+        # 先测空库（无新信号且无故障）→ has_new 必须为 False（零消耗刹车前提）
+        empty = await feedback.evolve_signals(conn, sealer, now, tz, since=since, jobs_on={})
+        assert empty["ok"] is True and empty["has_new"] is False and empty["signals"] == []
+
+        # 写入：用户吐槽原话 + 虹夏 ux 经验 + 台面收起卡 + 外部故障
+        await _said(conn, sealer, now - timedelta(minutes=30), "今天台面顶上那个提示有点遮挡，能不能改成收起来")
+        await conn.execute(
+            "INSERT INTO butler_notes(key, body, updated_at) VALUES ('lesson:ux:desk-clean', $1, $2)",
+            sealer.seal("台面首屏别堆多余内部说明"), now - timedelta(minutes=20),
+        )
+        await conn.execute(
+            "INSERT INTO desk_card_marks(desk_version, desk_stamp, card_id, title_sealed, verdict, created_at) VALUES (2, now(), 'c9', $1, 'hide', $2)",
+            sealer.seal("旧推广卡"), now - timedelta(minutes=15),
+        )
+        await ops_health.record_fail(conn, "mail", "IMAP timeout", now=now - timedelta(minutes=40))
+        await ops_health.record_fail(conn, "mail", "IMAP timeout", now=now - timedelta(minutes=10))
+        # 自进化自身后台止损废弃单不应形成自产自销摩擦信号；普通废弃单与用户驳回单应正常进入
+        await conn.execute(
+            """INSERT INTO dev_deliverables(event_id, origin, project, title, state, updated_at)
+               VALUES
+                 ('evolve-self-disc', 'self-evolve', '箱庭', '[自进化] 自动止损单', 'discarded', $1),
+                 ('t3-user-fail', 't3-wsl', '箱庭', '用户派活失败单', 'failed', $1)""",
+            now - timedelta(minutes=8),
+        )
+
+        got = await feedback.evolve_signals(conn, sealer, now, tz, since=since, jobs_on={})
+
+    assert got["ok"] is True and got["has_new"] is True
+    sig_ids = {s["id"] for s in got["signals"]}
+    assert "ops:mail" in sig_ids
+    assert "lesson:lesson:ux:desk-clean" in sig_ids
+    assert any(sid.startswith("word:") for sid in sig_ids)
+    assert any(sid.startswith("desk_hide:") for sid in sig_ids)
+    assert any(b["title"] == "用户派活失败单" for b in got["details"]["bad_deliverables"])
+    assert not any("[自进化] 自动止损单" in b["title"] for b in got["details"]["bad_deliverables"])
+    assert any("有点遮挡" in w["text"] for w in got["details"]["his_words"])
+    assert "enc:" not in json.dumps(got, ensure_ascii=False)
+
+    # 推进 since 到 now 之后（并清掉 mail 故障）→ 不再重复触发
+    async with pool.acquire() as conn:
+        await ops_health.record_ok(conn, "mail", now=now + timedelta(seconds=1))
+        quiet = await feedback.evolve_signals(conn, sealer, now + timedelta(seconds=5), tz, since=now + timedelta(seconds=2), jobs_on={})
+    assert quiet["has_new"] is False and quiet["signals"] == []
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_evolve_signals_chat_timing_reads_real_keys_and_slow_tools(pool, clean, settings):
+    """chat_timing 摘要对齐 summarize_chat_timing 真实键名（n/p50_s/p90_s/first_visible_p50_ms/p90_ms/count），不再全空或 KeyError。"""
+    from zoneinfo import ZoneInfo
+
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    tz = ZoneInfo("Asia/Tokyo")
+    now = datetime.now(UTC)
+    since = now - timedelta(hours=1)
+    created = now - timedelta(minutes=10)
+    claimed = created + timedelta(seconds=1)
+    replied = created + timedelta(seconds=65)
+    timing_json = json.dumps({
+        "first_progress_ms": 1200,
+        "first_visible_ms": 2400,
+        "api_calls": 2,
+        "tools": [{"name": "mcp__alife__hakoniwa_nijika_stage", "ms": 12500}],
+    })
+
+    async with pool.acquire() as conn:
+        rid = await conn.fetchval(
+            """INSERT INTO butler_runs(job, trigger, model, status, input, summary, started_at, finished_at)
+               VALUES ('ask', 'owner', 'hermes-nijika', 'done', $1, $2, $3, $4) RETURNING id""",
+            sealer.seal("再来一个全身照吧"), sealer.seal("好了"), created, replied,
+        )
+        await conn.execute(
+            """INSERT INTO nijika_inbox(task_kind, run_id, payload, bridge_status, created_at, claimed_at, replied_at, timing)
+               VALUES ('user_chat', $1, $2, 'done', $3, $4, $5, $6::jsonb)""",
+            rid, sealer.seal("{}"), created, claimed, replied, timing_json,
+        )
+        got = await feedback.evolve_signals(conn, sealer, now, tz, since=since, jobs_on={})
+
+    ct = got["details"]["chat_timing"]
+    assert ct["turns"] == 1
+    assert ct["total_s"]["p50"] == 65.0 and ct["total_s"]["p90"] == 65.0
+    assert ct["first_visible_ms"]["p50"] == 2400.0
+    sig_ids = {s["id"] for s in got["signals"]}
+    assert any(sid.startswith("timing:slow_turn:") for sid in sig_ids)
+    assert "timing:slow_tool:mcp__alife__hakoniwa_nijika_stage" in sig_ids
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_feedback_timing_attributes_tools_only_to_current_owner_slow_turns(pool, clean, settings):
+    """仅改变外部/上次/非慢轮，不应让本人慢答凭空多出工具，也不应掩盖本人慢轮的低频慢工具。"""
+    from zoneinfo import ZoneInfo
+    from hakoniwa import chat_timing
+
+    now = datetime.now(UTC)
+    since = now - timedelta(hours=1)
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    async with pool.acquire() as conn:
+        async def add(trigger, age_s, seconds, tools):
+            created = now - timedelta(seconds=age_s)
+            done = created + timedelta(seconds=seconds)
+            rid = await conn.fetchval(
+                """INSERT INTO butler_runs(job,trigger,model,status,input,summary,started_at,finished_at)
+                   VALUES ('ask',$1,'synthetic','done',$2,$2,$3,$4) RETURNING id""",
+                trigger, sealer.seal("合成"), created, done,
+            )
+            timing = {"first_visible_ms": seconds * 1000 - 312,
+                      "tools": [{"name": name, "ms": ms} for name, ms in tools]}
+            await conn.execute(
+                """INSERT INTO nijika_inbox(task_kind,run_id,payload,bridge_status,created_at,claimed_at,replied_at,timing)
+                   VALUES ('user_chat',$1,$2,'done',$3,$3,$4,$5::jsonb)""",
+                rid, sealer.seal("{}"), created, done, json.dumps(timing),
+            )
+
+        async def report():
+            got = await feedback.evolve_signals(conn, sealer, now, ZoneInfo("Asia/Tokyo"), since=since, jobs_on={})
+            ct = got["details"]["chat_timing"]
+            flags = [s["id"] for s in got["signals"] if s["kind"] == "slow_tool"]
+            return ct, flags
+
+        await add("owner", 600, 84, [])
+        baseline, flags = await report()
+        assert baseline["turns"] == 1 and baseline["first_visible_ms"]["p50"] == 83688
+        assert not flags
+        await add("key:alice", 500, 20, [("external", 15000)])
+        await add("owner", 3600, 65, [("before", 9000)])
+        await add("owner", 10, 95, [("after", 11000)])
+        assert await report() == (baseline, [])
+        await add("owner", 450, 19, [("short_turn", 13000)])
+        ct, flags = await report()
+        assert ct["turns"] == 2 and ct["slow_tools"] == [] and not flags
+
+        # 16 个更高频的快工具，足以挤掉原来按频次截断的前 15 名。
+        fast = [(f"quick{i}", 50) for i in range(16)]
+        await add("owner", 300, 65, fast)
+        await add("owner", 200, 75, fast + [("target", 10000)])
+        ct, flags = await report()
+        assert ct["turns"] == 4
+        assert [t["name"] for t in ct["slow_tools"]] == ["target"]
+        assert flags == ["timing:slow_tool:target"]
+        overview = await chat_timing.summarize_chat_timing(conn, days=2)
+        assert overview["n"] == 7 and len(overview["tools"]) == 15
+
+        # 反馈仍只列最近五个慢轮，不能把第六轮的工具安到这五个头上。
+        await add("owner", 1200, 90, [("older_slow", 18000)])
+        await add("owner", 1050, 90, [])
+        await add("owner", 900, 90, [])
+        ct, flags = await report()
+        assert ct["turns"] == 7 and flags == ["timing:slow_tool:target"]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_evolve_signals_ongoing_ops_and_stale_jobs_do_not_retrigger_after_since(pool, clean, settings, monkeypatch):
+    """持续外部故障（如 S10 离线）和早已停摆的任务仅在首次越过 since 窗口时触发一次，推进 since 后保留在 details 但不再反复触发；恢复后再新开才重新触发。"""
+    from zoneinfo import ZoneInfo
+    from hakoniwa import jobs_registry, ops_health
+
+    sealer = Sealer(settings.seal_key.get_secret_value())
+    tz = ZoneInfo("Asia/Tokyo")
+    now = datetime.now(UTC)
+
+    async with pool.acquire() as conn:
+        await ops_health.record_fail(conn, "s10_phone_guard", "19080 不通", now=now - timedelta(minutes=50))
+        await ops_health.record_fail(conn, "s10_phone_guard", "19080 不通", now=now - timedelta(minutes=40))
+
+        # 1) 故障在 since 之后打开 → 首次命中触发
+        first = await feedback.evolve_signals(conn, sealer, now, tz, since=now - timedelta(hours=2), jobs_on={})
+        assert first["has_new"] is True
+        assert [s["id"] for s in first["signals"]] == ["ops:s10_phone_guard"]
+
+        # 2) 同一故障继续连败、since 已推进到 open_since 之后 → details 如实保留，但 signals 不再重复唤醒
+        await ops_health.record_fail(conn, "s10_phone_guard", "19080 不通（连败）", now=now - timedelta(minutes=5))
+        ongoing = await feedback.evolve_signals(conn, sealer, now, tz, since=now - timedelta(minutes=20), jobs_on={})
+        assert ongoing["has_new"] is False and ongoing["signals"] == []
+        assert any(o["key"] == "s10_phone_guard" and o["fails"] == 3 for o in ongoing["details"]["ops_open"])
+
+        # 3) 恢复后再次新开故障 → open_since 晚于 since，重新触发一次
+        await ops_health.record_ok(conn, "s10_phone_guard", now=now + timedelta(minutes=1))
+        await ops_health.record_fail(conn, "s10_phone_guard", "再次断连", now=now + timedelta(minutes=2))
+        await ops_health.record_fail(conn, "s10_phone_guard", "再次断连", now=now + timedelta(minutes=3))
+        reopened = await feedback.evolve_signals(
+            conn, sealer, now + timedelta(minutes=4), tz, since=now, jobs_on={},
+        )
+        assert reopened["has_new"] is True
+        assert [s["id"] for s in reopened["signals"]] == ["ops:s10_phone_guard"]
+
+        # 4) stale_jobs 同理：早已停摆的留在 details 不重复触发，since 后新越过阈值的正常触发
+        await ops_health.record_ok(conn, "s10_phone_guard", now=now + timedelta(minutes=5))
+
+        async def fake_jobs_health(_conn, _on):
+            return {
+                "ok": False,
+                "stale": ["old_job", "old_failed_mail", "fresh_job"],
+                "jobs": [
+                    {"name": "old_job", "state": "stale", "age": 7200, "stale_after": 960},
+                    {"name": "old_failed_mail", "state": "failed", "age": 7200, "stale_after": 960},
+                    {"name": "fresh_job", "state": "stale", "age": 1200, "stale_after": 960},
+                ],
+            }
+
+        monkeypatch.setattr(jobs_registry, "health", fake_jobs_health)
+        job_pack = await feedback.evolve_signals(
+            conn, sealer, now + timedelta(minutes=6), tz, since=now - timedelta(minutes=24), jobs_on={},
+        )
+        assert job_pack["details"]["stale_jobs"] == ["old_job", "old_failed_mail", "fresh_job"]
+        assert [s["id"] for s in job_pack["signals"]] == ["job:fresh_job"]

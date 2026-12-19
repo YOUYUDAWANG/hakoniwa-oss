@@ -3,17 +3,26 @@ Copyright 2026 Hakoniwa Contributors
 
 This product includes software licensed under the Apache License, Version 2.0.
 
-Third-Party Bundled Components:
-- noVNC (hakoniwa/static/vendor/novnc): Mozilla Public License 2.0 (see vendor/novnc/LICENSE.txt)
-- pako (hakoniwa/static/vendor/novnc/vendor/pako): MIT License (see vendor/novnc/vendor/pako/LICENSE)
+Third-Party Bundled Web Components:
+- foliate-js (hakoniwa/static/vendor/foliate-js): MIT License
+- PDF.js (hakoniwa/static/vendor/pdfjs): Apache License 2.0 (see bundled LICENSE files)
+- eventsource-parser (hakoniwa/static/vendor/eventsource-parser): MIT License
+- Lucide Icons (hakoniwa/static/vendor/lucide): ISC License
 - marked (hakoniwa/static/vendor/marked.esm.js): MIT License
 - DOMPurify (hakoniwa/static/vendor/purify.es.js): Dual-licensed under Apache-2.0 and MPL-2.0
+- Manga reader swipe module (hakoniwa/static/space/manga): MIT License
 - Frontend chat UI bundle (hakoniwa/static/agent-ui/ask.js), built from frontend/package.json:
   - React, React-DOM, Scheduler, classnames: MIT License (see hakoniwa/static/agent-ui/ask.js.LEGAL.txt)
   - @assistant-ui/react, @assistant-ui/react-markdown, @ag-ui/core: MIT License
   - remark-gfm, lucide-react: MIT / ISC License
   - highlight.js: BSD-3-Clause License
 
+Native Apple Client External SwiftPM Dependencies (fetched by XcodeGen / SwiftPM, not bundled in source):
+- SDWebImage (https://github.com/SDWebImage/SDWebImage): MIT License
+- GRDB.swift (https://github.com/groue/GRDB.swift): MIT License
+- Nuke (https://github.com/kean/Nuke): MIT License
+- MPVKit (https://github.com/edde746/MPVKit): LGPL-3.0 / MPL-2.0 (used by clients/cinema-mac and clients/cinema-ios)
+
 Optional External Integrations (not bundled):
 - agent-autoloop (https://github.com/KKKKhazix/agent-autoloop): MIT License
-- Navidrome, Emby, Beszel, Hindsight, yt-dlp, sherpa-onnx: governed by their respective upstream licenses
+- Navidrome, Emby, Beszel, Hindsight, yt-dlp, sherpa-onnx, pgvector: governed by their respective upstream licenses

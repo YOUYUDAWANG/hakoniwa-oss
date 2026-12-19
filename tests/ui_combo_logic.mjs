@@ -52,7 +52,7 @@ assert.deepEqual(r.rows.map((x) => `${x.kind}:${x.text}`), ['group:生图模型'
 r = comboRows([{ label: '生图模型', items: [] }, { label: '其他模型', items: ['gpt-5.5'] }], {});
 assert.deepEqual(r.rows.map((x) => `${x.kind}:${x.text}`), ['item:gpt-5.5']);
 
-// 设置页四个模型框都接在这个下拉上
+// 设置页模型框都接在这个下拉上
 const settings = fs.readFileSync(path.join(ROOT, 'hakoniwa/static/space/settings-models.js'), 'utf8');
-for (const name of ['deepPick', 'fastPick', 'chatPick', 'imagePick']) assert.match(settings, new RegExp(`const ${name} = combo\\(`));
+for (const name of ['deepPick', 'fastPick', 'chatPick', 'reviewPick', 'songArtPick', 'imagePick']) assert.match(settings, new RegExp(`const ${name} = combo\\(`));
 console.log('ui combo logic ok');

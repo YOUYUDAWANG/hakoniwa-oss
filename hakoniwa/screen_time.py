@@ -121,20 +121,25 @@ class Hour:
 
 
 def _floor(t: datetime, tz: tzinfo) -> datetime:
-    return t.astimezone(tz).replace(minute=0, second=0, microsecond=0)
+    local = t.astimezone(tz)
+    floored = local.replace(minute=0, second=0, microsecond=0, fold=local.fold)
+    off = floored.utcoffset()
+    # 使用精确固定偏移时区，使夏令时回拨同壁钟的 fold=0 与 fold=1 保持不同字典键而不坍塌，
+    # 同时对常规时刻与 ZoneInfo 时间完全相等（== 且哈希一致）。
+    return floored.astimezone(timezone(off)) if off is not None else floored
 
 
 def _by_hour(records: list[tuple[datetime, str, str, float, list[tuple[str, float]]]], tz: tzinfo,
              source: str) -> dict[datetime, Hour]:
     """[(窗口开始, 设备, 设备种类, 分钟, App 明细)] → {小时: Hour}。
     同一台设备同一个窗口取分钟最大的那条；同一台设备同一小时里的几个窗口相加，封顶 60；几台再相加，封顶 60。"""
-    best: dict[tuple[str, datetime], tuple[str, float, list[tuple[str, float]]]] = {}
+    best: dict[tuple[str, datetime], tuple[datetime, str, float, list[tuple[str, float]]]] = {}
     for ws, dev, host, mins, named in records:
-        key = (dev, ws)
-        if key not in best or mins > best[key][1]:
-            best[key] = (host, mins, named)
+        key = (dev, ws.astimezone(timezone.utc))
+        if key not in best or mins > best[key][2]:
+            best[key] = (ws, host, mins, named)
     acc: dict[datetime, dict[str, Any]] = {}
-    for (dev, ws), (host, mins, named) in best.items():
+    for (dev, _utc_ws), (ws, host, mins, named) in best.items():
         h = acc.setdefault(_floor(ws, tz), {"devices": {}, "apps": {}, "hosts": set()})
         h["devices"][dev] = min(CAP_MINUTES, h["devices"].get(dev, 0.0) + mins)
         h["hosts"].add(host)
@@ -145,9 +150,14 @@ def _by_hour(records: list[tuple[datetime, str, str, float, list[tuple[str, floa
         capped_total = min(CAP_MINUTES, sum(h["devices"].values()))
         apps = dict(h["apps"])
         app_sum = sum(apps.values())
-        if app_sum > CAP_MINUTES and app_sum > 0:
+        if app_sum > capped_total and app_sum > 0:
             scale = capped_total / app_sum
             apps = {n: round(m * scale, 2) for n, m in apps.items()}
+            # 防止多项四舍五入进位导致合计微超 capped_total（例如 14 项 4.29 = 60.06 > 60.0）
+            overshoot = round(sum(apps.values()) - capped_total, 2)
+            if overshoot > 0 and apps:
+                top_app = max(apps, key=apps.__getitem__)
+                apps[top_app] = max(0.0, round(apps[top_app] - overshoot, 2))
         out[start] = Hour(start=start, minutes=capped_total, apps=apps,
                           devices=h["devices"], hosts=tuple(sorted(x for x in h["hosts"] if x)), source=source)
     return out
@@ -188,12 +198,13 @@ def combine(mac_records: list[tuple[dict[str, Any], datetime]], synced_records: 
     def inside(hours: dict[datetime, Hour]) -> dict[datetime, Hour]:
         return {h: v for h, v in hours.items() if start <= h < end}
 
+    all_synced = _by_hour(synced_in, tz, SYNCED)
     mac = inside(_by_hour(mac_in, tz, MAC))
-    synced = inside(_by_hour(synced_in, tz, SYNCED))
+    synced = inside(all_synced)
     live = inside(_by_hour(live_in, tz, LIVE))
     phone = dict(synced)
-    # 若 synced_until 之前存在连续超过 6 小时的同步断档，也允许实时路兜底填补
-    synced_hours_sorted = sorted(synced)
+    # 若 synced_until 之前存在连续超过 6 小时的同步断档，也允许实时路兜底填补（使用未裁剪前的全量同步小时避免跨日窗口分裂）
+    synced_hours_sorted = sorted(all_synced)
     for h, v in live.items():
         if h in synced:
             continue
@@ -250,6 +261,14 @@ class ScreenTime:
         return [(int((h.start - lo).total_seconds() // 3600),
                  {"minutes": h.minutes, "apps": [{"app": n, "minutes": m} for n, m in h.apps.items()]})
                 for h in self.mac_hours(lo, hi)]
+
+    def mac_apps(self, lo: datetime, hi: datetime) -> dict[str, float]:
+        """电脑在 [lo, hi) 内各 App 累计分钟数（权威汇总，供日页/看板共享）。"""
+        apps: dict[str, float] = {}
+        for h in self.mac_hours(lo, hi):
+            for name, minutes in h.apps.items():
+                apps[name] = apps.get(name, 0.0) + minutes
+        return apps
 
     def mac_minutes(self, lo: datetime, hi: datetime) -> float | None:
         """电脑在 [lo, hi) 一共多少分钟（每小时先按光谱的样子取一位小数再加）。这一段一条电脑的摘要都没有是 None。"""
@@ -317,6 +336,180 @@ async def _rows(conn: asyncpg.Connection, sealer: Sealer, source: str, kind: str
     return out
 
 
+_NOWIN_PREFIX = "__nowin__:"
+
+
+def _hourly_key(kind: str, payload: dict[str, Any], occurred_at: datetime) -> tuple[datetime, str, float] | None:
+    """与 combine()/_by_hour()/load() 逐字节对齐的写时物化主键 (window_start_utc, device_key, minutes)。"""
+    if not isinstance(payload, dict):
+        return None
+    if kind == MAC:
+        mins, _ = mac_payload(payload)
+        dev = str(payload.get("host") or "")
+        return window_start(payload, occurred_at, timezone.utc), dev, float(mins)
+    if kind == SYNCED_KIND:
+        host = str(payload.get("host") or "手机")
+        dev = str(payload.get("device") or host)
+        if not payload.get("window_start"):
+            # 旧版缺 window_start 的手机同步摘要：combine() 会跳过但 load() 仍用它校正 iPhone synced_until，必须保真入缓存
+            occ_utc = occurred_at.astimezone(timezone.utc) if occurred_at.tzinfo else occurred_at.replace(tzinfo=timezone.utc)
+            return occ_utc, f"{_NOWIN_PREFIX}{dev}", -1.0
+        mins, _ = phone_payload(payload, None)
+        if mins <= 0 and payload.get("active_seconds") != 0:
+            return None
+        return window_start(payload, occurred_at, timezone.utc), dev, float(mins)
+    return None
+
+
+async def upsert_hourly_cache(
+    conn: asyncpg.Connection,
+    sealer: Sealer,
+    *,
+    kind: str,
+    payload: dict[str, Any],
+    occurred_at: datetime,
+) -> bool:
+    """将单条权威屏幕事件按 (window_start_utc, kind, device) 增量物化：
+    同窗口取分钟数最大者；分钟相同时保留 occurred_at 更早者（与 _by_hour 升序扫描完全一致）；payload 保持 AES-GCM 密文落盘。"""
+    if not sealer.ready:
+        return False
+    extracted = _hourly_key(kind, payload, occurred_at)
+    if extracted is None:
+        return False
+    ws_utc, dev, mins = extracted
+    sealed_payload = sealer.seal(json.dumps(payload, ensure_ascii=False, default=str))
+    await conn.execute(
+        """INSERT INTO screen_hourly_cache(hour_utc, kind, host, minutes, occurred_at, payload_sealed, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, now())
+           ON CONFLICT (hour_utc, kind, host) DO UPDATE
+           SET minutes = EXCLUDED.minutes,
+               occurred_at = EXCLUDED.occurred_at,
+               payload_sealed = EXCLUDED.payload_sealed,
+               updated_at = now()
+           WHERE EXCLUDED.minutes > screen_hourly_cache.minutes
+              OR (EXCLUDED.minutes = screen_hourly_cache.minutes
+                  AND EXCLUDED.occurred_at < screen_hourly_cache.occurred_at)""",
+        ws_utc, kind, dev, mins, occurred_at, sealed_payload,
+    )
+    return True
+
+
+async def maybe_upsert_hourly_on_ingest(
+    conn: asyncpg.Connection,
+    sealer: Sealer,
+    *,
+    kind: str,
+    payload: dict[str, Any],
+    occurred_at: datetime,
+    event_id: int,
+) -> None:
+    """仅当该 kind 已初始化物化水位时随 events.ingest 增量推进；共享咨询锁与全量重建互斥且不互相阻塞在线写。"""
+    if not sealer.ready:
+        return
+    async with conn.transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock_shared(hashtext('screen_hourly:' || $1))", kind)
+        wm = await conn.fetchval("SELECT max_event_id FROM screen_hourly_watermark WHERE kind=$1", kind)
+        if wm is None:
+            return
+        await upsert_hourly_cache(conn, sealer, kind=kind, payload=payload, occurred_at=occurred_at)
+        await conn.execute(
+            "UPDATE screen_hourly_watermark SET max_event_id = GREATEST(max_event_id, $2), rebuilt_at = now() WHERE kind=$1",
+            kind, int(event_id),
+        )
+
+
+async def rebuild_hourly_cache(conn: asyncpg.Connection, sealer: Sealer) -> dict[str, int]:
+    """从权威表 events 100% 完整重建 screen_hourly_cache（排他咨询锁防并发撞主键/水位回退，不修改任何权威历史记录）。"""
+    if not sealer.ready:
+        return {MAC: 0, SYNCED_KIND: 0}
+    counts: dict[str, int] = {}
+    async with conn.transaction():
+        for kind in (MAC, SYNCED_KIND):
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext('screen_hourly:' || $1))", kind)
+            await conn.execute("DELETE FROM screen_hourly_cache WHERE kind=$1", kind)
+            rows = await conn.fetch(
+                """SELECT id, payload, occurred_at FROM events
+                   WHERE source = 'mac-collector' AND kind = $1
+                   ORDER BY occurred_at ASC, id ASC""",
+                kind,
+            )
+            max_id = 0
+            best: dict[tuple[datetime, str], tuple[float, datetime, dict[str, Any]]] = {}
+            for r in rows:
+                eid = int(r["id"])
+                if eid > max_id:
+                    max_id = eid
+                p = _open(sealer, r["payload"])
+                if p is None:
+                    continue
+                extracted = _hourly_key(kind, p, r["occurred_at"])
+                if extracted is None:
+                    continue
+                ws_utc, dev, mins = extracted
+                prev = best.get((ws_utc, dev))
+                if prev is None or mins > prev[0] or (mins == prev[0] and r["occurred_at"] < prev[1]):
+                    best[(ws_utc, dev)] = (mins, r["occurred_at"], p)
+            if best:
+                recs = [
+                    (ws_utc, kind, dev, mins, occ, sealer.seal(json.dumps(p, ensure_ascii=False, default=str)))
+                    for (ws_utc, dev), (mins, occ, p) in best.items()
+                ]
+                await conn.executemany(
+                    """INSERT INTO screen_hourly_cache(hour_utc, kind, host, minutes, occurred_at, payload_sealed)
+                       VALUES ($1, $2, $3, $4, $5, $6)
+                       ON CONFLICT (hour_utc, kind, host) DO UPDATE
+                       SET minutes = EXCLUDED.minutes,
+                           occurred_at = EXCLUDED.occurred_at,
+                           payload_sealed = EXCLUDED.payload_sealed,
+                           updated_at = now()
+                       WHERE EXCLUDED.minutes > screen_hourly_cache.minutes
+                          OR (EXCLUDED.minutes = screen_hourly_cache.minutes
+                              AND EXCLUDED.occurred_at < screen_hourly_cache.occurred_at)""",
+                    recs,
+                )
+            await conn.execute(
+                """INSERT INTO screen_hourly_watermark(kind, max_event_id, rebuilt_at)
+                   VALUES ($1, $2, now())
+                   ON CONFLICT (kind) DO UPDATE
+                   SET max_event_id = GREATEST(screen_hourly_watermark.max_event_id, EXCLUDED.max_event_id),
+                       rebuilt_at = now()""",
+                kind, max_id,
+            )
+            counts[kind] = len(best)
+    return counts
+
+
+async def _hourly_cache_ready(conn: asyncpg.Connection, kind: str) -> bool:
+    wm = await conn.fetchval("SELECT max_event_id FROM screen_hourly_watermark WHERE kind=$1", kind)
+    if wm is None:
+        return False
+    newer = await conn.fetchval(
+        "SELECT 1 FROM events WHERE source = 'mac-collector' AND kind = $1 AND id > $2 LIMIT 1",
+        kind, int(wm),
+    )
+    return newer is None
+
+
+async def _rows_materialized(
+    conn: asyncpg.Connection, sealer: Sealer, kind: str, lo: datetime, hi: datetime,
+) -> list[tuple[dict[str, Any], datetime]]:
+    out: list[tuple[dict[str, Any], datetime]] = []
+    for r in await conn.fetch(
+        """SELECT payload_sealed, occurred_at FROM screen_hourly_cache
+           WHERE kind = $1
+             AND (
+               (host LIKE $5 AND occurred_at >= $4 AND occurred_at < $3)
+               OR (host NOT LIKE $5 AND hour_utc >= $2 AND hour_utc < $3)
+             )
+           ORDER BY occurred_at ASC, hour_utc ASC""",
+        kind, lo - 2 * HOUR, hi + 2 * HOUR, lo, f"{_NOWIN_PREFIX}%",
+    ):
+        p = _open(sealer, r["payload_sealed"])
+        if p is not None:
+            out.append((p, r["occurred_at"]))
+    return out
+
+
 async def latest(conn: asyncpg.Connection) -> tuple[datetime | None, datetime | None]:
     """电脑、手机两路最近一条原始记录的时间（数据源登记表判新旧用，计划阶段 3.1）。"""
     mac = await conn.fetchval("SELECT max(occurred_at) FROM events WHERE source = 'mac-collector' AND kind = $1", MAC)
@@ -330,11 +523,22 @@ async def load(conn: asyncpg.Connection, sealer: Sealer, start: datetime, end: d
     tz 是「哪个小时」按哪里的钟点算，不传就用 start 的时区。now 是现在：实时那一路还开着的 App 算到现在。"""
     tz = tz or start.tzinfo or timezone.utc
     names = await phone_apps.device_names(conn, sealer)
-    # 事件时间是窗口的结束；没带 window_start 的老摘要事件时间就是那个小时
-    mac_records = await _rows(conn, sealer, "mac-collector", MAC, start, end + 2 * HOUR)
+    # 事件时间是窗口的结束；物化水位就绪时直读去重后的 screen_hourly_cache，否则走新时序索引读权威 events
+    mac_records = (
+        await _rows_materialized(conn, sealer, MAC, start, end)
+        if await _hourly_cache_ready(conn, MAC)
+        else await _rows(conn, sealer, "mac-collector", MAC, start, end + 2 * HOUR)
+    )
     synced_until = await conn.fetchval(
         "SELECT max(occurred_at) FROM events WHERE source = 'mac-collector' AND kind = $1", SYNCED_KIND)
-    synced_records = await _rows(conn, sealer, "mac-collector", SYNCED_KIND, start, end + 2 * HOUR) if synced_until else []
+    if synced_until:
+        synced_records = (
+            await _rows_materialized(conn, sealer, SYNCED_KIND, start, end)
+            if await _hourly_cache_ready(conn, SYNCED_KIND)
+            else await _rows(conn, sealer, "mac-collector", SYNCED_KIND, start, end + 2 * HOUR)
+        )
+    else:
+        synced_records = []
     # synced_until 优先取 iPhone 同步记录的最大窗口结束，避免 iPad 同步更快压死 iPhone 实时路
     iphone_ends = [
         window_start(p, occ, tz) + HOUR

@@ -1,4 +1,4 @@
-"""计划阶段 2.6（用户 11-16 选了「A 右侧面板」，年轮 ）：整页对话右边「她这边」。
+"""计划阶段 2.6（用户 11-16 选了「A 右侧面板」，年轮 ref）：整页对话右边「她这边」。
 一个接口给齐：这段对话带着的页面、她挂着的事（这段对话里答应回来看的排前面）、她在不在线在不在忙、她做过的东西（这段里给的作品在前）。"""
 
 from __future__ import annotations
@@ -50,10 +50,10 @@ async def test_her_side_gathers_topics_remembers_and_made(pool, clean, settings)
         assert [t["label"] for t in side["topics"]] == ["日历 · 11 月 18 日", "个人生活账"]          # 新的在前、同一个只列一次、标题和应用同名只写一个
         assert [r["title"] for r in side["remembers"]] == ["中期发表的幻灯片", "Netflix 续费币种", "健身房的会员"]   # 这段里答应的在前，再按回看时间
         assert side["remembers"][0]["here"] is True and side["remembers"][0]["next_look"] and side["remembers"][2]["next_look"] is None
-        assert [m["name"] for m in side["made"]][:2] == ["11 月开销小表", "泡茶计时"] and len(side["made"]) <= 5   # 这段里给的作品在前，再补最近的
+        assert [m["name"] for m in side["made"]] == ["11 月开销小表"]   # 只列本段对话引用的作品，不再拿全库自留地回填
         assert side["her"]["busy"] is False and "online" in side["her"]
-        fresh = await plain_chat.her_side(c, sealer, None)                                         # 新对话：没有页面，作品只有最近的
-        assert fresh["topics"] == [] and fresh["remembers"][0]["here"] is False
+        fresh = await plain_chat.her_side(c, sealer, None)                                         # 新对话：没有页面，也不回填自留地展示作品
+        assert fresh["topics"] == [] and fresh["made"] == [] and fresh["remembers"][0]["here"] is False
         assert loose
 
 
@@ -141,8 +141,8 @@ async def test_her_side_reports_live_stalled_and_interrupted_background_tasks(po
         stalled_id = await butler_items.create(
             c, sealer, run_id=run_id, key="dispatch:stalled-1", mode="done", kind="派活",
             title="修复云盘大文件跳过", why="",
-            action={"type": "dispatch", "project": "箱庭", "task": "修大文件", "to": "t3-agent_host_15", "mode": "worktree_dev"},
-            status="accepted", exec_={"state": "sent", "hand": "t3-agent_host_15", "project": "箱庭"},
+            action={"type": "dispatch", "project": "箱庭", "task": "修大文件", "to": "t3-wsl", "mode": "worktree_dev"},
+            status="accepted", exec_={"state": "sent", "hand": "t3-wsl", "project": "箱庭"},
         )
         await c.execute(
             "UPDATE butler_items SET created_at=now() - interval '40 minutes', decided_at=now() - interval '40 minutes' WHERE id=$1",
@@ -152,8 +152,8 @@ async def test_her_side_reports_live_stalled_and_interrupted_background_tasks(po
         wait_id = await butler_items.create(
             c, sealer, run_id=None, key="dispatch:wait-1", mode="done", kind="派活",
             title="优化抽卡工坊样式", why="",
-            action={"type": "dispatch", "project": "抽卡工坊", "task": "调样式", "to": "t3-agent_host_15", "mode": "worktree_dev"},
-            status="accepted", exec_={"state": "running", "hand": "t3-agent_host_15", "project": "抽卡工坊"},
+            action={"type": "dispatch", "project": "抽卡工坊", "task": "调样式", "to": "t3-wsl", "mode": "worktree_dev"},
+            status="accepted", exec_={"state": "running", "hand": "t3-wsl", "project": "抽卡工坊"},
         )
         dv_id = await c.fetchval(
             """INSERT INTO dev_deliverables(event_id, item_id, project, title, summary, branch, test_passed, state)
@@ -162,8 +162,8 @@ async def test_her_side_reports_live_stalled_and_interrupted_background_tasks(po
         )
         # 3) 独立活跃 T3 自动化线程
         await t3_dispatch.save_t3_active_threads(
-            c, host="agent_host_15", actor="probe",
-            threads=[{"thread_id": "th-99", "title": "助手派活 · 修转存续传", "project": "年轮", "branch": "fix/resume", "is_dispatch": True}],
+            c, host="wsl", actor="probe",
+            threads=[{"thread_id": "th-99", "title": "虹夏派活 · 修转存续传", "project": "年轮", "branch": "fix/resume", "is_dispatch": True}],
         )
 
         side = await plain_chat.her_side(c, sealer, tid)
@@ -189,7 +189,38 @@ async def test_her_side_reports_live_stalled_and_interrupted_background_tasks(po
         assert wait_t["phase"] == "waiting" and wait_t["deliverable_id"] == dv_id and "12 项检查通过" in wait_t["detail"]
 
         # 独立 T3 自动化线程可见
-        assert by_id["t3:th-99"]["phase"] == "running"
+        assert by_id["t3:th-99"]["phase"] == "waiting"  # 活跃列表无设备执行证据
+        assert by_id["t3:th-99"]["here"] is False
 
-        # 排序：本话题进行中任务排第一
         assert tasks[0]["id"] == "gdrive:drv-run"
+
+        other_tid = await c.fetchval(
+            "INSERT INTO chat_threads(title) VALUES ($1) RETURNING id", sealer.seal("今天的日程")
+        )
+        other_side = await plain_chat.her_side(c, sealer, other_tid)
+        other_drive = next(t for t in other_side["tasks"] if t["id"] == "gdrive:drv-run")
+        assert other_drive["here"] is False
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_her_side_skips_cancelled_gdrive_job_without_scanning_items(pool, clean, settings):
+    """回归（2026-11-28）：已取消的云盘转存任务不进入对话侧栏，且 list_transfer_jobs 不扫其明细表。"""
+    brain, _ = await make_brain(pool, settings, FakeLLM())
+    sealer = brain.env().sealer
+    async with pool.acquire() as c:
+        await c.execute(
+            """INSERT INTO gdrive_transfer_jobs
+               (job_id, src_email, dst_email, src_folder_id, dest_folder, status, scan_complete, started_at, updated_at, finished_at)
+               VALUES ('drv-cancel-1', 'a@example.com', 'b@example.com', 'root', '旧取消目录', 'cancelled', true,
+                       now() - interval '5 days', now() - interval '5 days', now() - interval '5 days')"""
+        )
+        await c.execute(
+            """INSERT INTO gdrive_transfer_items
+               (job_id, seq, src_id, parent_src_id, item_type, name, target_name, rel_path, src_size, status)
+               VALUES ('drv-cancel-1', 1, 'f1', 'root', 'file', 'a.js', 'a.js', 'node_modules/a.js', 100, 'pending')"""
+        )
+        jobs = await gdrive_ops.list_transfer_jobs(c, limit=6)
+        cancelled = next(j for j in jobs if j["job_id"] == "drv-cancel-1")
+        assert cancelled["status"] == "cancelled" and cancelled["total_files"] == 0 and cancelled["cache_noise_files"] == 0
+        side = await plain_chat.her_side(c, sealer, None)
+        assert not any(t["id"] == "gdrive:drv-cancel-1" for t in side["tasks"])

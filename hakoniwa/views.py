@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Iterable
 from functools import lru_cache
 from datetime import date
 from typing import Any
+from urllib.parse import urlsplit
 
 import asyncpg
 
@@ -90,7 +92,7 @@ def alert_wanted(s: dict[str, Any]) -> bool:
     return not (a and norm(a["value"]) in {norm(x) for x in ALERT_OFF})
 
 
-def resources(graph: list[dict[str, Any]], today_: date) -> dict[str, Any]:
+def resources(graph: list[dict[str, Any]], today_: date, *, include_account_identity: bool = False) -> dict[str, Any]:
     """年轮图谱 → 机器（和上面的服务、任务、客户端）、服务、工具、客户端、账号。"""
     by_id = {e["id"]: e for e in graph}
     locations: dict[str, dict[str, Any]] = {}
@@ -133,6 +135,7 @@ def resources(graph: list[dict[str, Any]], today_: date) -> dict[str, Any]:
             plan, renews, cost = _one(s, "account.plan"), _one(s, "account.renews_on"), _one(s, "account.cost")
             d = renew_date(renews["value"] if renews else None)
             accounts.append({
+                **({"entity_id": s["id"]} if include_account_identity else {}),
                 "name": s["name"], "plan": plan["value"] if plan else None, "renews_on": renews["value"] if renews else None,
                 "days_left": (d - today_).days if d else None, "cost": cost["value"] if cost else None,
                 "monthly": monthly_cost(cost["value"] if cost else None), "conflicts": conflicts,
@@ -165,13 +168,57 @@ def _merge_same_name(services: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return list(out.values())
 
 
-def quiet_endpoints(graph: list[dict[str, Any]]) -> list[str]:
-    """标了「不提醒」的服务的地址：连不上也不进「等你处理」，资源页照样显示。"""
-    return [t["value"] for t in watch_targets(graph) if not t["alert"]]
+_EXACT_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$")
+_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*://")
 
 
-def watch_targets(graph: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """要盯的对外地址：哪些服务用它，要不要发离线提醒（用它的服务都标了「不提醒」才不发）。"""
+def endpoint_host(value: str) -> str | None:
+    """从登记的对外地址提取精确主机名（小写、去单个 FQDN 尾点），无法解析或纯相对路径返回 None。"""
+    raw = norm(value)
+    if not raw:
+        return None
+    token = raw.split()[0]
+    if token.startswith("/"):
+        return None
+    target = token if _SCHEME_RE.match(token) else f"https://{token}"
+    try:
+        parsed = urlsplit(target)
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").removesuffix(".")
+    return host or None
+
+
+def _normalize_quiet_host(raw: str) -> str | None:
+    host = norm(raw)
+    if not host or host.startswith("."):
+        return None
+    host = host.removesuffix(".")
+    if not host or not _EXACT_HOST_RE.match(host):
+        return None
+    return host
+
+
+def _quiet_hosts(raw: Iterable[str] | str | None = None) -> frozenset[str]:
+    if raw is None:
+        raw = get_settings().watch_quiet_hosts
+    items = re.split(r"[\s,，]+", raw) if isinstance(raw, str) else raw
+    hosts: set[str] = set()
+    for item in items:
+        h = _normalize_quiet_host(str(item))
+        if h:
+            hosts.add(h)
+    return frozenset(hosts)
+
+
+def quiet_endpoints(graph: list[dict[str, Any]], *, quiet_hosts: Iterable[str] | str | None = None) -> list[str]:
+    """标了「不提醒」的服务地址，或精确命中静音主机的地址：连不上也不进「等你处理」，资源页照样显示。"""
+    return [t["value"] for t in watch_targets(graph, quiet_hosts=quiet_hosts) if not t["alert"]]
+
+
+def watch_targets(graph: list[dict[str, Any]], *, quiet_hosts: Iterable[str] | str | None = None) -> list[dict[str, Any]]:
+    """要盯的对外地址：哪些服务用它，要不要发离线提醒（用它的服务都标了「不提醒」，或精确命中静音主机，才不发）。"""
+    muted = _quiet_hosts(quiet_hosts)
     by_value: dict[str, dict[str, Any]] = {}
     for s in graph:
         if not is_service(s):
@@ -181,6 +228,10 @@ def watch_targets(graph: list[dict[str, Any]]) -> list[dict[str, Any]]:
             t = by_value.setdefault(v["value"], {"value": v["value"], "services": [], "alert": False})
             t["services"].append(s["name"])
             t["alert"] = t["alert"] or wants
+    if muted:
+        for t in by_value.values():
+            if t["alert"] and endpoint_host(t["value"]) in muted:
+                t["alert"] = False
     return sorted(by_value.values(), key=lambda t: t["value"])
 
 

@@ -1,7 +1,8 @@
 // 歌词的时间模型（不碰界面，node 里能直接测）。
-// 服务端给的每一行：{ t: 开始毫秒 | null, text, sub?: 译文, d?: 这一行唱多久, w?: [[相对行首毫秒, 唱多久, 字], ...] }。
+// 服务端给的每一行：{ t: 开始毫秒 | null, text, sub?: 译文, d?: 这一行唱多久, w?: [[相对行首毫秒, 唱多久, 字], ...],
+//   duet?: true（双人对唱副唱）, bg?: [{ t, text, d?, w?, sub? }, ...]（背景和声） }。
 // 这里把它整理成界面要画的一条条：歌词行（line）和间奏（gap）。
-// 只用真实的时间：没有逐字时间的行不伪造逐字效果；间奏只在数据里看得出来时才画。
+// 只用真实的时间：没有逐字时间的行不伪造逐字效果；没有对唱/和声标注的独唱不伪造；间奏只在数据里看得出来时才画。
 
 export const GAP_MIN = 4000;       // 空行到下一句至少隔这么久，才当成一段间奏画出来
 export const GAP_AFTER_LINE = 8000; // 知道一行唱到哪（有 d）时，唱完到下一句隔这么久也算间奏
@@ -25,10 +26,90 @@ function cleanWords(ln, text) {
 // 署名的词表照服务端 music_media._CREDIT_LINE（歌词候选预览用的那份）。
 const CREDIT_LINE = new RegExp('^\\s*(作?词|作?曲|编曲|作詞|編曲|唄|歌|演唱|原唱|制作人?|監製|监制|出品|混音|母带|录音|和声|吉他|贝斯|鼓|键盘|弦乐|'
   + 'vocals?|lyrics?|music|arrange[a-z]*|produc[a-z]*|mix[a-z]*|master[a-z]*|op|sp)\\s*[:：]', 'i');
+const PURE_MUSIC_LINE = /^(?:此歌曲为没有填词的纯音乐[，,\s]*请(?:您)?欣赏|纯音乐[，,\s]*(?:请欣赏|无歌词)?|純音樂[，,\s]*(?:請欣賞|無歌詞)?|instrumental(?:\s+only)?)$/i;
 const squash = (x) => String(x || '').toLowerCase().replace(/[\s\-–—_·・\/()（）「」『』《》'"]+/g, '');
 
 export function isCreditLine(text) {
   return CREDIT_LINE.test(String(text || ''));
+}
+
+export function isPureMusicLine(text) {
+  return PURE_MUSIC_LINE.test(String(text || '').trim());
+}
+
+// 有些歌词把读音用括号写在汉字后面：「言(い)い聞(き)かせた」。读着很吵，默认去掉（2026-11-28 听歌页改字幕式时一起定的）。
+// 只在整首里出现至少 3 处时才去，免得把偶尔一句汉字后面的括号和声误删。
+const RUBY = /([\p{Script=Han}々〆ヶ])[（(][\p{Script=Hiragana}\p{Script=Katakana}ー]{1,8}[)）]/gu;
+const RUBY_ONLY = /^[（(][\p{Script=Hiragana}\p{Script=Katakana}ー]{1,8}[)）]$/u;
+const HAN_END = /[\p{Script=Han}々〆ヶ]$/u;
+export const stripRuby = (text) => String(text ?? '').replace(RUBY, '$1');
+
+function hasInlineRuby(lines) {
+  let n = 0;
+  for (const ln of lines) {
+    n += (String(ln?.text || '').match(RUBY) || []).length;
+    if (n >= 3) return true;
+  }
+  return false;
+}
+
+// 逐字时间里读音常常单独成一块（「聞」「(き)」）：跟在汉字后面的那块整块丢掉，其余块里夹着的照样去掉
+function dropRuby(ln) {
+  if (!ln || typeof ln.text !== 'string') return ln;
+  const out = { ...ln, text: stripRuby(ln.text) };
+  if (Array.isArray(ln.w)) {
+    out.w = ln.w.filter((w, i) => !(Array.isArray(w) && RUBY_ONLY.test(String(w[2] || '')) && HAN_END.test(String(ln.w[i - 1]?.[2] || ''))))
+      .map((w) => (Array.isArray(w) && typeof w[2] === 'string' ? [w[0], w[1], stripRuby(w[2])] : w));
+  }
+  if (Array.isArray(ln.bg)) {
+    out.bg = ln.bg.map(dropRuby);
+  }
+  return out;
+}
+
+function cleanBgEntries(rawBg, synced) {
+  if (!Array.isArray(rawBg) || !rawBg.length) return null;
+  const out = [];
+  for (const b of rawBg) {
+    if (!b || typeof b !== 'object') continue;
+    const text = String(b.text || '').trim();
+    if (!text) continue;
+    const t = synced && b.t != null && Number.isFinite(Number(b.t)) ? Number(b.t) : null;
+    const entry = { t, text };
+    const sub = typeof b.sub === 'string' ? b.sub.trim() : '';
+    if (sub) entry.sub = sub;
+    const d = Number(b.d);
+    if (t != null && Number.isFinite(d) && d > 0) entry.d = d;
+    const words = t != null ? cleanWords({ ...b, t }, text) : null;
+    if (words) entry.words = words;
+    out.push(entry);
+  }
+  return out.length ? out : null;
+}
+
+/** 单行（含其内嵌背景和声）真实唱完的绝对毫秒；无时长信息时返回 null。 */
+export function lineEndMs(item) {
+  if (!item || item.kind !== 'line' || item.t == null) return null;
+  let end = null;
+  if (Number.isFinite(item.d) && item.d > 0) {
+    end = item.t + item.d;
+  } else if (Array.isArray(item.words) && item.words.length) {
+    const last = item.words[item.words.length - 1];
+    end = item.t + last.off + last.dur;
+  }
+  if (Array.isArray(item.bg)) {
+    for (const b of item.bg) {
+      if (b.t == null) continue;
+      let bEnd = null;
+      if (Number.isFinite(b.d) && b.d > 0) bEnd = b.t + b.d;
+      else if (Array.isArray(b.words) && b.words.length) {
+        const last = b.words[b.words.length - 1];
+        bEnd = b.t + last.off + last.dur;
+      }
+      if (bEnd != null && (end == null || bEnd > end)) end = bEnd;
+    }
+  }
+  return end;
 }
 
 /** 顶栏歌词用的行：去掉署名行，和开头几行里只是歌名（或「歌名 - 歌手」）的那一行。以歌名开头的真歌词不动。 */
@@ -43,7 +124,7 @@ export function topLyricLines(lines, song = {}) {
   return src.filter((ln, i) => {
     const text = String(ln?.text || '').trim();
     if (!text) return true;
-    if (isCreditLine(text)) return false;
+    if (isCreditLine(text) || isPureMusicLine(text)) return false;
     if (i < 3 && isTitle(text)) return false;
     return true;
   });
@@ -51,7 +132,8 @@ export function topLyricLines(lines, song = {}) {
 
 /** 把服务端的行整理成要画的条目。synced=false 时只留有字的行，都不带时间。 */
 export function buildItems(lines, synced = true) {
-  const src = Array.isArray(lines) ? lines : [];
+  const src0 = Array.isArray(lines) ? lines : [];
+  const src = hasInlineRuby(src0) ? src0.map(dropRuby) : src0;
   const out = [];
   const nextSungAt = (from) => {
     for (let j = from; j < src.length; j++) {
@@ -79,11 +161,14 @@ export function buildItems(lines, synced = true) {
     if (t != null && Number.isFinite(d) && d > 0) item.d = d;
     const words = t != null ? cleanWords(ln, text) : null;
     if (words) item.words = words;
+    if (ln.duet) item.duet = true;
+    const bg = cleanBgEntries(ln.bg, synced);
+    if (bg) item.bg = bg;
     out.push(item);
-    // 这一行唱到哪是知道的：唱完以后隔很久才有下一句，中间就是间奏
-    if (item.d) {
+    // 这一行（含背景和声）唱到哪是知道的：唱完以后隔很久才有下一句，中间就是间奏
+    const end = lineEndMs(item);
+    if (end != null) {
       const until = nextSungAt(i + 1);
-      const end = t + item.d;
       if (until != null && until - end >= GAP_AFTER_LINE) out.push({ kind: 'gap', t: end, until });
     }
   }
@@ -105,6 +190,26 @@ export function activeIndex(items, ms) {
   return idx;
 }
 
+/**
+ * 并发重叠高亮解算（对唱抢拍 / 主唱尾音叠背景和声）：
+ * - primary：主焦点行索引（决定弹簧滚动锚点与景深中心），与 activeIndex(items, ms + lead) 一致；
+ * - active：所有当前活跃行索引（升序），除 primary 外还包含仍在真实演唱/和声时间窗内的邻近前序行。
+ */
+export function activeIndices(items, ms, lead = 0) {
+  const primary = activeIndex(items, ms + lead);
+  if (primary < 0) return { primary: -1, active: [] };
+  const active = [];
+  const start = Math.max(0, primary - 4);
+  for (let i = start; i < primary; i++) {
+    const it = items[i];
+    if (it?.kind !== 'line' || it.t == null || it.t > ms + lead) continue;
+    const end = lineEndMs(it);
+    if (end != null && ms < end - 40) active.push(i);
+  }
+  active.push(primary);
+  return { primary, active };
+}
+
 const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
 
 /** 这一行每个字唱到了多少（0 到 1）。 */
@@ -117,6 +222,41 @@ export function wordProgress(item, ms) {
 export function gapProgress(item, ms) {
   if (item?.kind !== 'gap') return 0;
   return clamp01((ms - item.t) / Math.max(1, item.until - item.t));
+}
+
+// 保持逐字时间片原样，只在可换行位置分组。超长个别词仍允许浏览器折行。
+let jaSegmenter;
+export function lyricPhrases(text) {
+  if (!text || text.length < 10 || !/[ぁ-んァ-ヶ]/.test(text) || typeof Intl.Segmenter !== 'function') return [text];
+  jaSegmenter ??= new Intl.Segmenter('ja', { granularity: 'word' });
+  const groups = [];
+  for (const { segment } of jaSegmenter.segment(text)) {
+    const prev = groups.at(-1);
+    const join = /^[っゃゅょぁぃぅぇぉー、。！？…」』]/.test(segment) || /[っ「『]$/.test(prev)
+      || /^(を|は|に|が|へ|で|と|も|の|なか|ない|られる|た|て|なら|かな)$/.test(segment);
+    if (prev && join && prev.length + segment.length <= 7 && !/\s/.test(prev)) groups[groups.length - 1] += segment;
+    else groups.push(segment);
+  }
+  return groups;
+}
+
+// parts 可以是文字，也可以是与时间片一一对应的节点。分词边界不能切开时间片。
+export function wrapLyricParts(parts, wrap) {
+  const strings = parts.map(p => typeof p === 'string' ? p : p.textContent);
+  const groups = lyricPhrases(strings.join(''));
+  if (groups.length < 2) return parts;
+  const result = [];
+  let start = 0, end = 0, limit = 0;
+  for (const group of groups) {
+    limit += group.length;
+    while (start < parts.length && end < limit) {
+      const i = start;
+      do { end += strings[start++].length; } while (start < parts.length && end < limit);
+      if (start - i > 1 && end === limit) result.push(wrap(parts.slice(i, start)));
+      else result.push(...parts.slice(i, start));
+    }
+  }
+  return result;
 }
 
 /** 一个字拆成：前面的空白、字本身、后面的空白（空白不画进逐字的那一层里，免得行内块把它吃掉）。 */
@@ -144,27 +284,27 @@ export function getPosYSpringPolicy({ isSeeking = false, isInterlude = false, in
 }
 
 /**
- * Apple Music 视口顶起 50ms 级联波浪相位（computeStaggerDelays）：
- * 从视口内第一条可见行（restY + height >= 0）起算 0ms，往下每条可见行递增 50ms，
- * 经过当前唱到的 focalIndex 后每步按 /= 1.05 渐进收敛，使整屏呈现自上而下绵密传导的液体波浪；
- * 手动点按跳转（disableStagger = true）时全屏 0ms 齐整滑向目标。
+ * Apple Music 焦点即时响应 + 后续行 45ms 波浪级联（computeStaggerDelays）：
+ * - 当前唱到的焦点行（focalIndex）及其上方正在退场的行一律 0ms 立刻起步，绝不拖慢正在唱的这一句；
+ * - 焦点行下方的可见后续行自上而下按 45ms 起步并按 /= 1.05 渐进收敛，保留绵密传导的波浪节奏；
+ * - 手动点按跳转（disableStagger = true）时全屏 0ms 齐整滑向目标。
  */
 export function computeStaggerDelays(rowsMeta, focalIndex = 0, disableStagger = false) {
   if (!Array.isArray(rowsMeta) || !rowsMeta.length) return [];
   if (disableStagger) return rowsMeta.map(() => 0);
-  const out = new Array(rowsMeta.length);
+  const out = new Array(rowsMeta.length).fill(0);
   let delay = 0;
-  let step = 50;
+  let step = 45;
   const pivot = Math.max(0, Number(focalIndex) || 0);
-  for (let i = 0; i < rowsMeta.length; i++) {
+  for (let i = pivot + 1; i < rowsMeta.length; i++) {
     const m = rowsMeta[i];
     const h = Number(m?.height) || 0;
     const restY = Number(m?.restY) || 0;
-    out[i] = Math.min(420, Math.round(delay));
     if (h > 0 && restY + h >= 0) {
       delay += step;
-      if (i >= pivot) step /= 1.05;
+      step /= 1.05;
     }
+    out[i] = Math.min(380, Math.round(delay));
   }
   return out;
 }

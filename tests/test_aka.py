@@ -18,16 +18,16 @@ from hakoniwa.seal import Sealer
 
 
 def test_split_and_join_aka():
-    assert domains.split_aka("示例联系人，老华、Huawei/大华;小华；阿华  aw, 示例联系人") == ["示例联系人", "老华", "Huawei", "大华", "小华", "阿华", "aw"]
+    assert domains.split_aka("华哥，老华、Huawei/大华;小华；阿华  aw, 华哥") == ["华哥", "老华", "Huawei", "大华", "小华", "阿华", "aw"]
     assert domains.split_aka(None) == [] and domains.split_aka(" ,， ") == []
-    assert domains.join_aka(["示例联系人", " 老华 ", "", "ＨＵＡＷＥＩ", "huawei"]) == "示例联系人，老华，ＨＵＡＷＥＩ"   # 忽略大小写和全半角去重
+    assert domains.join_aka(["华哥", " 老华 ", "", "ＨＵＡＷＥＩ", "huawei"]) == "华哥，老华，ＨＵＡＷＥＩ"   # 忽略大小写和全半角去重
     assert domains.split_aka(domains.join_aka(["a", "b"])) == ["a", "b"]
 
 
 def test_aka_has_ignores_width_and_case_and_keeps_names_with_spaces():
-    assert domains.aka_has("示例联系人，老华", "老华")
+    assert domains.aka_has("华哥，老华", "老华")
     assert domains.aka_has("hua,Ｂｉｇ　Ｍｉｋｅ", "big mike")    # 别名里带空格的名字
-    assert not domains.aka_has("示例联系人、太郎", "示例联系人 次郎")
+    assert not domains.aka_has("佐藤、太郎", "佐藤 次郎")
     assert not domains.aka_has("", "老华") and not domains.aka_has("老华", "")
 
 
@@ -36,10 +36,10 @@ async def test_every_person_lookup_reads_aliases_the_same_way(pool, clean, setti
     sealer = Sealer(settings.seal_key.get_secret_value())
     pcol = domains.COLLECTIONS["people"]
     async with pool.acquire() as c:
-        hw = await domains.create(c, pcol, {"name": "示例联系人", "aka": "示例联系人，老华、Huawei"}, sealer, "owner:me", "web")
+        hw = await domains.create(c, pcol, {"name": "华维", "aka": "华哥，老华、Huawei"}, sealer, "owner:me", "web")
         gone = await domains.create(c, pcol, {"name": "阿坤", "aka": "坤哥"}, sealer, "owner:me", "web")
         await c.execute("UPDATE people SET archived=true WHERE id=$1", gone["id"])
-        for name in ("老华", "huawei", "示例联系人"):
+        for name in ("老华", "huawei", "华维"):
             assert await domains.find_person(c, name) == hw["id"], name
             assert await actions._same_person(c, name) == hw["id"], name          # 管家加人前查重
         for name in ("阿坤", "坤哥"):   # 归档的人两边都不认
@@ -58,11 +58,11 @@ async def test_merged_person_is_found_by_the_merged_in_names(pool, clean, settin
     owner = Principal("owner", "me", frozenset({"read", "write", "sealed"}), via="cookie")
     pcol = domains.COLLECTIONS["people"]
     async with pool.acquire() as c:
-        keep = await domains.create(c, pcol, {"name": "示例联系人", "aka": "示例联系人"}, sealer, "owner:me", "web")
-        drop = await domains.create(c, pcol, {"name": "老华", "aka": "Huawei、示例联系人"}, sealer, "owner:me", "web")
+        keep = await domains.create(c, pcol, {"name": "华维", "aka": "华哥"}, sealer, "owner:me", "web")
+        drop = await domains.create(c, pcol, {"name": "老华", "aka": "Huawei、华哥"}, sealer, "owner:me", "web")
         await actions.execute(c, env, actions.parse({"type": "merge_people", "keep_id": keep["id"], "drop_id": drop["id"]}), owner, ref="merge:t")
         merged = await domains.get(c, pcol, keep["id"], sealer)
-        assert merged["aka"] == "示例联系人，老华，Huawei"
-        for name in ("老华", "Huawei", "示例联系人"):
+        assert merged["aka"] == "华哥，老华，Huawei"
+        for name in ("老华", "Huawei", "华哥"):
             assert await domains.find_person(c, name) == keep["id"], name
             assert await actions._same_person(c, name) == keep["id"], name

@@ -1,0 +1,6 @@
+Shuxi.xcodeproj
+Config/Secrets.xcconfig
+build/
+DerivedData/
+*.xcuserdatad
+.DS_Store

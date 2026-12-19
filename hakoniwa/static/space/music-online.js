@@ -1,8 +1,9 @@
 // 云音乐多源聚合浏览与统一搜索：四音源聚合搜歌、同曲合并与切源、网易云/QQ/YT Music 登录、发现/电台/云端歌单。
 import { el, api, post, toast, confirmDialog, sheet } from '../lib.js';
 import { spIcon } from './space-icons.js';
-import { musicPlayer, mmss } from '../views/os-music.js';
-import { iconBtn, chip, coverImg, toggleStar, openSongMenu } from './music-parts.js';
+import { isFullscreenEscape } from './space-back.js';
+import { musicPlayer, musicRadio, mmss } from '../views/os-music.js';
+import { iconBtn, chip, coverImg, toggleStar, openSongMenu, artistLinkNodes, albumLinkNode, isNonSongTrack, filterPlayableList, songRowKeyboard } from './music-parts.js';
 import { ingestTrackAction, ingestAlbumAction } from './music-ingest.js';
 import { groupTracks, searchView, sourceCounts, isThrottled, createSearchCache, appendLate } from './music-online-model.js';
 
@@ -74,16 +75,21 @@ const FM_MODES = [
   ['SCENE_RCMD', 'LIGHT', '轻音乐'],
 ];
 
-export function openSourceSwitcher(anchor, variants, { navigate = null, onSubmitted = null } = {}) {
+export function openSourceSwitcher(anchor, variants, { targetId = '', navigate = null, onSubmitted = null } = {}) {
   document.querySelector('.spm-src-menu')?.remove();
   const pop = el('div', { class: 'spm-menu spm-src-menu', role: 'menu', 'aria-label': '选择音源版本' });
+  const curId = musicPlayer.current()?.id || '';
   for (const v of variants) {
     const isLocal = !String(v.id || '').startsWith('online:');
-    const label = `${SOURCE_SHORT[v.provider] || v.sourceLabel || '在线'} · ${mmss(v.duration || 0)}`;
+    const isCurrent = Boolean(curId && v.id === curId);
+    const label = `${SOURCE_SHORT[v.provider] || v.sourceLabel || '在线'} · ${mmss(v.duration || 0)}${isCurrent ? ' · 正在播' : ''}`;
     const row = el('div', { class: 'spm-src-row' },
       el('button', {
         type: 'button', role: 'menuitem',
-        onclick: () => { pop.remove(); musicPlayer.play([v], 0); },
+        onclick: () => {
+          pop.remove();
+          void (targetId ? musicPlayer.replaceSong(targetId, v) : musicPlayer.playInsert(v));
+        },
       }, spIcon('play'), el('span', {}, label)),
       !isLocal ? iconBtn('download', '入库这版', () => {
         pop.remove();
@@ -98,7 +104,12 @@ export function openSourceSwitcher(anchor, variants, { navigate = null, onSubmit
   const rawTop = preferBelow ? r.bottom + 6 : Math.max(12, r.top - pop.offsetHeight - 6);
   pop.style.top = `${Math.max(12, Math.min(window.innerHeight - pop.offsetHeight - 12, rawTop))}px`;
   const off = (e) => { if (!pop.contains(e.target) && !anchor.contains(e.target)) { pop.remove(); clean(); } };
-  const esc = (e) => { if (e.key === 'Escape') { pop.remove(); clean(); } };
+  const esc = (e) => {
+    if (e.key !== 'Escape') return;
+    if (isFullscreenEscape(e)) e.preventDefault();
+    pop.remove();
+    clean();
+  };
   const clean = () => { document.removeEventListener('pointerdown', off, true); document.removeEventListener('keydown', esc, true); };
   setTimeout(() => { document.addEventListener('pointerdown', off, true); document.addEventListener('keydown', esc, true); }, 0);
 }
@@ -153,21 +164,20 @@ export function trackMenuExtras(s, { navigate, refreshBadge } = {}) {
     extra.push(['download', '加入曲库', () => ingestTrackAction(s, { navigate, onSubmitted: refreshBadge })]);
     extra.push(['edit', '核对标签入库…', () => ingestTrackAction(s, { withEditor: true, navigate, onSubmitted: refreshBadge })]);
   }
-  if (s?.title) extra.push(['radio', '从这首起电台', () => playYtm(radioQuery(s), '电台')]);
+  if (s?.title) extra.push(['radio', '从这首起电台', () => void musicRadio.startFromSong(s)]);
   if (s?._variants?.length > 1) {
     extra.push(['sliders', `切换音源（${s._variants.length}）`, () => {
       const row = document.querySelector(`.spm-tr[data-song-id="${CSS.escape(s.id)}"]`) || document.body;
-      openSourceSwitcher(row, s._variants, { navigate, onSubmitted: refreshBadge });
+      openSourceSwitcher(row, s._variants, { targetId: s.id, navigate, onSubmitted: refreshBadge });
     }]);
   }
   return extra;
 }
 
-// single：搜索结果。单击一首只放这一首，放完由「助手接着放」接；原来整页结果（常常是同一首歌的几十个版本）都排进了接下来
-// （docs/ux-ledger.md U26）。歌单、专辑、日推这些列表照旧从点的那首往下放。
+// single：搜索结果。单击一首插到当前播放位置立即放（不清空已有播放列表，也不把整页几十个同名版本塞进列表）。
 // rest：分页取的长单子，播放时剩下的页接着取到队列里（见 musicPlayer.playList）；给的是一个「从现在起往后取」的工厂。
 // playTracks：页面只展示前几首预览时，点单首播放仍把完整列表交进队列（不截断）
-function onlineTrackRow(s, i, { playAt, thumbs, nowId, menuContext, navigate, refreshBadge }) {
+function onlineTrackRow(s, i, { playAt, thumbs, nowId, menuContext, navigate, refreshBadge, playSource }) {
   const isOnline = String(s.id || '').startsWith('online:');
   const srcText = SOURCE_SHORT[s.provider] || s.sourceLabel || (isOnline ? '云端' : '曲库');
   const multiCount = s._variants?.length > 1 ? s._variants.length : 0;
@@ -176,6 +186,8 @@ function onlineTrackRow(s, i, { playAt, thumbs, nowId, menuContext, navigate, re
     heart.classList.toggle('is-on', await toggleStar(s));
   }, `spm-heart${s.starred ? ' is-on' : ''}`);
   const extra = trackMenuExtras(s, { navigate, refreshBadge });
+  const artistNodes = artistLinkNodes(s, navigate);
+  const albumNode = s.album && s.album !== 'Single' ? albumLinkNode(s, navigate, s.album) : null;
 
   return el('div', {
     class: `spm-tr is-stack${s.id === nowId ? ' is-now' : ''}`,
@@ -184,7 +196,7 @@ function onlineTrackRow(s, i, { playAt, thumbs, nowId, menuContext, navigate, re
     'data-song-id': s.id,
     title: '播放',
     onclick: () => playAt(i),
-    onkeydown: (e) => { if (e.key === 'Enter' && e.target === e.currentTarget) playAt(i); },
+    ...songRowKeyboard(() => playAt(i)),
     oncontextmenu: (e) => { e.preventDefault(); openSongMenu({ x: e.clientX, y: e.clientY }, s, menuContext(extra)); },
   },
     thumbs ? coverImg(s, 80, 'spm-thumb') : el('span', { class: 'spm-n num' }, String(i + 1)),
@@ -197,28 +209,29 @@ function onlineTrackRow(s, i, { playAt, thumbs, nowId, menuContext, navigate, re
         multiCount ? el('button', {
           type: 'button',
           class: 'spm-src-pill is-btn',
-          title: '查看和切换其他音源版本',
-          onclick: (e) => { e.stopPropagation(); openSourceSwitcher(e.currentTarget, s._variants, { navigate, onSubmitted: refreshBadge }); },
+          title: '查看和切换其他音源版本（不清空当前播放列表）',
+          onclick: (e) => { e.stopPropagation(); openSourceSwitcher(e.currentTarget, s._variants, { targetId: s.id, navigate, onSubmitted: refreshBadge }); },
         }, `${multiCount} 源`) : null,
-        el('span', { class: 'spm-a' }, [s.artist, s.album && s.album !== 'Single' ? s.album : ''].filter(Boolean).join(' · ')))),
+        el('span', { class: 'spm-a' }, ...artistNodes, artistNodes.length && albumNode ? ' · ' : null, albumNode))),
     heart,
     el('span', { class: 'spm-d num' }, s.duration ? mmss(s.duration) : ''),   // YouTube Music 首页栏里的歌不带时长，空着比 0:00 好
-    iconBtn('playNext', '下一首播放', async (e) => { e.stopPropagation(); await musicPlayer.playNext(s); toast(`下一首放《${s.title || '这首'}》`); }, 'spm-next-btn'),
+    iconBtn('playNext', '下一首播放', async (e) => { e.stopPropagation(); await musicPlayer.playNext(s, playSource); toast(`下一首放《${s.title || '这首'}》`); }, 'spm-next-btn'),
     iconBtn('more', '更多操作', (e) => { e.stopPropagation(); openSongMenu(e.currentTarget, s, menuContext(extra)); }));
 }
 
 const TRACK_BATCH = 120;
 
-export function onlineTracksList(songs, ctx, { thumbs = true, single = false, rest = null, playTracks = null } = {}) {
+export function onlineTracksList(songs, ctx, { thumbs = true, single = false, rest = null, playTracks = null, preserveOrder = false, source = 'online' } = {}) {
   const full = Array.isArray(playTracks) && playTracks.length ? playTracks : songs;
   const playAt = (i) => {
-    if (single) return musicPlayer.play([songs[i]], 0);
-    const idx = full === songs ? i : Math.max(0, full.findIndex((x) => x.id === songs[i]?.id));
-    return musicPlayer.playList(full, idx, { rest: rest?.() });
+    if (single) return musicPlayer.playInsert(songs[i], source);
+    const rawIdx = full === songs ? i : Math.max(0, full.findIndex((x) => x.id === songs[i]?.id));
+    const { list, index } = filterPlayableList(full, rawIdx, { keepTalk: preserveOrder });
+    return musicPlayer.playList(list, index, { rest: rest?.(), source });
   };
   if (!songs?.length) return el('p', { class: 'spm-note' }, '这里还没有歌。');
   const { nowId = '', menuContext, navigate, refreshBadge, trackObserver = null, scrollRoot = null } = ctx;
-  const rowOpts = { playAt, thumbs, nowId, menuContext, navigate, refreshBadge };
+  const rowOpts = { playAt, thumbs, nowId, menuContext, navigate, refreshBadge, playSource: source };
   const box = el('div', { class: 'spm-tracks' },
     el('div', { class: 'spm-tr is-stack spm-thead' }, el('span', { class: 'spm-n' }, thumbs ? '' : '#'), el('span', {}, '歌名'), el('span'), el('span', { class: 'spm-d' }, '时长'), el('span'), el('span')));
   let rendered = 0;
@@ -276,6 +289,7 @@ export function onlineCard(c, ctx) {
     type: 'button',
     class: `spm-card${round ? ' is-round' : ''}`,
     title: c.title || '',
+    'data-search-card': JSON.stringify([c.type, c.local ? 'local' : c.provider, c.id]),
     onclick: () => cardClick(c, ctx),
   },
     el('span', { class: 'spm-cover' }, coverImg(c, 300, '', c.title || '封面')),
@@ -366,21 +380,9 @@ function paintYtmHome(host, r, ctx) {
     if (allBtn) allBtn.onclick = () => { show(true); allBtn.remove(); };
     show(false);
     return el('section', { class: 'spm-sect' },
-      el('h2', {}, sec.title, chip('播放全部', 'play', () => musicPlayer.play(sec.tracks, 0)), allBtn),
+      el('h2', {}, sec.title, chip('播放全部', 'play', () => musicPlayer.play(filterPlayableList(sec.tracks).list, 0, 'online')), allBtn),
       listHost);
   }).filter(Boolean));
-}
-
-async function playYtm(query, label) {
-  try {
-    const r = await api(`/api/music/online/browse?${query}`);
-    if (r.requiresLogin) { toast('先连接 YouTube Music'); return; }
-    if (!r.tracks?.length) { toast(r.error || '这会儿没取到歌，稍后再试'); return; }
-    await musicPlayer.play(r.tracks, 0);
-    toast(`${label} · ${r.tracks.length} 首`);
-  } catch (e) {
-    toast(e?.message || 'YouTube Music 这会儿连不上', 'error');
-  }
 }
 
 export async function cloudHomePage(ctx) {
@@ -416,14 +418,15 @@ export async function cloudHomePage(ctx) {
     ytmOn ? el('div', { class: 'spm-radio' },
       el('span', { class: 'spm-eyebrow' }, spIcon('radio'), el('span', {}, 'YouTube Music · 为你混合')),
       el('div', { class: 'spm-row' },
-        chip('播放', 'play', () => void playYtm('kind=ytm-mix', '为你混合'), 'spm-chip-primary'),
-        cur?.title ? chip('从正在放的这首起电台', 'radio', () => void playYtm(radioQuery(cur), '电台')) : null,
+        // 放了就是 YTM 自己那条电台，一直往下接（不再是放完 50 首就停的一张单子）
+        chip('播放', 'play', () => void musicRadio.start('personal'), 'spm-chip-primary'),
+        cur?.title ? chip('从正在放的这首起电台', 'radio', () => void musicRadio.startFromSong(cur)) : null,
         chip('看全曲列表', null, () => ctx.navigate('cloud-playlist', { kind: 'ytm-mix', title: 'YouTube Music · 为你混合' }, { user: true })))) : null,
     ytmHost,
     dailyTracks.length ? el('div', { class: 'spm-radio' },
       el('span', { class: 'spm-eyebrow' }, spIcon('sparkles'), el('span', {}, `每日推荐 · ${dailyTracks.length} 首`)),
       el('div', { class: 'spm-row' },
-        chip('播放日推', 'play', () => musicPlayer.play(dailyTracks, 0), 'spm-chip-primary'),
+        chip('播放日推', 'play', () => musicPlayer.play(filterPlayableList(dailyTracks).list, 0, 'online'), 'spm-chip-primary'),
         chip('去电台', 'radio', () => ctx.navigate('cloud-fm', null, { user: true })),
         chip('看全曲列表', null, () => ctx.navigate('cloud-daily', null, { user: true }))))
       : (needNe ? el('div', { class: 'spm-radio' },
@@ -436,7 +439,7 @@ export async function cloudHomePage(ctx) {
     onlineShelf('精选歌单', r.playlists?.items, ctx, true, shelfMore(ctx, '精选歌单', 'kind=playlists&category=%E6%8E%A8%E8%8D%90', r.playlists)),
     onlineShelf('新碟上架', r.newAlbums?.items, ctx, true, shelfMore(ctx, '新碟上架', 'kind=new-albums&area=JP', r.newAlbums)),
     r.newSongs?.tracks?.length ? el('section', { class: 'spm-sect' },
-      el('h2', {}, '新歌速递', el('small', {}, `${r.newSongs.tracks.length} 首`), chip('播放全部', 'play', () => musicPlayer.play(r.newSongs.tracks, 0))),
+      el('h2', {}, '新歌速递', el('small', {}, `${r.newSongs.tracks.length} 首`), chip('播放全部', 'play', () => musicPlayer.play(filterPlayableList(r.newSongs.tracks).list, 0, 'online'))),
       onlineTracksList(r.newSongs.tracks, ctx)) : null,
   ];
 }
@@ -450,21 +453,44 @@ function shelfMore(ctx, title, query, pageData) {
 /** 一整页的货架：首页一行放不下的歌单、新碟在这里看全，还有下一页就接着取。 */
 export async function cloudShelfPage(spec, ctx) {
   const items = [];
+  const seen = new Set();
   let nextOffset = 0;
+  let loading = false;
   const grid = el('div', { class: 'spm-shelf' });
-  const moreHost = el('div', { class: 'spm-row spm-more' });
+  const moreBtn = chip('再往下', null, () => void loadMore());
+  const issue = el('span', { class: 'spm-note', role: 'status' });
+  const moreHost = el('div', { class: 'spm-row spm-more' }, moreBtn, issue);
   const count = el('p', {}, '');
   async function loadMore() {
-    if (nextOffset == null) return;
-    const r = await api(`/api/music/online/browse?${spec?.query || 'kind=playlists'}&offset=${nextOffset}`);
-    const got = (r.items?.length ? r.items : r.albums) || [];
-    const seen = new Set(items.map((x) => `${x.type}:${x.id}`));
-    const fresh = got.filter((x) => !seen.has(`${x.type}:${x.id}`));
-    items.push(...fresh);
-    nextOffset = fresh.length ? r.nextOffset : null;      // 翻页没带回新东西：到底了，别让人一直点
-    grid.append(...fresh.map((it) => onlineCard(it, ctx)));
-    count.textContent = `${items.length} 个`;
-    moreHost.replaceChildren(...(nextOffset != null ? [chip('再往下', null, () => void loadMore())] : []));
+    if (loading || nextOffset == null) return;
+    const off = nextOffset;
+    loading = true;
+    moreBtn.setAttribute('aria-disabled', 'true');
+    moreBtn.setAttribute('aria-busy', 'true');
+    issue.textContent = '';
+    try {
+      const r = await api(`/api/music/online/browse?${spec?.query || 'kind=playlists'}&offset=${off}`);
+      const got = (r.items?.length ? r.items : r.albums) || [];
+      if (off > 0 && r.error && !got.length) throw new Error('货架分页暂时不可用');
+      const fresh = got.filter((x) => {
+        const key = `${x.type}:${x.id}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      items.push(...fresh);
+      nextOffset = fresh.length && r.nextOffset !== off ? (r.nextOffset ?? null) : null;
+      grid.append(...fresh.map((it) => onlineCard(it, ctx)));
+      count.textContent = `${items.length} 个`;
+      if (nextOffset == null) moreHost.replaceChildren();
+    } catch (err) {
+      if (off === 0) throw err; // The library already owns the first-load error view.
+      issue.textContent = '没加载完，重试这一页';
+    } finally {
+      loading = false;
+      moreBtn.removeAttribute('aria-disabled');
+      moreBtn.removeAttribute('aria-busy');
+    }
   }
   await loadMore();
   return [
@@ -476,7 +502,7 @@ export async function cloudShelfPage(spec, ctx) {
 }
 
 export async function cloudFmPage(ctx) {
-  let mode = 'DEFAULT', submode = '';
+  let mode = 'DEFAULT', submode = '', fmRequest = 0;
   const ytmHost = el('div');
   const neHost = el('div');
 
@@ -497,7 +523,7 @@ export async function cloudFmPage(ctx) {
     const cur = musicPlayer.current();
     const what = seed ? `从「${seed.title}」起的电台 · YouTube Music` : '为你混合 · YouTube Music';
     const ytmNodes = [head(tracks.length ? `${what} · ${tracks.length} 首` : (r.error || '这会儿没取到歌'),
-      tracks.length ? chip('开始听', 'play', () => musicPlayer.play(tracks, 0), 'spm-chip-primary') : null,
+      tracks.length ? chip('开始听', 'play', () => void (seed ? musicRadio.startFromSong(seed) : musicRadio.start('personal')), 'spm-chip-primary') : null,
       cur?.title && cur.id !== seed?.id ? chip('从正在放的这首起', 'radio', () => void loadYtm(cur)) : null,
       seed ? chip('为你混合', 'sparkles', () => void loadYtm(null)) : null)];
     if (tracks.length) ytmNodes.push(onlineTracksList(tracks, ctx));
@@ -505,19 +531,38 @@ export async function cloudFmPage(ctx) {
   }
 
   // 下半：网易云私人漫游，原样保留。
-  async function loadFm() {
-    const q = `kind=fm&mode=${encodeURIComponent(mode)}${submode ? `&submode=${encodeURIComponent(submode)}` : ''}`;
-    const r = await api(`/api/music/online/browse?${q}`);
+  async function loadFm(wantedMode = mode, wantedSubmode = submode) {
+    const request = ++fmRequest;
+    const q = `kind=fm&mode=${encodeURIComponent(wantedMode)}${wantedSubmode ? `&submode=${encodeURIComponent(wantedSubmode)}` : ''}`;
     const title = el('h2', {}, '网易云 · 私人漫游');
+    let r;
+    try {
+      r = await api(`/api/music/online/browse?${q}`);
+      if (r.error && !r.requiresLogin && !r.tracks?.length) throw new Error('FM unavailable');
+    } catch {
+      if (request !== fmRequest) return;
+      if (!neHost.firstChild) neHost.replaceChildren(el('section', {class: 'spm-sect'}, title,
+        chip('重试私人漫游', 'refresh', () => void loadFm(wantedMode, wantedSubmode))));
+      toast('私人漫游没加载，请重试', 'warn');
+      return;
+    }
+    if (request !== fmRequest) return;
+    mode = wantedMode;
+    submode = wantedSubmode;
     if (r.requiresLogin) {
       neHost.replaceChildren(el('section', { class: 'spm-sect' }, title,
-        el('div', { class: 'spm-row' }, chip('连接网易云', 'cloud', () => openCloudLoginModal('netease', { onChanged: loadFm })))));
+        el('div', { class: 'spm-row' }, chip('连接网易云', 'cloud', () => openCloudLoginModal('netease', { onChanged: () => loadFm() })))));
       return;
     }
     const tracks = r.tracks || [];
-    if (tracks.length) title.append(chip('开始漫游', 'play', () => musicPlayer.play(tracks, 0)), chip('换一批', 'refresh', () => void loadFm()));
+    if (tracks.length) title.append(chip('开始漫游', 'play', () => musicPlayer.play(filterPlayableList(tracks).list, 0, 'online')), chip('换一批', 'refresh', () => void loadFm()));
     const modesEl = el('div', { class: 'spm-row', style: 'margin:10px 0 16px' },
-      ...FM_MODES.map(([m, sm, label]) => chip(label, null, () => { mode = m; submode = sm; void loadFm(); }, mode === m && submode === sm ? 'is-active' : '')));
+      ...FM_MODES.map(([m, sm, label]) => {
+        const selected = mode === m && submode === sm;
+        const button = chip(label, null, () => void loadFm(m, sm), selected ? 'is-active' : '');
+        button.setAttribute('aria-pressed', String(selected));
+        return button;
+      }));
     neHost.replaceChildren(el('section', { class: 'spm-sect' }, title, modesEl, onlineTracksList(tracks, ctx)));
   }
 
@@ -534,8 +579,8 @@ export async function cloudDailyPage(ctx) {
     el('div', { class: 'spm-head' },
       el('div', {}, el('h1', {}, '每日推荐'), el('p', {}, `${tracks.length} 首`)),
       el('div', { class: 'spm-row' },
-        tracks.length ? chip('播放全部', 'play', () => musicPlayer.play(tracks, 0), 'spm-chip-primary') : null,
-        tracks.length ? chip('随机', 'shuffle', () => musicPlayer.shuffle(tracks)) : null)),
+        tracks.length ? chip('播放全部', 'play', () => musicPlayer.play(filterPlayableList(tracks).list, 0, 'online'), 'spm-chip-primary') : null,
+        tracks.length ? chip('随机', 'shuffle', () => musicPlayer.shuffle(tracks, 'online')) : null)),
     onlineTracksList(tracks, ctx),
   ];
 }
@@ -553,12 +598,16 @@ export async function cloudPlaylistsPage(ctx) {
     let off = liked.nextOffset ?? null;
     const seen = new Set(likedTracks.map((s) => s.id));
     return async () => {
-      if (off == null) return [];
-      const r = await api(`/api/music/online/browse?kind=liked&offset=${off}`);
-      const fresh = (r.tracks || []).filter((s) => !seen.has(s.id));
-      fresh.forEach((s) => seen.add(s.id));
-      off = fresh.length ? (r.nextOffset ?? null) : null;
-      return fresh;
+      while (off != null) {
+        const r = await api(`/api/music/online/browse?kind=liked&offset=${off}`);
+        const fresh = (r.tracks || []).filter((s) => !seen.has(s.id));
+        fresh.forEach((s) => seen.add(s.id));
+        off = fresh.length ? (r.nextOffset ?? null) : null;
+        const playable = fresh.filter((s) => !isNonSongTrack(s));
+        if (playable.length) return playable;
+        if (!fresh.length) break;
+      }
+      return [];
     };
   };
   const neteaseIdOf = (s) => {
@@ -566,13 +615,13 @@ export async function cloudPlaylistsPage(ctx) {
     return raw.startsWith('online:netease:') ? (raw.split(':')[2] || '') : '';
   };
   const startHeart = async () => {
-    const pool = likedTracks.filter((s) => Boolean(neteaseIdOf(s)));
+    const pool = likedTracks.filter((s) => Boolean(neteaseIdOf(s)) && !isNonSongTrack(s));
     const seed = pool[Math.floor(Math.random() * pool.length)];
     if (!seed) { toast('红心歌单里没有可用于心动模式的网易云曲目'); return; }
     const neId = neteaseIdOf(seed);
     const h = await api(`/api/music/online/browse?kind=heart&id=${encodeURIComponent(neId)}`);
-    const mix = [seed, ...(h.tracks || [])];
-    if (mix.length) await musicPlayer.play(mix, 0);
+    const mix = filterPlayableList([seed, ...(h.tracks || [])], 0).list;
+    if (mix.length) await musicPlayer.play(mix, 0, 'online');
     toast(`心动模式已开启 · ${mix.length} 首`);
   };
   return [
@@ -582,7 +631,7 @@ export async function cloudPlaylistsPage(ctx) {
     likedTracks.length ? el('div', { class: 'spm-radio' },
       el('span', { class: 'spm-eyebrow' }, spIcon('heartFill'), el('span', {}, `我喜欢的音乐 · ${liked.total > 0 ? `${liked.total} 首` : `${likedTracks.length} 首`}`)),
       el('div', { class: 'spm-row' },
-        chip('播放红心歌单', 'play', () => musicPlayer.playList(likedTracks, 0, { rest: likedRest() }), 'spm-chip-primary'),
+        chip('播放红心歌单', 'play', () => musicPlayer.playList(filterPlayableList(likedTracks).list, 0, { rest: likedRest(), source: 'online' }), 'spm-chip-primary'),
         chip('心动模式', 'sparkles', () => void startHeart()),
         chip('打开歌单', null, () => ctx.navigate('cloud-playlist', { kind: 'liked', title: '我喜欢的音乐' }, { user: true }))))
       : (liked.requiresLogin && !st.accounts?.netease?.loggedIn ? el('div', { class: 'spm-radio' },
@@ -603,7 +652,18 @@ export async function cloudPlaylistDetailPage(spec, ctx) {
   let desc = '';
   const subEl = el('p', {}, '');
   const listHost = el('div');
-  const moreHost = el('div', { class: 'spm-row spm-more' });
+  const moreIssue = el('span', { class: 'spm-note', role: 'status' });
+  const moreBtn = chip('再往下', null, () => {
+    if (moreBtn.hasAttribute('aria-busy')) return;
+    moreBtn.setAttribute('aria-disabled', 'true');
+    moreBtn.setAttribute('aria-busy', 'true');
+    moreIssue.textContent = '';
+    void loadMore().catch(() => { moreIssue.textContent = '歌单没加载完，可以重试'; }).finally(() => {
+      moreBtn.removeAttribute('aria-disabled');
+      moreBtn.removeAttribute('aria-busy');
+    });
+  });
+  const moreHost = el('div', { class: 'spm-row spm-more' }, moreBtn, moreIssue);
   let tracksBox = null;
 
   const pageQuery = (offset) => (kind === 'liked' ? `kind=liked&offset=${offset}` : kind.startsWith('ytm-') ? `kind=${kind}` : `kind=playlist&id=${encodeURIComponent(pid)}&offset=${offset}`);
@@ -612,15 +672,22 @@ export async function cloudPlaylistDetailPage(spec, ctx) {
     let off = nextOffset;
     const seen = new Set(songs.map((s) => s.id));
     return async () => {
-      if (off == null) return [];
-      const r = await api(`/api/music/online/browse?${pageQuery(off)}`);
-      const fresh = (r.tracks || []).filter((s) => !seen.has(s.id));
-      fresh.forEach((s) => seen.add(s.id));
-      off = fresh.length ? (r.nextOffset ?? null) : null;
-      return fresh;
+      while (off != null) {
+        const r = await api(`/api/music/online/browse?${pageQuery(off)}`);
+        const fresh = (r.tracks || []).filter((s) => !seen.has(s.id));
+        fresh.forEach((s) => seen.add(s.id));
+        off = fresh.length ? (r.nextOffset ?? null) : null;
+        const playable = fresh.filter((s) => !isNonSongTrack(s));
+        if (playable.length) return playable;
+        if (!fresh.length) break;
+      }
+      return [];
     };
   };
-  const playAt = (i) => musicPlayer.playList(songs, i, { rest: rest() });
+  const playAt = (i) => {
+    const { list, index } = filterPlayableList(songs, i);
+    return musicPlayer.playList(list, index, { rest: rest(), source: 'online' });
+  };
   const rowOpts = { playAt, thumbs: true, nowId: ctx.nowId || '', menuContext: ctx.menuContext, navigate: ctx.navigate, refreshBadge: ctx.refreshBadge };
   async function loadMore() {
     if (nextOffset == null) return;
@@ -629,6 +696,7 @@ export async function cloudPlaylistDetailPage(spec, ctx) {
     const r = off === 0
       ? await cachedApi(`cloud:pl:${q}`, `/api/music/online/browse?${q}`, { cacheOk: (x) => Boolean(x?.tracks?.length) })
       : await api(`/api/music/online/browse?${q}`);
+    if (off > 0 && r.error && !r.tracks?.length) throw new Error('歌单分页暂时不可用');
     title = kind.startsWith('ytm-') ? title : (r.title || title);
     desc = r.description || desc;
     const startIdx = songs.length;
@@ -653,7 +721,7 @@ export async function cloudPlaylistDetailPage(spec, ctx) {
       for (let i = 0; i < added.length; i++) frag.append(onlineTrackRow(added[i], startIdx + i, rowOpts));
       tracksBox.append(frag);
     }
-    moreHost.replaceChildren(...(nextOffset != null ? [chip('再往下', null, () => void loadMore())] : []));
+    if (nextOffset == null) moreHost.replaceChildren();
   }
   await loadMore();
   return [
@@ -661,8 +729,8 @@ export async function cloudPlaylistDetailPage(spec, ctx) {
     el('div', { class: 'spm-head' },
       el('div', {}, el('h1', {}, title), subEl),
       el('div', { class: 'spm-row' },
-        songs.length ? chip('播放', 'play', () => musicPlayer.playList(songs, 0, { rest: rest() }), 'spm-chip-primary') : null,
-        songs.length ? chip('随机', 'shuffle', () => musicPlayer.playList(songs, 0, { rest: rest(), shuffle: true })) : null)),
+        songs.length ? chip('播放', 'play', () => musicPlayer.playList(filterPlayableList(songs).list, 0, { rest: rest(), source: 'online' }), 'spm-chip-primary') : null,
+        songs.length ? chip('随机', 'shuffle', () => musicPlayer.playList(songs, 0, { rest: rest(), shuffle: true, source: 'online' })) : null)),
     listHost,
     moreHost,
   ];
@@ -686,10 +754,10 @@ export async function cloudAlbumDetailPage(spec, ctx) {
         el('h1', {}, albumTitle),
         el('p', { class: 'spm-meta' }, [albumObj.subtitle, `${tracks.length} 首`].filter(Boolean).join(' · ')),
         el('div', { class: 'spm-row' },
-          tracks.length ? chip('播放', 'play', () => musicPlayer.play(tracks, 0), 'spm-chip-primary') : null,
-          tracks.length ? chip('随机', 'shuffle', () => musicPlayer.shuffle(tracks)) : null,
+          tracks.length ? chip('播放', 'play', () => musicPlayer.play(filterPlayableList(tracks, -1, { keepTalk: true }).list, 0, 'online'), 'spm-chip-primary') : null,
+          tracks.length ? chip('随机', 'shuffle', () => musicPlayer.shuffle(tracks, 'online')) : null,
           (prov === 'netease' || prov === 'qq' || prov === 'youtube') && tracks.length ? chip('整张入库', 'download', () => ingestAlbumAction(albumObj, { navigate: ctx.navigate, onSubmitted: ctx.refreshBadge })) : null))),
-    onlineTracksList(tracks, ctx, { thumbs: false }),
+    onlineTracksList(tracks, ctx, { thumbs: false, preserveOrder: true }),
   ];
 }
 
@@ -718,7 +786,7 @@ async function fetchSearch(q, part, offset, signal) {
   const r = await api(`/api/music/online/search?${query}`, { signal });
   // 还有音源没回来的结果不进缓存：等它们补齐后由搜索页自己存一份完整的
   const failed = part === 'online' && (isThrottled(r.online?.warnings) || r.online?.available === false || (r.online?.pending || []).length > 0);
-  if (!failed) searchCache.set(key, r);
+  if (!failed && !r.local?.error) searchCache.set(key, r);
   return r;
 }
 
@@ -729,13 +797,26 @@ async function fetchSearch(q, part, offset, signal) {
 export async function unifiedSearchPage(q, ctx) {
   let src = ctx.searchState?.src || 'all';
   let merge = ctx.searchState?.merge ?? true;
-  const root = el('div', { class: 'spm-search-page' });
-  searchAbort?.abort();
+  const total = el('p');
+  const sourceBar = el('div', { class: 'spm-src-tabs', role: 'tablist', 'aria-label': '按音源筛选' });
+  const results = el('div');
+  const sourceSlot = el('div', { class: 'spm-search-sources' }, sourceBar);
+  const root = el('div', { class: 'spm-search-page' },
+    el('div', { class: 'spm-head' }, el('div', {}, el('h1', {}, `搜「${q}」`), total)), sourceSlot, results);
+  const sourceButtons = new Map();
+  const pick = (id) => { src = id; if (ctx.searchState) ctx.searchState.src = id; paint(); };
+  const mergeButton = el('button', {
+    type: 'button', class: 'spm-src-tab spm-merge', title: '同名同歌手的并成一条',
+    onclick: () => { merge = !merge; if (ctx.searchState) ctx.searchState.merge = merge; paint(); },
+  }, spIcon('layers'), '合并同曲');
+  sourceBar.append(mergeButton);
+  abortActiveSearch();
   const ctrl = new AbortController();
   searchAbort = ctrl;
 
   const st = {
     local: null,            // { songs, albums, artists }；null 表示还没回来
+    localProblem: false,
     online: [],             // 已取到的在线歌曲（各页累加）
     cards: { albums: [], artists: [], playlists: [] },
     nextOffset: null,
@@ -745,62 +826,112 @@ export async function unifiedSearchPage(q, ctx) {
     throttled: false,
     notes: [],
     late: [],               // 还在搜的慢音源（B 站常要四五秒），到了自动补上
+    incomplete: [],
   };
 
   function paint() {
+    // Preserve the user's current target when a slower source fills in results.
+    const focused = document.activeElement;
+    const focusedRow = root.contains(focused) ? focused.closest('.spm-tr[data-song-id]') : null;
+    const controlLabel = focusedRow && focused !== focusedRow ? focused.getAttribute('aria-label') : '';
+    const focusedCard = root.contains(focused) && focused.dataset.searchCard;
+    const onHeart = focusedRow && focused.matches('.spm-heart');
     const localSongs = st.local?.songs || [];
     const counts = sourceCounts(localSongs, st.online);
-    if (src !== 'all' && !counts[src]) src = 'all';
-    const list = searchView({ localSongs, onlineSongs: st.online, src, merge });
-
-    // 只摆有结果的音源，带上各有几首；名单和叫法仍然读 SOURCE_FILTERS
+    // 音源逐个到齐；只更新数字、追加新筛选，不能撤掉正在操作的按钮。
     const tabs = SOURCE_FILTERS.filter(([id]) => id === 'all' || counts[id]);
-    const pick = (id) => { src = id; if (ctx.searchState) ctx.searchState.src = id; paint(); };
-    const srcBar = tabs.length > 2 ? el('div', { class: 'spm-src-tabs', role: 'tablist', 'aria-label': '按音源筛选' },
-      ...tabs.map(([id, label]) => el('button', {
-        type: 'button', role: 'tab', class: `spm-src-tab${src === id ? ' is-active' : ''}`, 'aria-selected': src === id ? 'true' : 'false',
-        onclick: () => pick(id),
-      }, id === 'all' ? '全部' : (id === 'local' ? '曲库' : (SOURCE_SHORT[id] || label)), id === 'all' ? null : el('span', { class: 'num' }, String(counts[id])))),
-      src === 'all' ? el('button', {
-        type: 'button', class: `spm-src-tab spm-merge${merge ? ' is-active' : ''}`, 'aria-pressed': merge ? 'true' : 'false', title: '同名同歌手的并成一条',
-        onclick: () => { merge = !merge; if (ctx.searchState) ctx.searchState.merge = merge; paint(); },
-      }, spIcon('layers'), '合并同曲') : null) : null;
+    const active = tabs.length > 2 && counts[src] ? src : 'all';
+    const list = searchView({ localSongs, onlineSongs: st.online, src: active, merge });
+    sourceBar.hidden = tabs.length <= 2;
+    let before = mergeButton;
+    for (const [id, label] of tabs.slice().reverse()) {
+      let tab = sourceButtons.get(id);
+      if (!tab) {
+        const count = id === 'all' ? null : el('span', { class: 'num' });
+        const button = el('button', { type: 'button', role: 'tab', class: 'spm-src-tab',
+          onclick: () => pick(id),
+        }, SOURCE_SHORT[id] || label, count);
+        tab = { button, count };
+        sourceButtons.set(id, tab);
+        sourceBar.insertBefore(button, before);
+      }
+      if (tab.count) tab.count.textContent = String(counts[id]);
+      tab.button.classList.toggle('is-active', active === id);
+      tab.button.setAttribute('aria-selected', String(active === id));
+      before = tab.button;
+    }
+    mergeButton.hidden = active !== 'all';
+    mergeButton.classList.toggle('is-active', merge);
+    mergeButton.setAttribute('aria-pressed', String(merge));
 
     const status = st.pending
       ? el('p', { class: 'spm-note spm-searching', role: 'status' }, el('span', { class: 'spm-spin', 'aria-hidden': 'true' }), '正在搜全网音源…')
       : (st.problem ? el('div', { class: 'spm-row spm-search-problem', role: 'status' },
         el('span', { class: 'spm-note' }, st.throttled ? '搜得太勤，稍等一下再搜。' : `全网结果没取到：${st.problem}`),
-        chip('重试', 'refresh', () => void loadOnline(0))) : null);
+        chip('重试', 'refresh', () => void loadOnline(st.online.length && st.nextOffset != null ? st.nextOffset : 0))) : null);
     const notes = !st.pending && !st.problem && st.notes.length ? el('p', { class: 'spm-note' }, st.notes.join('；')) : null;
     const late = !st.pending && !st.problem && st.late.length ? el('p', { class: 'spm-note spm-searching', role: 'status' },
       el('span', { class: 'spm-spin', 'aria-hidden': 'true' }), `${st.late.map((id) => SOURCE_SHORT[id] || id).join('、')} 还在搜，到了自动补上`) : null;
 
-    const empty = !list.length && !st.pending && st.local && !st.problem
+    const localStatus = st.localProblem ? el('div', { class: 'spm-row spm-search-problem' },
+      el('span', { class: 'spm-note', role: 'status' }, '曲库结果没取到，在线结果仍可使用。'),
+      chip('重试曲库', 'refresh', () => void loadLocal())) : null;
+    const incomplete = st.incomplete.length ? el('p', { class: 'spm-note', role: 'status' },
+      `${st.incomplete.map((id) => SOURCE_SHORT[id] || id).join('、')} 暂未返回结果。`) : null;
+    const empty = !list.length && !st.pending && st.local && !st.problem && !st.late.length && !st.incomplete.length
       ? el('p', { class: 'spm-note' }, '没有找到匹配的曲目。') : null;
-    const moreBtn = st.nextOffset != null && src !== 'local' ? el('div', { class: 'spm-row spm-more' },
+    const moreBtn = st.nextOffset != null && active !== 'local' ? el('div', { class: 'spm-row spm-more' },
       st.more ? el('span', { class: 'spm-note spm-searching' }, el('span', { class: 'spm-spin', 'aria-hidden': 'true' }), '正在取…')
         : chip('加载更多在线结果', null, () => void loadOnline(st.nextOffset))) : null;
 
-    const albums = [...(st.local?.albums || []).map((a) => localCard(a, 'album')), ...st.cards.albums];
-    const artists = [...(st.local?.artists || []).map((a) => localCard(a, 'artist')), ...st.cards.artists];
-    const head = st.pending && !st.local ? '正在搜…' : `${list.length} 首${st.pending ? '，全网的还在搜' : ''}`;
-
-    root.replaceChildren(...[
-      el('div', { class: 'spm-head' }, el('div', {}, el('h1', {}, `搜「${q}」`), el('p', {}, head))),
-      srcBar,
-      status,
-      notes,
-      late,
-      list.length ? el('section', { class: 'spm-sect', style: 'margin-top:0' }, onlineTracksList(list, ctx, { single: true })) : empty,
+    const dedupeCards = (arr, keyFn) => {
+      const seen = new Set();
+      return arr.filter((c) => {
+        const k = keyFn(c);
+        if (!k || seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
+    };
+    const normKey = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, '');
+    const rawAlbums = [
+      ...(st.local?.albums || []).map((a) => localCard(a, 'album')),
+      ...(active === 'local' ? [] : st.cards.albums),
+    ];
+    const rawArtists = [
+      ...(st.local?.artists || []).map((a) => localCard(a, 'artist')),
+      ...(active === 'local' ? [] : st.cards.artists),
+    ];
+    const albums = dedupeCards(rawAlbums, (a) => `${normKey(a.title)}|${normKey(a.subtitle)}`);
+    const artists = dedupeCards(rawArtists, (a) => normKey(a.title));
+    const allSources = active === 'all' || active === 'local';
+    total.textContent = st.pending && !st.local ? '正在搜…' : `${list.length} 首${st.pending ? '，全网的还在搜' : ''}`;
+    // 维持音源栏高度。迟到的专辑、歌手和状态不能把已能点击的歌曲推下去。
+    if (sourceSlot.lastElementChild !== sourceBar) sourceSlot.lastElementChild.remove();
+    if (st.pending && sourceBar.hidden && status) sourceSlot.append(status);
+    results.replaceChildren(...[
+      list.length ? el('section', { class: 'spm-sect', style: 'margin-top:0' },
+        onlineTracksList(list, ctx, { single: true, source: 'search' })) : empty,
       moreBtn,
-      albums.length ? onlineShelf('专辑', albums, ctx, false) : null,
-      st.cards.playlists.length ? onlineShelf('云端歌单', st.cards.playlists, ctx, false) : null,
-      artists.length ? onlineShelf('歌手', artists, ctx, false) : null,
+      !st.pending ? status : null, notes, late, localStatus, incomplete,
+      artists.length ? onlineShelf('歌手', artists, ctx, allSources) : null,
+      albums.length ? onlineShelf('专辑', albums, ctx, allSources) : null,
+      active !== 'local' && st.cards.playlists.length ? onlineShelf('云端歌单', st.cards.playlists, ctx, false) : null,
     ].filter(Boolean));
+    if (focusedRow) {
+      const row = root.querySelector(`[data-song-id="${CSS.escape(focusedRow.dataset.songId)}"]`);
+      const target = focusedRow === focused ? row
+        : onHeart ? row?.querySelector('.spm-heart')
+        : controlLabel ? row?.querySelector(`button[aria-label="${CSS.escape(controlLabel)}"]`) : null;
+      target?.focus({ preventScroll: true });
+    } else if (focusedCard) {
+      const card = root.querySelector(`[data-search-card="${CSS.escape(focusedCard)}"]`);
+      if (card?.getClientRects().length) card.focus({ preventScroll: true });
+    }
   }
 
   async function loadOnline(offset) {
-    if (ctrl.signal.aborted) return;
+    if (ctrl.signal.aborted || (offset > 0 && st.more)) return;
     if (offset > 0) st.more = true; else st.pending = true;
     st.problem = ''; st.throttled = false;
     paint();
@@ -821,7 +952,8 @@ export async function unifiedSearchPage(q, ctx) {
         if (offset === 0) {
           st.cards = { albums: o.albums || [], artists: o.artists || [], playlists: o.playlists || [] };
           st.late = o.pending || [];
-          if (st.late.length) void loadLate(r, 1);
+          st.incomplete = [];
+          if (st.late.length) void loadLate(r, 1, new Set((o.tracks || []).map((x) => x.id)));
         }
       }
     } catch (e) {
@@ -834,7 +966,7 @@ export async function unifiedSearchPage(q, ctx) {
   }
 
   /** 第一页回来时还有音源没搜完：隔一会儿用同一个词再取（网关那边已经搜好放着了），最多三次。 */
-  async function loadLate(first, round) {
+  async function loadLate(first, round, firstIds) {
     await new Promise((done) => {
       if (lateTimer) clearTimeout(lateTimer);
       const onAbort = () => { clearTimeout(lateTimer); lateTimer = 0; done(); };
@@ -849,22 +981,37 @@ export async function unifiedSearchPage(q, ctx) {
     } catch { /* 这一轮没取到就算了，下一轮再试 */ }
     if (ctrl.signal.aborted) return;
     if (o && o.available !== false && !isThrottled(o.warnings)) {
-      appendLate(st.online, o.tracks || []);
+      const tracks = o.tracks || [];
+      appendLate(st.online, tracks);
+      tracks.forEach((x) => firstIds.add(x.id));
       st.late = o.pending || [];
     }
-    if (st.late.length && round < 3) { paint(); return void loadLate(first, round + 1); }
+    if (st.late.length && round < 3) { paint(); return void loadLate(first, round + 1, firstIds); }
+    st.incomplete = st.late;
     st.late = [];
-    // 补齐后的第一页存进缓存，返回再进、切回这个词都不用重搜
-    const firstIds = new Set([...(first.online?.tracks || []), ...((o && o.tracks) || [])].map((x) => x.id));
-    searchCache.set(`online|0|${q}`, { ...first, online: { ...first.online, tracks: st.online.filter((x) => firstIds.has(x.id)), pending: [] } });
+    // Only cache a complete first page. Reopening an incomplete search must try again.
+    if (!st.incomplete.length) {
+      searchCache.set(`online|0|${q}`, { ...first, online: { ...first.online, tracks: st.online.filter((x) => firstIds.has(x.id)), pending: [] } });
+    }
     paint();
   }
 
-  paint();
-  void fetchSearch(q, 'local', 0, ctrl.signal)
-    .then((r) => { st.local = r.local || { songs: [], albums: [], artists: [] }; })
-    .catch(() => { st.local = { songs: [], albums: [], artists: [] }; })
-    .finally(() => { if (!ctrl.signal.aborted) paint(); });
-  void loadOnline(0);
+  async function loadLocal() {
+    if (ctrl.signal.aborted) return;
+    st.localProblem = false;
+    paint();
+    try {
+      const r = await fetchSearch(q, 'local', 0, ctrl.signal);
+      if (!ctrl.signal.aborted) { st.local = r.local || { songs: [], albums: [], artists: [] }; st.localProblem = Boolean(st.local.error); }
+    } catch {
+      if (!ctrl.signal.aborted) st.localProblem = true;
+    }
+    if (!ctrl.signal.aborted) paint();
+  }
+  void loadLocal();
+  if (ctx.searchState?.typing) {
+    const timer = setTimeout(() => void loadOnline(0), 280);
+    ctrl.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+  } else void loadOnline(0);
   return [root];
 }

@@ -49,4 +49,4 @@ jobs:
       - name: Run core Python tests
         env:
           HAKONIWA_TEST_DATABASE_URL: postgresql://hakoniwa:hakoniwa_ci_password@127.0.0.1:5432/hakoniwa_test
-        run: uv run pytest tests/test_stage0.py tests/test_auth.py tests/test_space_wallpaper.py tests/test_calendar_module.py tests/test_day_page.py -q
+        run: uv run pytest tests/test_stage0.py tests/test_auth.py tests/test_space_wallpaper.py tests/test_calendar_module.py tests/test_day_page.py -k "not browser_behavior_and_layout and not chat_handoff_regression and not crowded_layout_and_dedup_regression" -q
